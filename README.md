@@ -69,7 +69,24 @@ flowchart TD
 
 ## 🚀 快速开始
 
-### 1. 克隆并初始化依赖
+### 🤖 方式一：让 AI Agent 一句话全自动一键部署（强烈推荐！）
+
+本项目内置了完整的 Agent 自动部署手册 **[AGENTS.md](AGENTS.md)**。如果你正在使用 **Antigravity / Claude Code / Codex / Cursor** 等 AI Coding Agent，不需要自己手动折腾 Java 21、Paper 私服、Mod、皮肤或启动器——**直接把下面这句话发给你的 Agent 即可**：
+
+> **复制给你的 AI Agent：**
+> `请帮我克隆 https://github.com/Baizhi-Angelica/mc-geminicat-companion 并严格按照仓库里的 AGENTS.md 全自动部署：配好本地 Paper 1.21.11 私服（含便携 Java 21 与 4 插件）、HMCL 启动器与 7 个 Fabric 1.21.11 Mod、紫发猫娘皮肤、MediaPipe 门控、GeminiCat Bot 和 3D 控制面板，并在本地生成「开玩点这里」一键启动文件夹，跑通实机验收后告诉我怎么开玩！`
+
+部署完成后，你本地会自动生成干净的 **`开玩点这里/`** 文件夹，以后每次开玩只需按编号双击：
+- **`0_GeminiCat控制面板.bat`** — 独立桌面窗口查看 3D 猫娘形象、背包/计划、切换备用 API、热调参数或一键回基地挂机
+- **`1_启动私服与猫猫Bot.bat`** — 一个脚本自动拉起 Paper 1.21.11 私服 + Gatekeeper + GeminiCat 猫猫
+- **`2_HMCL-3.x.exe`** — 直接进游戏，多人列表已预设好 `127.0.0.1` 私服与全套 7 个 Mod
+- **`3_一键关闭全部.bat`** — 自动安全存档（`save-all` + `stop`）并关闭全部后台服务
+
+---
+
+### 🛠️ 方式二：手动部署（仅部署 Bot + Gatekeeper + 控制面板）
+
+#### 1. 克隆并初始化依赖
 
 ```powershell
 git clone https://github.com/Baizhi-Angelica/mc-geminicat-companion.git
@@ -81,14 +98,14 @@ cd mc-geminicat-companion
 
 > 如需代理下载 HuggingFace 模型，可传参：`.\setup.ps1 -Proxy http://127.0.0.1:7890`。
 
-### 2. 配置 `.env`
+#### 2. 配置 `.env`
 
 编辑生成的 `.env` 文件：
 - `OWNER_USERNAME`：填写你的 Minecraft 游戏 ID（留空则本地私服所有玩家均可触发快捷指令）。
 - `MC_HOST` / `MC_PORT`：默认为 `127.0.0.1:25565`。
 - 备用 API（可选，强烈推荐配置一路防止 5 小时额度耗尽）：可在 `.env` 或启动后的 **控制面板 → 模型配置与备用 API** 页直接填写并测试连通。
 
-### 3. 启动服务与控制面板
+#### 3. 启动服务与控制面板
 
 ```powershell
 # 启动 Gatekeeper (127.0.0.1:8765) + GeminiCat Bot (127.0.0.1:8766)
@@ -128,6 +145,7 @@ cd mc-geminicat-companion
 
 ```text
 mc-geminicat-companion/
+├── AGENTS.md                 # AI Agent 全自动一键部署与实机验收手册
 ├── assets/skins/             # 紫发猫娘 64x64 Slim 皮肤与 3D 预览图
 ├── bot/src/
 │   ├── index.js              # 主循环、在/离线生命周期、自动 TP、共享箱/设家巡检、本地控制桥

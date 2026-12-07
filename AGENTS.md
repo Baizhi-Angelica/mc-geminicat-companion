@@ -1,0 +1,137 @@
+# AGENTS.md — AI Agent 全自动一键部署指南（MC GeminiCat Companion）
+
+> **给接手部署的 AI Coding Agent（Antigravity / Claude Code / Codex / Cursor 等）**：
+> 当用户要求你“自动部署本项目”时，你的最终交付目标**不是**只跑完 `npm install`，而是要帮用户把**本地 Paper 1.21.11 私服 + 便携 Java 21 + 4 个服务端插件 + HMCL 启动器 + 7 个 Fabric 1.21.11 Mod + 紫发猫娘皮肤 + MediaPipe 门控 + GeminiCat Bot + 3D 桌面控制面板**全部配好，并在项目目录下生成一个干净的 **`开玩点这里/`** 文件夹，让用户最终只需按编号双击即可开玩！
+
+---
+
+## 0. 部署前先向用户确认 3 个简短问题（一次问完）
+
+1. **你的 Minecraft 游戏 ID**（用于 `.env` 的 `OWNER_USERNAME`、自动 `/tpa` 汇合与 OP 权限；若用户暂不填可先留空）。
+2. **慢规划层后端偏好**：
+   - 默认推荐：官方 `agy` CLI（`gemini-4-hydrogen-low`，零 API 费用；需本机已登录 `agy`）；
+   - 或填写一路备用/主力 API（DeepSeek / 智谱 GLM / Google Gemini / 本地 Ollama），也可部署完再在 **控制面板** 里填写。
+3. **本机是否使用 HTTP 代理**（例如 Windows 常见的 `http://127.0.0.1:7890`，用于加速下载 HuggingFace 模型、Paper、Java 21 与 Modrinth Mod）。
+
+---
+
+## 1. 目标交付目录结构
+
+在当前仓库根目录（记为 `$REPO_ROOT`）下，最终应落位出以下结构（`paper_server_1.21.11/` 与 `开玩点这里/` 已加入 `.gitignore`，不会污染 Git）：
+
+```text
+$REPO_ROOT/
+├── 开玩点这里/                        # 👈 用户日常唯一需要打开的文件夹
+│   ├── 0_GeminiCat控制面板.bat        # 打开独立桌面窗口版控制面板 (127.0.0.1:8780)
+│   ├── 1_启动私服与猫猫Bot.bat        # 一键按顺序启动 Paper + Gatekeeper + GeminiCat Bot
+│   ├── 2_HMCL-<ver>.exe              # 官方最新便携版 HMCL 启动器
+│   ├── 3_一键关闭全部.bat             # 通过 RCON save-all + stop 安全存档关服并关闭全部服务
+│   ├── hmcl.json                     # 预配置便携 Java 21 + 6GB 内存 + BMCLAPI 国内镜像
+│   ├── 开玩说明.txt                   # 极简开玩与 0ms 快捷指令速查卡
+│   └── .minecraft/
+│       ├── servers.dat               # 预设好 127.0.0.1「GeminiCat 猫猫陪伴私服」
+│       └── mods/                     # 已校验完整的 7 个 Fabric 1.21.11 客户端 Mod
+├── paper_server_1.21.11/             # 本地 Paper 1.21.11 私服（与系统 Java 隔离）
+│   ├── jre21/                        # 便携版 Adoptium OpenJDK 21 JRE
+│   ├── paper-1.21.11.jar             # Paper 1.21.11 最新 STABLE 构建
+│   ├── eula.txt                      # eula=true（请先告知用户并确认同意 Minecraft EULA）
+│   ├── server.properties             # online-mode=false, 127.0.0.1, RCON 本地关服等
+│   ├── permissions.yml               # 默认开放 Essentials tpa/home/back/trash 与 chestsort
+│   ├── start_paper_server.ps1        # 自动调用便携 Java 21 (-Xms2G -Xmx4G) 与本机代理
+│   └── plugins/                      # EssentialsX, SkinsRestorer, ChestSort, BackpackPlus
+└── (仓库自带的 bot/, gatekeeper/, panel/, models/, .env ...)
+```
+
+---
+
+## 2. 分步全自动部署流程（含所有已验证坑点）
+
+### 步骤 1：Bot 与 MediaPipe Gatekeeper 环境初始化
+1. **Bot 依赖**：检查 Node.js `>= 22.19`（推荐 `v24+`），在 `bot/` 下执行 `npm install`（确保 `mineflayer` `>= 4.39.0` 原生支持 `1.21.11`）。
+2. **Gatekeeper Python 虚拟环境**：
+   - **必须使用 Python 3.11 或 3.12**（不要用 Python 3.9，不支持 `mediapipe 1.3.0`；若本机有 `uv` 优先用 `uv venv --python 3.12 gatekeeper/.venv`）。
+   - 安装 `gatekeeper/requirements.txt`（需 `mediapipe>=0.10.20` / `1.3.0`）。
+   - 从 HuggingFace 拉取 `litert-community/embeddinggemma-2-text-270m-litert-lm` 中的 `embeddinggemma-2-text-270m.litertlm`（~165MB）到 `models/embeddinggemma-2-text-270m.litertlm`。
+   - **关键验收**：启动 `uvicorn server:app --host 127.0.0.1 --port 8765`，验证 `GET /health` 返回 `model_loaded: true`、`fallback: false`，且 `/route_intent` 延迟 ~40–60ms、置信度 0.8+。
+   - **注意（MediaPipe 1.3.0 已知坑）**：`BooleanQuestion` / `ChoiceQuestion` 不可同时传 `normalize_prior=True` 与 `examples`，且带 `examples` 时需保留 `temperature=0.05`（`gatekeeper/server.py` 已正确写好，勿删）。
+3. **生成 `.env`**：从 `.env.example` 复制生成 `.env`，填入用户的 `OWNER_USERNAME`、代理与主/备用规划引擎配置；若用户选 `agy` 且本机未安装，引导安装官方 Antigravity CLI（`irm https://antigravity.google/cli/install.ps1 | iex`）并完成一次登录。
+
+### 步骤 2：搭建本地 Paper 1.21.11 私服 + 便携 Java 21 + 4 插件
+1. **下载便携版 OpenJDK 21 JRE**（不改动用户系统 Java）：
+   - API：`https://api.adoptium.net/v3/assets/latest/21/hotspot?architecture=x64&image_type=jre&os=windows`
+   - 解压到 `paper_server_1.21.11/jre21/`。
+2. **下载 Paper 1.21.11 最新稳定版**（注意：PaperMC v2 API 已下线，**必须使用 Fill v3 API**）：
+   - API：`https://fill.papermc.io/v3/projects/paper/versions/1.21.11/builds`
+   - 取 `builds[0].downloads['server:default'].url` 下载保存为 `paper_server_1.21.11/paper-1.21.11.jar`。
+3. **下载 4 个服务端插件到 `paper_server_1.21.11/plugins/`（每个 Jar 下载后务必校验 ZIP 完整性！）**：
+   - `EssentialsX`：从 GitHub Releases `https://api.github.com/repos/EssentialsX/Essentials/releases/latest` 获取 `EssentialsX-<ver>.jar`（主包，~4.8MB）。
+   - `SkinsRestorer`：Modrinth API `slug=skinsrestorer&loaders=["paper"]`。
+   - `ChestSort`：Modrinth / Spigot 兼容 1.21 的版本（或搜 Modrinth `chestsort` / `chest-sort`）。
+   - `BackpackPlus`：Modrinth API 搜 `backpackplus`（`loaders=["paper"]`）。
+4. **写入关键服务端配置**：
+   - `eula.txt`：`eula=true`
+   - `server.properties`：
+     - `server-ip=127.0.0.1`、`server-port=25565`
+     - `online-mode=false`、`enforce-secure-profile=false`（允许大号正版 + Bot 离线模式同服聊天）
+     - `spawn-protection=0`（防止出生点附近无法挖方块）
+     - `enable-rcon=true`、`rcon.port=25575`、`rcon.password=mc_local_stop_2026`（仅绑定 127.0.0.1，供一键安全关服发送 `save-all` + `stop`）
+   - `permissions.yml`：写好 `companion.default`（`default: true`），授予 `essentials.tpa/tpahere/tpaccept/tpdeny/home/sethome/delhome/back/back.ondeath/disposal/trash` 与 `chestsort.use`。
+   - `start_paper_server.ps1`：自动定位 `jre21\...\java.exe`，使用 `-Xms2G -Xmx4G -XX:+UseG1GC` 启动，并在检测到本地代理端口开放时附带 `-Dhttp.proxyHost=... -Dhttps.proxyHost=...` 以便 SkinsRestorer 联网。
+5. **首次启动私服生成配置并自动完成两项核心调优**：
+   - 启动一次 Paper（首次会自动拉取 Mojang 1.21.11 并生成 `plugins/Essentials/config.yml` 与 `plugins/SkinsRestorer/`）。
+   - 通过本地 RCON 执行：
+     - **`gamerule minecraft:players_sleeping_percentage 1`**（⚠️ **1.21.11 已改为 snake_case**，旧版 camelCase 会报 `Incorrect argument`！确保单人躺床即可立刻跳夜！）
+     - 若用户提供了游戏 ID：执行 `op <OWNER_USERNAME>`、`op GeminiCat`、`tpauto <OWNER_USERNAME> on`、`tpauto GeminiCat on`。
+   - 修改生成的 `plugins/Essentials/config.yml`：
+     - `use-bukkit-permissions: false`
+     - `register-back-in-listener: true`
+     - `teleport-cooldown: 0`、`teleport-delay: 0`
+     - 确保 `player-commands` 包含 `home`、`sethome`、`disposal`、`tpa`、`tpahere`、`tpaccept`、`back`。
+6. **预装紫发猫娘 Slim 皮肤到 SkinsRestorer v15**：
+   - `GeminiCat` 的离线 UUID 固定为 `946ae532-3530-37fa-81b5-6594ea00ba58`（如改名可用 `UUIDv3("OfflinePlayer:" + username)` 计算）。
+   - 从 MineSkin API `https://api.mineskin.org/get/uuid/68ed99ac63d44c69ae05c31d4aad3c5d` 拉取官方签名 `data.texture.value` 与 `data.texture.signature`（紫发猫娘 Slim 原图已预上传）。
+   - 写入 `plugins/SkinsRestorer/skins/geminicat.customskin`：
+     ```json
+     {"skinName":"geminicat","value":"<value>","signature":"<signature>","dataVersion":1}
+     ```
+   - 写入 `plugins/SkinsRestorer/players/946ae532-3530-37fa-81b5-6594ea00ba58.player`：
+     ```json
+     {"uniqueId":"946ae532-3530-37fa-81b5-6594ea00ba58","skinIdentifier":{"identifier":"geminicat","skinVariant":"SLIM","type":"CUSTOM"},"offlineModeWarningDismissed":true,"history":[],"favourites":[],"dataVersion":1}
+     ```
+   - 删除可能误拉到的同名正版缓存 `cache/GeminiCat.mojangcache`。
+
+### 步骤 3：打造「开玩点这里」极简启动中心 + HMCL + 7 个 Fabric 1.21.11 Mod
+1. 创建 `$REPO_ROOT/开玩点这里/`、`.minecraft/mods/`。
+2. **下载官方最新便携版 HMCL**：
+   - 查询 `https://hmcl.huangyuhui.net/api/update_link?channel=stable` 获取版本号 `<ver>`，下载 `https://hmcl.glavo.site/download/HMCL-<ver>.exe` 为 `开玩点这里/2_HMCL-<ver>.exe`。
+3. **预配置 `开玩点这里/hmcl.json`**：
+   - 指向当前目录 `.minecraft`、`downloadType: "bmclapi"`、`java: "Custom"` + `javaDir: "<绝对路径到 jre21\\...\\java.exe>"`、`maxMemory: 6144`、`gameDirType: 0`。
+4. **从 Modrinth 下载并校验全部 7 个 Fabric 1.21.11 客户端 Mod**（`loaders=["fabric"]&game_versions=["1.21.11"]`，每个必须做 ZIP 完整性检查！）：
+   - `fabric-api`、`fabric-language-kotlin`、`sodium`、`xaeros-minimap`、`xaeros-world-map`、`libipn`、`inventory-profiles-next`
+   - 放入 `开玩点这里/.minecraft/mods/`。
+   - **提示用户**：如果 HMCL 安装 `1.21.11-Fabric` 时启用了版本隔离，需把 `mods/*.jar` 与 `servers.dat` 也同步一份到 `.minecraft/versions/1.21.11-Fabric/`（或在用户装完版本后由 Agent 顺手同步）。
+5. **生成预设 `servers.dat`**（标准 Minecraft NBT 格式，内置 `GeminiCat 猫猫陪伴私服 (127.0.0.1)`）。
+6. **在 `开玩点这里/` 生成 3 个一键 `.bat` 脚本与 `开玩说明.txt`**：
+   - `0_GeminiCat控制面板.bat`：调用 `..\launch_panel.ps1`
+   - `1_启动私服与猫猫Bot.bat`：调用 `..\launch_everything.ps1`
+   - `3_一键关闭全部.bat`：调用 `..\stop_everything.ps1`
+   - `开玩说明.txt`：写清首次装 Fabric 1.21.11 的 2 步与全部 0ms 快捷指令。
+
+---
+
+## 3. 端到端实机验收标准（全部通过再交付用户）
+
+1. **Gatekeeper 实测**：`GET http://127.0.0.1:8765/health` 返回 `model_loaded: true`。
+2. **控制面板实测**：`panel/server.js` 启动后，`GET http://127.0.0.1:8780/`、`GET /api/skin.png`、`GET /api/dashboard` 全部 200。
+3. **私服 + 猫猫冷启动实测**：
+   - 4 个插件全部无报错启用；
+   - `GeminiCat` 以 `1.21.11` 协议成功入服，且 `bot.players['GeminiCat'].skinData` 为目标 Slim 皮肤；
+   - `gamerule minecraft:players_sleeping_percentage` 确认为 `1`；
+   - 运行 `stop_everything.ps1` 验证通过 RCON `save-all` + `stop` 优雅存档并退出（无残留 `java.exe` / `node.exe` / `uvicorn`）。
+
+---
+
+## 4. 安全与合规红线
+
+- 严禁将 `.env`、`data/`、`models/`、`paper_server_1.21.11/`、`开玩点这里/` 提交到 Git。
+- 仅使用官方未修改的 `agy` CLI（`agy -p` / `agy acp`）或用户自填的官方 API（DeepSeek / GLM / Gemini / Ollama）；严禁抓取、提取或中转任何 OAuth Token。

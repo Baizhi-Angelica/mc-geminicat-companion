@@ -17,6 +17,10 @@ gatekeeper/.venv/
 **/__pycache__/
 *.py[cod]
 
+# Local Turnkey Server & Launcher Center (created locally by AGENTS.md)
+paper_server_1.21.11/
+开玩点这里/
+
 # OS & Temp
 .DS_Store
 Thumbs.db

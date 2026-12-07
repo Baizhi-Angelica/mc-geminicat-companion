@@ -4,7 +4,11 @@ $ErrorActionPreference = "Stop"
 $Host.UI.RawUI.WindowTitle = "MC Gemini Companion 一键启动器"
 
 $companionRoot = Split-Path -Parent $PSScriptRoot
-$paperDir = Join-Path $companionRoot "paper_server_1.21.11"
+# 同时兼容仓库内子目录布局 (.\paper_server_1.21.11) 与同级目录布局 (..\paper_server_1.21.11)
+$paperDir = Join-Path $PSScriptRoot "paper_server_1.21.11"
+if (-not (Test-Path $paperDir)) {
+    $paperDir = Join-Path $companionRoot "paper_server_1.21.11"
+}
 $botProjDir = $PSScriptRoot
 $dataDir = Join-Path $botProjDir "data"
 New-Item -ItemType Directory -Force -Path $dataDir | Out-Null
