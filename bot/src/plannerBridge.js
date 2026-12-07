@@ -1,0 +1,688 @@
+/**
+ * 慢规划层桥接模块（bot/src/plannerBridge.js）
+ * 主引擎：官方 agy CLI (gemini-4-hydrogen-low) 或 pi (antigravity-acp)
+ * 自动回退链（5 小时额度耗尽 / 429 / 超时无缝切换）：DeepSeek API -> 智谱 GLM API -> Gemini 官方 API -> 自定义 OpenAI 兼容端点 -> 本地规则兜底
+ */
+import fs from 'node:fs';
+import path from 'node:path';
+import { spawn } from 'node:child_process';
+
+export const ALLOWED_ACTIONS = new Set([
+  'chat',
+  'follow',
+  'goto',
+  'mine',
+  'craft',
+  'smelt',
+  'store',
+  'withdraw',
+  'torch',
+  'sleep',
+  'defend',
+  'give',
+  'fish',
+  'farm',
+  'flatten',
+  'tpa',
+  'sethome',
+  'home',
+  'back',
+  'stop',
+  'flee',
+  'memory',
+  'idle',
+]);
+
+const TIPS_1_21 = [
+  '小贴士：1.21 可以用 1 个皮革 + 1 根线合成收纳袋（Bundle），下矿装各种零碎方块超省格子哦~',
+  '小贴士：1.21 的自动合成器（Crafter）配合红石能半自动做面包或矿块，回基地可以一起试试！',
+  '小贴士：地下探索遇到铜块和凝灰岩砖建筑就是试炼密室（Trial Chambers），里面能刷旋风人拿风弹和重锤核心哦~',
+  '小贴士：如果抓到狼，用刷子刷犰狳掉的鳞甲可以做狼铠，给狗狗穿上超耐打！',
+  '小贴士：铜灯（Copper Bulb）是自带 T 触发器开关的红石灯，按一下亮再按一下灭，装饰基地超好用~',
+];
+
+let tipCursor = 0;
+
+// 供控制面板实时展示最近一次规划使用的引擎与状态
+const plannerTelemetry = {
+  lastBackend: null,
+  lastModel: null,
+  lastLatencyMs: null,
+  lastAt: null,
+  lastError: null,
+  quotaFallbackActive: false,
+  totalCalls: 0,
+  fallbackCalls: 0,
+};
+
+export function getPlannerTelemetry() {
+  return { ...plannerTelemetry };
+}
+
+function resolveAgyBin() {
+  const candidates = [
+    process.env.AGY_BIN,
+    path.join(process.env.LOCALAPPDATA || '', 'agy', 'bin', 'agy.exe'),
+    'agy.exe',
+    'agy',
+  ].filter(Boolean);
+
+  for (const c of candidates) {
+    if (c.includes(path.sep) && fs.existsSync(c)) return c;
+  }
+  return 'agy';
+}
+
+function resolvePiBin() {
+  const candidates = [
+    process.env.PI_BIN,
+    path.join(process.env.LOCALAPPDATA || '', 'Programs', 'node', 'pi.cmd'),
+    path.join(process.env.APPDATA || '', 'npm', 'pi.cmd'),
+    'pi.cmd',
+    'pi',
+  ].filter(Boolean);
+
+  for (const c of candidates) {
+    if (c.includes(path.sep) && fs.existsSync(c)) return c;
+  }
+  return process.platform === 'win32' ? 'pi.cmd' : 'pi';
+}
+
+function buildChildEnv() {
+  const agyDir = path.join(process.env.LOCALAPPDATA || '', 'agy', 'bin');
+  const nodeDir = path.join(process.env.LOCALAPPDATA || '', 'Programs', 'node');
+  const extraPaths = [agyDir, nodeDir].filter((p) => p && fs.existsSync(p));
+  const mergedPath = [...extraPaths, process.env.PATH || ''].join(path.delimiter);
+
+  return {
+    ...process.env,
+    PATH: mergedPath,
+    ...(process.env.HTTP_PROXY ? { HTTP_PROXY: process.env.HTTP_PROXY } : {}),
+    ...(process.env.HTTPS_PROXY ? { HTTPS_PROXY: process.env.HTTPS_PROXY } : {}),
+  };
+}
+
+function spawnCommand(cmd, args, { timeoutMs = 45000, useShell = false } = {}) {
+  return new Promise((resolve, reject) => {
+    const child = spawn(cmd, args, {
+      env: buildChildEnv(),
+      shell: useShell,
+      windowsHide: true,
+      stdio: ['ignore', 'pipe', 'pipe'],
+    });
+
+    let stdout = '';
+    let stderr = '';
+    let settled = false;
+
+    const timer = setTimeout(() => {
+      if (settled) return;
+      settled = true;
+      try {
+        child.kill('SIGTERM');
+      } catch {
+        // ignore
+      }
+      reject(new Error(`Planner CLI timed out after ${timeoutMs}ms`));
+    }, timeoutMs);
+
+    child.stdout.on('data', (chunk) => {
+      stdout += chunk.toString('utf-8');
+    });
+    child.stderr.on('data', (chunk) => {
+      stderr += chunk.toString('utf-8');
+    });
+    child.on('error', (err) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      reject(err);
+    });
+    child.on('close', (code) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      if (code !== 0) {
+        reject(new Error(`CLI exited with code ${code}: ${(stderr || stdout).slice(0, 300)}`));
+      } else {
+        resolve({ stdout, stderr });
+      }
+    });
+  });
+}
+
+function extractFirstJsonObject(text) {
+  const trimmed = String(text || '').trim();
+  if (!trimmed) return null;
+
+  try {
+    const parsed = JSON.parse(trimmed);
+    if (parsed && typeof parsed === 'object') return parsed;
+  } catch {
+    // continue
+  }
+
+  const fenceMatch = trimmed.match(/```(?:json)?\s*([\s\S]*?)```/i);
+  if (fenceMatch) {
+    try {
+      const parsed = JSON.parse(fenceMatch[1].trim());
+      if (parsed && typeof parsed === 'object') return parsed;
+    } catch {
+      // continue
+    }
+  }
+
+  const start = trimmed.indexOf('{');
+  if (start === -1) return null;
+  let depth = 0;
+  let inString = false;
+  let escaped = false;
+  for (let i = start; i < trimmed.length; i++) {
+    const ch = trimmed[i];
+    if (inString) {
+      if (escaped) {
+        escaped = false;
+      } else if (ch === '\\') {
+        escaped = true;
+      } else if (ch === '"') {
+        inString = false;
+      }
+      continue;
+    }
+    if (ch === '"') {
+      inString = true;
+    } else if (ch === '{') {
+      depth += 1;
+    } else if (ch === '}') {
+      depth -= 1;
+      if (depth === 0) {
+        const slice = trimmed.slice(start, i + 1);
+        try {
+          return JSON.parse(slice);
+        } catch {
+          return null;
+        }
+      }
+    }
+  }
+  return null;
+}
+
+function normalizeStep(stepObj) {
+  if (!stepObj || typeof stepObj !== 'object') return null;
+  const rawAction = String(stepObj.action || '').trim().toLowerCase();
+  if (!ALLOWED_ACTIONS.has(rawAction)) return null;
+  const args =
+    stepObj.args && typeof stepObj.args === 'object' && !Array.isArray(stepObj.args)
+      ? stepObj.args
+      : {};
+  return { action: rawAction, args };
+}
+
+/** 解析模型输出（兼容 agy json 信封、裸单步 JSON 与多步 steps 计划） */
+export function parsePlannerOutput(rawText) {
+  let obj = extractFirstJsonObject(rawText);
+
+  if (obj && typeof obj.response === 'string' && !obj.action && !Array.isArray(obj.steps)) {
+    obj = extractFirstJsonObject(obj.response);
+  }
+
+  if (!obj || typeof obj !== 'object') {
+    const cleanText = String(rawText || '').replace(/\s+/g, ' ').trim();
+    if (!cleanText) return null;
+    return {
+      goal: '',
+      action: 'chat',
+      args: {},
+      steps: [{ action: 'chat', args: {} }],
+      say: cleanText.slice(0, 180),
+      memory: '',
+      tipId: '',
+    };
+  }
+
+  let steps = [];
+  if (Array.isArray(obj.steps) && obj.steps.length > 0) {
+    steps = obj.steps.map(normalizeStep).filter(Boolean).slice(0, 5);
+  }
+  if (!steps.length) {
+    const single = normalizeStep({ action: obj.action || 'chat', args: obj.args });
+    steps = [single || { action: 'chat', args: {} }];
+  }
+
+  const primary = steps[0];
+  const goal = typeof obj.goal === 'string' ? obj.goal.replace(/[\r\n]+/g, ' ').trim().slice(0, 80) : '';
+  const say = typeof obj.say === 'string' ? obj.say.replace(/[\r\n]+/g, ' ').trim().slice(0, 220) : '';
+  const memory = typeof obj.memory === 'string' ? obj.memory.replace(/[\r\n]+/g, ' ').trim().slice(0, 200) : '';
+  const tipId = typeof obj.tipId === 'string' ? obj.tipId.trim().slice(0, 40) : '';
+
+  return {
+    goal,
+    action: primary.action,
+    args: primary.args,
+    steps,
+    say,
+    memory,
+    tipId,
+  };
+}
+
+/** 本地规则兜底规划器：当主引擎与所有备用 API 均不可用时保持 Bot 可用 */
+export function buildFallbackDecision(triggerEvent, snapshot = {}) {
+  const inv = snapshot?.inv || {};
+
+  if (triggerEvent.type === 'rare_fishing_loot') {
+    const loot = triggerEvent.loot || {};
+    const enchStr = Array.isArray(loot.enchants) && loot.enchants.length
+      ? `（附魔：${loot.enchants.map((e) => `${e.name} ${e.lvl}`).join('、')}）`
+      : '';
+    return {
+      goal: '钓鱼稀有出货播报',
+      action: 'chat',
+      args: {},
+      steps: [{ action: 'chat', args: {} }],
+      say: `喵呜！出货啦！我刚钓到了稀有宝贝 ${loot.name || '神秘宝藏'}${enchStr}，快来瞧瞧~`,
+      memory: `钓鱼出货：${loot.name || 'rare_loot'}${enchStr}`,
+      tipId: '',
+      fallback: true,
+    };
+  }
+
+  if (triggerEvent.type === 'progress_checkin_15m') {
+    const tip = TIPS_1_21[tipCursor % TIPS_1_21.length];
+    tipCursor += 1;
+    return { goal: '1.21小贴士', action: 'chat', args: {}, steps: [{ action: 'chat', args: {} }], say: tip, memory: '', tipId: '', fallback: true };
+  }
+
+  if (triggerEvent.type === 'proactive_idle_tick') {
+    const hasPickaxe = Object.keys(inv).some((k) => k.endsWith('_pickaxe'));
+    if (!hasPickaxe) {
+      const steps = [
+        { action: 'mine', args: { target: 'log', count: 4 } },
+        { action: 'craft', args: { item: 'wooden_pickaxe', count: 1 } },
+      ];
+      return { goal: '砍木头自制木镐', action: steps[0].action, args: steps[0].args, steps, say: '', memory: '', tipId: '', fallback: true };
+    }
+    if (inv.fishing_rod) {
+      return { goal: '水边钓鱼', action: 'fish', args: { maxCasts: 3 }, steps: [{ action: 'fish', args: { maxCasts: 3 } }], say: '', memory: '', tipId: '', fallback: true };
+    }
+    if (inv.wheat_seeds || inv.carrot || inv.potato) {
+      return { goal: '巡检农田', action: 'farm', args: { radius: 24 }, steps: [{ action: 'farm', args: { radius: 24 } }], say: '', memory: '', tipId: '', fallback: true };
+    }
+    return { goal: '收集木材', action: 'mine', args: { target: 'log', count: 4 }, steps: [{ action: 'mine', args: { target: 'log', count: 4 } }], say: '', memory: '', tipId: '', fallback: true };
+  }
+
+  if (triggerEvent.type === 'chat') {
+    const msg = String(triggerEvent.message || '');
+    if (/砍树|木头|原木/.test(msg)) {
+      return { goal: '砍树', action: 'mine', args: { target: 'log', count: 4 }, steps: [{ action: 'mine', args: { target: 'log', count: 4 } }], say: '好哒，我去附近砍几根木头~', memory: '', tipId: '', fallback: true };
+    }
+    if (/挖煤|煤矿/.test(msg)) {
+      return { goal: '挖煤', action: 'mine', args: { target: 'coal', count: 4 }, steps: [{ action: 'mine', args: { target: 'coal', count: 4 } }], say: '收到，我去挖点煤矿！', memory: '', tipId: '', fallback: true };
+    }
+    if (/挖铁|铁矿/.test(msg)) {
+      return { goal: '挖铁矿', action: 'mine', args: { target: 'iron', count: 4 }, steps: [{ action: 'mine', args: { target: 'iron', count: 4 } }], say: '我去附近找找铁矿~', memory: '', tipId: '', fallback: true };
+    }
+    if (/挖石|圆石/.test(msg)) {
+      return { goal: '挖圆石', action: 'mine', args: { target: 'stone', count: 6 }, steps: [{ action: 'mine', args: { target: 'stone', count: 6 } }], say: '这就去敲点圆石回来~', memory: '', tipId: '', fallback: true };
+    }
+    if (/种田|收菜|小麦|农田/.test(msg)) {
+      return { goal: '种田收菜', action: 'farm', args: { radius: 24 }, steps: [{ action: 'farm', args: { radius: 24 } }], say: '交给我，我去巡检农田收割补种！', memory: '', tipId: '', fallback: true };
+    }
+    if (/整地|平地/.test(msg)) {
+      return { goal: '安全整地', action: 'flatten', args: { radius: 4 }, steps: [{ action: 'flatten', args: { radius: 4 } }], say: '明白，我小心清理附近凸起的土石，不会碰你的建筑~', memory: '', tipId: '', fallback: true };
+    }
+    if (/钓鱼|fish/i.test(msg)) {
+      return { goal: '去水边钓鱼', action: 'fish', args: { maxCasts: 5 }, steps: [{ action: 'fish', args: { maxCasts: 5 } }], say: '好耶，去水边甩几杆试试手气！', memory: '', tipId: '', fallback: true };
+    }
+    if (/烧矿|熔炼|烤肉|烤鱼/.test(msg)) {
+      return { goal: '熔炼矿石/烤食物', action: 'smelt', args: { count: 4 }, steps: [{ action: 'smelt', args: { count: 4 } }], say: '好哒，我去找熔炉帮忙烧一下~', memory: '', tipId: '', fallback: true };
+    }
+    if (/存箱子|放箱子|存东西|整理背包/.test(msg)) {
+      return { goal: '整理存箱子', action: 'store', args: { radius: 24 }, steps: [{ action: 'store', args: { radius: 24 } }], say: '明白，我去把多余物资存进箱子~', memory: '', tipId: '', fallback: true };
+    }
+    if (/火把|点亮/.test(msg)) {
+      return { goal: '插火把照明', action: 'torch', args: {}, steps: [{ action: 'torch', args: {} }], say: '这就插根火把亮堂一下~', memory: '', tipId: '', fallback: true };
+    }
+    if (/睡觉|上床/.test(msg)) {
+      return { goal: '找床睡觉', action: 'sleep', args: {}, steps: [{ action: 'sleep', args: {} }], say: '好呀，我去找张床眯一会儿~', memory: '', tipId: '', fallback: true };
+    }
+    if (/打怪|护卫|保护我|清怪/.test(msg)) {
+      return { goal: '清理附近怪物', action: 'defend', args: { maxRange: 10 }, steps: [{ action: 'defend', args: { maxRange: 10 } }], say: '交给我，看招喵！', memory: '', tipId: '', fallback: true };
+    }
+    if (/设家|定家|sethome/i.test(msg)) {
+      return { goal: '设置基地家', action: 'sethome', args: {}, steps: [{ action: 'sethome', args: {} }], say: '好哒，把这里设为咱们的家咯~', memory: '', tipId: '', fallback: true };
+    }
+    if (/回家|回基地/.test(msg)) {
+      return { goal: '回基地看家', action: 'home', args: {}, steps: [{ action: 'home', args: {} }], say: '收到，我先 /home 回基地看家干活去啦~', memory: '', tipId: '', fallback: true };
+    }
+    if (/收纳袋|bundle/i.test(msg)) {
+      return {
+        goal: '合成并赠送1.21收纳袋',
+        action: 'craft',
+        args: { item: 'bundle', count: 1 },
+        steps: [
+          { action: 'craft', args: { item: 'bundle', count: 1 } },
+          { action: 'give', args: { item: 'bundle', count: 1 } },
+        ],
+        say: '1.21 收纳袋只要 1 皮革 + 1 线就能做，能塞一堆零碎物品！我这就看看材料帮你做一个送你~',
+        memory: '',
+        tipId: 'bundle',
+        fallback: true,
+      };
+    }
+  }
+
+  return {
+    goal: '',
+    action: 'chat',
+    args: {},
+    steps: [{ action: 'chat', args: {} }],
+    say: '喵~我刚才走神了一下，你可以再说具体一点吗？',
+    memory: '',
+    tipId: '',
+    fallback: true,
+  };
+}
+
+function isLikelyQuotaError(msg) {
+  return /quota|rate.?limit|429|exhausted|5.?hour|credit|capacity|too many requests|limit reached/i.test(String(msg || ''));
+}
+
+async function callAgyCli(prompt, { model, effort, timeoutMs }) {
+  const agyBin = resolveAgyBin();
+  const timeoutSec = Math.max(15, Math.round(timeoutMs / 1000));
+  const args = ['-p', prompt, '--output-format', 'json', '--print-timeout', `${timeoutSec}s`];
+  if (model) args.push('--model', model);
+  if (effort) args.push('--effort', effort);
+
+  const { stdout } = await spawnCommand(agyBin, args, { timeoutMs: timeoutMs + 5000, useShell: false });
+  // 检查 agy json 信封里的 ERROR 状态（例如额度用尽）
+  const env = extractFirstJsonObject(stdout);
+  if (env && env.status === 'ERROR') {
+    throw new Error(env.error || 'agy returned status=ERROR');
+  }
+  return { parsed: parsePlannerOutput(stdout), model: model || 'agy-default' };
+}
+
+async function callPiCli(prompt, { provider, model, timeoutMs }) {
+  const piBin = resolvePiBin();
+  const args = ['-p', '--no-session', '--no-tools'];
+  if (provider && model) {
+    args.push('--provider', provider, '--model', model);
+  } else if (model) {
+    args.push('--model', model);
+  }
+  args.push(prompt);
+
+  const { stdout } = await spawnCommand(piBin, args, {
+    timeoutMs: timeoutMs + 5000,
+    useShell: process.platform === 'win32',
+  });
+  return { parsed: parsePlannerOutput(stdout), model: `${provider}/${model}` };
+}
+
+/** 通用 OpenAI 兼容备用 API 调用（支持 DeepSeek、智谱 GLM、硅基流动、Ollama 等） */
+async function callOpenAICompatApi(prompt, { apiKey, baseUrl, model, timeoutMs }) {
+  if (!baseUrl || !model) throw new Error('Missing baseUrl or model');
+  const endpoint = `${baseUrl.replace(/\/+$/, '')}/chat/completions`;
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), timeoutMs);
+  try {
+    const headers = { 'Content-Type': 'application/json' };
+    if (apiKey) headers.Authorization = `Bearer ${apiKey}`;
+
+    const res = await fetch(endpoint, {
+      method: 'POST',
+      headers,
+      signal: controller.signal,
+      body: JSON.stringify({
+        model,
+        temperature: 0.4,
+        max_tokens: 400,
+        messages: [
+          { role: 'system', content: 'You are GeminiCat in Minecraft 1.21.11. Output ONLY one valid single-line JSON object.' },
+          { role: 'user', content: prompt },
+        ],
+      }),
+    });
+    if (!res.ok) {
+      const errText = await res.text().catch(() => '');
+      throw new Error(`HTTP ${res.status}: ${errText.slice(0, 200)}`);
+    }
+    const data = await res.json();
+    const content = data?.choices?.[0]?.message?.content || '';
+    const parsed = parsePlannerOutput(content);
+    if (!parsed) throw new Error('Empty JSON output from OpenAI-compat API');
+    return { parsed, model };
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+/** Google Gemini 官方 REST API 备用调用 */
+async function callGeminiRestApi(prompt, { apiKey, model, timeoutMs }) {
+  if (!apiKey) throw new Error('Missing GEMINI_API_KEY');
+  const m = model || 'gemini-2.5-flash';
+  const url = `https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(m)}:generateContent?key=${encodeURIComponent(apiKey)}`;
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), timeoutMs);
+  try {
+    const res = await fetch(url, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      signal: controller.signal,
+      body: JSON.stringify({
+        contents: [{ role: 'user', parts: [{ text: prompt }] }],
+        generationConfig: {
+          temperature: 0.4,
+          maxOutputTokens: 400,
+          responseMimeType: 'application/json',
+        },
+      }),
+    });
+    if (!res.ok) {
+      const errText = await res.text().catch(() => '');
+      throw new Error(`Gemini HTTP ${res.status}: ${errText.slice(0, 200)}`);
+    }
+    const data = await res.json();
+    const content = data?.candidates?.[0]?.content?.parts?.map((p) => p.text || '').join('') || '';
+    const parsed = parsePlannerOutput(content);
+    if (!parsed) throw new Error('Empty JSON output from Gemini API');
+    return { parsed, model: m };
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+export function getConfiguredBackupProviders(env = process.env) {
+  const order = String(env.BACKUP_API_ORDER || 'deepseek,glm,gemini,custom')
+    .split(',')
+    .map((s) => s.trim().toLowerCase())
+    .filter(Boolean);
+
+  const defs = {
+    deepseek: {
+      id: 'deepseek',
+      label: 'DeepSeek API',
+      configured: Boolean((env.DEEPSEEK_API_KEY || '').trim()),
+      apiKey: (env.DEEPSEEK_API_KEY || '').trim(),
+      baseUrl: (env.DEEPSEEK_BASE_URL || 'https://api.deepseek.com/v1').trim(),
+      model: (env.DEEPSEEK_MODEL || 'deepseek-chat').trim(),
+      kind: 'openai',
+    },
+    glm: {
+      id: 'glm',
+      label: '智谱 GLM API',
+      configured: Boolean((env.GLM_API_KEY || '').trim()),
+      apiKey: (env.GLM_API_KEY || '').trim(),
+      baseUrl: (env.GLM_BASE_URL || 'https://open.bigmodel.cn/api/paas/v4').trim(),
+      model: (env.GLM_MODEL || 'glm-4.5-air').trim(),
+      kind: 'openai',
+    },
+    gemini: {
+      id: 'gemini',
+      label: 'Gemini 官方 API',
+      configured: Boolean((env.GEMINI_API_KEY || '').trim()),
+      apiKey: (env.GEMINI_API_KEY || '').trim(),
+      baseUrl: 'https://generativelanguage.googleapis.com/v1beta',
+      model: (env.GEMINI_MODEL || 'gemini-2.5-flash').trim(),
+      kind: 'gemini',
+    },
+    custom: {
+      id: 'custom',
+      label: '自定义 OpenAI 兼容 API',
+      configured: Boolean((env.CUSTOM_BASE_URL || '').trim() && (env.CUSTOM_MODEL || '').trim()),
+      apiKey: (env.CUSTOM_API_KEY || '').trim(),
+      baseUrl: (env.CUSTOM_BASE_URL || '').trim(),
+      model: (env.CUSTOM_MODEL || '').trim(),
+      kind: 'openai',
+    },
+  };
+
+  return order.map((id) => defs[id]).filter(Boolean);
+}
+
+/** 供控制面板「测试连通性」按钮单独探测任意主/备用后端 */
+export async function testProviderConnection(providerId) {
+  const testPrompt = 'Return ONLY one valid JSON line: {"action":"chat","args":{},"say":"ok","memory":""}';
+  const timeoutMs = 20000;
+  const t0 = Date.now();
+  try {
+    if (providerId === 'agy') {
+      const r = await callAgyCli(testPrompt, {
+        model: process.env.PLANNER_MODEL || 'gemini-4-hydrogen-low',
+        effort: process.env.PLANNER_EFFORT || 'low',
+        timeoutMs,
+      });
+      return { ok: Boolean(r.parsed), provider: 'agy', model: r.model, latencyMs: Date.now() - t0 };
+    }
+    if (providerId === 'pi') {
+      const r = await callPiCli(testPrompt, {
+        provider: process.env.PLANNER_MODEL_PROVIDER || 'antigravity-acp',
+        model: process.env.PLANNER_MODEL || 'gemini-4-hydrogen-low',
+        timeoutMs,
+      });
+      return { ok: Boolean(r.parsed), provider: 'pi', model: r.model, latencyMs: Date.now() - t0 };
+    }
+    const backup = getConfiguredBackupProviders().find((b) => b.id === providerId);
+    if (!backup || !backup.configured) {
+      return { ok: false, provider: providerId, error: '未配置 API Key 或模型地址' };
+    }
+    const r =
+      backup.kind === 'gemini'
+        ? await callGeminiRestApi(testPrompt, { apiKey: backup.apiKey, model: backup.model, timeoutMs })
+        : await callOpenAICompatApi(testPrompt, {
+            apiKey: backup.apiKey,
+            baseUrl: backup.baseUrl,
+            model: backup.model,
+            timeoutMs,
+          });
+    return { ok: Boolean(r.parsed), provider: providerId, model: r.model, latencyMs: Date.now() - t0 };
+  } catch (err) {
+    return { ok: false, provider: providerId, error: err.message, latencyMs: Date.now() - t0 };
+  }
+}
+
+/**
+ * 调用慢规划层（主引擎 -> 已配置的备用 API 回退链 -> 本地规则兜底）
+ */
+export async function requestSlowPlan(prompt, triggerEvent, snapshot = {}) {
+  const backend = (process.env.PLANNER_BACKEND || 'agy').trim().toLowerCase();
+  const provider = (process.env.PLANNER_MODEL_PROVIDER || 'antigravity-acp').trim();
+  const model = (process.env.PLANNER_MODEL || 'gemini-4-hydrogen-low').trim();
+  const effort = (process.env.PLANNER_EFFORT || 'low').trim();
+  const timeoutMs = Number(process.env.PLANNER_TIMEOUT_MS || 45000);
+
+  plannerTelemetry.totalCalls += 1;
+  const t0 = Date.now();
+
+  const primaryChain =
+    backend === 'agy'
+      ? ['agy']
+      : backend === 'pi'
+        ? ['pi']
+        : backend === 'fallback'
+          ? []
+          : backend === 'deepseek' || backend === 'glm' || backend === 'gemini' || backend === 'custom'
+            ? []
+            : ['agy', 'pi'];
+
+  let sawPrimaryFailure = false;
+  let sawQuotaFailure = false;
+  let lastErrMsg = null;
+
+  // 1. 尝试主引擎（agy / pi）
+  for (const step of primaryChain) {
+    try {
+      const res =
+        step === 'agy'
+          ? await callAgyCli(prompt, { model, effort, timeoutMs })
+          : await callPiCli(prompt, { provider, model, timeoutMs });
+      if (res?.parsed) {
+        plannerTelemetry.lastBackend = step;
+        plannerTelemetry.lastModel = res.model;
+        plannerTelemetry.lastLatencyMs = Date.now() - t0;
+        plannerTelemetry.lastAt = new Date().toISOString();
+        plannerTelemetry.lastError = null;
+        plannerTelemetry.quotaFallbackActive = false;
+        return { ...res.parsed, backend: step, model: res.model, latencyMs: plannerTelemetry.lastLatencyMs };
+      }
+    } catch (err) {
+      sawPrimaryFailure = true;
+      lastErrMsg = err.message;
+      if (isLikelyQuotaError(err.message)) sawQuotaFailure = true;
+      console.warn(`[Planner:${step}] 调用失败${sawQuotaFailure ? '（疑似额度耗尽）' : ''}，自动切换备用通道:`, err.message);
+    }
+  }
+
+  // 2. 尝试已配置的备用 API（若用户主引擎直接指定了某个备用 API，优先尝试它）
+  const backups = getConfiguredBackupProviders().filter((b) => b.configured);
+  if (['deepseek', 'glm', 'gemini', 'custom'].includes(backend)) {
+    backups.sort((a, b) => (a.id === backend ? -1 : b.id === backend ? 1 : 0));
+  }
+
+  for (const b of backups) {
+    try {
+      const res =
+        b.kind === 'gemini'
+          ? await callGeminiRestApi(prompt, { apiKey: b.apiKey, model: b.model, timeoutMs: Math.min(timeoutMs, 30000) })
+          : await callOpenAICompatApi(prompt, {
+              apiKey: b.apiKey,
+              baseUrl: b.baseUrl,
+              model: b.model,
+              timeoutMs: Math.min(timeoutMs, 30000),
+            });
+      if (res?.parsed) {
+        if (sawPrimaryFailure) plannerTelemetry.fallbackCalls += 1;
+        plannerTelemetry.lastBackend = `backup:${b.id}`;
+        plannerTelemetry.lastModel = res.model;
+        plannerTelemetry.lastLatencyMs = Date.now() - t0;
+        plannerTelemetry.lastAt = new Date().toISOString();
+        plannerTelemetry.lastError = lastErrMsg;
+        plannerTelemetry.quotaFallbackActive = sawPrimaryFailure;
+        console.log(`[Planner] 已无缝回退到备用接口 ${b.label} (${res.model})`);
+        return { ...res.parsed, backend: `backup:${b.id}`, model: res.model, latencyMs: plannerTelemetry.lastLatencyMs };
+      }
+    } catch (err) {
+      lastErrMsg = err.message;
+      console.warn(`[Planner:backup:${b.id}] 备用接口失败，尝试下一级:`, err.message);
+    }
+  }
+
+  // 3. 最终本地规则兜底
+  plannerTelemetry.fallbackCalls += 1;
+  plannerTelemetry.lastBackend = 'fallback';
+  plannerTelemetry.lastModel = 'local-rules';
+  plannerTelemetry.lastLatencyMs = Date.now() - t0;
+  plannerTelemetry.lastAt = new Date().toISOString();
+  plannerTelemetry.lastError = lastErrMsg;
+  plannerTelemetry.quotaFallbackActive = sawPrimaryFailure;
+
+  return {
+    ...buildFallbackDecision(triggerEvent, snapshot),
+    backend: 'fallback',
+    model: 'local-rules',
+    latencyMs: plannerTelemetry.lastLatencyMs,
+  };
+}

@@ -1,0 +1,24 @@
+# Environment & Secrets (NEVER commit)
+.env
+.env.local
+
+# Runtime & Personal World Data
+data/
+*.log
+
+# Large Models (downloaded via setup.ps1)
+models/
+
+# Dependencies & Virtual Environments
+node_modules/
+bot/node_modules/
+panel/node_modules/
+gatekeeper/.venv/
+**/__pycache__/
+*.py[cod]
+
+# OS & Temp
+.DS_Store
+Thumbs.db
+*.tmp
+*.bak

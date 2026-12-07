@@ -1,0 +1,1105 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1.0" />
+<title>GeminiCat 控制面板</title>
+<style>
+  :root {
+    --bg: #13111c;
+    --bg2: #1b1829;
+    --card: #221e33;
+    --card-border: #362f52;
+    --accent: #b77dff;
+    --accent-soft: rgba(183, 125, 255, 0.16);
+    --pink: #f48fb1;
+    --mint: #5ce1a6;
+    --amber: #ffca64;
+    --danger: #ff6b81;
+    --text: #f3effc;
+    --muted: #a89fc2;
+    --slot-bg: #171423;
+  }
+  * { box-sizing: border-box; }
+  body {
+    margin: 0;
+    font-family: "Segoe UI", "Microsoft YaHei UI", system-ui, sans-serif;
+    background: radial-gradient(circle at 12% 10%, #271d45 0%, var(--bg) 52%);
+    color: var(--text);
+    min-height: 100vh;
+    overflow-x: hidden;
+  }
+
+  /* Header */
+  .topbar {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 12px;
+    padding: 12px 20px;
+    background: rgba(19, 17, 28, 0.88);
+    backdrop-filter: blur(10px);
+    border-bottom: 1px solid var(--card-border);
+    position: sticky;
+    top: 0;
+    z-index: 20;
+    flex-wrap: wrap;
+  }
+  .brand {
+    display: flex;
+    align-items: center;
+    gap: 10px;
+  }
+  .brand-icon {
+    width: 34px; height: 34px; border-radius: 10px;
+    background: linear-gradient(135deg, #9d5cff, #ff7eb6);
+    display: grid; place-items: center;
+    font-size: 18px; box-shadow: 0 4px 14px rgba(157,92,255,0.4);
+  }
+  .brand h1 { margin: 0; font-size: 17px; letter-spacing: 0.3px; }
+  .brand small { color: var(--muted); font-size: 11px; display: block; }
+
+  .pills { display: flex; gap: 8px; flex-wrap: wrap; align-items: center; }
+  .pill {
+    display: inline-flex; align-items: center; gap: 6px;
+    padding: 5px 10px; border-radius: 999px; font-size: 12px;
+    background: var(--card); border: 1px solid var(--card-border);
+  }
+  .dot { width: 8px; height: 8px; border-radius: 50%; background: #666; }
+  .dot.on { background: var(--mint); box-shadow: 0 0 8px var(--mint); }
+  .dot.warn { background: var(--amber); box-shadow: 0 0 8px var(--amber); }
+
+  .top-actions { display: flex; gap: 8px; flex-wrap: wrap; }
+  .btn {
+    border: 1px solid var(--card-border);
+    background: var(--card);
+    color: var(--text);
+    padding: 7px 13px;
+    border-radius: 10px;
+    cursor: pointer;
+    font-size: 12.5px;
+    font-weight: 600;
+    transition: all 0.16s ease;
+    display: inline-flex; align-items: center; gap: 6px;
+  }
+  .btn:hover { transform: translateY(-1px); border-color: var(--accent); background: #2c2642; }
+  .btn.primary { background: linear-gradient(135deg, #8b5cf6, #c06cff); border-color: transparent; color: #fff; }
+  .btn.primary:hover { filter: brightness(1.08); }
+  .btn.pause { background: linear-gradient(135deg, #e67e22, #f39c12); border-color: transparent; color: #19120b; }
+  .btn.resume { background: linear-gradient(135deg, #10b981, #34d399); border-color: transparent; color: #0b1f17; }
+  .btn.danger { border-color: rgba(255,107,129,0.45); color: #ff98a8; }
+  .btn.danger:hover { background: rgba(255,107,129,0.16); border-color: var(--danger); }
+  .btn.sm { padding: 5px 9px; font-size: 11.5px; border-radius: 8px; }
+
+  /* Main Layout */
+  .layout {
+    display: grid;
+    grid-template-columns: 320px 1fr;
+    gap: 16px;
+    padding: 16px 20px 26px;
+    max-width: 1380px;
+    margin: 0 auto;
+  }
+  @media (max-width: 960px) {
+    .layout { grid-template-columns: 1fr; }
+  }
+
+  .card {
+    background: var(--card);
+    border: 1px solid var(--card-border);
+    border-radius: 14px;
+    padding: 14px 16px;
+    box-shadow: 0 8px 24px rgba(0,0,0,0.22);
+  }
+  .card-title {
+    font-size: 13.5px; font-weight: 700; color: #e9dfff;
+    margin: 0 0 12px; display: flex; align-items: center; justify-content: space-between;
+  }
+
+  /* 3D Minecraft Slim Character Stage */
+  .avatar-stage {
+    position: relative;
+    height: 270px;
+    border-radius: 12px;
+    background: radial-gradient(circle at 50% 35%, #34255c 0%, #171326 78%);
+    border: 1px solid #3c325e;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    overflow: hidden;
+    cursor: grab;
+    user-select: none;
+  }
+  .avatar-stage:active { cursor: grabbing; }
+  .stage-floor {
+    position: absolute; bottom: 26px; width: 130px; height: 28px;
+    background: radial-gradient(ellipse at center, rgba(183,125,255,0.34), transparent 72%);
+    border-radius: 50%;
+    pointer-events: none;
+  }
+  .stage-badge {
+    position: absolute; top: 10px; left: 10px;
+    padding: 4px 9px; border-radius: 8px; font-size: 11.5px; font-weight: 600;
+    background: rgba(19, 17, 28, 0.78); border: 1px solid rgba(183,125,255,0.4);
+  }
+  .stage-toggle {
+    position: absolute; top: 10px; right: 10px;
+    padding: 4px 8px; border-radius: 7px; font-size: 11px;
+    background: rgba(19, 17, 28, 0.75); color: var(--muted);
+    border: 1px solid var(--card-border); cursor: pointer;
+  }
+  .stage-toggle:hover { color: #fff; border-color: var(--accent); }
+  .stage-hint {
+    position: absolute; bottom: 8px; font-size: 10.5px; color: var(--muted); opacity: 0.8;
+    pointer-events: none;
+  }
+
+  .mc-scene {
+    perspective: 750px;
+    width: 180px; height: 220px;
+    display: flex; align-items: center; justify-content: center;
+  }
+  .mc-model {
+    position: relative;
+    width: 0; height: 0;
+    transform-style: preserve-3d;
+    transform: rotateX(-8deg) rotateY(-24deg);
+  }
+  .mc-part {
+    position: absolute;
+    transform-style: preserve-3d;
+  }
+  .mc-face {
+    position: absolute;
+    image-rendering: pixelated;
+    backface-visibility: hidden;
+    background-size: 100% 100%;
+  }
+  .mc-face.outer { backface-visibility: visible; }
+  .preview-img {
+    max-height: 235px; max-width: 92%;
+    object-fit: contain; display: none;
+    filter: drop-shadow(0 10px 18px rgba(0,0,0,0.45));
+  }
+
+  /* Vitals & Quick Actions */
+  .vitals { display: grid; grid-template-columns: 1fr 1fr; gap: 8px; margin-top: 12px; }
+  .stat-box {
+    background: var(--slot-bg); border: 1px solid #2c2644; border-radius: 10px; padding: 8px 10px;
+  }
+  .stat-label { font-size: 11px; color: var(--muted); margin-bottom: 4px; display: flex; justify-content: space-between; }
+  .bar { height: 7px; border-radius: 99px; background: #2c2644; overflow: hidden; }
+  .bar > i { display: block; height: 100%; border-radius: 99px; transition: width 0.3s; }
+  .bar.hp > i { background: linear-gradient(90deg, #ff4757, #ff7b8a); }
+  .bar.food > i { background: linear-gradient(90deg, #e67e22, #ffca64); }
+
+  .meta-list {
+    margin-top: 10px; font-size: 12px; color: var(--muted);
+    display: grid; gap: 5px;
+    background: var(--slot-bg); border: 1px solid #2c2644; border-radius: 10px; padding: 9px 11px;
+  }
+  .meta-row { display: flex; justify-content: space-between; gap: 8px; }
+  .meta-row b { color: var(--text); font-weight: 600; }
+
+  .quick-grid {
+    display: grid; grid-template-columns: repeat(3, 1fr); gap: 6px; margin-top: 12px;
+  }
+  .quick-grid .btn { justify-content: center; padding: 6px 4px; font-size: 11.5px; }
+
+  /* Tabs */
+  .tabs { display: flex; gap: 8px; margin-bottom: 14px; flex-wrap: wrap; }
+  .tab {
+    padding: 8px 14px; border-radius: 10px; font-size: 13px; font-weight: 600;
+    background: var(--card); border: 1px solid var(--card-border); color: var(--muted);
+    cursor: pointer; transition: all 0.15s;
+  }
+  .tab.active {
+    background: var(--accent-soft); border-color: var(--accent); color: #fff;
+  }
+  .tab-panel { display: none; }
+  .tab-panel.active { display: grid; gap: 14px; }
+
+  /* Plan Timeline */
+  .plan-banner {
+    background: linear-gradient(135deg, rgba(139,92,246,0.18), rgba(244,143,177,0.1));
+    border: 1px solid rgba(183,125,255,0.4);
+    border-radius: 12px; padding: 12px 14px;
+  }
+  .plan-steps { display: flex; gap: 8px; flex-wrap: wrap; margin-top: 10px; }
+  .step-chip {
+    padding: 6px 10px; border-radius: 9px; font-size: 12px;
+    background: var(--slot-bg); border: 1px solid #352d52;
+    display: inline-flex; align-items: center; gap: 6px;
+  }
+  .step-chip.done { border-color: rgba(92,225,166,0.5); color: var(--mint); }
+  .step-chip.current { border-color: var(--accent); background: rgba(183,125,255,0.18); color: #fff; font-weight: 600; }
+
+  /* Inventory Grid */
+  .equip-strip {
+    display: grid; grid-template-columns: repeat(6, 1fr); gap: 6px; margin-bottom: 12px;
+  }
+  .mc-slot {
+    background: var(--slot-bg); border: 1px solid #332c4d; border-radius: 9px;
+    padding: 7px 6px; text-align: center; min-height: 54px;
+    display: flex; flex-direction: column; justify-content: center; align-items: center;
+    position: relative;
+  }
+  .mc-slot.enchanted { border-color: #c58cff; box-shadow: inset 0 0 12px rgba(183,125,255,0.28); }
+  .mc-slot .slot-tag { font-size: 9.5px; color: var(--muted); position: absolute; top: 3px; left: 5px; }
+  .mc-slot .item-name { font-size: 11px; color: #ece6ff; word-break: break-word; line-height: 1.2; }
+  .mc-slot .item-cnt {
+    position: absolute; bottom: 3px; right: 5px;
+    font-size: 11px; font-weight: 700; color: var(--amber);
+  }
+  .inv-grid {
+    display: grid; grid-template-columns: repeat(auto-fill, minmax(92px, 1fr)); gap: 7px;
+  }
+
+  /* Forms & Config */
+  .form-grid { display: grid; grid-template-columns: repeat(2, 1fr); gap: 12px; }
+  @media (max-width: 720px) { .form-grid { grid-template-columns: 1fr; } }
+  .field label { display: block; font-size: 12px; color: var(--muted); margin-bottom: 5px; }
+  .field input, .field select {
+    width: 100%; padding: 8px 10px; border-radius: 9px;
+    background: var(--slot-bg); border: 1px solid #372f54; color: var(--text);
+    font-size: 12.5px; outline: none;
+  }
+  .field input:focus, .field select:focus { border-color: var(--accent); }
+
+  .backup-card {
+    background: var(--slot-bg); border: 1px solid #312a4a; border-radius: 11px;
+    padding: 11px 13px; margin-bottom: 10px;
+  }
+  .backup-head {
+    display: flex; justify-content: space-between; align-items: center; margin-bottom: 8px; gap: 8px;
+  }
+  .badge {
+    font-size: 11px; padding: 2px 8px; border-radius: 99px; font-weight: 600;
+    background: #2b2542; color: var(--muted);
+  }
+  .badge.ok { background: rgba(92,225,166,0.16); color: var(--mint); }
+  .badge.warn { background: rgba(255,202,100,0.18); color: var(--amber); }
+
+  /* Feature cards */
+  .feature-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(250px, 1fr)); gap: 10px; }
+  .feature-item {
+    background: var(--slot-bg); border: 1px solid #312a4a; border-radius: 11px;
+    padding: 11px 13px; display: flex; justify-content: space-between; align-items: flex-start; gap: 10px;
+  }
+  .feature-item h4 { margin: 0 0 4px; font-size: 13px; color: #f0eaff; }
+  .feature-item p { margin: 0; font-size: 11.5px; color: var(--muted); line-height: 1.45; }
+
+  .switch { position: relative; width: 40px; height: 22px; flex-shrink: 0; }
+  .switch input { opacity: 0; width: 0; height: 0; }
+  .slider {
+    position: absolute; inset: 0; background: #3b3457; border-radius: 99px;
+    cursor: pointer; transition: 0.2s;
+  }
+  .slider:before {
+    content: ""; position: absolute; width: 16px; height: 16px; left: 3px; top: 3px;
+    background: #fff; border-radius: 50%; transition: 0.2s;
+  }
+  .switch input:checked + .slider { background: var(--accent); }
+  .switch input:checked + .slider:before { transform: translateX(18px); }
+
+  /* Logs & Lists */
+  .log-box {
+    background: #0f0d17; border: 1px solid #2b2542; border-radius: 10px;
+    padding: 10px; font-family: Consolas, monospace; font-size: 11.5px;
+    color: #c5bce0; max-height: 220px; overflow-y: auto; line-height: 1.5;
+    white-space: pre-wrap; word-break: break-all;
+  }
+  .list-mini { display: grid; gap: 6px; font-size: 12px; color: #dcd4f5; }
+  .list-mini div {
+    background: var(--slot-bg); border: 1px solid #2c2644; border-radius: 8px; padding: 7px 10px;
+  }
+
+  .toast {
+    position: fixed; bottom: 20px; right: 20px; z-index: 99;
+    background: #2b2345; border: 1px solid var(--accent); color: #fff;
+    padding: 10px 16px; border-radius: 11px; font-size: 12.5px;
+    box-shadow: 0 10px 26px rgba(0,0,0,0.45);
+    opacity: 0; pointer-events: none; transform: translateY(8px); transition: all 0.2s;
+  }
+  .toast.show { opacity: 1; transform: translateY(0); }
+</style>
+</head>
+<body>
+
+<header class="topbar">
+  <div class="brand">
+    <div class="brand-icon">🐱</div>
+    <div>
+      <h1>GeminiCat 控制面板</h1>
+      <small>Minecraft 1.21.11 紫发猫娘陪伴中枢</small>
+    </div>
+  </div>
+
+  <div class="pills">
+    <span class="pill"><i class="dot" id="dot-paper"></i>Paper 1.21.11</span>
+    <span class="pill"><i class="dot" id="dot-gk"></i>Gatekeeper CPU</span>
+    <span class="pill"><i class="dot" id="dot-bot"></i>GeminiCat</span>
+  </div>
+
+  <div class="top-actions">
+    <button class="btn primary" onclick="sendControl({action:'start_stack'})">▶ 一键启动全部</button>
+    <button class="btn pause" id="btn-pause-toggle" onclick="togglePauseAtHome()">🏠 暂时停止（回基地挂机）</button>
+    <button class="btn danger" onclick="sendControl({action:'stop_stack'})">⏹ 安全存档关服</button>
+  </div>
+</header>
+
+<main class="layout">
+  <!-- Left Column: 3D Skin Avatar + Live Status -->
+  <section class="card">
+    <div class="card-title">
+      <span>紫发猫娘 · 游戏形象</span>
+      <span class="badge ok" id="badge-mode">等待连接</span>
+    </div>
+
+    <div class="avatar-stage" id="avatar-stage">
+      <div class="stage-badge" id="stage-activity">待机中</div>
+      <button class="stage-toggle" id="btn-skin-view" onclick="toggleSkinView()">切换 3D 预览图</button>
+      <div class="stage-floor"></div>
+      <div class="mc-scene" id="mc-scene">
+        <div class="mc-model" id="mc-model"></div>
+      </div>
+      <img class="preview-img" id="skin-preview-img" src="/api/skin_preview.png" alt="GeminiCat Preview" />
+      <div class="stage-hint" id="stage-hint">鼠标拖动可 360° 旋转查看猫猫</div>
+    </div>
+
+    <div class="vitals">
+      <div class="stat-box">
+        <div class="stat-label"><span>❤ 生命值</span><b id="val-hp">20/20</b></div>
+        <div class="bar hp"><i id="bar-hp" style="width:100%"></i></div>
+      </div>
+      <div class="stat-box">
+        <div class="stat-label"><span>🍖 饱食度</span><b id="val-food">20/20</b></div>
+        <div class="bar food"><i id="bar-food" style="width:100%"></i></div>
+      </div>
+    </div>
+
+    <div class="meta-list">
+      <div class="meta-row"><span>当前位置</span><b id="meta-pos">--</b></div>
+      <div class="meta-row"><span>世界时间 / 主人距离</span><b id="meta-time">--</b></div>
+      <div class="meta-row"><span>基地 /sethome</span><b id="meta-home">未设置</b></div>
+      <div class="meta-row"><span>共享箱子</span><b id="meta-chests">0 处</b></div>
+      <div class="meta-row"><span>当前主脑引擎</span><b id="meta-engine">agy (hydrogen-low)</b></div>
+    </div>
+
+    <div class="quick-grid">
+      <button class="btn sm" onclick="quickCmd('tpa_to_player')">✨ 传到身边</button>
+      <button class="btn sm" onclick="quickCmd('follow_player')">🏃 跟我来</button>
+      <button class="btn sm" onclick="quickCmd('toggle_guard')">⚔️ 护卫开关</button>
+      <button class="btn sm" onclick="quickCmd('start_fishing')">🎣 去钓鱼</button>
+      <button class="btn sm" onclick="quickCmd('deposit_chest')">📦 存共享箱</button>
+      <button class="btn sm" onclick="quickCmd('place_torch')">🔥 插火把</button>
+      <button class="btn sm" onclick="quickCmd('set_home')">🏡 设家</button>
+      <button class="btn sm" onclick="quickCmd('go_home')">🚪 回基地</button>
+      <button class="btn sm" onclick="quickCmd('stop_action')">✋ 原地停下</button>
+    </div>
+  </section>
+
+  <!-- Right Column: Tabbed Modules -->
+  <section>
+    <div class="tabs">
+      <button class="tab active" onclick="switchTab('bag', this)">🎒 背包与活动规划</button>
+      <button class="tab" onclick="switchTab('engine', this)">🧠 模型配置与备用 API</button>
+      <button class="tab" onclick="switchTab('features', this)">✨ 已开启功能</button>
+      <button class="tab" onclick="switchTab('params', this)">⚙️ 巡检参数与日志</button>
+    </div>
+
+    <!-- Tab 1: Inventory & Current/Upcoming Plan -->
+    <div class="tab-panel active" id="tab-bag">
+      <div class="card">
+        <div class="card-title">
+          <span>📋 正在进行的活动 & 后续规划</span>
+          <span class="badge" id="plan-status-badge">空闲</span>
+        </div>
+        <div class="plan-banner">
+          <div style="font-size:14px;font-weight:700" id="plan-goal">当前空闲，等待下一轮自主规划或你的喊话~</div>
+          <div class="plan-steps" id="plan-steps"></div>
+        </div>
+        <div style="margin-top:12px;display:grid;grid-template-columns:1fr 1fr;gap:10px">
+          <div>
+            <div style="font-size:12px;color:var(--muted);margin-bottom:6px">最近完成的计划</div>
+            <div class="list-mini" id="recent-outcomes"><div>暂无近期计划记录</div></div>
+          </div>
+          <div>
+            <div style="font-size:12px;color:var(--muted);margin-bottom:6px">下一批待科普 / 可合成赠送的 1.21.11 道具</div>
+            <div class="list-mini" id="next-121-tips"><div>等待进服探测背包与共享箱材料...</div></div>
+          </div>
+        </div>
+      </div>
+
+      <div class="card">
+        <div class="card-title">
+          <span id="inv-title">🎒 猫猫随身背包（空位 36/36）</span>
+          <div style="display:flex;gap:6px">
+            <button class="btn sm primary" id="btn-inv-bot" onclick="setInvTab('bot')">随身背包</button>
+            <button class="btn sm" id="btn-inv-chest" onclick="setInvTab('chest')">共享箱子库存</button>
+          </div>
+        </div>
+        <div id="inv-bot-view">
+          <div class="equip-strip" id="equip-strip"></div>
+          <div class="inv-grid" id="inv-grid"></div>
+        </div>
+        <div id="inv-chest-view" style="display:none">
+          <div class="inv-grid" id="chest-grid"></div>
+        </div>
+      </div>
+    </div>
+
+    <!-- Tab 2: Primary Engine + Backup API Fallback -->
+    <div class="tab-panel" id="tab-engine">
+      <div class="card">
+        <div class="card-title">
+          <span>🚀 主规划引擎（默认 agy CLI / pi + antigravity-acp）</span>
+          <span class="badge ok" id="telemetry-badge">主通道就绪</span>
+        </div>
+        <div class="meta-list" style="margin-top:0;margin-bottom:12px">
+          <div class="meta-row"><span>最近一次调用引擎</span><b id="tel-last-backend">尚未调用</b></div>
+          <div class="meta-row"><span>最近延迟 / 累计调用</span><b id="tel-stats">--</b></div>
+          <div class="meta-row"><span>自动回退状态</span><b id="tel-fallback">正常使用主通道</b></div>
+        </div>
+
+        <div class="form-grid">
+          <div class="field">
+            <label>主规划引擎模式</label>
+            <select id="cfg-backend">
+              <option value="agy">agy CLI 官方无头直连（推荐，零 API 费）</option>
+              <option value="pi">pi + antigravity-acp（通过 Pi 桥接）</option>
+              <option value="auto">auto（先 agy 后 pi，失败自动进备用链）</option>
+              <option value="deepseek">直接使用 DeepSeek API</option>
+              <option value="glm">直接使用 智谱 GLM API</option>
+              <option value="gemini">直接使用 Gemini 官方 API</option>
+              <option value="custom">直接使用 自定义 OpenAI 兼容 API</option>
+              <option value="fallback">仅本地规则兜底（纯离线）</option>
+            </select>
+          </div>
+          <div class="field">
+            <label>主引擎模型 Slug（agy / pi）</label>
+            <input id="cfg-model" value="gemini-4-hydrogen-low" placeholder="gemini-4-hydrogen-low" />
+          </div>
+          <div class="field">
+            <label>推理强度（Effort）</label>
+            <select id="cfg-effort">
+              <option value="low">low（快速省额，推荐）</option>
+              <option value="medium">medium</option>
+              <option value="high">high</option>
+            </select>
+          </div>
+          <div class="field">
+            <label>5 小时额度耗尽时的备用回退顺序（逗号分隔）</label>
+            <input id="cfg-backup-order" value="deepseek,glm,gemini,custom" />
+          </div>
+        </div>
+        <div style="margin-top:10px;display:flex;gap:8px;flex-wrap:wrap">
+          <button class="btn sm" onclick="testProvider('agy')">🧪 测试 agy 主通道</button>
+          <button class="btn sm" onclick="testProvider('pi')">🧪 测试 pi-agy-acp</button>
+        </div>
+      </div>
+
+      <div class="card">
+        <div class="card-title">
+          <span>🛟 备用 API 回退入口（主引擎 5 小时额度用尽或报错时自动无缝切换）</span>
+        </div>
+
+        <div class="backup-card">
+          <div class="backup-head">
+            <strong>DeepSeek API</strong>
+            <div><span class="badge" id="st-deepseek">未配置</span> <button class="btn sm" onclick="testProvider('deepseek')">测试连通</button></div>
+          </div>
+          <div class="form-grid">
+            <div class="field"><label>API Key（留空保持不变）</label><input type="password" id="key-deepseek" placeholder="sk-..." /></div>
+            <div class="field"><label>模型名 / Base URL</label><input id="model-deepseek" value="deepseek-chat" /></div>
+          </div>
+        </div>
+
+        <div class="backup-card">
+          <div class="backup-head">
+            <strong>智谱 GLM API</strong>
+            <div><span class="badge" id="st-glm">未配置</span> <button class="btn sm" onclick="testProvider('glm')">测试连通</button></div>
+          </div>
+          <div class="form-grid">
+            <div class="field"><label>API Key（留空保持不变）</label><input type="password" id="key-glm" placeholder="智谱 API Key" /></div>
+            <div class="field"><label>模型名（推荐 glm-4.5-air / glm-4-flash）</label><input id="model-glm" value="glm-4.5-air" /></div>
+          </div>
+        </div>
+
+        <div class="backup-card">
+          <div class="backup-head">
+            <strong>Google Gemini 官方 API（AI Studio）</strong>
+            <div><span class="badge" id="st-gemini">未配置</span> <button class="btn sm" onclick="testProvider('gemini')">测试连通</button></div>
+          </div>
+          <div class="form-grid">
+            <div class="field"><label>API Key（留空保持不变）</label><input type="password" id="key-gemini" placeholder="AIza..." /></div>
+            <div class="field"><label>模型名</label><input id="model-gemini" value="gemini-2.5-flash" /></div>
+          </div>
+        </div>
+
+        <div class="backup-card">
+          <div class="backup-head">
+            <strong>自定义 OpenAI 兼容端点（Ollama / 硅基流动 / OpenRouter）</strong>
+            <div><span class="badge" id="st-custom">未配置</span> <button class="btn sm" onclick="testProvider('custom')">测试连通</button></div>
+          </div>
+          <div class="form-grid">
+            <div class="field"><label>Base URL（如 http://127.0.0.1:11434/v1）</label><input id="url-custom" placeholder="https://.../v1" /></div>
+            <div class="field"><label>模型名</label><input id="model-custom" placeholder="qwen3:8b / ..." /></div>
+            <div class="field"><label>API Key（本地 Ollama 可留空）</label><input type="password" id="key-custom" placeholder="可选" /></div>
+          </div>
+        </div>
+
+        <button class="btn primary" onclick="saveEngineSettings()">💾 保存引擎与备用 API 配置（热生效，无需重启）</button>
+      </div>
+    </div>
+
+    <!-- Tab 3: Enabled Features Showcase & Live Toggles -->
+    <div class="tab-panel" id="tab-features">
+      <div class="card">
+        <div class="card-title">
+          <span>✨ 已开启的陪伴功能总览（支持实时开关）</span>
+          <span class="badge ok">每次启动默认全部开启</span>
+        </div>
+        <div class="feature-grid" id="feature-grid"></div>
+      </div>
+
+      <div class="card">
+        <div class="card-title"><span>🏰 已永久配置好的私服与客户端增强</span></div>
+        <div class="list-mini">
+          <div>✅ <b>单人睡觉立即跳夜</b>：已永久写入 1.21.11 世界规则 <code>minecraft:players_sleeping_percentage = 1</code></div>
+          <div>✅ <b>双向自动免确认传送</b>：你与 GeminiCat 均已开启 <code>/tpauto on</code>，公屏发 <code>tpwo</code> 秒传</div>
+          <div>✅ <b>紫发猫娘 Slim 皮肤自动穿戴</b>：已写入 SkinsRestorer 原生签名皮肤（MineSkin 68ed99...）</div>
+          <div>✅ <b>完整 4 插件 + 7 客户端 Mod</b>：EssentialsX、SkinsRestorer、ChestSort、BackpackPlus + Sodium、Xaero 双地图、IPN 一键整理</div>
+        </div>
+      </div>
+    </div>
+
+    <!-- Tab 4: Parameter Tuning & Logs -->
+    <div class="tab-panel" id="tab-params">
+      <div class="card">
+        <div class="card-title">
+          <span>⏱️ 巡检节奏与参数微调</span>
+          <span class="badge">修改后立即热生效并保存 .env</span>
+        </div>
+        <div class="form-grid">
+          <div class="field">
+            <label>空闲自主多步杂活间隔（分钟，默认 2 分钟）</label>
+            <input type="number" id="param-proactive-min" min="1" max="60" step="0.5" value="2" />
+          </div>
+          <div class="field">
+            <label>1.21 新玩法进度向导间隔（分钟，默认 15 分钟）</label>
+            <input type="number" id="param-checkin-min" min="3" max="120" step="1" value="15" />
+          </div>
+          <div class="field">
+            <label>你暂离下线后，猫猫留守干杂活上限（分钟，0=不限）</label>
+            <input type="number" id="param-offline-max" min="0" max="720" step="5" value="60" />
+          </div>
+          <div class="field">
+            <label>慢规划防连发冷却（秒，默认 4 秒）</label>
+            <input type="number" id="param-cooldown-sec" min="1" max="60" step="1" value="4" />
+          </div>
+        </div>
+        <div style="margin-top:12px;display:flex;gap:10px;align-items:center;flex-wrap:wrap">
+          <button class="btn primary" onclick="saveParams()">💾 应用并保存参数</button>
+          <button class="btn pause" id="btn-pause-param" onclick="togglePauseAtHome()">🏠 暂时停止（回 /home 挂机）</button>
+          <span style="font-size:11.5px;color:var(--muted)">注：每次重新启动默认开启主动陪伴，只有手动点击停止才暂时回基地挂机。</span>
+        </div>
+      </div>
+
+      <div class="card">
+        <div class="card-title"><span>🧠 长期记忆（data/memory.json）</span></div>
+        <div class="list-mini" id="memory-list"><div>暂无长期记忆</div></div>
+      </div>
+
+      <div class="card">
+        <div class="card-title"><span>📜 实时运行日志（data/bot.log）</span></div>
+        <div class="log-box" id="log-box">等待日志...</div>
+      </div>
+    </div>
+  </section>
+</main>
+
+<div class="toast" id="toast"></div>
+
+<script>
+const FEATURE_META = [
+  { key: 'autoTpOnJoin', title: '上线自动 TP 汇合', desc: '你一进服，2.5 秒后自动 /tpa 飞到你身边打招呼，并汇报离线期间干的活。' },
+  { key: 'offlineBaseChores', title: '暂离离线留守看家', desc: '刚开服未进过游戏时暂停；进过服再下线后，她回基地继续帮你干杂活囤资源。' },
+  { key: 'sharedChestEnabled', title: '共享箱子双向存取', desc: '自动发现你放的箱子/木桶，采完往里存，合成工具或 1.21 道具缺料时也会自己去借。' },
+  { key: 'autoSethome', title: '自动 /sethome 认家', desc: '看到你摆好床或箱子+工作台后自动设家，你下矿没带她时她自己在家打理。' },
+  { key: 'autoBackOnDayDeath', title: '白天阵亡自动 /back', desc: '白天非岩浆阵亡会自动 /back 捡回装备；夜晚危险时先回基地避险。' },
+  { key: 'guide121Enabled', title: '1.21.11 新道具科普与现合送礼', desc: '按发育阶段科普收纳袋、盾牌、考古刷、合成器等，有材料直接合成好递给你！' },
+  { key: 'advancementCheers', title: '玩家进度欢呼 & 记忆', desc: '你挖到钻石、进下界、建附魔台、遇试炼密室时会为你欢呼并写入长期记忆。' },
+  { key: 'autoArmorEquip', title: '自动穿防具举盾 & 自卫', desc: '捡到或合成防具/盾牌自动穿戴，遇近战怪血量健康时挥剑反击，遇苦力怕自动撤退。' },
+];
+
+const MODE_LABELS = {
+  by_player: '💜 陪伴在玩家身边',
+  home_keeping: '🏡 玩家探险中 · 在家看家',
+  owner_offline_chore: '🧹 暂离留守 · 自主囤货中',
+  paused_at_home: '😴 已回基地暂停挂机',
+  waiting_first_join: '⏳ 等待玩家首次进服',
+  offline: '⚪ Bot 未运行',
+};
+
+let latestData = null;
+let currentInvTab = 'bot';
+let showPreviewPhoto = false;
+let formHydrated = false;
+let rotX = -10, rotY = -26, dragging = false, lastX = 0, lastY = 0;
+
+function showToast(msg) {
+  const el = document.getElementById('toast');
+  el.textContent = msg;
+  el.classList.add('show');
+  clearTimeout(el._t);
+  el._t = setTimeout(() => el.classList.remove('show'), 2800);
+}
+
+function switchTab(id, btn) {
+  document.querySelectorAll('.tab').forEach((t) => t.classList.remove('active'));
+  document.querySelectorAll('.tab-panel').forEach((p) => p.classList.remove('active'));
+  btn.classList.add('active');
+  document.getElementById('tab-' + id).classList.add('active');
+}
+
+function setInvTab(which) {
+  currentInvTab = which;
+  document.getElementById('inv-bot-view').style.display = which === 'bot' ? '' : 'none';
+  document.getElementById('inv-chest-view').style.display = which === 'chest' ? '' : 'none';
+  document.getElementById('btn-inv-bot').classList.toggle('primary', which === 'bot');
+  document.getElementById('btn-inv-chest').classList.toggle('primary', which === 'chest');
+}
+
+function toggleSkinView() {
+  showPreviewPhoto = !showPreviewPhoto;
+  document.getElementById('mc-scene').style.display = showPreviewPhoto ? 'none' : 'flex';
+  document.getElementById('skin-preview-img').style.display = showPreviewPhoto ? 'block' : 'none';
+  document.getElementById('btn-skin-view').textContent = showPreviewPhoto ? '切换 3D 互动模型' : '切换 3D 预览图';
+  document.getElementById('stage-hint').style.display = showPreviewPhoto ? 'none' : 'block';
+}
+
+/* ===== Pixel-Perfect 3D Minecraft Slim Character Renderer (Zero CDN!) ===== */
+function cropFace(srcCanvas, x, y, w, h, flipX = false) {
+  const c = document.createElement('canvas');
+  c.width = w; c.height = h;
+  const g = c.getContext('2d');
+  g.imageSmoothingEnabled = false;
+  if (flipX) { g.translate(w, 0); g.scale(-1, 1); }
+  g.drawImage(srcCanvas, x, y, w, h, 0, 0, w, h);
+  return c.toDataURL();
+}
+
+function makeBox(src, opts) {
+  const { w, h, d, x, y, z, uv, scale = 5.2, isOuter = false, id = '' } = opts;
+  const W = w * scale, H = h * scale, D = d * scale;
+  const part = document.createElement('div');
+  part.className = 'mc-part';
+  if (id) part.id = id;
+  part.style.transform = `translate3d(${x * scale}px, ${y * scale}px, ${z * scale}px)`;
+
+  const faces = [
+    { name: 'front',  fw: W, fh: H, tr: `translate3d(${-W/2}px,${-H/2}px,${D/2}px)`, u: uv.front },
+    { name: 'back',   fw: W, fh: H, tr: `translate3d(${-W/2}px,${-H/2}px,${-D/2}px) rotateY(180deg)`, u: uv.back },
+    { name: 'right',  fw: D, fh: H, tr: `translate3d(${-D/2}px,${-H/2}px,0px) rotateY(-90deg) translateZ(${W/2}px)`, u: uv.right },
+    { name: 'left',   fw: D, fh: H, tr: `translate3d(${-D/2}px,${-H/2}px,0px) rotateY(90deg) translateZ(${W/2}px)`, u: uv.left },
+    { name: 'top',    fw: W, fh: D, tr: `translate3d(${-W/2}px,${-D/2}px,0px) rotateX(90deg) translateZ(${H/2}px)`, u: uv.top },
+    { name: 'bottom', fw: W, fh: D, tr: `translate3d(${-W/2}px,${-D/2}px,0px) rotateX(-90deg) translateZ(${H/2}px)`, u: uv.bottom },
+  ];
+
+  for (const f of faces) {
+    if (!f.u) continue;
+    const div = document.createElement('div');
+    div.className = 'mc-face' + (isOuter ? ' outer' : '');
+    div.style.width = f.fw + 'px';
+    div.style.height = f.fh + 'px';
+    div.style.transform = f.tr;
+    div.style.backgroundImage = `url(${cropFace(src, f.u[0], f.u[1], f.u[2], f.u[3])})`;
+    part.appendChild(div);
+  }
+  return part;
+}
+
+function uvCube(ox, oy, w, h, d) {
+  return {
+    top:    [ox + d, oy, w, d],
+    bottom: [ox + d + w, oy, w, d],
+    right:  [ox, oy + d, d, h],
+    front:  [ox + d, oy + d, w, h],
+    left:   [ox + d + w, oy + d, d, h],
+    back:   [ox + d + w + d, oy + d, w, h],
+  };
+}
+
+function init3DSkin() {
+  const img = new Image();
+  img.crossOrigin = 'anonymous';
+  img.onload = () => {
+    const src = document.createElement('canvas');
+    src.width = img.width; src.height = img.height;
+    const g = src.getContext('2d');
+    g.imageSmoothingEnabled = false;
+    g.drawImage(img, 0, 0);
+
+    const model = document.getElementById('mc-model');
+    model.innerHTML = '';
+    const S = 5.3;
+
+    // Head + Hat (outer layer)
+    model.appendChild(makeBox(src, { id: 'part-head', w: 8, h: 8, d: 8, x: 0, y: -12, z: 0, uv: uvCube(0, 0, 8, 8, 8), scale: S }));
+    model.appendChild(makeBox(src, { id: 'part-hat',  w: 8, h: 8, d: 8, x: 0, y: -12, z: 0, uv: uvCube(32, 0, 8, 8, 8), scale: S * 1.09, isOuter: true }));
+    // Body + Jacket
+    model.appendChild(makeBox(src, { w: 8, h: 12, d: 4, x: 0, y: -2, z: 0, uv: uvCube(16, 16, 8, 12, 4), scale: S }));
+    model.appendChild(makeBox(src, { w: 8, h: 12, d: 4, x: 0, y: -2, z: 0, uv: uvCube(16, 32, 8, 12, 4), scale: S * 1.05, isOuter: true }));
+    // Slim Arms (3px wide!)
+    model.appendChild(makeBox(src, { id: 'part-rarm', w: 3, h: 12, d: 4, x: -5.5, y: -2, z: 0, uv: uvCube(40, 16, 3, 12, 4), scale: S }));
+    model.appendChild(makeBox(src, { id: 'part-larm', w: 3, h: 12, d: 4, x:  5.5, y: -2, z: 0, uv: uvCube(32, 48, 3, 12, 4), scale: S }));
+    // Legs
+    model.appendChild(makeBox(src, { id: 'part-rleg', w: 4, h: 12, d: 4, x: -2, y: 10, z: 0, uv: uvCube(0, 16, 4, 12, 4), scale: S }));
+    model.appendChild(makeBox(src, { id: 'part-lleg', w: 4, h: 12, d: 4, x:  2, y: 10, z: 0, uv: uvCube(16, 48, 4, 12, 4), scale: S }));
+
+    startIdleAnimation();
+  };
+  img.src = '/api/skin.png?t=' + Date.now();
+
+  const stage = document.getElementById('avatar-stage');
+  stage.addEventListener('pointerdown', (e) => {
+    if (e.target.closest('button')) return;
+    dragging = true; lastX = e.clientX; lastY = e.clientY;
+  });
+  window.addEventListener('pointerup', () => { dragging = false; });
+  window.addEventListener('pointermove', (e) => {
+    if (!dragging) return;
+    rotY += (e.clientX - lastX) * 0.7;
+    rotX = Math.max(-45, Math.min(35, rotX - (e.clientY - lastY) * 0.5));
+    lastX = e.clientX; lastY = e.clientY;
+  });
+}
+
+function startIdleAnimation() {
+  let t = 0;
+  function tick() {
+    t += 0.045;
+    const model = document.getElementById('mc-model');
+    if (model) {
+      if (!dragging) rotY += 0.25;
+      const busy = Boolean(latestData?.botState?.isBusy || latestData?.botState?.activePlan);
+      const bob = Math.sin(t * (busy ? 2.2 : 1.1)) * (busy ? 2.5 : 1.2);
+      model.style.transform = `translateY(${bob}px) rotateX(${rotX}deg) rotateY(${rotY}deg)`;
+
+      const swing = Math.sin(t * (busy ? 2.6 : 1.0)) * (busy ? 22 : 6);
+      const S = 5.3;
+      const rarm = document.getElementById('part-rarm');
+      const larm = document.getElementById('part-larm');
+      const rleg = document.getElementById('part-rleg');
+      const lleg = document.getElementById('part-lleg');
+      if (rarm) rarm.style.transform = `translate3d(${-5.5*S}px,${-2*S}px,0px) rotateX(${swing}deg)`;
+      if (larm) larm.style.transform = `translate3d(${5.5*S}px,${-2*S}px,0px) rotateX(${-swing}deg)`;
+      if (rleg) rleg.style.transform = `translate3d(${-2*S}px,${10*S}px,0px) rotateX(${busy ? -swing*0.7 : 0}deg)`;
+      if (lleg) lleg.style.transform = `translate3d(${2*S}px,${10*S}px,0px) rotateX(${busy ? swing*0.7 : 0}deg)`;
+    }
+    requestAnimationFrame(tick);
+  }
+  requestAnimationFrame(tick);
+}
+
+/* ===== Data Polling & Rendering ===== */
+function renderDashboard(data) {
+  latestData = data;
+  const { services, botState: b, config, logs } = data;
+
+  document.getElementById('dot-paper').className = 'dot ' + (services.paper ? 'on' : '');
+  document.getElementById('dot-gk').className = 'dot ' + (services.gatekeeper ? 'on' : '');
+  document.getElementById('dot-bot').className = 'dot ' + (services.botConnected ? 'on' : services.bot ? 'warn' : '');
+
+  // Pause / Resume button
+  const paused = !b.proactiveEnabled || b.pausedAtHome;
+  for (const id of ['btn-pause-toggle', 'btn-pause-param']) {
+    const btn = document.getElementById(id);
+    if (!btn) continue;
+    if (paused) {
+      btn.className = 'btn resume';
+      btn.textContent = '✨ 恢复主动陪伴';
+    } else {
+      btn.className = 'btn pause';
+      btn.textContent = '🏠 暂时停止（回基地挂机）';
+    }
+  }
+
+  document.getElementById('badge-mode').textContent = MODE_LABELS[b.companionMode] || b.companionMode;
+  document.getElementById('stage-activity').textContent = b.isPlanning
+    ? '🧠 思考规划中...'
+    : b.activePlan
+      ? `🔨 ${b.activePlan.goal}`
+      : b.pausedAtHome
+        ? '😴 回基地挂机中'
+        : b.guardMode
+          ? '⚔️ 护卫模式'
+          : b.connected
+            ? '✨ 在线待命'
+            : '⚪ 未上线';
+
+  const hp = b.vitals?.hp ?? 20;
+  const food = b.vitals?.food ?? 20;
+  document.getElementById('val-hp').textContent = `${hp}/20`;
+  document.getElementById('bar-hp').style.width = `${Math.min(100, (hp / 20) * 100)}%`;
+  document.getElementById('val-food').textContent = `${food}/20`;
+  document.getElementById('bar-food').style.width = `${Math.min(100, (food / 20) * 100)}%`;
+
+  document.getElementById('meta-pos').textContent = b.vitals?.pos ? `(${b.vitals.pos.join(', ')})` : '未上线';
+  const timeIcon = b.vitals?.time === 'night' ? '🌙 夜晚' : '☀️ 白天';
+  const distStr = b.vitals?.ownerDist != null ? `距离你 ${b.vitals.ownerDist} 格` : (b.ownerOnline ? '玩家在远处' : '玩家离线');
+  document.getElementById('meta-time').textContent = `${timeIcon} · ${distStr}`;
+  document.getElementById('meta-home').textContent = b.base?.home ? `(${b.base.home.x}, ${b.base.home.y}, ${b.base.home.z})` : '尚未设家';
+  document.getElementById('meta-chests').textContent = `${(b.base?.sharedChests || []).length} 处`;
+  document.getElementById('meta-engine').textContent = `${b.planner?.lastBackend || config.plannerBackend} (${b.planner?.lastModel || config.plannerModel})`;
+
+  // Plan timeline
+  const planBadge = document.getElementById('plan-status-badge');
+  const planGoal = document.getElementById('plan-goal');
+  const planSteps = document.getElementById('plan-steps');
+  if (b.activePlan) {
+    planBadge.className = 'badge ok';
+    planBadge.textContent = `执行中 ${b.activePlan.currentIndex + 1}/${b.activePlan.steps.length}`;
+    planGoal.textContent = `🎯 正在执行：${b.activePlan.goal}`;
+    planSteps.innerHTML = b.activePlan.steps.map((s, idx) => {
+      const cls = idx < b.activePlan.currentIndex ? 'done' : idx === b.activePlan.currentIndex ? 'current' : '';
+      const icon = idx < b.activePlan.currentIndex ? '✅' : idx === b.activePlan.currentIndex ? '🔄' : '⏳';
+      const detail = Object.entries(s.args || {}).map(([k, v]) => `${k}:${v}`).join(' ');
+      return `<span class="step-chip ${cls}">${icon} ${idx + 1}. ${s.action}${detail ? ' (' + detail + ')' : ''}</span>`;
+    }).join('');
+  } else {
+    planBadge.className = 'badge';
+    planBadge.textContent = paused ? '已暂停挂机' : '空闲待命';
+    planGoal.textContent = paused
+      ? '😴 已手动暂停主动规划并在基地挂机，点击顶部「恢复主动陪伴」随时继续~'
+      : '✨ 当前空闲，等待下一轮自主多步规划或你的公屏指令~';
+    planSteps.innerHTML = '';
+  }
+
+  const outcomesEl = document.getElementById('recent-outcomes');
+  const outcomes = b.recentOutcomes || [];
+  outcomesEl.innerHTML = outcomes.length
+    ? outcomes.slice().reverse().map((o) => `<div>${o.summary}</div>`).join('')
+    : '<div style="color:var(--muted)">暂无近期计划记录</div>';
+
+  const tipsEl = document.getElementById('next-121-tips');
+  const tips = b.base?.next121Tips || [];
+  tipsEl.innerHTML = tips.length
+    ? tips.map((t) => `<div><b>${t.name}</b> ${t.canCraftNow ? '<span class="badge ok">材料齐·可现合送你</span>' : ''}</div>`).join('')
+    : '<div style="color:var(--muted)">进服后自动根据你的进度推荐 1.21.11 新道具</div>';
+
+  // Equipment & Inventory
+  const free = b.vitals?.freeSlots ?? 36;
+  document.getElementById('inv-title').textContent = currentInvTab === 'bot'
+    ? `🎒 猫猫随身背包（已用 ${36 - free}/36 格）`
+    : `📦 共享箱子汇总库存（${(b.base?.sharedChests || []).length} 处）`;
+
+  const eq = b.equipment || {};
+  const eqList = [
+    ['头盔', eq.head], ['胸甲', eq.torso], ['护腿', eq.legs],
+    ['靴子', eq.feet], ['副手', eq.offhand], ['主手', eq.hand],
+  ];
+  document.getElementById('equip-strip').innerHTML = eqList.map(([lbl, val]) =>
+    `<div class="mc-slot"><span class="slot-tag">${lbl}</span><span class="item-name">${val || '—'}</span></div>`
+  ).join('');
+
+  const inv = b.inventory || [];
+  document.getElementById('inv-grid').innerHTML = inv.length
+    ? inv.map((it) => {
+        const isEnch = (it.enchants || []).length > 0 || it.name === 'enchanted_book';
+        const enchTip = isEnch && it.enchants?.length ? ` title="${it.enchants.map(e=>e.name+' '+e.lvl).join(', ')}"` : '';
+        return `<div class="mc-slot ${isEnch ? 'enchanted' : ''}"${enchTip}>
+          <span class="item-name">${it.name}</span>
+          <span class="item-cnt">×${it.count}</span>
+        </div>`;
+      }).join('')
+    : '<div style="color:var(--muted);font-size:12px">背包空空如也（或 Bot 尚未上线）</div>';
+
+  const chestEntries = Object.entries(b.base?.aggregatedChestItems || {}).sort((a, c) => c[1] - a[1]);
+  document.getElementById('chest-grid').innerHTML = chestEntries.length
+    ? chestEntries.map(([name, cnt]) =>
+        `<div class="mc-slot"><span class="item-name">${name}</span><span class="item-cnt">×${cnt}</span></div>`
+      ).join('')
+    : '<div style="color:var(--muted);font-size:12px">打开过共享箱子后会自动同步这里显示库存~</div>';
+
+  // Engine telemetry & Backup status badges
+  const p = b.planner || {};
+  document.getElementById('tel-last-backend').textContent = p.lastBackend ? `${p.lastBackend} · ${p.lastModel || ''}` : '尚未触发调用';
+  document.getElementById('tel-stats').textContent = p.totalCalls ? `${p.lastLatencyMs ?? '--'} ms · 总调用 ${p.totalCalls} 次（回退 ${p.fallbackCalls} 次）` : '0 次';
+  document.getElementById('tel-fallback').textContent = p.quotaFallbackActive
+    ? `⚠️ 主通道异常/额度受限，已自动切入备用：${p.lastBackend}`
+    : '✅ 主通道正常，5 小时额度耗尽时将按顺序自动切入备用 API';
+  const tb = document.getElementById('telemetry-badge');
+  tb.className = 'badge ' + (p.quotaFallbackActive ? 'warn' : 'ok');
+  tb.textContent = p.quotaFallbackActive ? '备用回退中' : '主通道就绪';
+
+  for (const bk of (config.backups || [])) {
+    const st = document.getElementById('st-' + bk.id);
+    if (st) {
+      st.className = 'badge ' + (bk.configured ? 'ok' : '');
+      st.textContent = bk.configured ? `已就绪 (${bk.maskedKey || bk.model})` : '未配置';
+    }
+  }
+
+  // Features grid
+  const flags = b.featureFlags || {};
+  document.getElementById('feature-grid').innerHTML = FEATURE_META.map((f) => `
+    <div class="feature-item">
+      <div><h4>${f.title}</h4><p>${f.desc}</p></div>
+      <label class="switch">
+        <input type="checkbox" ${flags[f.key] !== false ? 'checked' : ''} onchange="toggleFeature('${f.key}', this.checked)" />
+        <span class="slider"></span>
+      </label>
+    </div>
+  `).join('');
+
+  // Memories & logs
+  const mems = b.memories || [];
+  document.getElementById('memory-list').innerHTML = mems.length
+    ? mems.slice().reverse().map((m) => `<div>• ${m.fact}</div>`).join('')
+    : '<div style="color:var(--muted)">暂无长期记忆</div>';
+  const lb = document.getElementById('log-box');
+  lb.textContent = (logs || []).join('\n') || '暂无日志';
+  lb.scrollTop = lb.scrollHeight;
+
+  // Hydrate editable inputs once
+  if (!formHydrated) {
+    formHydrated = true;
+    document.getElementById('cfg-backend').value = config.plannerBackend || 'agy';
+    document.getElementById('cfg-model').value = config.plannerModel || 'gemini-4-hydrogen-low';
+    document.getElementById('cfg-effort').value = config.plannerEffort || 'low';
+    document.getElementById('cfg-backup-order').value = config.backupOrder || 'deepseek,glm,gemini,custom';
+    for (const bk of (config.backups || [])) {
+      if (bk.id === 'deepseek') document.getElementById('model-deepseek').value = bk.model;
+      if (bk.id === 'glm') document.getElementById('model-glm').value = bk.model;
+      if (bk.id === 'gemini') document.getElementById('model-gemini').value = bk.model;
+      if (bk.id === 'custom') {
+        document.getElementById('url-custom').value = bk.baseUrl || '';
+        document.getElementById('model-custom').value = bk.model || '';
+      }
+    }
+    const rc = b.runtimeConfig || config;
+    document.getElementById('param-proactive-min').value = +(rc.proactiveIntervalMs / 60000).toFixed(1);
+    document.getElementById('param-checkin-min').value = Math.round(rc.progressCheckinIntervalMs / 60000);
+    document.getElementById('param-offline-max').value = rc.offlineChoreMaxMinutes ?? 60;
+    document.getElementById('param-cooldown-sec').value = Math.round(rc.plannerCooldownMs / 1000);
+  }
+}
+
+async function refresh() {
+  try {
+    const res = await fetch('/api/dashboard');
+    if (res.ok) renderDashboard(await res.json());
+  } catch {}
+}
+
+async function sendControl(payload) {
+  const res = await fetch('/api/control', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(payload),
+  });
+  const data = await res.json();
+  if (data.ok) {
+    showToast(data.message || '指令已发送成功！');
+    refresh();
+  } else {
+    showToast('⚠️ ' + (data.error || '操作失败'));
+  }
+}
+
+function quickCmd(command) {
+  sendControl({ action: 'quick_cmd', command });
+}
+
+function togglePauseAtHome() {
+  const b = latestData?.botState;
+  const isPaused = b && (!b.proactiveEnabled || b.pausedAtHome);
+  sendControl({ action: isPaused ? 'resume' : 'pause_at_home' });
+}
+
+async function toggleFeature(key, enabled) {
+  const res = await fetch('/api/settings', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ features: { [key]: enabled } }),
+  });
+  const d = await res.json();
+  showToast(d.ok ? `已${enabled ? '开启' : '关闭'}该功能` : '切换失败');
+  refresh();
+}
+
+async function saveEngineSettings() {
+  const payload = {
+    plannerBackend: document.getElementById('cfg-backend').value,
+    plannerModel: document.getElementById('cfg-model').value,
+    plannerEffort: document.getElementById('cfg-effort').value,
+    backupOrder: document.getElementById('cfg-backup-order').value,
+    deepseekApiKey: document.getElementById('key-deepseek').value,
+    deepseekModel: document.getElementById('model-deepseek').value,
+    glmApiKey: document.getElementById('key-glm').value,
+    glmModel: document.getElementById('model-glm').value,
+    geminiApiKey: document.getElementById('key-gemini').value,
+    geminiModel: document.getElementById('model-gemini').value,
+    customBaseUrl: document.getElementById('url-custom').value,
+    customModel: document.getElementById('model-custom').value,
+    customApiKey: document.getElementById('key-custom').value,
+  };
+  const res = await fetch('/api/settings', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(payload),
+  });
+  const d = await res.json();
+  if (d.ok) {
+    for (const id of ['key-deepseek', 'key-glm', 'key-gemini', 'key-custom']) {
+      document.getElementById(id).value = '';
+    }
+    showToast(d.hotReloaded ? '✅ 已保存 .env 并热生效到运行中的猫猫！' : '✅ 已保存到 .env（下次启动生效）');
+    refresh();
+  }
+}
+
+async function saveParams() {
+  const proactiveMin = Math.max(0.5, Number(document.getElementById('param-proactive-min').value) || 2);
+  const checkinMin = Math.max(1, Number(document.getElementById('param-checkin-min').value) || 15);
+  const offlineMax = Math.max(0, Number(document.getElementById('param-offline-max').value) || 0);
+  const cooldownSec = Math.max(1, Number(document.getElementById('param-cooldown-sec').value) || 4);
+
+  const res = await fetch('/api/settings', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({
+      proactiveIntervalMs: Math.round(proactiveMin * 60000),
+      progressCheckinIntervalMs: Math.round(checkinMin * 60000),
+      offlineChoreMaxMinutes: Math.round(offlineMax),
+      plannerCooldownMs: Math.round(cooldownSec * 1000),
+    }),
+  });
+  const d = await res.json();
+  showToast(d.ok ? (d.hotReloaded ? '✅ 参数已保存并立刻热生效！' : '✅ 参数已保存到 .env！') : '保存失败');
+  refresh();
+}
+
+async function testProvider(provider) {
+  showToast(`⏳ 正在测试 ${provider} 连通性...`);
+  const res = await fetch('/api/control', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ action: 'test_provider', provider }),
+  });
+  const d = await res.json();
+  if (d.ok) {
+    showToast(`✅ ${provider} 连通成功！（${d.model || ''}，${d.latencyMs}ms）`);
+  } else {
+    showToast(`❌ ${provider} 测试失败：${d.error || '未知错误'}`);
+  }
+}
+
+init3DSkin();
+refresh();
+setInterval(refresh, 2500);
+</script>
+</body>
+</html>

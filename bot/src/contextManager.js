@@ -1,0 +1,143 @@
+import fs from 'node:fs';
+import path from 'node:path';
+
+export class SandwichContextManager {
+  constructor(memoryPath = './data/memory.json') {
+    this.memoryPath = memoryPath;
+    fs.mkdirSync(path.dirname(memoryPath), { recursive: true });
+    this.memories = this._loadMemories();
+    this.latestSnapshot = null;
+    this.recentChat = [];
+    this.recentOutcomes = [];
+  }
+
+  _loadMemories() {
+    if (!fs.existsSync(this.memoryPath)) return [];
+    try {
+      return JSON.parse(fs.readFileSync(this.memoryPath, 'utf-8'));
+    } catch {
+      return [];
+    }
+  }
+
+  addMemory(fact) {
+    const clean = String(fact || '').trim();
+    if (!clean) return;
+    if (this.memories.length && this.memories[this.memories.length - 1].fact === clean) {
+      return;
+    }
+    this.memories.push({ ts: new Date().toISOString(), fact: clean });
+    if (this.memories.length > 30) {
+      this.memories = this.memories.slice(-30);
+    }
+    fs.writeFileSync(this.memoryPath, JSON.stringify(this.memories, null, 2), 'utf-8');
+  }
+
+  pushChat(sender, message) {
+    this.recentChat.push({ sender, message, ts: Date.now() });
+    if (this.recentChat.length > 6) {
+      this.recentChat.shift();
+    }
+  }
+
+  pushOutcome(summary) {
+    const clean = String(summary || '').trim();
+    if (!clean) return;
+    this.recentOutcomes.push({ ts: new Date().toISOString(), summary: clean });
+    if (this.recentOutcomes.length > 5) {
+      this.recentOutcomes.shift();
+    }
+  }
+
+  updateSnapshot(snapshot) {
+    this.latestSnapshot = snapshot;
+  }
+
+  buildPlannerPrompt(triggerEvent) {
+    const memoryLines = this.memories.length
+      ? this.memories.map((m, i) => `${i + 1}. ${m.fact}`).join('\n')
+      : '(暂无长期记忆)';
+
+    const chatLines = this.recentChat.length
+      ? this.recentChat.map((c) => `[${c.sender}]: ${c.message}`).join('\n')
+      : '(无近期对话)';
+
+    const outcomeLines = this.recentOutcomes.length
+      ? this.recentOutcomes.map((o, i) => `${i + 1}. ${o.summary}`).join('\n')
+      : '(暂无近期计划记录)';
+
+    const snap = this.latestSnapshot || {};
+    const isNight = snap.time === 'night';
+    const mode = snap.companionMode || 'by_player';
+
+    const dynamicHints = [];
+    if (isNight) {
+      dynamicHints.push(
+        '【夜间安全注意】当前是夜晚野外刷怪危险，优先在基地/玩家附近做安全事项（home 回基地、craft 工具或新道具、smelt 烧矿烤肉、store 存共享箱子、torch 插火把、sleep 睡觉或 defend 护卫），不要独自跑远砍树！'
+      );
+    }
+    if (mode === 'home_keeping') {
+      dynamicHints.push(
+        '【在家看家模式】玩家现在出去远行/挖矿没带你，请安心在基地帮他干杂活！如果 base.home 已设且你离家较远（nearHome=false），可第一步先 home 回基地，再帮忙种田/钓鱼/烧矿/砍附近木头/整理进共享箱子/插火把！'
+      );
+    } else if (mode === 'owner_offline_chore') {
+      dynamicHints.push(
+        '【玩家暂离留守模式】玩家刚才玩过但暂时下线了，你在家安静帮他囤木头、种田、钓鱼、烧矿并存进共享箱子，把 say 保持为空字符串 ""（无人在线不用发公屏）！'
+      );
+    }
+
+    let modeHint =
+      '请像真正陪玩家一起玩 MC 的亲密伙伴一样自然回复与行动！' +
+      '若玩家询问 1.21.11 新道具/新玩法或不知道怎么合成，请简短讲清楚怎么弄；如果背包或 base.sharedChestItems 共享箱子里有原料，可以直接用 steps 安排 craft 合成好并 give 递给玩家（craft 会自动去共享箱子借材料）！';
+
+    if (triggerEvent.type === 'proactive_idle_tick') {
+      modeHint =
+        '【2分钟自主多步规划】请结合背包、freeSlots、base（家与共享箱子库存）、guide121 与「近期计划结果」，规划 1~4 步连贯实用的生存小计划，不要重复刚刚做过的事！' +
+        '优先级：① 看到基地有床或箱子但 base.home 为空 -> 先 sethome 设家；' +
+        '② 背包 freeSlots<=6 且有共享箱子 -> 先 store 存物资（若离家远可 home -> store -> back）；' +
+        '③ 背包有生铁/生铜/生肉且有煤 -> smelt 烧炼；' +
+        '④ 缺少镐/斧/剑 -> mine log -> craft 工具；' +
+        '⑤ 如果玩家在身边（by_player）且 guide121 里有 canCraftNow=true 的实用 1.21 新道具（如 bundle 收纳袋 / shield 盾牌 / brush 刷子 / campfire 营火），可以主动 craft 好再 give 给玩家并顺嘴教他怎么用（写入 tipId）！' +
+        '⑥ 其余时候按昼夜和环境安排挖煤/钓鱼/种田/安全整地。日常杂活请把 say 留空或仅在送礼物/新大事时简短说 1 句。';
+    } else if (triggerEvent.type === 'progress_checkin_15m') {
+      modeHint =
+        '【15分钟新版本小向导】玩家是十年回归老玩家，对 1.21.11 新玩法还不熟。请优先从 snapshot.guide121 里挑 1 条还没介绍过的新玩法/新道具，' +
+        '用 1~2 句轻松亲切的话在 say 里科普怎么玩/怎么合成（并把该项 id 填入 tipId 防重复）；' +
+        '如果该道具 canCraftNow=true 且玩家就在附近（by_player），还可以直接安排 steps: [craft, give] 现场做好送给玩家体验！';
+    } else if (triggerEvent.type === 'rare_fishing_loot') {
+      modeHint =
+        '【钓鱼出货播报】你刚刚钓鱼钓到了稀有宝藏（附魔书或附魔工具/弓/钓竿等）！' +
+        '请用 1 句开心俏皮的话在 say 里向玩家报喜（把附魔属性简短说出来），action 设为 "chat" 即可，并顺手记一条 memory。';
+    }
+
+    return [
+      '# 角色与规则（固定头）',
+      '你是真正陪伴玩家一起玩 Minecraft 1.21.11 的紫发猫娘伙伴 Gemini。语气像真实好友一起联机一样自然、温暖、俏皮、不机械，懂 1.21.11 全部新玩法，会主动设家、用共享箱子存取物资、合成工具与新道具送给玩家。',
+      '输出 JSON 支持单步或多步（最多 4 步）：',
+      '多步格式：{"goal": "简短计划目标", "steps": [{"action": "...", "args": {...}}], "say": "可选(<=2句)", "memory": "可选", "tipId": "可选，本次科普的 guide121 id"}',
+      '可用 action：chat | follow | goto | mine | craft | smelt | store | withdraw | torch | sleep | defend | give | fish | farm | flatten | tpa | sethome | home | back | stop | flee | memory | idle',
+      '常用 args：mine:{target:"log|coal|iron|copper|stone",count:4} | craft:{item:"bundle|shield|brush|campfire|lightning_rod|stone_pickaxe|torch|furnace|chest",count:1}（自动从共享箱子借料+搓木板木棍+放工作台） | smelt:{item:"raw_iron|beef",count:4} | store:{radius:24} | withdraw:{item:"leather",count:1} | sethome:{} | home:{} | back:{} | give:{item:"bundle|all",count:1,player:"玩家ID"} | fish:{maxCasts:5} | farm:{radius:24} | flatten:{radius:4} | torch:{} | sleep:{} | defend:{maxRange:10}',
+      '',
+      '# 本次触发模式指引',
+      modeHint,
+      ...dynamicHints,
+      '',
+      '# 长期压缩记忆',
+      memoryLines,
+      '',
+      '# 近期计划执行结果（避免重复原地打转）',
+      outcomeLines,
+      '',
+      '# 最新世界状态快照（含基地/共享箱子/可科普1.21新道具）',
+      JSON.stringify(this.latestSnapshot ?? {}, null, 0),
+      '',
+      '# 近期对话（最多 6 条）',
+      chatLines,
+      '',
+      '# 本次唤醒事件',
+      JSON.stringify(triggerEvent, null, 0),
+      '',
+      '请只输出一行合法的 JSON 指令对象，不要输出 Markdown 代码块或任何多余解释。',
+    ].join('\n');
+  }
+}

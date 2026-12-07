@@ -1,0 +1,454 @@
+/**
+ * GeminiCat 控制面板本地后端（仅监听 127.0.0.1:8780）
+ * 汇总 Paper 私服、Gatekeeper 门控、GeminiCat Bot 实时状态、皮肤资源、.env 配置热修改与备用 API 连通性探测
+ */
+import fs from 'node:fs';
+import http from 'node:http';
+import net from 'node:net';
+import path from 'node:path';
+import { spawn } from 'node:child_process';
+import { fileURLToPath } from 'node:url';
+import { testProviderConnection, getConfiguredBackupProviders } from '../bot/src/plannerBridge.js';
+
+const __filename = fileURLToPath(import.meta.url);
+const __dirname = path.dirname(__filename);
+const PROJECT_ROOT = path.resolve(__dirname, '..');
+const COMPANION_ROOT = path.resolve(PROJECT_ROOT, '..');
+const ENV_PATH = path.join(PROJECT_ROOT, '.env');
+const PUBLIC_DIR = path.join(__dirname, 'public');
+
+function parseDotEnv(text) {
+  const out = {};
+  for (const rawLine of String(text || '').split(/\r?\n/)) {
+    const line = rawLine.trim();
+    if (!line || line.startsWith('#')) continue;
+    const eq = line.indexOf('=');
+    if (eq === -1) continue;
+    const key = line.slice(0, eq).trim();
+    let val = line.slice(eq + 1).trim();
+    if ((val.startsWith('"') && val.endsWith('"')) || (val.startsWith("'") && val.endsWith("'"))) {
+      val = val.slice(1, -1);
+    }
+    out[key] = val;
+  }
+  return out;
+}
+
+function loadFreshEnv() {
+  if (!fs.existsSync(ENV_PATH)) return {};
+  const parsed = parseDotEnv(fs.readFileSync(ENV_PATH, 'utf-8'));
+  for (const [k, v] of Object.entries(parsed)) {
+    process.env[k] = v;
+  }
+  return parsed;
+}
+
+loadFreshEnv();
+
+const PANEL_PORT = Number(process.env.PANEL_PORT || 8780);
+const BOT_CONTROL_URL = `http://127.0.0.1:${process.env.BOT_CONTROL_PORT || 8766}`;
+const GATEKEEPER_URL = `http://${process.env.GATEKEEPER_HOST || '127.0.0.1'}:${process.env.GATEKEEPER_PORT || 8765}`;
+
+function maskSecret(val) {
+  const s = String(val || '').trim();
+  if (!s) return '';
+  if (s.length <= 8) return '••••';
+  return `${s.slice(0, 4)}••••${s.slice(-4)}`;
+}
+
+function updateEnvFile(patch) {
+  const existing = fs.existsSync(ENV_PATH) ? fs.readFileSync(ENV_PATH, 'utf-8') : '';
+  const lines = existing.split(/\r?\n/);
+  const remaining = { ...patch };
+
+  const updated = lines.map((line) => {
+    const m = line.match(/^([A-Z0-9_]+)=(.*)$/);
+    if (!m) return line;
+    const key = m[1];
+    if (Object.prototype.hasOwnProperty.call(remaining, key)) {
+      const nextVal = String(remaining[key] ?? '').replace(/[\r\n]/g, '');
+      delete remaining[key];
+      return `${key}=${nextVal}`;
+    }
+    return line;
+  });
+
+  for (const [k, v] of Object.entries(remaining)) {
+    updated.push(`${k}=${String(v ?? '').replace(/[\r\n]/g, '')}`);
+  }
+
+  fs.writeFileSync(ENV_PATH, updated.join('\n'), 'utf-8');
+  loadFreshEnv();
+}
+
+function checkTcpPort(host, port, timeoutMs = 450) {
+  return new Promise((resolve) => {
+    const sock = new net.Socket();
+    let done = false;
+    const finish = (ok) => {
+      if (done) return;
+      done = true;
+      try { sock.destroy(); } catch {}
+      resolve(ok);
+    };
+    sock.setTimeout(timeoutMs);
+    sock.once('connect', () => finish(true));
+    sock.once('timeout', () => finish(false));
+    sock.once('error', () => finish(false));
+    sock.connect(port, host);
+  });
+}
+
+async function fetchJsonSafe(url, options = {}, timeoutMs = 1500) {
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), timeoutMs);
+  try {
+    const res = await fetch(url, { ...options, signal: controller.signal });
+    if (!res.ok) return null;
+    return await res.json();
+  } catch {
+    return null;
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+function readJsonFileSafe(p, fallback) {
+  try {
+    if (!fs.existsSync(p)) return fallback;
+    return JSON.parse(fs.readFileSync(p, 'utf-8'));
+  } catch {
+    return fallback;
+  }
+}
+
+function readRecentLogs(limit = 22) {
+  const logPath = path.join(PROJECT_ROOT, 'data', 'bot.log');
+  try {
+    if (!fs.existsSync(logPath)) return [];
+    const lines = fs.readFileSync(logPath, 'utf-8').split(/\r?\n/).filter(Boolean);
+    return lines.slice(-limit);
+  } catch {
+    return [];
+  }
+}
+
+function buildPublicConfig(env) {
+  const backups = getConfiguredBackupProviders(env).map((b) => ({
+    id: b.id,
+    label: b.label,
+    configured: b.configured,
+    hasKey: Boolean(b.apiKey),
+    maskedKey: maskSecret(b.apiKey),
+    baseUrl: b.baseUrl,
+    model: b.model,
+  }));
+
+  return {
+    ownerUsername: env.OWNER_USERNAME || '',
+    mcUsername: env.MC_USERNAME || 'GeminiCat',
+    mcVersion: env.MC_VERSION || '1.21.11',
+    plannerBackend: env.PLANNER_BACKEND || 'agy',
+    plannerProvider: env.PLANNER_MODEL_PROVIDER || 'antigravity-acp',
+    plannerModel: env.PLANNER_MODEL || 'gemini-4-hydrogen-low',
+    plannerEffort: env.PLANNER_EFFORT || 'low',
+    plannerCooldownMs: Number(env.PLANNER_COOLDOWN_MS || 4000),
+    proactiveIntervalMs: Number(env.PROACTIVE_TASK_INTERVAL_MS || 120000),
+    progressCheckinIntervalMs: Number(env.PROGRESS_CHECKIN_INTERVAL_MS || 900000),
+    offlineChoreMaxMinutes: Number(env.OFFLINE_CHORE_MAX_MINUTES ?? 60),
+    backupOrder: env.BACKUP_API_ORDER || 'deepseek,glm,gemini,custom',
+    backups,
+  };
+}
+
+function runPsScriptDetached(scriptPath) {
+  spawn(
+    'powershell',
+    ['-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', scriptPath],
+    { detached: true, stdio: 'ignore', windowsHide: false }
+  ).unref();
+}
+
+function readBody(req) {
+  return new Promise((resolve) => {
+    let raw = '';
+    req.on('data', (chunk) => { raw += chunk.toString('utf-8'); });
+    req.on('end', () => {
+      try {
+        resolve(JSON.parse(raw || '{}'));
+      } catch {
+        resolve({});
+      }
+    });
+  });
+}
+
+const server = http.createServer(async (req, res) => {
+  const urlPath = (req.url || '/').split('?')[0];
+
+  // Static UI & skin assets
+  if (req.method === 'GET' && (urlPath === '/' || urlPath === '/index.html')) {
+    const html = fs.readFileSync(path.join(PUBLIC_DIR, 'index.html'), 'utf-8');
+    res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' });
+    res.end(html);
+    return;
+  }
+
+  if (req.method === 'GET' && urlPath === '/api/skin.png') {
+    const skinPath = [
+      path.join(COMPANION_ROOT, 'skins', 'gemini_mc_skin_slim.png'),
+      path.join(PROJECT_ROOT, 'assets', 'skins', 'gemini_mc_skin_slim.png'),
+    ].find((p) => fs.existsSync(p));
+    if (skinPath) {
+      res.writeHead(200, { 'Content-Type': 'image/png', 'Cache-Control': 'no-cache' });
+      fs.createReadStream(skinPath).pipe(res);
+      return;
+    }
+    res.writeHead(404);
+    res.end('skin not found');
+    return;
+  }
+
+  if (req.method === 'GET' && urlPath === '/api/skin_preview.png') {
+    const prevPath = [
+      path.join(COMPANION_ROOT, 'skins', 'gemini_mc_skin_preview.png'),
+      path.join(PROJECT_ROOT, 'assets', 'skins', 'gemini_mc_skin_preview.png'),
+    ].find((p) => fs.existsSync(p));
+    if (prevPath) {
+      res.writeHead(200, { 'Content-Type': 'image/png', 'Cache-Control': 'no-cache' });
+      fs.createReadStream(prevPath).pipe(res);
+      return;
+    }
+    res.writeHead(404);
+    res.end('preview not found');
+    return;
+  }
+
+  res.setHeader('Content-Type', 'application/json; charset=utf-8');
+
+  if (req.method === 'GET' && urlPath === '/api/dashboard') {
+    const env = loadFreshEnv();
+    const [paperUp, gkHealth, botState] = await Promise.all([
+      checkTcpPort('127.0.0.1', Number(env.MC_PORT || 25565)),
+      fetchJsonSafe(`${GATEKEEPER_URL}/health`, {}, 1000),
+      fetchJsonSafe(`${BOT_CONTROL_URL}/state`, {}, 1000),
+    ]);
+
+    const offlineBase = readJsonFileSafe(path.join(PROJECT_ROOT, 'data', 'base_state.json'), {
+      home: null,
+      sharedChests: [],
+      introducedTips: [],
+    });
+    const offlineMemories = readJsonFileSafe(path.join(PROJECT_ROOT, 'data', 'memory.json'), []);
+
+    res.writeHead(200);
+    res.end(
+      JSON.stringify({
+        ts: Date.now(),
+        services: {
+          paper: paperUp,
+          gatekeeper: Boolean(gkHealth?.ok),
+          gatekeeperModelLoaded: Boolean(gkHealth?.model_loaded),
+          bot: Boolean(botState),
+          botConnected: Boolean(botState?.connected),
+        },
+        config: buildPublicConfig(env),
+        botState: botState || {
+          connected: false,
+          username: env.MC_USERNAME || 'GeminiCat',
+          version: env.MC_VERSION || '1.21.11',
+          ownerUsername: env.OWNER_USERNAME || '',
+          ownerOnline: false,
+          hasOwnerJoinedThisSession: false,
+          companionMode: 'offline',
+          proactiveEnabled: true,
+          pausedAtHome: false,
+          guardMode: false,
+          isBusy: false,
+          isPlanning: false,
+          vitals: { hp: 20, food: 20, pos: null, time: 'day', held: 'empty', freeSlots: 36, ownerDist: null },
+          equipment: { head: null, torso: null, legs: null, feet: null, offhand: null, hand: null },
+          inventory: [],
+          activePlan: null,
+          recentOutcomes: [],
+          memories: offlineMemories.slice(-12),
+          recentChat: [],
+          base: {
+            home: offlineBase.home,
+            sharedChests: offlineBase.sharedChests || [],
+            aggregatedChestItems: {},
+            introducedTips: offlineBase.introducedTips || [],
+            next121Tips: [],
+          },
+          planner: { lastBackend: null, lastModel: null, lastLatencyMs: null, quotaFallbackActive: false, totalCalls: 0, fallbackCalls: 0 },
+          runtimeConfig: {
+            plannerCooldownMs: Number(env.PLANNER_COOLDOWN_MS || 4000),
+            proactiveIntervalMs: Number(env.PROACTIVE_TASK_INTERVAL_MS || 120000),
+            progressCheckinIntervalMs: Number(env.PROGRESS_CHECKIN_INTERVAL_MS || 900000),
+            offlineChoreMaxMinutes: Number(env.OFFLINE_CHORE_MAX_MINUTES ?? 60),
+          },
+          featureFlags: {
+            autoTpOnJoin: true,
+            offlineBaseChores: true,
+            sharedChestEnabled: true,
+            autoSethome: true,
+            autoBackOnDayDeath: true,
+            guide121Enabled: true,
+            advancementCheers: true,
+            autoArmorEquip: true,
+          },
+        },
+        logs: readRecentLogs(24),
+      })
+    );
+    return;
+  }
+
+  if (req.method === 'POST' && urlPath === '/api/settings') {
+    const body = await readBody(req);
+    const envPatch = {};
+
+    const directMap = {
+      plannerBackend: 'PLANNER_BACKEND',
+      plannerProvider: 'PLANNER_MODEL_PROVIDER',
+      plannerModel: 'PLANNER_MODEL',
+      plannerEffort: 'PLANNER_EFFORT',
+      backupOrder: 'BACKUP_API_ORDER',
+      deepseekBaseUrl: 'DEEPSEEK_BASE_URL',
+      deepseekModel: 'DEEPSEEK_MODEL',
+      glmBaseUrl: 'GLM_BASE_URL',
+      glmModel: 'GLM_MODEL',
+      geminiModel: 'GEMINI_MODEL',
+      customBaseUrl: 'CUSTOM_BASE_URL',
+      customModel: 'CUSTOM_MODEL',
+    };
+    for (const [k, envKey] of Object.entries(directMap)) {
+      if (body[k] !== undefined) envPatch[envKey] = String(body[k]).trim();
+    }
+
+    // 密钥仅在用户输入新值或显式要求清空时更新
+    const secretMap = {
+      deepseekApiKey: 'DEEPSEEK_API_KEY',
+      glmApiKey: 'GLM_API_KEY',
+      geminiApiKey: 'GEMINI_API_KEY',
+      customApiKey: 'CUSTOM_API_KEY',
+    };
+    for (const [k, envKey] of Object.entries(secretMap)) {
+      if (typeof body[k] === 'string' && body[k].trim() !== '') {
+        envPatch[envKey] = body[k].trim();
+      } else if (body[`clear_${k}`] === true) {
+        envPatch[envKey] = '';
+      }
+    }
+
+    if (Number.isFinite(Number(body.proactiveIntervalMs))) {
+      envPatch.PROACTIVE_TASK_INTERVAL_MS = String(Math.max(30000, Math.round(Number(body.proactiveIntervalMs))));
+    }
+    if (Number.isFinite(Number(body.progressCheckinIntervalMs))) {
+      envPatch.PROGRESS_CHECKIN_INTERVAL_MS = String(Math.max(60000, Math.round(Number(body.progressCheckinIntervalMs))));
+    }
+    if (Number.isFinite(Number(body.offlineChoreMaxMinutes))) {
+      envPatch.OFFLINE_CHORE_MAX_MINUTES = String(Math.max(0, Math.round(Number(body.offlineChoreMaxMinutes))));
+    }
+    if (Number.isFinite(Number(body.plannerCooldownMs))) {
+      envPatch.PLANNER_COOLDOWN_MS = String(Math.max(1000, Math.round(Number(body.plannerCooldownMs))));
+    }
+
+    if (Object.keys(envPatch).length > 0) {
+      updateEnvFile(envPatch);
+    }
+
+    // 热推送给运行中的 Bot（无需重启！）
+    const botRes = await fetchJsonSafe(
+      `${BOT_CONTROL_URL}/control`,
+      {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          action: 'update_settings',
+          settings: {
+            proactiveIntervalMs: body.proactiveIntervalMs,
+            progressCheckinIntervalMs: body.progressCheckinIntervalMs,
+            offlineChoreMaxMinutes: body.offlineChoreMaxMinutes,
+            plannerCooldownMs: body.plannerCooldownMs,
+            features: body.features,
+            envPatch,
+          },
+        }),
+      },
+      2500
+    );
+
+    res.writeHead(200);
+    res.end(
+      JSON.stringify({
+        ok: true,
+        hotReloaded: Boolean(botRes?.ok),
+        config: buildPublicConfig(loadFreshEnv()),
+      })
+    );
+    return;
+  }
+
+  if (req.method === 'POST' && urlPath === '/api/control') {
+    const body = await readBody(req);
+
+    if (body.action === 'start_stack') {
+      runPsScriptDetached(path.join(PROJECT_ROOT, 'launch_everything.ps1'));
+      res.writeHead(200);
+      res.end(JSON.stringify({ ok: true, message: '已触发一键启动私服 + Gatekeeper + 猫猫 Bot！' }));
+      return;
+    }
+
+    if (body.action === 'stop_stack') {
+      runPsScriptDetached(path.join(PROJECT_ROOT, 'stop_everything.ps1'));
+      res.writeHead(200);
+      res.end(JSON.stringify({ ok: true, message: '已触发安全存档并关闭全部服务！' }));
+      return;
+    }
+
+    if (body.action === 'test_provider' && body.provider) {
+      loadFreshEnv();
+      const result = await testProviderConnection(body.provider);
+      res.writeHead(200);
+      res.end(JSON.stringify(result));
+      return;
+    }
+
+    // 转发给运行中的 Bot 控制接口
+    const botRes = await fetchJsonSafe(
+      `${BOT_CONTROL_URL}/control`,
+      {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(body),
+      },
+      5000
+    );
+
+    if (!botRes) {
+      res.writeHead(503);
+      res.end(JSON.stringify({ ok: false, error: '猫猫 Bot 当前未在线，请先点击「一键启动全部」' }));
+      return;
+    }
+    res.writeHead(200);
+    res.end(JSON.stringify(botRes));
+    return;
+  }
+
+  res.writeHead(404);
+  res.end(JSON.stringify({ ok: false, error: 'Not found' }));
+});
+
+server.on('error', (err) => {
+  if (err.code === 'EADDRINUSE') {
+    console.log(`[Panel] GeminiCat 控制面板已在运行: http://127.0.0.1:${PANEL_PORT}`);
+    process.exit(0);
+  }
+  console.error('[Panel] 启动异常:', err);
+  process.exit(1);
+});
+
+server.listen(PANEL_PORT, '127.0.0.1', () => {
+  console.log(`[Panel] GeminiCat 控制面板已就绪: http://127.0.0.1:${PANEL_PORT}`);
+});
