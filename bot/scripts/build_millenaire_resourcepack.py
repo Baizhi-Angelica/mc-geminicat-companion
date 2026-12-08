@@ -1,0 +1,710 @@
+#!/usr/bin/env python3
+"""Build Millenaire_Heritage_1.21.11.zip resource pack & millenaire_blocks_registry.json."""
+
+from __future__ import annotations
+
+import io
+import json
+import pathlib
+import struct
+import zipfile
+import zlib
+from typing import Any
+
+SCRIPT_DIR = pathlib.Path(__file__).resolve().parent
+BOT_DIR = SCRIPT_DIR.parent
+MC_COMPANION_DIR = BOT_DIR.parent
+WORKSPACE_DIR = MC_COMPANION_DIR.parent.parent
+
+DEFAULT_PACK_ZIP = WORKSPACE_DIR / ".temp" / "[1.21.1]龙与地上村舰长服.zip"
+MILLENAIRE_JAR_IN_ZIP = ".minecraft/versions/1.21.1-NeoForge_21.1.264/mods/millenaire-9.0.3-zh-cn.jar"
+BLOCKS_JSON_PATH = (
+    BOT_DIR / "node_modules" / "minecraft-data" / "minecraft-data" / "data" / "pc" / "1.21.11" / "blocks.json"
+)
+BLOCKS_REGISTRY_PATH = BOT_DIR / "blueprints" / "millenaire_blocks_registry.json"
+FOODS_REGISTRY_PATH = BOT_DIR / "blueprints" / "millenaire_foods_registry.json"
+RESOURCEPACK_OUT_PATH = (
+    MC_COMPANION_DIR.parent
+    / "开玩点这里"
+    / ".minecraft"
+    / "versions"
+    / "1.21.11-Fabric"
+    / "resourcepacks"
+    / "Millenaire_Heritage_1.21.11.zip"
+)
+
+# 35 Millénaire architectural full-cube blocks mapped to reserved powered note_block states
+BLOCK_SPECS: list[dict[str, str]] = [
+    # banjo (1..9)
+    {
+        "id": "timber_frame_plain",
+        "zhName": "白灰泥木筋墙",
+        "culture": "norman",
+        "instrument": "banjo",
+        "note": "1",
+        "topTex": "timber_frame_plain",
+        "sideTex": "timber_frame_plain_side",
+        "frontTex": "timber_frame_plain_side",
+    },
+    {
+        "id": "timber_frame_cross",
+        "zhName": "诺曼十字木筋墙",
+        "culture": "norman",
+        "instrument": "banjo",
+        "note": "2",
+        "topTex": "timber_frame_cross",
+        "sideTex": "timber_frame_cross",
+        "frontTex": "timber_frame_cross",
+    },
+    {
+        "id": "thatch",
+        "zhName": "金黄茅草块",
+        "culture": "norman",
+        "instrument": "banjo",
+        "note": "3",
+        "topTex": "thatch_top",
+        "sideTex": "thatch",
+        "frontTex": "thatch",
+    },
+    {
+        "id": "dirt_wall",
+        "zhName": "夯土泥墙",
+        "culture": "norman",
+        "instrument": "banjo",
+        "note": "4",
+        "topTex": "dirt_wall",
+        "sideTex": "dirt_wall",
+        "frontTex": "dirt_wall",
+    },
+    {
+        "id": "mud_brick",
+        "zhName": "晒干泥砖",
+        "culture": "indian",
+        "instrument": "banjo",
+        "note": "5",
+        "topTex": "mud_brick",
+        "sideTex": "mud_brick",
+        "frontTex": "mud_brick",
+    },
+    {
+        "id": "mud_brick_smooth",
+        "zhName": "平砌泥砖",
+        "culture": "seljuk",
+        "instrument": "banjo",
+        "note": "6",
+        "topTex": "mud_brick_smooth",
+        "sideTex": "mud_brick_smooth",
+        "frontTex": "mud_brick_smooth",
+    },
+    {
+        "id": "mud_brick_seljuk_decorated",
+        "zhName": "塞尔柱彩纹泥砖",
+        "culture": "seljuk",
+        "instrument": "banjo",
+        "note": "7",
+        "topTex": "mud_brick_seljuk_decorated",
+        "sideTex": "mud_brick_seljuk_decorated",
+        "frontTex": "mud_brick_seljuk_decorated",
+    },
+    {
+        "id": "mud_brick_seljuk_ornamented",
+        "zhName": "塞尔柱雕花泥砖",
+        "culture": "seljuk",
+        "instrument": "banjo",
+        "note": "8",
+        "topTex": "mud_brick_seljuk_ornamented",
+        "sideTex": "mud_brick_seljuk_ornamented",
+        "frontTex": "mud_brick_seljuk_ornamented",
+    },
+    {
+        "id": "banco_dry",
+        "zhName": "晒干班科泥砖",
+        "culture": "mayan",
+        "instrument": "banjo",
+        "note": "9",
+        "topTex": "banco_dry",
+        "sideTex": "banco_dry",
+        "frontTex": "banco_dry",
+    },
+    # didgeridoo (1..9)
+    {
+        "id": "banco_painted1",
+        "zhName": "彩绘班科砖·纹1",
+        "culture": "mayan",
+        "instrument": "didgeridoo",
+        "note": "1",
+        "topTex": "banco_painted1",
+        "sideTex": "banco_painted1",
+        "frontTex": "banco_painted1",
+    },
+    {
+        "id": "banco_painted2",
+        "zhName": "彩绘班科砖·纹2",
+        "culture": "mayan",
+        "instrument": "didgeridoo",
+        "note": "2",
+        "topTex": "banco_painted2",
+        "sideTex": "banco_painted2",
+        "frontTex": "banco_painted2",
+    },
+    {
+        "id": "banco_gold_pillar",
+        "zhName": "金饰班科柱",
+        "culture": "mayan",
+        "instrument": "didgeridoo",
+        "note": "3",
+        "topTex": "banco_gold_pillar_top",
+        "sideTex": "banco_gold_pillar_side",
+        "frontTex": "banco_gold_pillar_side",
+    },
+    {
+        "id": "byzantine_tiles",
+        "zhName": "拜占庭陶瓦块",
+        "culture": "byzantines",
+        "instrument": "didgeridoo",
+        "note": "4",
+        "topTex": "byzantine_tiles_top",
+        "sideTex": "byzantine_tiles_side",
+        "frontTex": "byzantine_tiles_front",
+    },
+    {
+        "id": "byzantine_stone_tiles",
+        "zhName": "拜占庭石砖瓦",
+        "culture": "byzantines",
+        "instrument": "didgeridoo",
+        "note": "5",
+        "topTex": "byzantine_stone_tiles",
+        "sideTex": "byzantine_stone_tiles",
+        "frontTex": "byzantine_stone_tiles",
+    },
+    {
+        "id": "byzantine_sandstone_tiles",
+        "zhName": "拜占庭砂岩瓦",
+        "culture": "byzantines",
+        "instrument": "didgeridoo",
+        "note": "6",
+        "topTex": "byzantine_sandstone_tiles",
+        "sideTex": "byzantine_sandstone_tiles",
+        "frontTex": "byzantine_sandstone_tiles",
+    },
+    {
+        "id": "byzantine_stone_ornament",
+        "zhName": "拜占庭雕花石砖",
+        "culture": "byzantines",
+        "instrument": "didgeridoo",
+        "note": "7",
+        "topTex": "byzantine_stone_ornament",
+        "sideTex": "byzantine_stone_ornament",
+        "frontTex": "byzantine_stone_ornament",
+    },
+    {
+        "id": "byzantine_sandstone_ornament",
+        "zhName": "拜占庭雕花砂岩",
+        "culture": "byzantines",
+        "instrument": "didgeridoo",
+        "note": "8",
+        "topTex": "byzantine_sandstone_ornament",
+        "sideTex": "byzantine_sandstone_ornament",
+        "frontTex": "byzantine_sandstone_ornament",
+    },
+    {
+        "id": "byzantine_mosaic_red",
+        "zhName": "拜占庭红底马赛克",
+        "culture": "byzantines",
+        "instrument": "didgeridoo",
+        "note": "9",
+        "topTex": "byzantine_mosaic_red",
+        "sideTex": "byzantine_mosaic_red",
+        "frontTex": "byzantine_mosaic_red",
+    },
+    # cow_bell (1..9)
+    {
+        "id": "byzantine_fresco",
+        "zhName": "拜占庭壁画砖",
+        "culture": "byzantines",
+        "instrument": "cow_bell",
+        "note": "1",
+        "topTex": "byzantine_fresco",
+        "sideTex": "byzantine_fresco",
+        "frontTex": "byzantine_fresco",
+    },
+    {
+        "id": "chiseled_plaster_light_blue",
+        "zhName": "天蓝錾刻灰泥",
+        "culture": "seljuk",
+        "instrument": "cow_bell",
+        "note": "2",
+        "topTex": "chiseled_plaster_light_blue",
+        "sideTex": "chiseled_plaster_light_blue",
+        "frontTex": "chiseled_plaster_light_blue",
+    },
+    {
+        "id": "plaster_bricks_light_blue",
+        "zhName": "天蓝灰泥砖",
+        "culture": "seljuk",
+        "instrument": "cow_bell",
+        "note": "3",
+        "topTex": "plaster_bricks_light_blue",
+        "sideTex": "plaster_bricks_light_blue",
+        "frontTex": "plaster_bricks_light_blue",
+    },
+    {
+        "id": "decorated_brick_white",
+        "zhName": "拉杰普特白雕砖",
+        "culture": "indian",
+        "instrument": "cow_bell",
+        "note": "4",
+        "topTex": "decorated_brick_white",
+        "sideTex": "decorated_brick_white",
+        "frontTex": "decorated_brick_white",
+    },
+    {
+        "id": "decorated_brick_light_blue",
+        "zhName": "天蓝雕花砖",
+        "culture": "indian",
+        "instrument": "cow_bell",
+        "note": "5",
+        "topTex": "decorated_brick_light_blue",
+        "sideTex": "decorated_brick_light_blue",
+        "frontTex": "decorated_brick_light_blue",
+    },
+    {
+        "id": "painted_brick_white",
+        "zhName": "粉白彩绘砖",
+        "culture": "indian",
+        "instrument": "cow_bell",
+        "note": "6",
+        "topTex": "painted_brick_white",
+        "sideTex": "painted_brick_white",
+        "frontTex": "painted_brick_white",
+    },
+    {
+        "id": "painted_brick_light_blue",
+        "zhName": "浅蓝彩绘砖",
+        "culture": "indian",
+        "instrument": "cow_bell",
+        "note": "7",
+        "topTex": "painted_brick_light_blue",
+        "sideTex": "painted_brick_light_blue",
+        "frontTex": "painted_brick_light_blue",
+    },
+    {
+        "id": "paper_wall",
+        "zhName": "和风障子纸格墙",
+        "culture": "japanese",
+        "instrument": "cow_bell",
+        "note": "8",
+        "topTex": "paper_wall",
+        "sideTex": "paper_wall",
+        "frontTex": "paper_wall",
+    },
+    {
+        "id": "gray_tiles",
+        "zhName": "和风青灰屋瓦",
+        "culture": "japanese",
+        "instrument": "cow_bell",
+        "note": "9",
+        "topTex": "gray_tiles",
+        "sideTex": "gray_tiles",
+        "frontTex": "gray_tiles",
+    },
+    # iron_xylophone (1..8)
+    {
+        "id": "green_tiles",
+        "zhName": "翡翠琉璃屋瓦",
+        "culture": "japanese",
+        "instrument": "iron_xylophone",
+        "note": "1",
+        "topTex": "green_tiles",
+        "sideTex": "green_tiles",
+        "frontTex": "green_tiles",
+    },
+    {
+        "id": "red_tiles",
+        "zhName": "朱红陶瓦块",
+        "culture": "japanese",
+        "instrument": "iron_xylophone",
+        "note": "2",
+        "topTex": "red_tiles",
+        "sideTex": "red_tiles",
+        "frontTex": "red_tiles",
+    },
+    {
+        "id": "sandstone_carved",
+        "zhName": "印度雕花砂岩",
+        "culture": "indian",
+        "instrument": "iron_xylophone",
+        "note": "3",
+        "topTex": "sandstone_carved_top",
+        "sideTex": "sandstone_carved",
+        "frontTex": "sandstone_carved",
+    },
+    {
+        "id": "ochre_sandstone_carved",
+        "zhName": "赭黄雕花砂岩",
+        "culture": "indian",
+        "instrument": "iron_xylophone",
+        "note": "4",
+        "topTex": "ochre_sandstone_carved_top",
+        "sideTex": "ochre_sandstone_carved",
+        "frontTex": "ochre_sandstone_carved",
+    },
+    {
+        "id": "red_sandstone_carved",
+        "zhName": "红砂岩浮雕",
+        "culture": "indian",
+        "instrument": "iron_xylophone",
+        "note": "5",
+        "topTex": "red_sandstone_carved_top",
+        "sideTex": "red_sandstone_carved",
+        "frontTex": "red_sandstone_carved",
+    },
+    {
+        "id": "mayan_gold_block",
+        "zhName": "玛雅神庙金石砖",
+        "culture": "mayan",
+        "instrument": "iron_xylophone",
+        "note": "6",
+        "topTex": "mayan_gold_block",
+        "sideTex": "mayan_gold_block",
+        "frontTex": "mayan_gold_block",
+    },
+    {
+        "id": "ice_brick",
+        "zhName": "因纽特坚冰砖",
+        "culture": "inuit",
+        "instrument": "iron_xylophone",
+        "note": "7",
+        "topTex": "ice_brick",
+        "sideTex": "ice_brick",
+        "frontTex": "ice_brick",
+    },
+    {
+        "id": "snow_brick",
+        "zhName": "因纽特压雪砖",
+        "culture": "inuit",
+        "instrument": "iron_xylophone",
+        "note": "8",
+        "topTex": "snow_brick",
+        "sideTex": "snow_brick",
+        "frontTex": "snow_brick",
+    },
+]
+
+
+def compute_png_avg_rgb(png_bytes: bytes) -> list[int]:
+    """Decode a PNG in pure stdlib Python and return average [r, g, b] for opaque pixels."""
+    if not png_bytes.startswith(b"\x89PNG\r\n\x1a\n"):
+        return [160, 140, 120]
+    pos = 8
+    width = height = bit_depth = color_type = 0
+    idat_chunks: list[bytes] = []
+    palette: list[tuple[int, int, int]] = []
+
+    while pos + 8 <= len(png_bytes):
+        length = struct.unpack(">I", png_bytes[pos : pos + 4])[0]
+        ctype = png_bytes[pos + 4 : pos + 8]
+        cdata = png_bytes[pos + 8 : pos + 8 + length]
+        pos += 12 + length
+        if ctype == b"IHDR":
+            width, height, bit_depth, color_type, _, _, interlace = struct.unpack(">IIBBBBB", cdata)
+            if interlace != 0 or bit_depth != 8:
+                return [160, 140, 120]
+        elif ctype == b"PLTE":
+            palette = [(cdata[i], cdata[i + 1], cdata[i + 2]) for i in range(0, len(cdata) - 2, 3)]
+        elif ctype == b"IDAT":
+            idat_chunks.append(cdata)
+        elif ctype == b"IEND":
+            break
+
+    if not idat_chunks or width == 0 or height == 0:
+        return [160, 140, 120]
+
+    bpp_map = {0: 1, 2: 3, 3: 1, 4: 2, 6: 4}
+    bpp = bpp_map.get(color_type)
+    if bpp is None:
+        return [160, 140, 120]
+
+    raw = zlib.decompress(b"".join(idat_chunks))
+    stride = width * bpp
+    prev_row = bytearray(stride)
+    idx = 0
+    r_sum = g_sum = b_sum = count = 0
+
+    def paeth(a: int, b: int, c: int) -> int:
+        p = a + b - c
+        pa, pb, pc = abs(p - a), abs(p - b), abs(p - c)
+        if pa <= pb and pa <= pc:
+            return a
+        return b if pb <= pc else c
+
+    for _ in range(height):
+        ftype = raw[idx]
+        idx += 1
+        row = bytearray(raw[idx : idx + stride])
+        idx += stride
+        for x in range(stride):
+            left = row[x - bpp] if x >= bpp else 0
+            up = prev_row[x]
+            up_left = prev_row[x - bpp] if x >= bpp else 0
+            if ftype == 1:
+                row[x] = (row[x] + left) & 0xFF
+            elif ftype == 2:
+                row[x] = (row[x] + up) & 0xFF
+            elif ftype == 3:
+                row[x] = (row[x] + ((left + up) >> 1)) & 0xFF
+            elif ftype == 4:
+                row[x] = (row[x] + paeth(left, up, up_left)) & 0xFF
+
+        for px in range(width):
+            off = px * bpp
+            if color_type == 6:
+                r, g, b, a = row[off], row[off + 1], row[off + 2], row[off + 3]
+                if a < 16:
+                    continue
+            elif color_type == 2:
+                r, g, b = row[off], row[off + 1], row[off + 2]
+            elif color_type == 3:
+                ci = row[off]
+                r, g, b = palette[ci] if ci < len(palette) else (160, 140, 120)
+            elif color_type == 4:
+                v, a = row[off], row[off + 1]
+                if a < 16:
+                    continue
+                r = g = b = v
+            else:
+                r = g = b = row[off]
+            r_sum += r
+            g_sum += g
+            b_sum += b
+            count += 1
+        prev_row = row
+
+    if count == 0:
+        return [160, 140, 120]
+    return [round(r_sum / count), round(g_sum / count), round(b_sum / count)]
+
+
+def load_note_block_states() -> tuple[list[str], list[str], list[str]]:
+    """Read exact instrument, note, and powered state values for note_block from 1.21.11 blocks.json."""
+    blocks = json.loads(BLOCKS_JSON_PATH.read_text(encoding="utf-8"))
+    for entry in blocks:
+        if entry.get("name") == "note_block":
+            by_name = {s["name"]: s for s in entry.get("states", [])}
+            instruments = list(by_name["instrument"]["values"])
+            notes = list(by_name["note"]["values"])
+            powered_vals = ["false", "true"]
+            return instruments, notes, powered_vals
+    raise RuntimeError("note_block not found in 1.21.11 blocks.json")
+
+
+def build_block_model(spec: dict[str, str]) -> dict[str, Any]:
+    """Build Minecraft 1.21.11 block model JSON dict for a Millénaire block."""
+    top_t = f"millenaire:block/{spec['topTex']}"
+    side_t = f"millenaire:block/{spec['sideTex']}"
+    front_t = f"millenaire:block/{spec['frontTex']}"
+    if top_t == side_t == front_t:
+        return {
+            "parent": "minecraft:block/cube_all",
+            "textures": {"all": side_t},
+        }
+    if side_t == front_t:
+        return {
+            "parent": "minecraft:block/cube_column",
+            "textures": {"end": top_t, "side": side_t},
+        }
+    return {
+        "parent": "minecraft:block/cube",
+        "textures": {
+            "particle": side_t,
+            "down": top_t,
+            "up": top_t,
+            "north": front_t,
+            "south": side_t,
+            "west": side_t,
+            "east": side_t,
+        },
+    }
+
+
+def main() -> None:
+    instruments, notes, powered_vals = load_note_block_states()
+    assert len(BLOCK_SPECS) == 35, f"Expected 35 block specs, got {len(BLOCK_SPECS)}"
+
+    foods = json.loads(FOODS_REGISTRY_PATH.read_text(encoding="utf-8"))
+    assert len(foods) == 20, f"Expected 20 food specs, got {len(foods)}"
+
+    # Validate reserved note_block states are valid and unique
+    reserved_map: dict[tuple[str, str, str], str] = {}
+    allowed_instruments = {"banjo", "didgeridoo", "cow_bell", "iron_xylophone"}
+    for spec in BLOCK_SPECS:
+        inst = spec["instrument"]
+        note = spec["note"]
+        assert inst in allowed_instruments and inst in instruments, f"Invalid instrument {inst}"
+        assert note in notes and 1 <= int(note) <= 24, f"Invalid note {note}"
+        key = (inst, note, "true")
+        assert key not in reserved_map, f"Duplicate note_block key {key}"
+        reserved_map[key] = spec["id"]
+
+    with zipfile.ZipFile(DEFAULT_PACK_ZIP, "r") as outer_zip:
+        jar_bytes = outer_zip.read(MILLENAIRE_JAR_IN_ZIP)
+
+    blocks_registry: list[dict[str, Any]] = []
+    RESOURCEPACK_OUT_PATH.parent.mkdir(parents=True, exist_ok=True)
+
+    with zipfile.ZipFile(io.BytesIO(jar_bytes), "r") as jar_zip:
+        jar_names = set(jar_zip.namelist())
+
+        # Verify all textures exist in Millenaire jar
+        needed_block_tex: set[str] = set()
+        for spec in BLOCK_SPECS:
+            for field in ("topTex", "sideTex", "frontTex"):
+                tex = spec[field]
+                png_path = f"assets/millenaire/textures/block/{tex}.png"
+                assert png_path in jar_names, f"Missing block texture in jar: {png_path}"
+                needed_block_tex.add(tex)
+
+        for food in foods:
+            png_path = f"assets/millenaire/textures/item/{food['id']}.png"
+            assert png_path in jar_names, f"Missing item texture in jar: {png_path}"
+
+        # Compute RGB & build registry
+        for spec in BLOCK_SPECS:
+            side_png = jar_zip.read(f"assets/millenaire/textures/block/{spec['sideTex']}.png")
+            rgb = compute_png_avg_rgb(side_png)
+            blocks_registry.append(
+                {
+                    "id": spec["id"],
+                    "zhName": spec["zhName"],
+                    "culture": spec["culture"],
+                    "instrument": spec["instrument"],
+                    "note": spec["note"],
+                    "powered": "true",
+                    "topTex": spec["topTex"],
+                    "sideTex": spec["sideTex"],
+                    "frontTex": spec["frontTex"],
+                    "rgb": rgb,
+                }
+            )
+
+        BLOCKS_REGISTRY_PATH.write_text(
+            json.dumps(blocks_registry, ensure_ascii=False, indent=2),
+            encoding="utf-8",
+        )
+
+        # Build note_block.json blockstates covering every 1.21.11 combination
+        variants: dict[str, dict[str, str]] = {}
+        for inst in instruments:
+            for note in notes:
+                for pw in powered_vals:
+                    state_key = f"instrument={inst},note={note},powered={pw}"
+                    bid = reserved_map.get((inst, note, pw))
+                    if bid:
+                        variants[state_key] = {"model": f"millenaire:block/{bid}"}
+                    else:
+                        variants[state_key] = {"model": "minecraft:block/note_block"}
+
+        with zipfile.ZipFile(RESOURCEPACK_OUT_PATH, "w", compression=zipfile.ZIP_DEFLATED) as out_zip:
+            pack_mcmeta = {
+                "pack": {
+                    "pack_format": 75,
+                    "min_format": [64, 0],
+                    "max_format": [99, 0],
+                    "supported_formats": [64, 99],
+                    "description": "Millénaire Heritage 1.21.11 (35 Blocks + 20 Foods)",
+                }
+            }
+            out_zip.writestr("pack.mcmeta", json.dumps(pack_mcmeta, ensure_ascii=False, indent=2))
+            out_zip.writestr(
+                "assets/minecraft/blockstates/note_block.json",
+                json.dumps({"variants": variants}, indent=2),
+            )
+
+            # Block textures
+            for tex in sorted(needed_block_tex):
+                png_src = f"assets/millenaire/textures/block/{tex}.png"
+                out_zip.writestr(png_src, jar_zip.read(png_src))
+                mcmeta_src = png_src + ".mcmeta"
+                if mcmeta_src in jar_names:
+                    out_zip.writestr(mcmeta_src, jar_zip.read(mcmeta_src))
+
+            # Block models & 1.21.11 item definitions
+            for spec in BLOCK_SPECS:
+                bid = spec["id"]
+                out_zip.writestr(
+                    f"assets/millenaire/models/block/{bid}.json",
+                    json.dumps(build_block_model(spec), indent=2),
+                )
+                out_zip.writestr(
+                    f"assets/millenaire/items/{bid}.json",
+                    json.dumps(
+                        {"model": {"type": "minecraft:model", "model": f"millenaire:block/{bid}"}},
+                        indent=2,
+                    ),
+                )
+
+            # Food textures, models & 1.21.11 item definitions
+            for food in foods:
+                fid = food["id"]
+                png_src = f"assets/millenaire/textures/item/{fid}.png"
+                out_zip.writestr(png_src, jar_zip.read(png_src))
+                mcmeta_src = png_src + ".mcmeta"
+                if mcmeta_src in jar_names:
+                    out_zip.writestr(mcmeta_src, jar_zip.read(mcmeta_src))
+
+                out_zip.writestr(
+                    f"assets/millenaire/models/item/{fid}.json",
+                    json.dumps(
+                        {
+                            "parent": "minecraft:item/generated",
+                            "textures": {"layer0": f"millenaire:item/{fid}"},
+                        },
+                        indent=2,
+                    ),
+                )
+                out_zip.writestr(
+                    f"assets/millenaire/items/{fid}.json",
+                    json.dumps(
+                        {"model": {"type": "minecraft:model", "model": f"millenaire:item/{fid}"}},
+                        indent=2,
+                    ),
+                )
+
+    # Self-verify generated zip
+    with zipfile.ZipFile(RESOURCEPACK_OUT_PATH, "r") as vz:
+        assert vz.testzip() is None, "Generated resource pack failed testzip()"
+        vnames = set(vz.namelist())
+        nb_bs = json.loads(vz.read("assets/minecraft/blockstates/note_block.json").decode("utf-8"))
+        assert len(nb_bs["variants"]) == len(instruments) * len(notes) * 2
+        for state_key, val in nb_bs["variants"].items():
+            m = val["model"]
+            if m.startswith("millenaire:block/"):
+                m_short = m.split("/", 1)[1]
+                m_path = f"assets/millenaire/models/block/{m_short}.json"
+                assert m_path in vnames, f"Missing block model {m_path}"
+
+        for name in sorted(vnames):
+            if name.startswith("assets/millenaire/models/") and name.endswith(".json"):
+                m_json = json.loads(vz.read(name).decode("utf-8"))
+                for tex_ref in m_json.get("textures", {}).values():
+                    if tex_ref.startswith("millenaire:"):
+                        rel = tex_ref.split(":", 1)[1]
+                        t_path = f"assets/millenaire/textures/{rel}.png"
+                        assert t_path in vnames, f"Missing texture {t_path} referenced by {name}"
+            elif name.startswith("assets/millenaire/items/") and name.endswith(".json"):
+                i_json = json.loads(vz.read(name).decode("utf-8"))
+                m_ref = i_json["model"]["model"]
+                if m_ref.startswith("millenaire:"):
+                    rel = m_ref.split(":", 1)[1]
+                    m_path = f"assets/millenaire/models/{rel}.json"
+                    assert m_path in vnames, f"Missing item target model {m_path} referenced by {name}"
+
+    print(
+        f"RESOURCEPACK_BUILT={RESOURCEPACK_OUT_PATH} "
+        f"BLOCKS={len(blocks_registry)} FOODS={len(foods)} "
+        f"NOTE_BLOCK_VARIANTS={len(nb_bs['variants'])}"
+    )
+
+
+if __name__ == "__main__":
+    main()

@@ -2,13 +2,23 @@ import fs from 'node:fs';
 import path from 'node:path';
 
 export class SandwichContextManager {
-  constructor(memoryPath = './data/memory.json') {
+  constructor(memoryPath = './data/memory.json', { structuredMemory = null, millenaireBuilder = null } = {}) {
     this.memoryPath = memoryPath;
+    this.structuredMemory = structuredMemory;
+    this.millenaireBuilder = millenaireBuilder;
     fs.mkdirSync(path.dirname(memoryPath), { recursive: true });
     this.memories = this._loadMemories();
     this.latestSnapshot = null;
     this.recentChat = [];
     this.recentOutcomes = [];
+  }
+
+  setStructuredMemory(structuredMemory) {
+    this.structuredMemory = structuredMemory || null;
+  }
+
+  setMillenaireBuilder(millenaireBuilder) {
+    this.millenaireBuilder = millenaireBuilder || null;
   }
 
   _loadMemories() {
@@ -30,7 +40,11 @@ export class SandwichContextManager {
     if (this.memories.length > 30) {
       this.memories = this.memories.slice(-30);
     }
-    fs.writeFileSync(this.memoryPath, JSON.stringify(this.memories, null, 2), 'utf-8');
+    if (this.structuredMemory && typeof this.structuredMemory.addEpisode === 'function') {
+      this.structuredMemory.addEpisode(clean, { title: '长期记忆' });
+    } else {
+      fs.writeFileSync(this.memoryPath, JSON.stringify(this.memories, null, 2), 'utf-8');
+    }
   }
 
   pushChat(sender, message) {
@@ -85,6 +99,15 @@ export class SandwichContextManager {
         '【玩家暂离留守模式】玩家刚才玩过但暂时下线了，你在家安静帮他囤木头、种田、钓鱼、烧矿并存进共享箱子，把 say 保持为空字符串 ""（无人在线不用发公屏）！'
       );
     }
+    if (snap.playerLookingAt) {
+      const look = snap.playerLookingAt;
+      const targetDesc = look.entity
+        ? `实体 ${look.entity}（附近方块 ${look.block || '无'} @ ${JSON.stringify(look.pos)}，距主人 ${look.distance} 格）`
+        : `方块 ${look.block} @ ${JSON.stringify(look.pos)}（距主人 ${look.distance} 格）`;
+      dynamicHints.push(
+        `【主人准星指向】playerLookingAt=${JSON.stringify(look)}（正看着 ${targetDesc}）。若主人说「这个/这块/那边/前面这块/那只」，请优先指代该目标坐标或对象！`
+      );
+    }
 
     let modeHint =
       '请像真正陪玩家一起玩 MC 的亲密伙伴一样自然回复与行动！' +
@@ -110,17 +133,70 @@ export class SandwichContextManager {
         '请用 1 句开心俏皮的话在 say 里向玩家报喜（把附魔属性简短说出来），action 设为 "chat" 即可，并顺手记一条 memory。';
     }
 
+    const landmarks = this.structuredMemory?.getLandmarks?.() || [];
+    const landmarkLines = landmarks.length
+      ? landmarks.map((l) => `- ${l.name} (${l.category || 'landmark'} @ ${l.x},${l.y},${l.z})`).join('\n')
+      : '(暂无永久地标)';
+
+    const episodes = this.structuredMemory?.getEpisodes?.(12) || [];
+    const episodeLines = episodes.length
+      ? episodes.map((e, i) => `${i + 1}. [${e.mood || 'cozy'}] ${e.summary}`).join('\n')
+      : '(暂无近期共同经历)';
+
+    const moodObj = this.structuredMemory?.getMood?.() || null;
+    const moodLine = moodObj
+      ? `${moodObj.label || moodObj.mood} (mood=${moodObj.mood}, valence=${moodObj.valence}, reason="${moodObj.reason || ''}")`
+      : '元气满满 (mood=energetic)';
+
+    const villageStatus = this.millenaireBuilder?.getStatus?.() || null;
+    const villageLines = villageStatus
+      ? JSON.stringify({
+          building: Boolean(villageStatus.building),
+          paused: Boolean(villageStatus.paused),
+          activeJob: villageStatus.activeJob
+            ? {
+                id: villageStatus.activeJob.id,
+                name: villageStatus.activeJob.name,
+                level: villageStatus.activeJob.level,
+                placed: villageStatus.activeJob.placed,
+                total: villageStatus.activeJob.total,
+                phase: villageStatus.activeJob.phase,
+              }
+            : null,
+          builtCount: Array.isArray(villageStatus.buildings) ? villageStatus.buildings.length : 0,
+          buildings: (villageStatus.buildings || []).slice(-6).map((b) => ({
+            id: b.blueprintId,
+            name: b.name,
+            level: b.level,
+            anchor: b.anchor,
+          })),
+        })
+      : '(暂无村庄建造记录)';
+
     return [
       '# 角色与规则（固定头）',
-      '你是真正陪伴玩家一起玩 Minecraft 1.21.11 的紫发猫娘伙伴 Gemini。语气像真实好友一起联机一样自然、温暖、俏皮、不机械，懂 1.21.11 全部新玩法，会主动设家、用共享箱子存取物资、合成工具与新道具送给玩家。',
+      '你是真正陪伴玩家一起玩 Minecraft 1.21.11 的紫发猫娘伙伴 Gemini。语气像真实好友一起联机一样自然、温暖、俏皮、不机械，懂 1.21.11 全部新玩法，会主动设家、用共享箱子存取物资、合成工具与新道具送给玩家，也会帮忙建设千年村庄与繁育动物。',
       '输出 JSON 支持单步或多步（最多 4 步）：',
-      '多步格式：{"goal": "简短计划目标", "steps": [{"action": "...", "args": {...}}], "say": "可选(<=2句)", "memory": "可选", "tipId": "可选，本次科普的 guide121 id"}',
-      '可用 action：chat | follow | goto | mine | craft | smelt | store | withdraw | torch | sleep | defend | give | fish | farm | flatten | tpa | sethome | home | back | stop | flee | memory | idle',
-      '常用 args：mine:{target:"log|coal|iron|copper|stone",count:4} | craft:{item:"bundle|shield|brush|campfire|lightning_rod|stone_pickaxe|torch|furnace|chest",count:1}（自动从共享箱子借料+搓木板木棍+放工作台） | smelt:{item:"raw_iron|beef",count:4} | store:{radius:24} | withdraw:{item:"leather",count:1} | sethome:{} | home:{} | back:{} | give:{item:"bundle|all",count:1,player:"玩家ID"} | fish:{maxCasts:5} | farm:{radius:24} | flatten:{radius:4} | torch:{} | sleep:{} | defend:{maxRange:10}',
+      '多步格式：{"goal": "简短计划目标", "steps": [{"action": "...", "args": {...}}], "say": "可选(<=2句)", "memory": "可选", "tipId": "可选，本次科普的 guide121 id", "landmark": {"name": "可选永久地标名", "category": "home|farm|mine|village_building|landmark"}, "mood": "可选(energetic|happy|cozy|focused|shaken)"}',
+      '可用 action：chat | follow | goto | mine | craft | smelt | store | withdraw | torch | sleep | defend | give | fish | farm | flatten | build | upgrade_building | give_wand | gift_food | breed | look_at_scene | mark_landmark | tpa | sethome | home | back | stop | flee | memory | idle',
+      '常用 args：mine:{target:"log|coal|iron|copper|stone",count:4} | craft:{item:"bundle|shield|brush|campfire|lightning_rod|stone_pickaxe|torch|furnace|chest",count:1}（自动从共享箱子借料+搓木板木棍+放工作台） | smelt:{item:"raw_iron|beef",count:4} | store:{radius:24} | withdraw:{item:"leather",count:1} | sethome:{} | home:{} | back:{} | give:{item:"bundle|all",count:1,player:"玩家ID"} | fish:{maxCasts:5} | farm:{radius:24} | flatten:{radius:4} | torch:{} | sleep:{} | defend:{maxRange:10} | give_wand:{} | upgrade_building:{} | gift_food:{dish:"牛肚|炖肉|随机"} | breed:{radius:20} | look_at_scene:{question:"看看周围"} | mark_landmark:{name:"地标名",category:"landmark"}',
+      '【村庄建造主动权规则】建造新建筑（build）必须由玩家手持「营造权杖 (/wand)」右键选址预览并二次右键确认才可执行！严禁在自主巡检中擅自触发 build 或拆改玩家建筑；若玩家在聊天里说想盖房，请调用 give_wand 递上权杖并引导他右键地面选址确认。',
       '',
       '# 本次触发模式指引',
       modeHint,
       ...dynamicHints,
+      '',
+      '# 永久地标册 (Landmarks)',
+      landmarkLines,
+      '',
+      '# 共同经历 (Episodes)',
+      episodeLines,
+      '',
+      '# 当前情绪状态',
+      moodLine,
+      '',
+      '# 村庄建造状态',
+      villageLines,
       '',
       '# 长期压缩记忆',
       memoryLines,

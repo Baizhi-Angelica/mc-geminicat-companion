@@ -9,6 +9,7 @@ import path from 'node:path';
 import { spawn } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 import { testProviderConnection, getConfiguredBackupProviders } from '../bot/src/plannerBridge.js';
+import { getPublicTtsStatus } from '../bot/src/ttsProvider.js';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -122,6 +123,81 @@ function readJsonFileSafe(p, fallback) {
   }
 }
 
+function isEnvFlagEnabled(val, defaultVal = true) {
+  if (val === undefined || val === null || String(val).trim() === '') return defaultVal;
+  return !['0', 'false', 'no', 'off'].includes(String(val).trim().toLowerCase());
+}
+
+let cachedWandCatalog = null;
+function getWandCatalogSummaries() {
+  if (cachedWandCatalog) return cachedWandCatalog;
+  const catalogPath = path.join(PROJECT_ROOT, 'bot', 'blueprints', 'millenaire_catalog.json');
+  const rawList = readJsonFileSafe(catalogPath, []);
+  if (!Array.isArray(rawList) || !rawList.length) return [];
+  cachedWandCatalog = rawList.map((bp) => {
+    const levels = Array.isArray(bp.levels) ? bp.levels : [];
+    const maxLevel = levels.reduce((m, l) => Math.max(m, Number(l.level || 0)), 0);
+    const totalBlocks = levels.reduce((acc, l) => acc + (l.blocks?.length || 0), 0);
+    return {
+      id: bp.id,
+      name: bp.name,
+      culture: bp.culture,
+      icon: bp.icon,
+      category: bp.category,
+      building_orientation: Number(bp.building_orientation || 0),
+      width: bp.width,
+      height: bp.height,
+      depth: bp.depth,
+      maxLevel,
+      totalBlocks,
+      levels: levels.map((l) => ({
+        level: l.level,
+        blockCount: l.blocks?.length || 0,
+        footprint: l.footprint,
+      })),
+    };
+  });
+  return cachedWandCatalog;
+}
+
+function computeOfflineWarehouseIron(offlineBase) {
+  let total = 0;
+  for (const chest of offlineBase?.sharedChests || []) {
+    const items = chest?.items || {};
+    total +=
+      Number(items.iron_ingot || 0) +
+      Number(items.iron_block || 0) * 9 +
+      Number(items.raw_iron || 0) +
+      Number(items.raw_iron_block || 0) * 9;
+  }
+  return total;
+}
+
+async function forwardBotPost(endpointPath, payload, timeoutMs = 15000) {
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), timeoutMs);
+  try {
+    const res = await fetch(`${BOT_CONTROL_URL}${endpointPath}`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(payload || {}),
+      signal: controller.signal,
+    });
+    const text = await res.text();
+    let data = {};
+    try {
+      data = JSON.parse(text || '{}');
+    } catch {
+      data = { ok: res.ok, error: text || `HTTP ${res.status}` };
+    }
+    return { reachable: true, status: res.status, data };
+  } catch {
+    return { reachable: false, status: 503, data: null };
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
 function readRecentLogs(limit = 22) {
   const logPath = path.join(PROJECT_ROOT, 'data', 'bot.log');
   try {
@@ -131,6 +207,19 @@ function readRecentLogs(limit = 22) {
   } catch {
     return [];
   }
+}
+
+function buildPublicTtsConfig(env) {
+  return getPublicTtsStatus({
+    enabled: isEnvFlagEnabled(env.TTS_ENABLED, false),
+    provider: (env.TTS_PROVIDER || 'disabled').trim().toLowerCase(),
+    baseUrl: (env.TTS_BASE_URL || '').trim(),
+    apiKey: (env.TTS_API_KEY || '').trim(),
+    model: (env.TTS_MODEL || '').trim(),
+    voice: (env.TTS_VOICE || '').trim(),
+    format: (env.TTS_FORMAT || 'wav').trim().toLowerCase(),
+    sampleRate: Number(env.TTS_SAMPLE_RATE || 24000) || 24000,
+  });
 }
 
 function buildPublicConfig(env) {
@@ -156,8 +245,11 @@ function buildPublicConfig(env) {
     proactiveIntervalMs: Number(env.PROACTIVE_TASK_INTERVAL_MS || 120000),
     progressCheckinIntervalMs: Number(env.PROGRESS_CHECKIN_INTERVAL_MS || 900000),
     offlineChoreMaxMinutes: Number(env.OFFLINE_CHORE_MAX_MINUTES ?? 60),
+    voiceHearDistance: Number(env.VOICE_HEAR_MAX_DISTANCE || 20),
+    buildStepDelayMs: Number(env.BUILD_STEP_DELAY_MS || 140),
     backupOrder: env.BACKUP_API_ORDER || 'deepseek,glm,gemini,custom',
     backups,
+    ttsConfig: buildPublicTtsConfig(env),
   };
 }
 
@@ -224,6 +316,18 @@ const server = http.createServer(async (req, res) => {
     return;
   }
 
+  if (req.method === 'GET' && urlPath === '/api/last_vision.png') {
+    const visionPath = path.join(PROJECT_ROOT, 'data', 'last_vision.png');
+    if (fs.existsSync(visionPath)) {
+      res.writeHead(200, { 'Content-Type': 'image/png', 'Cache-Control': 'no-cache' });
+      fs.createReadStream(visionPath).pipe(res);
+      return;
+    }
+    res.writeHead(404, { 'Cache-Control': 'no-cache' });
+    res.end('last_vision.png not captured yet');
+    return;
+  }
+
   res.setHeader('Content-Type', 'application/json; charset=utf-8');
 
   if (req.method === 'GET' && urlPath === '/api/dashboard') {
@@ -238,8 +342,41 @@ const server = http.createServer(async (req, res) => {
       home: null,
       sharedChests: [],
       introducedTips: [],
+      ironKitUnlocked: false,
     });
     const offlineMemories = readJsonFileSafe(path.join(PROJECT_ROOT, 'data', 'memory.json'), []);
+    const offlineStructured = readJsonFileSafe(path.join(PROJECT_ROOT, 'data', 'structured_memory.json'), {
+      landmarks: [],
+      episodes: offlineMemories.slice(-20).map((m) => ({
+        ts: m.ts || null,
+        title: '历史记忆',
+        mood: 'cozy',
+        summary: m.fact || '',
+      })),
+      emotion: {
+        mood: 'energetic',
+        label: '元气满满',
+        ttsStyle: '甜美俏皮、元气满满的二次元猫娘少女',
+        valence: 0.8,
+        reason: '离线待机',
+      },
+    });
+    const offlineVillage = readJsonFileSafe(path.join(PROJECT_ROOT, 'data', 'village_buildings.json'), {
+      buildings: [],
+      activeJob: null,
+    });
+    const visionPath = path.join(PROJECT_ROOT, 'data', 'last_vision.png');
+    let offlineVisionAt = null;
+    try {
+      if (fs.existsSync(visionPath)) {
+        offlineVisionAt = fs.statSync(visionPath).mtime.toISOString();
+      }
+    } catch {}
+
+    const wandCatalog = getWandCatalogSummaries();
+    const offlineHearDist = Number(env.VOICE_HEAR_MAX_DISTANCE || 20);
+    const offlineBuildDelay = Number(env.BUILD_STEP_DELAY_MS || 140);
+    const publicTts = buildPublicTtsConfig(env);
 
     res.writeHead(200);
     res.end(
@@ -253,6 +390,8 @@ const server = http.createServer(async (req, res) => {
           botConnected: Boolean(botState?.connected),
         },
         config: buildPublicConfig(env),
+        ttsConfig: publicTts,
+        wandCatalog,
         botState: botState || {
           connected: false,
           username: env.MC_USERNAME || 'GeminiCat',
@@ -281,11 +420,48 @@ const server = http.createServer(async (req, res) => {
             next121Tips: [],
           },
           planner: { lastBackend: null, lastModel: null, lastLatencyMs: null, quotaFallbackActive: false, totalCalls: 0, fallbackCalls: 0 },
+          voice: {
+            enabled: isEnvFlagEnabled(env.VOICE_ENABLED, true),
+            connected: false,
+            handshakeStage: 'offline',
+            serverPort: null,
+            hearDistance: offlineHearDist,
+            speaking: false,
+            lastTranscript: null,
+            lastTranscriptAt: null,
+            lastSpokenAt: null,
+            recentTranscripts: [],
+            error: null,
+            tts: publicTts,
+          },
+          tts: publicTts,
+          village: {
+            building: false,
+            paused: Boolean(offlineVillage?.activeJob?.paused),
+            activeJob: offlineVillage?.activeJob || null,
+            buildings: Array.isArray(offlineVillage?.buildings) ? offlineVillage.buildings : [],
+          },
+          opKit: {
+            enabled: isEnvFlagEnabled(env.OP_SELF_KIT, true),
+            ironKitUnlocked: Boolean(offlineBase.ironKitUnlocked),
+            warehouseIron: computeOfflineWarehouseIron(offlineBase),
+            threshold: Number(env.IRON_UPGRADE_THRESHOLD || 64),
+            protectedItems: 0,
+          },
+          structuredMemory: {
+            landmarks: Array.isArray(offlineStructured?.landmarks) ? offlineStructured.landmarks : [],
+            episodes: Array.isArray(offlineStructured?.episodes) ? offlineStructured.episodes.slice(-20) : [],
+            emotion: offlineStructured?.emotion || { mood: 'energetic', label: '元气满满', valence: 0.8, reason: '离线待机' },
+          },
+          lastVisionAt: offlineVisionAt,
           runtimeConfig: {
             plannerCooldownMs: Number(env.PLANNER_COOLDOWN_MS || 4000),
             proactiveIntervalMs: Number(env.PROACTIVE_TASK_INTERVAL_MS || 120000),
             progressCheckinIntervalMs: Number(env.PROGRESS_CHECKIN_INTERVAL_MS || 900000),
             offlineChoreMaxMinutes: Number(env.OFFLINE_CHORE_MAX_MINUTES ?? 60),
+            voiceHearDistance: offlineHearDist,
+            buildStepDelayMs: offlineBuildDelay,
+            tts: publicTts,
           },
           featureFlags: {
             autoTpOnJoin: true,
@@ -296,6 +472,15 @@ const server = http.createServer(async (req, res) => {
             guide121Enabled: true,
             advancementCheers: true,
             autoArmorEquip: true,
+            autoNightHome: isEnvFlagEnabled(env.AUTO_NIGHT_HOME, true),
+            bodyLanguage: isEnvFlagEnabled(env.BODY_LANGUAGE, true),
+            eventChatter: isEnvFlagEnabled(env.EVENT_CHATTER, true),
+            smoothFollow: isEnvFlagEnabled(env.SMOOTH_FOLLOW, true),
+            voiceChat: isEnvFlagEnabled(env.VOICE_ENABLED, true),
+            ttsOutput: isEnvFlagEnabled(env.TTS_ENABLED, false),
+            opSelfKit: isEnvFlagEnabled(env.OP_SELF_KIT, true),
+            miningPartner: isEnvFlagEnabled(env.MINING_PARTNER, true),
+            millenaireFoodGift: isEnvFlagEnabled(env.MILLENAIRE_FOOD_GIFT, true),
           },
         },
         logs: readRecentLogs(24),
@@ -319,6 +504,8 @@ const server = http.createServer(async (req, res) => {
       glmBaseUrl: 'GLM_BASE_URL',
       glmModel: 'GLM_MODEL',
       geminiModel: 'GEMINI_MODEL',
+      mimoBaseUrl: 'MIMO_BASE_URL',
+      mimoModel: 'MIMO_PLANNER_MODEL',
       customBaseUrl: 'CUSTOM_BASE_URL',
       customModel: 'CUSTOM_MODEL',
     };
@@ -353,6 +540,63 @@ const server = http.createServer(async (req, res) => {
     if (Number.isFinite(Number(body.plannerCooldownMs))) {
       envPatch.PLANNER_COOLDOWN_MS = String(Math.max(1000, Math.round(Number(body.plannerCooldownMs))));
     }
+    if (Number.isFinite(Number(body.voiceHearDistance))) {
+      envPatch.VOICE_HEAR_MAX_DISTANCE = String(Math.max(2, Math.min(64, Math.round(Number(body.voiceHearDistance)))));
+    }
+    if (Number.isFinite(Number(body.buildStepDelayMs))) {
+      envPatch.BUILD_STEP_DELAY_MS = String(Math.max(0, Math.min(2000, Math.round(Number(body.buildStepDelayMs)))));
+    }
+    if (body.features && typeof body.features === 'object') {
+      const featureEnvMap = {
+        autoNightHome: 'AUTO_NIGHT_HOME',
+        bodyLanguage: 'BODY_LANGUAGE',
+        eventChatter: 'EVENT_CHATTER',
+        smoothFollow: 'SMOOTH_FOLLOW',
+        voiceChat: 'VOICE_ENABLED',
+        ttsOutput: 'TTS_ENABLED',
+        opSelfKit: 'OP_SELF_KIT',
+        miningPartner: 'MINING_PARTNER',
+        millenaireFoodGift: 'MILLENAIRE_FOOD_GIFT',
+      };
+      for (const [featKey, envKey] of Object.entries(featureEnvMap)) {
+        if (featKey in body.features) {
+          envPatch[envKey] = body.features[featKey] ? 'true' : 'false';
+        }
+      }
+    }
+
+    const ttsCfg = body.ttsConfig && typeof body.ttsConfig === 'object' ? body.ttsConfig : null;
+    if (ttsCfg) {
+      if ('enabled' in ttsCfg) {
+        envPatch.TTS_ENABLED = ttsCfg.enabled ? 'true' : 'false';
+      }
+      if (ttsCfg.provider !== undefined) {
+        envPatch.TTS_PROVIDER = String(ttsCfg.provider || 'disabled').trim().toLowerCase() || 'disabled';
+      }
+      if (ttsCfg.baseUrl !== undefined) {
+        envPatch.TTS_BASE_URL = String(ttsCfg.baseUrl).trim();
+      }
+      if (ttsCfg.model !== undefined) {
+        envPatch.TTS_MODEL = String(ttsCfg.model).trim();
+      }
+      if (ttsCfg.voice !== undefined) {
+        envPatch.TTS_VOICE = String(ttsCfg.voice).trim();
+      }
+      if (ttsCfg.format !== undefined) {
+        envPatch.TTS_FORMAT = String(ttsCfg.format).trim().toLowerCase() === 'pcm' ? 'pcm' : 'wav';
+      }
+      if (Number.isFinite(Number(ttsCfg.sampleRate))) {
+        envPatch.TTS_SAMPLE_RATE = String(Math.max(8000, Math.min(96000, Math.round(Number(ttsCfg.sampleRate)))));
+      }
+      if (ttsCfg.extraHeadersJson !== undefined) {
+        envPatch.TTS_EXTRA_HEADERS_JSON = String(ttsCfg.extraHeadersJson).trim();
+      }
+      if (typeof ttsCfg.apiKey === 'string' && ttsCfg.apiKey.trim() !== '') {
+        envPatch.TTS_API_KEY = ttsCfg.apiKey.trim();
+      } else if (ttsCfg.clearApiKey === true) {
+        envPatch.TTS_API_KEY = '';
+      }
+    }
 
     if (Object.keys(envPatch).length > 0) {
       updateEnvFile(envPatch);
@@ -371,7 +615,10 @@ const server = http.createServer(async (req, res) => {
             progressCheckinIntervalMs: body.progressCheckinIntervalMs,
             offlineChoreMaxMinutes: body.offlineChoreMaxMinutes,
             plannerCooldownMs: body.plannerCooldownMs,
+            voiceHearDistance: body.voiceHearDistance,
+            buildStepDelayMs: body.buildStepDelayMs,
             features: body.features,
+            ttsConfig: ttsCfg,
             envPatch,
           },
         }),
@@ -415,24 +662,51 @@ const server = http.createServer(async (req, res) => {
       return;
     }
 
-    // 转发给运行中的 Bot 控制接口
-    const botRes = await fetchJsonSafe(
-      `${BOT_CONTROL_URL}/control`,
-      {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify(body),
-      },
-      5000
-    );
+    if (body.action === 'wand_action') {
+      const fwd = await forwardBotPost('/wand/action', body.wandPayload || body, 10000);
+      if (!fwd.reachable) {
+        res.writeHead(503);
+        res.end(JSON.stringify({ ok: false, error: '猫猫 Bot 当前未在线，请先点击「一键启动全部」' }));
+        return;
+      }
+      res.writeHead(fwd.status);
+      res.end(JSON.stringify(fwd.data));
+      return;
+    }
 
-    if (!botRes) {
+    if (body.action === 'voice_test') {
+      const fwd = await forwardBotPost('/voice/test', body.voicePayload || body, 28000);
+      if (!fwd.reachable) {
+        res.writeHead(503);
+        res.end(JSON.stringify({ ok: false, error: '猫猫 Bot 当前未在线，请先点击「一键启动全部」' }));
+        return;
+      }
+      res.writeHead(fwd.status);
+      res.end(JSON.stringify(fwd.data));
+      return;
+    }
+
+    if (body.action === 'vision_capture') {
+      const fwd = await forwardBotPost('/vision/capture', body.visionPayload || body, 28000);
+      if (!fwd.reachable) {
+        res.writeHead(503);
+        res.end(JSON.stringify({ ok: false, error: '猫猫 Bot 当前未在线，请先点击「一键启动全部」' }));
+        return;
+      }
+      res.writeHead(fwd.status);
+      res.end(JSON.stringify(fwd.data));
+      return;
+    }
+
+    // 转发给运行中的 Bot 控制接口
+    const fwd = await forwardBotPost('/control', body, 6000);
+    if (!fwd.reachable) {
       res.writeHead(503);
       res.end(JSON.stringify({ ok: false, error: '猫猫 Bot 当前未在线，请先点击「一键启动全部」' }));
       return;
     }
-    res.writeHead(200);
-    res.end(JSON.stringify(botRes));
+    res.writeHead(fwd.status);
+    res.end(JSON.stringify(fwd.data));
     return;
   }
 

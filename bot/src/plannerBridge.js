@@ -6,6 +6,7 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import { spawn } from 'node:child_process';
+import { resolveMiMoApiKey, getMiMoBaseUrl, postMiMoChatCompletion } from './mimoSpeech.js';
 
 export const ALLOWED_ACTIONS = new Set([
   'chat',
@@ -23,6 +24,13 @@ export const ALLOWED_ACTIONS = new Set([
   'fish',
   'farm',
   'flatten',
+  'build',
+  'upgrade_building',
+  'give_wand',
+  'gift_food',
+  'breed',
+  'look_at_scene',
+  'mark_landmark',
   'tpa',
   'sethome',
   'home',
@@ -238,6 +246,8 @@ export function parsePlannerOutput(rawText) {
       say: cleanText.slice(0, 180),
       memory: '',
       tipId: '',
+      landmark: null,
+      mood: '',
     };
   }
 
@@ -255,6 +265,18 @@ export function parsePlannerOutput(rawText) {
   const say = typeof obj.say === 'string' ? obj.say.replace(/[\r\n]+/g, ' ').trim().slice(0, 220) : '';
   const memory = typeof obj.memory === 'string' ? obj.memory.replace(/[\r\n]+/g, ' ').trim().slice(0, 200) : '';
   const tipId = typeof obj.tipId === 'string' ? obj.tipId.trim().slice(0, 40) : '';
+  let landmark = null;
+  if (obj.landmark && typeof obj.landmark === 'object' && !Array.isArray(obj.landmark)) {
+    const lmName = typeof obj.landmark.name === 'string' ? obj.landmark.name.replace(/[\r\n]+/g, ' ').trim().slice(0, 60) : '';
+    if (lmName) {
+      landmark = {
+        name: lmName,
+        pos: obj.landmark.pos ?? null,
+        category: typeof obj.landmark.category === 'string' ? obj.landmark.category.trim().slice(0, 30) : 'landmark',
+      };
+    }
+  }
+  const mood = typeof obj.mood === 'string' ? obj.mood.trim().toLowerCase().slice(0, 20) : '';
 
   return {
     goal,
@@ -264,6 +286,8 @@ export function parsePlannerOutput(rawText) {
     say,
     memory,
     tipId,
+    landmark,
+    mood,
   };
 }
 
@@ -495,11 +519,35 @@ async function callGeminiRestApi(prompt, { apiKey, model, timeoutMs }) {
   }
 }
 
+/** 小米 MiMo 备用规划 API 调用 */
+async function callMiMoPlannerApi(prompt, { model, timeoutMs }) {
+  const m = model || 'mimo-v2.6-flash';
+  const data = await postMiMoChatCompletion(
+    {
+      model: m,
+      temperature: 0.4,
+      max_tokens: 400,
+      messages: [
+        { role: 'system', content: 'You are GeminiCat in Minecraft 1.21.11. Output ONLY one valid single-line JSON object.' },
+        { role: 'user', content: prompt },
+      ],
+    },
+    { timeoutMs }
+  );
+  const content = data?.choices?.[0]?.message?.content || '';
+  const parsed = parsePlannerOutput(content);
+  if (!parsed) throw new Error('Empty JSON output from MiMo API');
+  return { parsed, model: m };
+}
+
 export function getConfiguredBackupProviders(env = process.env) {
-  const order = String(env.BACKUP_API_ORDER || 'deepseek,glm,gemini,custom')
+  const order = String(env.BACKUP_API_ORDER || 'deepseek,glm,gemini,mimo,custom')
     .split(',')
     .map((s) => s.trim().toLowerCase())
     .filter(Boolean);
+
+  const mimoKey = env === process.env ? resolveMiMoApiKey() : (env.MIMO_API_KEY || env.XIAOMI_API_KEY || resolveMiMoApiKey()).trim();
+  const mimoBaseUrl = (env.MIMO_BASE_URL || getMiMoBaseUrl()).trim();
 
   const defs = {
     deepseek: {
@@ -529,6 +577,15 @@ export function getConfiguredBackupProviders(env = process.env) {
       model: (env.GEMINI_MODEL || 'gemini-2.5-flash').trim(),
       kind: 'gemini',
     },
+    mimo: {
+      id: 'mimo',
+      label: '小米 MiMo API',
+      configured: Boolean(mimoKey),
+      apiKey: mimoKey,
+      baseUrl: mimoBaseUrl,
+      model: (env.MIMO_PLANNER_MODEL || env.MIMO_VLM_MODEL || 'mimo-v2.6-flash').trim(),
+      kind: 'mimo',
+    },
     custom: {
       id: 'custom',
       label: '自定义 OpenAI 兼容 API',
@@ -539,6 +596,10 @@ export function getConfiguredBackupProviders(env = process.env) {
       kind: 'openai',
     },
   };
+
+  if (defs.mimo.configured && !order.includes('mimo')) {
+    order.push('mimo');
+  }
 
   return order.map((id) => defs[id]).filter(Boolean);
 }
@@ -572,12 +633,14 @@ export async function testProviderConnection(providerId) {
     const r =
       backup.kind === 'gemini'
         ? await callGeminiRestApi(testPrompt, { apiKey: backup.apiKey, model: backup.model, timeoutMs })
-        : await callOpenAICompatApi(testPrompt, {
-            apiKey: backup.apiKey,
-            baseUrl: backup.baseUrl,
-            model: backup.model,
-            timeoutMs,
-          });
+        : backup.kind === 'mimo'
+          ? await callMiMoPlannerApi(testPrompt, { model: backup.model, timeoutMs })
+          : await callOpenAICompatApi(testPrompt, {
+              apiKey: backup.apiKey,
+              baseUrl: backup.baseUrl,
+              model: backup.model,
+              timeoutMs,
+            });
     return { ok: Boolean(r.parsed), provider: providerId, model: r.model, latencyMs: Date.now() - t0 };
   } catch (err) {
     return { ok: false, provider: providerId, error: err.message, latencyMs: Date.now() - t0 };
@@ -604,7 +667,7 @@ export async function requestSlowPlan(prompt, triggerEvent, snapshot = {}) {
         ? ['pi']
         : backend === 'fallback'
           ? []
-          : backend === 'deepseek' || backend === 'glm' || backend === 'gemini' || backend === 'custom'
+          : backend === 'deepseek' || backend === 'glm' || backend === 'gemini' || backend === 'mimo' || backend === 'custom'
             ? []
             : ['agy', 'pi'];
 
@@ -638,7 +701,7 @@ export async function requestSlowPlan(prompt, triggerEvent, snapshot = {}) {
 
   // 2. 尝试已配置的备用 API（若用户主引擎直接指定了某个备用 API，优先尝试它）
   const backups = getConfiguredBackupProviders().filter((b) => b.configured);
-  if (['deepseek', 'glm', 'gemini', 'custom'].includes(backend)) {
+  if (['deepseek', 'glm', 'gemini', 'mimo', 'custom'].includes(backend)) {
     backups.sort((a, b) => (a.id === backend ? -1 : b.id === backend ? 1 : 0));
   }
 
@@ -647,12 +710,14 @@ export async function requestSlowPlan(prompt, triggerEvent, snapshot = {}) {
       const res =
         b.kind === 'gemini'
           ? await callGeminiRestApi(prompt, { apiKey: b.apiKey, model: b.model, timeoutMs: Math.min(timeoutMs, 30000) })
-          : await callOpenAICompatApi(prompt, {
-              apiKey: b.apiKey,
-              baseUrl: b.baseUrl,
-              model: b.model,
-              timeoutMs: Math.min(timeoutMs, 30000),
-            });
+          : b.kind === 'mimo'
+            ? await callMiMoPlannerApi(prompt, { model: b.model, timeoutMs: Math.min(timeoutMs, 30000) })
+            : await callOpenAICompatApi(prompt, {
+                apiKey: b.apiKey,
+                baseUrl: b.baseUrl,
+                model: b.model,
+                timeoutMs: Math.min(timeoutMs, 30000),
+              });
       if (res?.parsed) {
         if (sawPrimaryFailure) plannerTelemetry.fallbackCalls += 1;
         plannerTelemetry.lastBackend = `backup:${b.id}`;

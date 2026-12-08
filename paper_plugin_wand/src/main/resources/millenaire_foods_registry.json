@@ -1,0 +1,252 @@
+[
+  {
+    "id": "tripes",
+    "zhName": "诺曼慢炖牛肚",
+    "culture": "norman",
+    "kind": "stew",
+    "nutrition": 10,
+    "saturation": 16.0,
+    "effects": [
+      { "type": "REGENERATION", "durationTicks": 240, "amplifier": 0 },
+      { "type": "RESISTANCE", "durationTicks": 900, "amplifier": 0 }
+    ],
+    "description": "诺曼村庄传统炖牛肚，温热厚实，持续恢复生命并增强抗性。"
+  },
+  {
+    "id": "inuitmeatystew",
+    "zhName": "因纽特浓香炖肉",
+    "culture": "inuit",
+    "kind": "stew",
+    "nutrition": 10,
+    "saturation": 15.0,
+    "effects": [
+      { "type": "STRENGTH", "durationTicks": 900, "amplifier": 0 },
+      { "type": "FIRE_RESISTANCE", "durationTicks": 600, "amplifier": 0 }
+    ],
+    "description": "极地因纽特猎人浓汤炖肉，强健体魄并抵御严寒与烈焰。"
+  },
+  {
+    "id": "inuitbearstew",
+    "zhName": "因纽特秘制炖熊肉",
+    "culture": "inuit",
+    "kind": "stew",
+    "nutrition": 12,
+    "saturation": 18.0,
+    "effects": [
+      { "type": "STRENGTH", "durationTicks": 1200, "amplifier": 0 },
+      { "type": "ABSORPTION", "durationTicks": 900, "amplifier": 0 }
+    ],
+    "description": "珍稀北极熊肉慢炖佳肴，提供强力力量与伤害吸收护盾。"
+  },
+  {
+    "id": "inuitpotatostew",
+    "zhName": "因纽特奶油炖马铃薯",
+    "culture": "inuit",
+    "kind": "stew",
+    "nutrition": 8,
+    "saturation": 12.0,
+    "effects": [
+      { "type": "HASTE", "durationTicks": 900, "amplifier": 0 }
+    ],
+    "description": "香浓绵密的奶油炖马铃薯，显著提升劳作与挖掘效率。"
+  },
+  {
+    "id": "boudin",
+    "zhName": "诺曼传统煎血肠",
+    "culture": "norman",
+    "kind": "food",
+    "nutrition": 8,
+    "saturation": 12.8,
+    "effects": [
+      { "type": "STRENGTH", "durationTicks": 500, "amplifier": 0 }
+    ],
+    "description": "诺曼集市常见的高能量煎血肠，出征与伐木前的经典口粮。"
+  },
+  {
+    "id": "chickencurry",
+    "zhName": "拉杰普特香浓咖喱炖鸡",
+    "culture": "indian",
+    "kind": "stew",
+    "nutrition": 9,
+    "saturation": 14.0,
+    "effects": [
+      { "type": "SPEED", "durationTicks": 900, "amplifier": 0 },
+      { "type": "REGENERATION", "durationTicks": 160, "amplifier": 0 }
+    ],
+    "description": "辛香浓郁的印度拉杰普特咖喱鸡，提振敏捷度并回复生命。"
+  },
+  {
+    "id": "vegcurry",
+    "zhName": "印度香料蔬菜咖喱",
+    "culture": "indian",
+    "kind": "stew",
+    "nutrition": 7,
+    "saturation": 11.0,
+    "effects": [
+      { "type": "HASTE", "durationTicks": 800, "amplifier": 0 }
+    ],
+    "description": "多种印度香料炖煮的素食咖喱，清爽开胃并提高工作手速。"
+  },
+  {
+    "id": "udon",
+    "zhName": "和风高汤乌冬面",
+    "culture": "japanese",
+    "kind": "stew",
+    "nutrition": 9,
+    "saturation": 14.0,
+    "effects": [
+      { "type": "SPEED", "durationTicks": 600, "amplifier": 0 },
+      { "type": "REGENERATION", "durationTicks": 200, "amplifier": 0 }
+    ],
+    "description": "鲜美昆布高汤配筋道手打乌冬面，暖胃舒心且步履轻快。"
+  },
+  {
+    "id": "ikayaki",
+    "zhName": "和风炭烤鱿鱼烧",
+    "culture": "japanese",
+    "kind": "food",
+    "nutrition": 7,
+    "saturation": 10.5,
+    "effects": [
+      { "type": "WATER_BREATHING", "durationTicks": 900, "amplifier": 0 }
+    ],
+    "description": "沿海和风渔村秘制酱烤整只鱿鱼，赋予水下呼吸的海洋庇佑。"
+  },
+  {
+    "id": "souvlaki",
+    "zhName": "拜占庭炭火希腊烤肉",
+    "culture": "byzantines",
+    "kind": "food",
+    "nutrition": 9,
+    "saturation": 13.5,
+    "effects": [
+      { "type": "STRENGTH", "durationTicks": 700, "amplifier": 0 }
+    ],
+    "description": "地中海风味香草腌制炭烤肉串，令人精神振奋、力气倍增。"
+  },
+  {
+    "id": "feta",
+    "zhName": "拜占庭菲达羊奶酪",
+    "culture": "byzantines",
+    "kind": "food",
+    "nutrition": 7,
+    "saturation": 10.0,
+    "effects": [
+      { "type": "RESISTANCE", "durationTicks": 600, "amplifier": 0 }
+    ],
+    "description": "盐水熟成的传统绵羊奶酪，醇厚扎实并能提升伤害抗性。"
+  },
+  {
+    "id": "pide",
+    "zhName": "塞尔柱芝士皮德肉饼",
+    "culture": "seljuk",
+    "kind": "food",
+    "nutrition": 8,
+    "saturation": 12.5,
+    "effects": [
+      { "type": "ABSORPTION", "durationTicks": 700, "amplifier": 0 }
+    ],
+    "description": "塞尔柱砖炉现烤舟形肉馅芝士饼，带来厚实的额外护盾保护。"
+  },
+  {
+    "id": "rasgulla",
+    "zhName": "奶豆腐甜汤圆",
+    "culture": "indian",
+    "kind": "food",
+    "nutrition": 6,
+    "saturation": 9.5,
+    "effects": [
+      { "type": "REGENERATION", "durationTicks": 200, "amplifier": 0 },
+      { "type": "SPEED", "durationTicks": 500, "amplifier": 0 }
+    ],
+    "description": "浸泡在糖浆中的松软印度奶豆腐球，甜美可口并加速行动与恢复。"
+  },
+  {
+    "id": "lokum",
+    "zhName": "塞尔柱玫瑰软糖",
+    "culture": "seljuk",
+    "kind": "food",
+    "nutrition": 6,
+    "saturation": 9.0,
+    "effects": [
+      { "type": "SPEED", "durationTicks": 600, "amplifier": 0 }
+    ],
+    "description": "散发玫瑰花香的晶莹软糖，瞬间补充活力并提升奔跑速度。"
+  },
+  {
+    "id": "wah",
+    "zhName": "玛雅鲜香玉米肉卷",
+    "culture": "mayan",
+    "kind": "food",
+    "nutrition": 9,
+    "saturation": 13.5,
+    "effects": [
+      { "type": "HASTE", "durationTicks": 900, "amplifier": 0 }
+    ],
+    "description": "芭蕉叶包裹烘烤的玛雅玉米肉卷，令石匠与矿工挥镐如飞。"
+  },
+  {
+    "id": "cider",
+    "zhName": "诺曼鲜酿苹果酒",
+    "culture": "norman",
+    "kind": "drink",
+    "nutrition": 5,
+    "saturation": 8.0,
+    "effects": [
+      { "type": "REGENERATION", "durationTicks": 240, "amplifier": 0 }
+    ],
+    "description": "诺曼果园鲜榨苹果发酵而成的清甜果酒，温和回复体力与生命。"
+  },
+  {
+    "id": "calva",
+    "zhName": "卡尔瓦多斯苹果白兰地",
+    "culture": "norman",
+    "kind": "drink",
+    "nutrition": 6,
+    "saturation": 9.0,
+    "effects": [
+      { "type": "STRENGTH", "durationTicks": 900, "amplifier": 0 },
+      { "type": "RESISTANCE", "durationTicks": 400, "amplifier": 0 }
+    ],
+    "description": "木桶陈酿的诺曼烈性苹果白兰地，带来勇武之力与坚韧防御。"
+  },
+  {
+    "id": "sake",
+    "zhName": "和风温清酒",
+    "culture": "japanese",
+    "kind": "drink",
+    "nutrition": 5,
+    "saturation": 8.0,
+    "effects": [
+      { "type": "STRENGTH", "durationTicks": 700, "amplifier": 0 },
+      { "type": "SPEED", "durationTicks": 500, "amplifier": 0 }
+    ],
+    "description": "精米酿造的和风温润清酒，饮后气力涌动、身形敏捷。"
+  },
+  {
+    "id": "winefancy",
+    "zhName": "拜占庭皇室葡萄酒",
+    "culture": "byzantines",
+    "kind": "drink",
+    "nutrition": 6,
+    "saturation": 10.0,
+    "effects": [
+      { "type": "REGENERATION", "durationTicks": 300, "amplifier": 0 },
+      { "type": "ABSORPTION", "durationTicks": 600, "amplifier": 0 }
+    ],
+    "description": "拜占庭贵族窖藏陈年红酒，兼具持续回血与护体金心效果。"
+  },
+  {
+    "id": "cacauhaa",
+    "zhName": "玛雅神圣热可可",
+    "culture": "mayan",
+    "kind": "drink",
+    "nutrition": 7,
+    "saturation": 11.0,
+    "effects": [
+      { "type": "SPEED", "durationTicks": 900, "amplifier": 0 },
+      { "type": "HASTE", "durationTicks": 600, "amplifier": 0 }
+    ],
+    "description": "玛雅祭司调制的香浓辣味热可可饮品，极大提升移速与采掘效率。"
+  }
+]

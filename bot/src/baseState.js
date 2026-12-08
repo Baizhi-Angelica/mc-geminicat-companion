@@ -10,6 +10,8 @@ const DEFAULT_STATE = {
   sharedChests: [], // [{ x, y, z, lastSeenAt, items: { oak_log: 32, ... } }]
   introducedTips: [], // ['bundle', 'shield', ...]
   offlineAccomplishments: [], // ['砍树并存箱子', ...]
+  ironKitUnlocked: false,
+  ironKitUnlockedAt: null,
 };
 
 export class BaseStateManager {
@@ -31,6 +33,8 @@ export class BaseStateManager {
         sharedChests: Array.isArray(parsed.sharedChests) ? parsed.sharedChests : [],
         introducedTips: Array.isArray(parsed.introducedTips) ? parsed.introducedTips : [],
         offlineAccomplishments: Array.isArray(parsed.offlineAccomplishments) ? parsed.offlineAccomplishments : [],
+        ironKitUnlocked: Boolean(parsed.ironKitUnlocked),
+        ironKitUnlockedAt: parsed.ironKitUnlockedAt ?? null,
       };
     } catch {
       return structuredClone(DEFAULT_STATE);
@@ -150,5 +154,17 @@ export class BaseStateManager {
       this._save();
     }
     return list;
+  }
+
+  isIronKitUnlocked() {
+    return Boolean(this.state.ironKitUnlocked);
+  }
+
+  setIronKitUnlocked(val = true) {
+    const next = Boolean(val);
+    this.state.ironKitUnlocked = next;
+    this.state.ironKitUnlockedAt = next ? (this.state.ironKitUnlockedAt || new Date().toISOString()) : null;
+    this._save();
+    return next;
   }
 }

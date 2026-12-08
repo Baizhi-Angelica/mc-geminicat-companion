@@ -1,0 +1,562 @@
+[
+  {
+    "id": "timber_frame_plain",
+    "zhName": "白灰泥木筋墙",
+    "culture": "norman",
+    "instrument": "banjo",
+    "note": "1",
+    "powered": "true",
+    "topTex": "timber_frame_plain",
+    "sideTex": "timber_frame_plain_side",
+    "frontTex": "timber_frame_plain_side",
+    "rgb": [
+      147,
+      137,
+      123
+    ]
+  },
+  {
+    "id": "timber_frame_cross",
+    "zhName": "诺曼十字木筋墙",
+    "culture": "norman",
+    "instrument": "banjo",
+    "note": "2",
+    "powered": "true",
+    "topTex": "timber_frame_cross",
+    "sideTex": "timber_frame_cross",
+    "frontTex": "timber_frame_cross",
+    "rgb": [
+      131,
+      122,
+      109
+    ]
+  },
+  {
+    "id": "thatch",
+    "zhName": "金黄茅草块",
+    "culture": "norman",
+    "instrument": "banjo",
+    "note": "3",
+    "powered": "true",
+    "topTex": "thatch_top",
+    "sideTex": "thatch",
+    "frontTex": "thatch",
+    "rgb": [
+      157,
+      120,
+      53
+    ]
+  },
+  {
+    "id": "dirt_wall",
+    "zhName": "夯土泥墙",
+    "culture": "norman",
+    "instrument": "banjo",
+    "note": "4",
+    "powered": "true",
+    "topTex": "dirt_wall",
+    "sideTex": "dirt_wall",
+    "frontTex": "dirt_wall",
+    "rgb": [
+      135,
+      106,
+      85
+    ]
+  },
+  {
+    "id": "mud_brick",
+    "zhName": "晒干泥砖",
+    "culture": "indian",
+    "instrument": "banjo",
+    "note": "5",
+    "powered": "true",
+    "topTex": "mud_brick",
+    "sideTex": "mud_brick",
+    "frontTex": "mud_brick",
+    "rgb": [
+      192,
+      181,
+      157
+    ]
+  },
+  {
+    "id": "mud_brick_smooth",
+    "zhName": "平砌泥砖",
+    "culture": "seljuk",
+    "instrument": "banjo",
+    "note": "6",
+    "powered": "true",
+    "topTex": "mud_brick_smooth",
+    "sideTex": "mud_brick_smooth",
+    "frontTex": "mud_brick_smooth",
+    "rgb": [
+      184,
+      173,
+      150
+    ]
+  },
+  {
+    "id": "mud_brick_seljuk_decorated",
+    "zhName": "塞尔柱彩纹泥砖",
+    "culture": "seljuk",
+    "instrument": "banjo",
+    "note": "7",
+    "powered": "true",
+    "topTex": "mud_brick_seljuk_decorated",
+    "sideTex": "mud_brick_seljuk_decorated",
+    "frontTex": "mud_brick_seljuk_decorated",
+    "rgb": [
+      94,
+      145,
+      163
+    ]
+  },
+  {
+    "id": "mud_brick_seljuk_ornamented",
+    "zhName": "塞尔柱雕花泥砖",
+    "culture": "seljuk",
+    "instrument": "banjo",
+    "note": "8",
+    "powered": "true",
+    "topTex": "mud_brick_seljuk_ornamented",
+    "sideTex": "mud_brick_seljuk_ornamented",
+    "frontTex": "mud_brick_seljuk_ornamented",
+    "rgb": [
+      174,
+      165,
+      143
+    ]
+  },
+  {
+    "id": "banco_dry",
+    "zhName": "晒干班科泥砖",
+    "culture": "mayan",
+    "instrument": "banjo",
+    "note": "9",
+    "powered": "true",
+    "topTex": "banco_dry",
+    "sideTex": "banco_dry",
+    "frontTex": "banco_dry",
+    "rgb": [
+      160,
+      112,
+      67
+    ]
+  },
+  {
+    "id": "banco_painted1",
+    "zhName": "彩绘班科砖·纹1",
+    "culture": "mayan",
+    "instrument": "didgeridoo",
+    "note": "1",
+    "powered": "true",
+    "topTex": "banco_painted1",
+    "sideTex": "banco_painted1",
+    "frontTex": "banco_painted1",
+    "rgb": [
+      137,
+      110,
+      87
+    ]
+  },
+  {
+    "id": "banco_painted2",
+    "zhName": "彩绘班科砖·纹2",
+    "culture": "mayan",
+    "instrument": "didgeridoo",
+    "note": "2",
+    "powered": "true",
+    "topTex": "banco_painted2",
+    "sideTex": "banco_painted2",
+    "frontTex": "banco_painted2",
+    "rgb": [
+      129,
+      111,
+      96
+    ]
+  },
+  {
+    "id": "banco_gold_pillar",
+    "zhName": "金饰班科柱",
+    "culture": "mayan",
+    "instrument": "didgeridoo",
+    "note": "3",
+    "powered": "true",
+    "topTex": "banco_gold_pillar_top",
+    "sideTex": "banco_gold_pillar_side",
+    "frontTex": "banco_gold_pillar_side",
+    "rgb": [
+      244,
+      200,
+      51
+    ]
+  },
+  {
+    "id": "byzantine_tiles",
+    "zhName": "拜占庭陶瓦块",
+    "culture": "byzantines",
+    "instrument": "didgeridoo",
+    "note": "4",
+    "powered": "true",
+    "topTex": "byzantine_tiles_top",
+    "sideTex": "byzantine_tiles_side",
+    "frontTex": "byzantine_tiles_front",
+    "rgb": [
+      135,
+      85,
+      52
+    ]
+  },
+  {
+    "id": "byzantine_stone_tiles",
+    "zhName": "拜占庭石砖瓦",
+    "culture": "byzantines",
+    "instrument": "didgeridoo",
+    "note": "5",
+    "powered": "true",
+    "topTex": "byzantine_stone_tiles",
+    "sideTex": "byzantine_stone_tiles",
+    "frontTex": "byzantine_stone_tiles",
+    "rgb": [
+      127,
+      103,
+      87
+    ]
+  },
+  {
+    "id": "byzantine_sandstone_tiles",
+    "zhName": "拜占庭砂岩瓦",
+    "culture": "byzantines",
+    "instrument": "didgeridoo",
+    "note": "6",
+    "powered": "true",
+    "topTex": "byzantine_sandstone_tiles",
+    "sideTex": "byzantine_sandstone_tiles",
+    "frontTex": "byzantine_sandstone_tiles",
+    "rgb": [
+      174,
+      146,
+      104
+    ]
+  },
+  {
+    "id": "byzantine_stone_ornament",
+    "zhName": "拜占庭雕花石砖",
+    "culture": "byzantines",
+    "instrument": "didgeridoo",
+    "note": "7",
+    "powered": "true",
+    "topTex": "byzantine_stone_ornament",
+    "sideTex": "byzantine_stone_ornament",
+    "frontTex": "byzantine_stone_ornament",
+    "rgb": [
+      131,
+      106,
+      89
+    ]
+  },
+  {
+    "id": "byzantine_sandstone_ornament",
+    "zhName": "拜占庭雕花砂岩",
+    "culture": "byzantines",
+    "instrument": "didgeridoo",
+    "note": "8",
+    "powered": "true",
+    "topTex": "byzantine_sandstone_ornament",
+    "sideTex": "byzantine_sandstone_ornament",
+    "frontTex": "byzantine_sandstone_ornament",
+    "rgb": [
+      171,
+      143,
+      103
+    ]
+  },
+  {
+    "id": "byzantine_mosaic_red",
+    "zhName": "拜占庭红底马赛克",
+    "culture": "byzantines",
+    "instrument": "didgeridoo",
+    "note": "9",
+    "powered": "true",
+    "topTex": "byzantine_mosaic_red",
+    "sideTex": "byzantine_mosaic_red",
+    "frontTex": "byzantine_mosaic_red",
+    "rgb": [
+      162,
+      117,
+      73
+    ]
+  },
+  {
+    "id": "byzantine_fresco",
+    "zhName": "拜占庭壁画砖",
+    "culture": "byzantines",
+    "instrument": "cow_bell",
+    "note": "1",
+    "powered": "true",
+    "topTex": "byzantine_fresco",
+    "sideTex": "byzantine_fresco",
+    "frontTex": "byzantine_fresco",
+    "rgb": [
+      180,
+      215,
+      255
+    ]
+  },
+  {
+    "id": "chiseled_plaster_light_blue",
+    "zhName": "天蓝錾刻灰泥",
+    "culture": "seljuk",
+    "instrument": "cow_bell",
+    "note": "2",
+    "powered": "true",
+    "topTex": "chiseled_plaster_light_blue",
+    "sideTex": "chiseled_plaster_light_blue",
+    "frontTex": "chiseled_plaster_light_blue",
+    "rgb": [
+      19,
+      72,
+      105
+    ]
+  },
+  {
+    "id": "plaster_bricks_light_blue",
+    "zhName": "天蓝灰泥砖",
+    "culture": "seljuk",
+    "instrument": "cow_bell",
+    "note": "3",
+    "powered": "true",
+    "topTex": "plaster_bricks_light_blue",
+    "sideTex": "plaster_bricks_light_blue",
+    "frontTex": "plaster_bricks_light_blue",
+    "rgb": [
+      26,
+      97,
+      140
+    ]
+  },
+  {
+    "id": "decorated_brick_white",
+    "zhName": "拉杰普特白雕砖",
+    "culture": "indian",
+    "instrument": "cow_bell",
+    "note": "4",
+    "powered": "true",
+    "topTex": "decorated_brick_white",
+    "sideTex": "decorated_brick_white",
+    "frontTex": "decorated_brick_white",
+    "rgb": [
+      211,
+      181,
+      158
+    ]
+  },
+  {
+    "id": "decorated_brick_light_blue",
+    "zhName": "天蓝雕花砖",
+    "culture": "indian",
+    "instrument": "cow_bell",
+    "note": "5",
+    "powered": "true",
+    "topTex": "decorated_brick_light_blue",
+    "sideTex": "decorated_brick_light_blue",
+    "frontTex": "decorated_brick_light_blue",
+    "rgb": [
+      14,
+      134,
+      218
+    ]
+  },
+  {
+    "id": "painted_brick_white",
+    "zhName": "粉白彩绘砖",
+    "culture": "indian",
+    "instrument": "cow_bell",
+    "note": "6",
+    "powered": "true",
+    "topTex": "painted_brick_white",
+    "sideTex": "painted_brick_white",
+    "frontTex": "painted_brick_white",
+    "rgb": [
+      240,
+      237,
+      230
+    ]
+  },
+  {
+    "id": "painted_brick_light_blue",
+    "zhName": "浅蓝彩绘砖",
+    "culture": "indian",
+    "instrument": "cow_bell",
+    "note": "7",
+    "powered": "true",
+    "topTex": "painted_brick_light_blue",
+    "sideTex": "painted_brick_light_blue",
+    "frontTex": "painted_brick_light_blue",
+    "rgb": [
+      0,
+      155,
+      229
+    ]
+  },
+  {
+    "id": "paper_wall",
+    "zhName": "和风障子纸格墙",
+    "culture": "japanese",
+    "instrument": "cow_bell",
+    "note": "8",
+    "powered": "true",
+    "topTex": "paper_wall",
+    "sideTex": "paper_wall",
+    "frontTex": "paper_wall",
+    "rgb": [
+      196,
+      184,
+      174
+    ]
+  },
+  {
+    "id": "gray_tiles",
+    "zhName": "和风青灰屋瓦",
+    "culture": "japanese",
+    "instrument": "cow_bell",
+    "note": "9",
+    "powered": "true",
+    "topTex": "gray_tiles",
+    "sideTex": "gray_tiles",
+    "frontTex": "gray_tiles",
+    "rgb": [
+      56,
+      60,
+      55
+    ]
+  },
+  {
+    "id": "green_tiles",
+    "zhName": "翡翠琉璃屋瓦",
+    "culture": "japanese",
+    "instrument": "iron_xylophone",
+    "note": "1",
+    "powered": "true",
+    "topTex": "green_tiles",
+    "sideTex": "green_tiles",
+    "frontTex": "green_tiles",
+    "rgb": [
+      19,
+      88,
+      29
+    ]
+  },
+  {
+    "id": "red_tiles",
+    "zhName": "朱红陶瓦块",
+    "culture": "japanese",
+    "instrument": "iron_xylophone",
+    "note": "2",
+    "powered": "true",
+    "topTex": "red_tiles",
+    "sideTex": "red_tiles",
+    "frontTex": "red_tiles",
+    "rgb": [
+      106,
+      60,
+      32
+    ]
+  },
+  {
+    "id": "sandstone_carved",
+    "zhName": "印度雕花砂岩",
+    "culture": "indian",
+    "instrument": "iron_xylophone",
+    "note": "3",
+    "powered": "true",
+    "topTex": "sandstone_carved_top",
+    "sideTex": "sandstone_carved",
+    "frontTex": "sandstone_carved",
+    "rgb": [
+      220,
+      213,
+      163
+    ]
+  },
+  {
+    "id": "ochre_sandstone_carved",
+    "zhName": "赭黄雕花砂岩",
+    "culture": "indian",
+    "instrument": "iron_xylophone",
+    "note": "4",
+    "powered": "true",
+    "topTex": "ochre_sandstone_carved_top",
+    "sideTex": "ochre_sandstone_carved",
+    "frontTex": "ochre_sandstone_carved",
+    "rgb": [
+      187,
+      131,
+      78
+    ]
+  },
+  {
+    "id": "red_sandstone_carved",
+    "zhName": "红砂岩浮雕",
+    "culture": "indian",
+    "instrument": "iron_xylophone",
+    "note": "5",
+    "powered": "true",
+    "topTex": "red_sandstone_carved_top",
+    "sideTex": "red_sandstone_carved",
+    "frontTex": "red_sandstone_carved",
+    "rgb": [
+      168,
+      86,
+      31
+    ]
+  },
+  {
+    "id": "mayan_gold_block",
+    "zhName": "玛雅神庙金石砖",
+    "culture": "mayan",
+    "instrument": "iron_xylophone",
+    "note": "6",
+    "powered": "true",
+    "topTex": "mayan_gold_block",
+    "sideTex": "mayan_gold_block",
+    "frontTex": "mayan_gold_block",
+    "rgb": [
+      175,
+      157,
+      101
+    ]
+  },
+  {
+    "id": "ice_brick",
+    "zhName": "因纽特坚冰砖",
+    "culture": "inuit",
+    "instrument": "iron_xylophone",
+    "note": "7",
+    "powered": "true",
+    "topTex": "ice_brick",
+    "sideTex": "ice_brick",
+    "frontTex": "ice_brick",
+    "rgb": [
+      122,
+      169,
+      247
+    ]
+  },
+  {
+    "id": "snow_brick",
+    "zhName": "因纽特压雪砖",
+    "culture": "inuit",
+    "instrument": "iron_xylophone",
+    "note": "8",
+    "powered": "true",
+    "topTex": "snow_brick",
+    "sideTex": "snow_brick",
+    "frontTex": "snow_brick",
+    "rgb": [
+      235,
+      244,
+      244
+    ]
+  }
+]

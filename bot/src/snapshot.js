@@ -1,4 +1,15 @@
+import { createRequire } from 'node:module';
+import { Vec3 } from 'vec3';
 import { selectRelevant121Suggestions } from './guide121.js';
+import { isExposedToAir } from './macros.js';
+
+const require = createRequire(import.meta.url);
+let RaycastIterator = null;
+try {
+  ({ RaycastIterator } = require('prismarine-world').iterators);
+} catch {
+  RaycastIterator = null;
+}
 
 const LOG_NAMES = [
   'oak_log',
@@ -15,6 +26,9 @@ const LOG_NAMES = [
 const ORE_NAMES = ['coal_ore', 'iron_ore', 'copper_ore', 'deepslate_coal_ore', 'deepslate_iron_ore'];
 
 let lastEnvScanAt = 0;
+let lastWideLogScanAt = 0;
+let lastWideLogScanPos = null;
+let cachedWideLogPos = null;
 let cachedEnv = {
   hasLogs: false,
   nearestLogDist: null,
@@ -26,7 +40,7 @@ let cachedEnv = {
   hasOres: [],
 };
 
-function scanEnvironment(bot, force = false, baseState = null) {
+function scanEnvironment(bot, force = false, baseState = null, millenaireBuilder = null) {
   const now = Date.now();
   if (!force && now - lastEnvScanAt < 10000) return cachedEnv;
   lastEnvScanAt = now;
@@ -39,7 +53,31 @@ function scanEnvironment(bot, force = false, baseState = null) {
     const chestIds = ['chest', 'barrel'].map((n) => reg[n]?.id).filter((id) => id !== undefined);
     const furnaceIds = ['furnace', 'blast_furnace', 'smoker'].map((n) => reg[n]?.id).filter((id) => id !== undefined);
 
-    const nearestLog = logIds.length ? bot.findBlock({ matching: logIds, maxDistance: 56 }) : null;
+    const woodRadius = Math.max(24, Math.min(256, Number(process.env.WOOD_SEARCH_RADIUS || 128) || 128));
+    const closeRadius = Math.min(48, woodRadius);
+    const botPos = bot.entity?.position;
+    let nearestLogPos = null;
+    if (logIds.length) {
+      const closeLog = bot.findBlock({ matching: logIds, maxDistance: closeRadius });
+      if (closeLog) {
+        nearestLogPos = closeLog.position;
+        cachedWideLogPos = closeLog.position;
+      } else if (woodRadius > closeRadius) {
+        const movedFar = Boolean(
+          botPos && (!lastWideLogScanPos || botPos.distanceTo(lastWideLogScanPos) > 20)
+        );
+        if (now - lastWideLogScanAt >= 25000 || movedFar) {
+          lastWideLogScanAt = now;
+          lastWideLogScanPos = botPos ? botPos.clone() : null;
+          const wideMatches = bot.findBlocks({ matching: logIds, maxDistance: woodRadius, count: 1 });
+          cachedWideLogPos = wideMatches.length ? wideMatches[0] : null;
+        }
+        if (cachedWideLogPos && (!botPos || cachedWideLogPos.distanceTo(botPos) <= woodRadius)) {
+          nearestLogPos = cachedWideLogPos;
+        }
+      }
+    }
+
     const nearestWater = reg.water ? bot.findBlock({ matching: reg.water.id, maxDistance: 28 }) : null;
     const nearestFurnace = furnaceIds.length ? bot.findBlock({ matching: furnaceIds, maxDistance: 24 }) : null;
     const nearestTable = reg.crafting_table ? bot.findBlock({ matching: reg.crafting_table.id, maxDistance: 24 }) : null;
@@ -50,6 +88,7 @@ function scanEnvironment(bot, force = false, baseState = null) {
       : [];
     if (baseState && chestPositions.length) {
       for (const cp of chestPositions) {
+        if (millenaireBuilder?.isTempChestPos?.(cp)) continue;
         baseState.upsertSharedChest(cp);
       }
     }
@@ -57,15 +96,21 @@ function scanEnvironment(bot, force = false, baseState = null) {
     const foundOres = [];
     for (const ore of ORE_NAMES) {
       const id = reg[ore]?.id;
-      if (id !== undefined && bot.findBlock({ matching: id, maxDistance: 24 })) {
+      if (id === undefined) continue;
+      // 仅上报至少有一面暴露在空气中且垂直落差 <= 10 的露天/洞壁矿石，避免诱骗规划器挖地下死矿
+      const positions = bot.findBlocks({ matching: id, maxDistance: 24, count: 24 });
+      const hasExposed = positions.some(
+        (p) => (!botPos || Math.abs(p.y - botPos.y) <= 10) && isExposedToAir(bot, p)
+      );
+      if (hasExposed) {
         foundOres.push(ore);
       }
     }
 
     cachedEnv = {
-      hasLogs: Boolean(nearestLog),
-      nearestLogDist: nearestLog && bot.entity?.position
-        ? Math.round(nearestLog.position.distanceTo(bot.entity.position))
+      hasLogs: Boolean(nearestLogPos),
+      nearestLogDist: nearestLogPos && botPos
+        ? Math.round(nearestLogPos.distanceTo(botPos))
         : null,
       hasWater: Boolean(nearestWater),
       hasChest: chestPositions.length > 0,
@@ -80,9 +125,87 @@ function scanEnvironment(bot, force = false, baseState = null) {
   return cachedEnv;
 }
 
+/**
+ * 基于主人眼睛位置与 yaw/pitch 做最远 32 格射线探测（yaw=0 朝 -Z）。
+ * 直接使用 bot.world.raycast + RaycastIterator 规避 mineflayer blockAtEntityCursor 对 0 弧度的判空缺陷。
+ */
+function computePlayerLookingAt(bot, ownerEnt, maxRange = 32) {
+  if (!ownerEnt?.position || !bot?.world?.raycast) return null;
+
+  try {
+    const eyeHeight = Number.isFinite(ownerEnt.eyeHeight)
+      ? ownerEnt.eyeHeight
+      : (ownerEnt.crouching ? 1.27 : 1.62);
+    const eyePos = ownerEnt.position.offset(0, eyeHeight, 0);
+    const yaw = Number(ownerEnt.yaw) || 0;
+    const pitch = Number(ownerEnt.pitch) || 0;
+    const dir = new Vec3(
+      -Math.sin(yaw) * Math.cos(pitch),
+      Math.sin(pitch),
+      -Math.cos(yaw) * Math.cos(pitch)
+    ).normalize();
+
+    const hitBlock = bot.world.raycast(eyePos, dir, maxRange);
+    const blockDist = hitBlock?.intersect
+      ? eyePos.distanceTo(hitBlock.intersect)
+      : (hitBlock?.position ? eyePos.distanceTo(hitBlock.position.offset(0.5, 0.5, 0.5)) : maxRange);
+
+    const entityLimit = hitBlock ? Math.min(maxRange, blockDist + 0.1) : maxRange;
+    let hitEntity = null;
+    let hitEntityDist = entityLimit;
+
+    if (RaycastIterator) {
+      const iter = new RaycastIterator(eyePos, dir, entityLimit);
+      for (const e of Object.values(bot.entities ?? {})) {
+        if (!e || e === ownerEnt || !e.position) continue;
+        const rawName = String(e.name || e.username || e.displayName || '').toLowerCase();
+        if (!rawName || rawName === 'item' || rawName === 'experience_orb' || rawName === 'xp_orb') continue;
+        if (e.position.distanceTo(eyePos) > entityLimit + 2) continue;
+
+        const halfW = (Number.isFinite(e.width) && e.width > 0 ? e.width : 0.6) / 2;
+        const h = Number.isFinite(e.height) && e.height > 0 ? e.height : 1.8;
+        const hit = iter.intersect([[-halfW, 0, -halfW, halfW, h, halfW]], e.position);
+        if (hit) {
+          const toEnt = e.position.offset(0, h * 0.5, 0).minus(eyePos);
+          if (toEnt.dot(dir) > 0) {
+            const d = eyePos.distanceTo(hit.pos);
+            if (d < hitEntityDist) {
+              hitEntityDist = d;
+              hitEntity = e;
+            }
+          }
+        }
+      }
+    }
+
+    if (!hitBlock && !hitEntity) return null;
+
+    const entityLabel = hitEntity
+      ? String(hitEntity.username || hitEntity.name || hitEntity.displayName || hitEntity.type || 'entity')
+      : null;
+
+    const pos = hitBlock?.position
+      ? [hitBlock.position.x, hitBlock.position.y, hitBlock.position.z]
+      : [Math.round(hitEntity.position.x), Math.round(hitEntity.position.y), Math.round(hitEntity.position.z)];
+
+    const dist = hitEntity && (!hitBlock || hitEntityDist <= blockDist)
+      ? hitEntityDist
+      : blockDist;
+
+    return {
+      block: hitBlock ? hitBlock.name : null,
+      pos,
+      entity: entityLabel,
+      distance: Number(dist.toFixed(1)),
+    };
+  } catch {
+    return null;
+  }
+}
+
 export function buildWorldSnapshot(
   bot,
-  { includeEnv = false, ownerUsername = '', baseState = null, ownerOnline = true } = {}
+  { includeEnv = false, ownerUsername = '', baseState = null, ownerOnline = true, millenaireBuilder = null } = {}
 ) {
   const pos = bot.entity?.position;
   const invItems = bot.inventory?.items() ?? [];
@@ -101,19 +224,32 @@ export function buildWorldSnapshot(
       type: e.name || e.username || e.type,
       kind: e.type,
       dist: Number(e.position.distanceTo(pos).toFixed(1)),
+      dy: Number((e.position.y - pos.y).toFixed(1)),
     }))
     .sort((a, b) => a.dist - b.dist)
     .slice(0, 8);
 
   let ownerDist = null;
+  let ownerEntity = null;
   if (pos && ownerOnline) {
-    const ownerPlayer = ownerUsername
-      ? bot.players?.[ownerUsername]
-      : Object.values(bot.players ?? {}).find((p) => p.username !== bot.username);
+    let ownerPlayer = null;
+    if (ownerUsername && ownerUsername !== 'YourMainMCName') {
+      ownerPlayer =
+        bot.players?.[ownerUsername] ||
+        Object.values(bot.players ?? {}).find(
+          (p) => p?.username && p.username.toLowerCase() === ownerUsername.toLowerCase()
+        ) ||
+        null;
+    } else {
+      ownerPlayer = Object.values(bot.players ?? {}).find((p) => p.username !== bot.username) || null;
+    }
     if (ownerPlayer?.entity?.position) {
-      ownerDist = Number(ownerPlayer.entity.position.distanceTo(pos).toFixed(1));
+      ownerEntity = ownerPlayer.entity;
+      ownerDist = Number(ownerEntity.position.distanceTo(pos).toFixed(1));
     }
   }
+
+  const playerLookingAt = ownerEntity ? computePlayerLookingAt(bot, ownerEntity, 32) : null;
 
   // 判定陪伴状态：在玩家身边 / 玩家去远方挖矿探险我在家看家干活 / 玩家离线我在家留守
   let companionMode = 'by_player';
@@ -132,13 +268,14 @@ export function buildWorldSnapshot(
     freeSlots,
     ownerOnline,
     ownerDist,
+    playerLookingAt,
     companionMode,
     inv: invSummary,
     nearby: nearbyEntities,
   };
 
   if (includeEnv) {
-    snap.env = scanEnvironment(bot, true, baseState);
+    snap.env = scanEnvironment(bot, true, baseState, millenaireBuilder);
     if (baseState) {
       const home = baseState.getHome();
       const nearHome = Boolean(

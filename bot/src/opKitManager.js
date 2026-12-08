@@ -1,0 +1,469 @@
+/**
+ * 随身 OP 自备装备与仓库铁量晋级管理模块：
+ * - 控制开关：OP_SELF_KIT（默认 true）、IRON_UPGRADE_THRESHOLD（默认 64）
+ * - 铁储量 < 64 时维护石质三件套 + 弓/箭/钓竿
+ * - 铁储量 >= 64 后永久解锁铁套（ironKitUnlocked），清理旧石质工具，补充铁套 + 盾牌 + 铁铲并自动穿戴
+ * - 所有 OP 自给个人装备均带 vanishing_curse 与 custom_data={geminicat_personal:1b}，防止死亡掉落或误交玩家/存箱
+ */
+import nbt from 'prismarine-nbt';
+import { Vec3 } from 'vec3';
+import { equipBestArmor } from './macros.js';
+
+const feedbackSilencedBots = new WeakSet();
+let lastChestRefreshAt = 0;
+let refreshingChest = false;
+
+function sleep(ms) {
+  return new Promise((resolve) => setTimeout(resolve, ms));
+}
+
+export function isOpSelfKitEnabled() {
+  const raw = process.env.OP_SELF_KIT;
+  if (raw === undefined || raw === null || String(raw).trim() === '') return true;
+  return !['0', 'false', 'no', 'off'].includes(String(raw).trim().toLowerCase());
+}
+
+export function getIronUpgradeThreshold() {
+  const parsed = Number(process.env.IRON_UPGRADE_THRESHOLD);
+  return Number.isFinite(parsed) && parsed > 0 ? parsed : 64;
+}
+
+export function ensureCommandFeedbackDisabled(bot) {
+  if (!bot || typeof bot.chat !== 'function') return;
+  if (feedbackSilencedBots.has(bot)) return;
+  feedbackSilencedBots.add(bot);
+  try {
+    bot.chat('/minecraft:gamerule minecraft:send_command_feedback false');
+  } catch {
+    // ignore
+  }
+}
+
+function inspectValueForKey(val, targetKey, depth = 0) {
+  if (val == null || depth > 6) return false;
+  if (typeof val === 'string') {
+    return val.includes(targetKey);
+  }
+  if (Array.isArray(val)) {
+    return val.some((entry) => inspectValueForKey(entry, targetKey, depth + 1));
+  }
+  if (val instanceof Map) {
+    for (const [k, v] of val.entries()) {
+      if (String(k).includes(targetKey) || inspectValueForKey(v, targetKey, depth + 1)) {
+        return true;
+      }
+    }
+    return false;
+  }
+  if (typeof val === 'object') {
+    for (const [k, v] of Object.entries(val)) {
+      if (k.includes(targetKey)) return true;
+      if (k === 'value' || k === 'data' || k === 'components' || k === 'enchantments') {
+        if (inspectValueForKey(v, targetKey, depth + 1)) return true;
+      } else if (inspectValueForKey(v, targetKey, depth + 1)) {
+        return true;
+      }
+    }
+  }
+  return false;
+}
+
+function simplifyNbtSafe(rawNbt) {
+  if (!rawNbt) return null;
+  try {
+    if (rawNbt.type && rawNbt.value !== undefined) {
+      return nbt.simplify(rawNbt);
+    }
+  } catch {
+    // ignore malformed nbt
+  }
+  return rawNbt;
+}
+
+export function hasCustomDataFlag(item, flagKey) {
+  if (!item || !flagKey) return false;
+
+  // 1.20.5+ / 1.21.11 prismarine-item componentMap
+  if (item.componentMap instanceof Map) {
+    const custom = item.componentMap.get('custom_data');
+    if (custom) {
+      const simplified = simplifyNbtSafe(custom.data ?? custom);
+      if (inspectValueForKey(simplified, flagKey) || inspectValueForKey(custom, flagKey)) {
+        return true;
+      }
+    }
+  }
+
+  // components array fallback
+  if (Array.isArray(item.components)) {
+    for (const comp of item.components) {
+      if (comp?.type === 'custom_data') {
+        const simplified = simplifyNbtSafe(comp.data ?? comp);
+        if (inspectValueForKey(simplified, flagKey) || inspectValueForKey(comp, flagKey)) {
+          return true;
+        }
+      }
+    }
+  }
+
+  // direct custom_data / nbt fallback
+  if (item.custom_data && inspectValueForKey(item.custom_data, flagKey)) {
+    return true;
+  }
+  if (item.nbt) {
+    const simplified = simplifyNbtSafe(item.nbt);
+    if (inspectValueForKey(simplified, flagKey) || inspectValueForKey(item.nbt, flagKey)) {
+      return true;
+    }
+  }
+  return false;
+}
+
+export function hasVanishingCurse(item) {
+  if (!item) return false;
+  if (Array.isArray(item.enchants)) {
+    for (const e of item.enchants) {
+      const name = String(e?.name ?? e?.id ?? '').toLowerCase();
+      if (name.includes('vanishing_curse')) return true;
+    }
+  }
+  if (item.componentMap instanceof Map) {
+    const ench = item.componentMap.get('enchantments');
+    if (ench && inspectValueForKey(ench.data ?? ench, 'vanishing_curse')) {
+      return true;
+    }
+  }
+  if (Array.isArray(item.components)) {
+    for (const comp of item.components) {
+      if (comp?.type === 'enchantments' || comp?.type === 'stored_enchantments') {
+        if (inspectValueForKey(comp.data ?? comp, 'vanishing_curse')) {
+          return true;
+        }
+      }
+    }
+  }
+  if (item.nbt) {
+    const simplified = simplifyNbtSafe(item.nbt);
+    if (inspectValueForKey(simplified, 'vanishing_curse')) {
+      return true;
+    }
+  }
+  return false;
+}
+
+export function hasBuildTag(item) {
+  return hasCustomDataFlag(item, 'geminicat_build');
+}
+
+export function isPersonalOpTagged(item) {
+  if (!item) return false;
+  return hasCustomDataFlag(item, 'geminicat_personal') || hasVanishingCurse(item);
+}
+
+const PRE_IRON_KIT_NAMES = new Set([
+  'stone_sword',
+  'stone_axe',
+  'stone_pickaxe',
+  'bow',
+  'fishing_rod',
+  'arrow',
+]);
+
+const POST_IRON_KIT_NAMES = new Set([
+  'iron_sword',
+  'iron_axe',
+  'iron_pickaxe',
+  'iron_shovel',
+  'shield',
+  'iron_helmet',
+  'iron_chestplate',
+  'iron_leggings',
+  'iron_boots',
+  'bow',
+  'fishing_rod',
+  'arrow',
+]);
+
+const HIGHER_TIER_KIT_NAMES = new Set([
+  'diamond_sword', 'netherite_sword',
+  'diamond_axe', 'netherite_axe',
+  'diamond_pickaxe', 'netherite_pickaxe',
+  'diamond_shovel', 'netherite_shovel',
+  'diamond_helmet', 'netherite_helmet',
+  'diamond_chestplate', 'netherite_chestplate',
+  'diamond_leggings', 'netherite_leggings',
+  'diamond_boots', 'netherite_boots',
+]);
+
+/**
+ * 判断物品是否为 Bot 受保护的随身个人装备：
+ * 1. 带有 geminicat_personal custom_data 或 vanishing_curse 附魔
+ * 2. 或属于当前阶段正在使用的个人工具/武器/防具/弓/箭/钓竿/盾牌
+ */
+export function isProtectedPersonalGear(item, { ironKitUnlocked = false } = {}) {
+  if (!item) return false;
+  if (isPersonalOpTagged(item)) return true;
+  const name = String(item.name || '').toLowerCase();
+  if (!name) return false;
+  if (HIGHER_TIER_KIT_NAMES.has(name)) return true;
+  if (ironKitUnlocked) {
+    return POST_IRON_KIT_NAMES.has(name);
+  }
+  return PRE_IRON_KIT_NAMES.has(name);
+}
+
+function getAllBotHeldItems(bot) {
+  const list = [...(bot?.inventory?.items?.() ?? [])];
+  const slots = bot?.inventory?.slots;
+  if (Array.isArray(slots)) {
+    for (const idx of [5, 6, 7, 8, 45]) {
+      const s = slots[idx];
+      if (s && !list.includes(s)) {
+        list.push(s);
+      }
+    }
+  }
+  return list;
+}
+
+function countIronUnits(mapLike) {
+  if (!mapLike) return 0;
+  return (
+    Number(mapLike.iron_ingot || 0) +
+    Number(mapLike.iron_block || 0) * 9 +
+    Number(mapLike.raw_iron || 0) +
+    Number(mapLike.raw_iron_block || 0) * 9
+  );
+}
+
+/** 汇总所有已知共享箱子 + Bot 自身背包中的铁资源总量（铁锭/粗铁按1，铁块/粗铁块按9） */
+export function computeWarehouseIronCount(baseState, bot) {
+  const agg = baseState?.getAggregatedChestItems?.() || {};
+  let total = countIronUnits(agg);
+
+  if (bot) {
+    const invCounts = {};
+    for (const item of getAllBotHeldItems(bot)) {
+      if (!item?.name) continue;
+      invCounts[item.name] = (invCounts[item.name] || 0) + Number(item.count || 0);
+    }
+    total += countIronUnits(invCounts);
+  }
+
+  return total;
+}
+
+function summarizeContainerItems(container) {
+  const summary = {};
+  try {
+    for (const item of container.containerItems()) {
+      summary[item.name] = (summary[item.name] || 0) + item.count;
+    }
+  } catch {
+    // ignore
+  }
+  return summary;
+}
+
+/**
+ * 空闲时静默刷新身边 5 格内 1 个过期（>90s 未看或库存摘要为空）的共享箱子/木桶
+ */
+export async function refreshOneNearbyStaleChest(bot, baseState) {
+  if (!bot?.entity?.position || !baseState) return false;
+  if (refreshingChest) return false;
+  const now = Date.now();
+  if (now - lastChestRefreshAt < 10000) return false;
+
+  const chests = baseState.getSharedChests?.() || [];
+  if (!chests.length) return false;
+
+  const staleThresholdMs = 90000;
+  const botPos = bot.entity.position;
+  let candidate = null;
+
+  for (const c of chests) {
+    const pos = new Vec3(c.x, c.y, c.z);
+    if (botPos.distanceTo(pos) > 5.0) continue;
+    const seenMs = c.lastSeenAt ? Date.parse(c.lastSeenAt) : 0;
+    const isStale = !Number.isFinite(seenMs) || now - seenMs > staleThresholdMs;
+    const isEmptySummary = !c.items || Object.keys(c.items).length === 0;
+    if (isStale || isEmptySummary) {
+      const blk = bot.blockAt(pos);
+      if (blk && (blk.name === 'chest' || blk.name === 'trapped_chest' || blk.name === 'barrel')) {
+        candidate = blk;
+        break;
+      }
+    }
+  }
+
+  if (!candidate) return false;
+
+  refreshingChest = true;
+  lastChestRefreshAt = now;
+  let container = null;
+  try {
+    container = await bot.openContainer(candidate);
+    await sleep(180);
+    const summary = summarizeContainerItems(container);
+    baseState.upsertSharedChest(candidate.position, summary);
+    return true;
+  } catch {
+    return false;
+  } finally {
+    if (container) {
+      try {
+        await sleep(180);
+        container.close();
+        await sleep(180);
+      } catch {
+        // ignore
+      }
+    }
+    refreshingChest = false;
+  }
+}
+
+function hasAnyItem(heldItems, names) {
+  return heldItems.some((i) => names.includes(i.name));
+}
+
+function countItemByName(heldItems, name) {
+  let total = 0;
+  for (const i of heldItems) {
+    if (i.name === name) total += Number(i.count || 0);
+  }
+  return total;
+}
+
+function givePersonalItem(bot, itemName, qty = 1) {
+  if (!bot?.username || qty <= 0) return;
+  const cleanName = String(itemName).replace(/^minecraft:/, '');
+  bot.chat(
+    `/minecraft:give ${bot.username} minecraft:${cleanName}[minecraft:enchantments={"minecraft:vanishing_curse":1},minecraft:custom_data={geminicat_personal:1b}] ${qty}`
+  );
+}
+
+function logUnlockMemory(structuredMemory, text) {
+  if (!structuredMemory) return;
+  try {
+    if (typeof structuredMemory.addEpisode === 'function') {
+      structuredMemory.addEpisode(text);
+    } else if (typeof structuredMemory.recordEpisode === 'function') {
+      structuredMemory.recordEpisode(text);
+    } else if (typeof structuredMemory.addMemory === 'function') {
+      structuredMemory.addMemory(text);
+    }
+  } catch {
+    // ignore memory hook error
+  }
+}
+
+/**
+ * 同步 Bot 的随身自给工具与装备：
+ * - < 64 铁：stone_sword / stone_axe / stone_pickaxe + bow + fishing_rod + arrow(>=8补至32)
+ * - >= 64 铁：解锁 ironKitUnlocked，清理旧石质工具，补充铁四件套 + 盾牌 + 铁全套防具 + bow + fishing_rod + arrow 并自动穿戴
+ */
+export async function syncPersonalKit(
+  bot,
+  { baseState, structuredMemory, say, bodyLanguage, isEnabled, isBusy } = {}
+) {
+  const enabled = typeof isEnabled === 'function' ? Boolean(isEnabled()) : isEnabled !== false;
+  if (!enabled || !isOpSelfKitEnabled()) {
+    return { ok: false, skipped: 'disabled' };
+  }
+  if (!bot?.entity?.position || !bot.username || (bot.health ?? 0) <= 0) {
+    return { ok: false, skipped: 'not_ready' };
+  }
+  const busy = typeof isBusy === 'function' ? Boolean(isBusy()) : Boolean(isBusy);
+  if (busy) {
+    return { ok: false, skipped: 'busy' };
+  }
+
+  ensureCommandFeedbackDisabled(bot);
+
+  const threshold = getIronUpgradeThreshold();
+  const ironCount = computeWarehouseIronCount(baseState, bot);
+  let unlocked = Boolean(baseState?.isIronKitUnlocked?.());
+
+  if (!unlocked && ironCount >= threshold) {
+    baseState?.setIronKitUnlocked?.(true);
+    unlocked = true;
+    logUnlockMemory(
+      structuredMemory,
+      `仓库与随身铁储量达到 ${ironCount}（>=${threshold}），猫咪伙伴解锁全套铁器与铁甲装备`
+    );
+    bodyLanguage?.trigger?.('celebrate');
+    say?.('喵呜！看到咱们仓库攒够 64 个铁啦，我也给自己换上一整套铁装备咯~');
+  }
+
+  const held = getAllBotHeldItems(bot);
+  const granted = [];
+
+  if (!unlocked) {
+    const preIronSpecs = [
+      { item: 'stone_sword', accept: ['stone_sword', 'iron_sword', 'diamond_sword', 'netherite_sword'] },
+      { item: 'stone_axe', accept: ['stone_axe', 'iron_axe', 'diamond_axe', 'netherite_axe'] },
+      { item: 'stone_pickaxe', accept: ['stone_pickaxe', 'iron_pickaxe', 'diamond_pickaxe', 'netherite_pickaxe'] },
+      { item: 'bow', accept: ['bow'] },
+      { item: 'fishing_rod', accept: ['fishing_rod'] },
+    ];
+    for (const spec of preIronSpecs) {
+      if (!hasAnyItem(held, spec.accept)) {
+        givePersonalItem(bot, spec.item, 1);
+        granted.push(spec.item);
+        await sleep(100);
+      }
+    }
+  } else {
+    // 清理过时的石质工具
+    for (const oldTool of ['stone_sword', 'stone_axe', 'stone_pickaxe']) {
+      if (hasAnyItem(held, [oldTool])) {
+        bot.chat(`/minecraft:clear ${bot.username} minecraft:${oldTool}`);
+        await sleep(100);
+      }
+    }
+
+    const postIronSpecs = [
+      { item: 'iron_sword', accept: ['iron_sword', 'diamond_sword', 'netherite_sword'] },
+      { item: 'iron_axe', accept: ['iron_axe', 'diamond_axe', 'netherite_axe'] },
+      { item: 'iron_pickaxe', accept: ['iron_pickaxe', 'diamond_pickaxe', 'netherite_pickaxe'] },
+      { item: 'iron_shovel', accept: ['iron_shovel', 'diamond_shovel', 'netherite_shovel'] },
+      { item: 'shield', accept: ['shield'] },
+      { item: 'iron_helmet', accept: ['iron_helmet', 'diamond_helmet', 'netherite_helmet'] },
+      { item: 'iron_chestplate', accept: ['iron_chestplate', 'diamond_chestplate', 'netherite_chestplate'] },
+      { item: 'iron_leggings', accept: ['iron_leggings', 'diamond_leggings', 'netherite_leggings'] },
+      { item: 'iron_boots', accept: ['iron_boots', 'diamond_boots', 'netherite_boots'] },
+      { item: 'bow', accept: ['bow'] },
+      { item: 'fishing_rod', accept: ['fishing_rod'] },
+    ];
+    for (const spec of postIronSpecs) {
+      if (!hasAnyItem(held, spec.accept)) {
+        givePersonalItem(bot, spec.item, 1);
+        granted.push(spec.item);
+        await sleep(100);
+      }
+    }
+  }
+
+  const arrowCount = countItemByName(held, 'arrow');
+  if (arrowCount < 8) {
+    const needArrows = 32 - arrowCount;
+    givePersonalItem(bot, 'arrow', needArrows);
+    granted.push(`arrowx${needArrows}`);
+    await sleep(120);
+  }
+
+  if (granted.length > 0) {
+    await sleep(250);
+  }
+
+  if (unlocked) {
+    try {
+      await equipBestArmor(bot);
+    } catch {
+      // ignore equip race
+    }
+  }
+
+  return { ok: true, ironKitUnlocked: unlocked, ironCount, granted };
+}

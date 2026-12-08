@@ -1,0 +1,425 @@
+/**
+ * 递归依赖合成解析器（深度 <= 4）：
+ * 基于 minecraft-data / bot.recipesAll 自动拆解木板、木棍、工作台、熔炉、台阶、工具、收纳袋、盾牌等合成树，
+ * 优先复用背包库存并从附近共享箱子借取缺失原料，按自底向上顺序合成并按需自动放置工作台。
+ */
+import minecraftData from 'minecraft-data';
+import { withdrawMacro, ensureCraftingTable } from './macros.js';
+
+function checkAborted(signal) {
+  if (signal?.aborted) {
+    const err = new Error('Macro aborted');
+    err.name = 'AbortError';
+    throw err;
+  }
+}
+
+function buildBotInventoryMap(bot) {
+  const map = new Map();
+  for (const item of bot?.inventory?.items?.() ?? []) {
+    if (!item || item.type == null) continue;
+    map.set(item.type, (map.get(item.type) || 0) + Number(item.count || 0));
+  }
+  return map;
+}
+
+function buildChestInventoryMap(baseState, mcData) {
+  const map = new Map();
+  const agg = baseState?.getAggregatedChestItems?.() || {};
+  for (const [name, count] of Object.entries(agg)) {
+    const def = mcData.itemsByName[name];
+    if (!def) continue;
+    const qty = Number(count || 0);
+    if (qty > 0) {
+      map.set(def.id, (map.get(def.id) || 0) + qty);
+    }
+  }
+  return map;
+}
+
+function getAllRecipesForItem(bot, mcData, itemId) {
+  if (typeof bot?.recipesAll === 'function') {
+    try {
+      const list = bot.recipesAll(itemId, null, true);
+      if (Array.isArray(list) && list.length > 0) return list;
+    } catch {
+      // fallback below
+    }
+  }
+
+  const rawList = mcData.recipes?.[itemId];
+  if (!Array.isArray(rawList)) return [];
+
+  return rawList.map((raw) => {
+    const deltaMap = new Map();
+    let slotsUsed = 0;
+    let requiresTable = false;
+
+    if (Array.isArray(raw.inShape)) {
+      if (raw.inShape.length > 2) requiresTable = true;
+      for (const row of raw.inShape) {
+        if (row.length > 2) requiresTable = true;
+        for (const cell of row) {
+          const id = typeof cell === 'object' && cell !== null ? cell.id : cell;
+          if (id != null && id !== -1) {
+            slotsUsed += 1;
+            deltaMap.set(id, (deltaMap.get(id) || 0) - 1);
+          }
+        }
+      }
+    }
+    if (Array.isArray(raw.ingredients)) {
+      slotsUsed += raw.ingredients.length;
+      for (const ing of raw.ingredients) {
+        const id = typeof ing === 'object' && ing !== null ? ing.id : ing;
+        if (id != null && id !== -1) {
+          deltaMap.set(id, (deltaMap.get(id) || 0) - 1);
+        }
+      }
+    }
+    if (slotsUsed > 4) requiresTable = true;
+
+    const resultId = raw.result?.id ?? itemId;
+    const resultCount = raw.result?.count ?? 1;
+    deltaMap.set(resultId, (deltaMap.get(resultId) || 0) + resultCount);
+
+    return {
+      result: { id: resultId, count: resultCount, metadata: raw.result?.metadata ?? null },
+      inShape: raw.inShape || null,
+      ingredients: raw.ingredients || null,
+      requiresTable,
+      delta: [...deltaMap.entries()].map(([id, count]) => ({ id, metadata: null, count })),
+    };
+  });
+}
+
+function scoreRecipe(recipe, simBot, simChest, hasTable) {
+  let score = 0;
+  if (recipe.requiresTable && !hasTable) score -= 5;
+  for (const d of recipe.delta || []) {
+    if (d.count >= 0) continue;
+    const need = -d.count;
+    const inBot = simBot.get(d.id) || 0;
+    const inChest = simChest.get(d.id) || 0;
+    score += Math.min(need, inBot) * 4 + Math.min(need, inChest) * 2;
+    if (inBot + inChest === 0) score -= 1;
+  }
+  return score;
+}
+
+function resolvePlanRecursive(
+  itemId,
+  qty,
+  depth,
+  maxDepth,
+  bot,
+  mcData,
+  simBot,
+  simChest,
+  withdrawNeeds,
+  flags,
+  visited
+) {
+  if (qty <= 0) return { ok: true, steps: [] };
+
+  let need = qty;
+  const haveBot = simBot.get(itemId) || 0;
+  if (haveBot >= need) {
+    simBot.set(itemId, haveBot - need);
+    return { ok: true, steps: [] };
+  }
+  if (haveBot > 0) {
+    simBot.set(itemId, 0);
+    need -= haveBot;
+  }
+
+  const haveChest = simChest.get(itemId) || 0;
+  if (haveChest > 0) {
+    const take = Math.min(haveChest, need);
+    simChest.set(itemId, haveChest - take);
+    withdrawNeeds.set(itemId, (withdrawNeeds.get(itemId) || 0) + take);
+    need -= take;
+    if (need <= 0) {
+      return { ok: true, steps: [] };
+    }
+  }
+
+  if (depth >= maxDepth || visited.has(itemId)) {
+    return { ok: false, missingId: itemId };
+  }
+
+  const recipes = getAllRecipesForItem(bot, mcData, itemId);
+  if (!recipes.length) {
+    return { ok: false, missingId: itemId };
+  }
+
+  const ranked = [...recipes].sort(
+    (a, b) => scoreRecipe(b, simBot, simChest, flags.hasTable) - scoreRecipe(a, simBot, simChest, flags.hasTable)
+  );
+
+  const nextVisited = new Set(visited);
+  nextVisited.add(itemId);
+  const tableItemId = mcData.itemsByName.crafting_table?.id;
+
+  for (const recipe of ranked.slice(0, 14)) {
+    const outCount = Math.max(1, recipe.result?.count || 1);
+    const batches = Math.ceil(need / outCount);
+
+    const branchBot = new Map(simBot);
+    const branchChest = new Map(simChest);
+    const branchWithdraw = new Map(withdrawNeeds);
+    const branchFlags = { ...flags };
+    const branchSteps = [];
+    let ok = true;
+
+    if (recipe.requiresTable && !branchFlags.hasTable) {
+      if (!tableItemId) {
+        ok = false;
+      } else {
+        const tableRes = resolvePlanRecursive(
+          tableItemId,
+          1,
+          depth + 1,
+          maxDepth,
+          bot,
+          mcData,
+          branchBot,
+          branchChest,
+          branchWithdraw,
+          branchFlags,
+          nextVisited
+        );
+        if (!tableRes.ok) {
+          ok = false;
+        } else {
+          branchSteps.push(...tableRes.steps);
+          branchFlags.hasTable = true;
+          branchFlags.needsPlaceTable = true;
+        }
+      }
+    }
+
+    if (ok) {
+      for (const d of recipe.delta || []) {
+        if (d.count >= 0) continue;
+        const ingQty = (-d.count) * batches;
+        const sub = resolvePlanRecursive(
+          d.id,
+          ingQty,
+          depth + 1,
+          maxDepth,
+          bot,
+          mcData,
+          branchBot,
+          branchChest,
+          branchWithdraw,
+          branchFlags,
+          nextVisited
+        );
+        if (!sub.ok) {
+          ok = false;
+          break;
+        }
+        branchSteps.push(...sub.steps);
+      }
+    }
+
+    if (!ok) continue;
+
+    const produced = batches * outCount;
+    const surplus = produced - need;
+    if (surplus > 0) {
+      branchBot.set(itemId, (branchBot.get(itemId) || 0) + surplus);
+    }
+    for (const d of recipe.delta || []) {
+      if (d.count > 0 && d.id !== itemId) {
+        branchBot.set(d.id, (branchBot.get(d.id) || 0) + d.count * batches);
+      }
+    }
+
+    branchSteps.push({
+      itemId,
+      itemName: mcData.items[itemId]?.name || String(itemId),
+      batches,
+      count: produced,
+      recipe,
+      requiresTable: Boolean(recipe.requiresTable),
+    });
+
+    // Commit chosen branch state back
+    simBot.clear();
+    for (const [k, v] of branchBot) simBot.set(k, v);
+    simChest.clear();
+    for (const [k, v] of branchChest) simChest.set(k, v);
+    withdrawNeeds.clear();
+    for (const [k, v] of branchWithdraw) withdrawNeeds.set(k, v);
+    Object.assign(flags, branchFlags);
+
+    return { ok: true, steps: branchSteps };
+  }
+
+  return { ok: false, missingId: itemId };
+}
+
+function collectCandidateLeafIngredients(bot, mcData, itemId, depth, maxDepth, seen = new Set(), out = new Set()) {
+  if (depth > maxDepth || seen.has(itemId)) return out;
+  seen.add(itemId);
+  const name = mcData.items[itemId]?.name;
+  if (name) out.add(name);
+  if (depth === maxDepth) return out;
+  const recipes = getAllRecipesForItem(bot, mcData, itemId);
+  for (const r of recipes.slice(0, 6)) {
+    for (const d of r.delta || []) {
+      if (d.count < 0) {
+        collectCandidateLeafIngredients(bot, mcData, d.id, depth + 1, maxDepth, seen, out);
+      }
+    }
+  }
+  return out;
+}
+
+/**
+ * 递归依赖合成主入口：
+ * - 先在虚拟背包 + 已知共享箱子库存中解析深度 <= 4 的配方依赖树
+ * - 若已知共享箱子摘要为空但附近实际存在箱子/木桶，先尝试从附近箱子补充原料再解析
+ * - 自底向上依次取出箱子原料、放置工作台并执行每步合成
+ */
+export async function recursiveCraft(
+  bot,
+  { item, count = 1, baseState, signal, maxDepth = 4 } = {}
+) {
+  checkAborted(signal);
+  const mcData = minecraftData(bot.version);
+  const itemName = String(item || '').replace(/^minecraft:/, '').trim().toLowerCase();
+  const targetDef = mcData.itemsByName[itemName];
+  if (!targetDef) {
+    return { ok: false, reason: 'unknown_item', item: itemName };
+  }
+
+  const qty = Math.max(1, Math.min(64, Number(count) || 1));
+  const tableBlockId = bot.registry?.blocksByName?.crafting_table?.id;
+  const nearbyTableBlock = tableBlockId
+    ? bot.findBlock({ matching: tableBlockId, maxDistance: 24 })
+    : null;
+
+  const tryBuildPlan = () => {
+    const simBot = buildBotInventoryMap(bot);
+    const simChest = buildChestInventoryMap(baseState, mcData);
+    const withdrawNeeds = new Map();
+    const flags = {
+      hasTable: Boolean(nearbyTableBlock),
+      needsPlaceTable: false,
+    };
+    const res = resolvePlanRecursive(
+      targetDef.id,
+      qty,
+      0,
+      maxDepth,
+      bot,
+      mcData,
+      simBot,
+      simChest,
+      withdrawNeeds,
+      flags,
+      new Set()
+    );
+    return { res, withdrawNeeds, flags };
+  };
+
+  let { res, withdrawNeeds, flags } = tryBuildPlan();
+
+  // 若共享箱子缓存尚未记录库存，但附近确有箱子/木桶，尝试顺手拉取候选原料再重算一次
+  if (!res.ok) {
+    const chestIds = ['chest', 'barrel']
+      .map((n) => bot.registry?.blocksByName?.[n]?.id)
+      .filter((id) => id !== undefined);
+    const hasPhysicalChest = chestIds.length > 0 && Boolean(bot.findBlock({ matching: chestIds, maxDistance: 24 }));
+    if (hasPhysicalChest) {
+      const candidateNames = collectCandidateLeafIngredients(bot, mcData, targetDef.id, 0, Math.min(2, maxDepth));
+      for (const cand of candidateNames) {
+        checkAborted(signal);
+        const have = bot.inventory.items()
+          .filter((i) => i.name === cand)
+          .reduce((acc, i) => acc + i.count, 0);
+        if (have < 16) {
+          try {
+            await withdrawMacro(bot, { item: cand, count: 16 - have, radius: 24, baseState, signal });
+          } catch (err) {
+            if (err.name === 'AbortError') throw err;
+          }
+        }
+      }
+      ({ res, withdrawNeeds, flags } = tryBuildPlan());
+    }
+  }
+
+  if (!res.ok) {
+    return { ok: false, reason: 'missing_materials_or_recipe', item: itemName };
+  }
+
+  // 1. 从共享箱子批量借取计划所需原料
+  for (const [ingId, needQty] of withdrawNeeds.entries()) {
+    checkAborted(signal);
+    const ingName = mcData.items[ingId]?.name;
+    if (!ingName || needQty <= 0) continue;
+    const wRes = await withdrawMacro(bot, {
+      item: ingName,
+      count: needQty,
+      radius: 24,
+      baseState,
+      signal,
+    });
+    if (!wRes.ok || wRes.withdrawn < needQty) {
+      return { ok: false, reason: `missing_${ingName}`, item: itemName };
+    }
+  }
+
+  // 2. 自底向上执行合成步骤，遇到需要工作台的步骤自动查找或放置工作台
+  let tableBlock = nearbyTableBlock;
+  const executed = [];
+
+  for (const step of res.steps) {
+    checkAborted(signal);
+    let activeTable = null;
+    if (step.requiresTable) {
+      if (!tableBlock) {
+        tableBlock = await ensureCraftingTable(bot, mcData, signal);
+      }
+      if (!tableBlock) {
+        return { ok: false, reason: 'no_crafting_table', item: itemName };
+      }
+      activeTable = tableBlock;
+    }
+
+    // 在实际执行前用真实背包再确认一次对应配方是否可用
+    const itemId = step.itemId;
+    let liveRecipe = step.recipe;
+    if (typeof bot.recipesFor === 'function') {
+      const valid = bot.recipesFor(itemId, null, 1, activeTable);
+      if (valid.length > 0) {
+        liveRecipe = valid[0];
+      }
+    }
+
+    try {
+      await bot.craft(liveRecipe, step.batches, activeTable);
+      executed.push(`${step.itemName}x${step.count}`);
+      console.log(`[RecursiveCraft] 合成中间/目标产物: ${step.itemName} x${step.count}`);
+    } catch (err) {
+      if (err.name === 'AbortError') throw err;
+      return { ok: false, reason: err.message, item: itemName };
+    }
+  }
+
+  // 若方案规划了需要放置工作台但最终产物不是工作台且还没用过，仅按需放置即可（上面的 step.requiresTable 已覆盖）
+  if (flags.needsPlaceTable && !tableBlock && itemName === 'crafting_table') {
+    // target itself was crafting_table, no placement required
+  }
+
+  return {
+    ok: true,
+    item: itemName,
+    count: qty,
+    steps: executed,
+  };
+}

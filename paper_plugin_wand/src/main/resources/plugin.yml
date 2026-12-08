@@ -1,0 +1,50 @@
+name: GeminiVillageWand
+main: com.geminicat.wand.GeminiVillageWandPlugin
+version: 1.0.0
+api-version: '1.21'
+description: GeminiCat Village Wand for Millénaire blueprint preview, build, and upgrade
+authors: [GeminiCat]
+commands:
+  wand:
+    description: 获得或查看千年村庄营造权杖
+    aliases: [millwand, villagewand]
+    usage: /wand
+  millfood:
+    description: 发放或领取千年村庄特色美食
+    usage: /millfood <player> <foodId|random> [count]
+    permission: geminicat.millfood.use
+  millblock:
+    description: 发放或领取千年村庄原生建筑方块
+    usage: /millblock <player> <millBlockId|sample_pack> [count]
+    permission: geminicat.millblock.use
+  millprotect:
+    description: 管理出生点与村庄建筑防爆炸保护区域及防苦力怕配置
+    usage: /millprotect <list|add|remove|spawnradius|botname|status> ...
+    permission: geminicat.millprotect.use
+  millshop:
+    description: 管理诺曼商铺/工坊每小时自动补货建筑注册表
+    usage: /millshop <list|status|register|restock|remove> ...
+    permission: geminicat.millshop.use
+  millmarvel:
+    description: 查看末影龙里程碑与诺曼巴黎圣母院奇观权杖状态（只读）
+    usage: /millmarvel [status]
+    permission: geminicat.millmarvel.use
+permissions:
+  geminicat.wand.use:
+    description: Allow using the GeminiCat village wand
+    default: true
+  geminicat.millfood.use:
+    description: Allow giving Millenaire specialty foods
+    default: op
+  geminicat.millblock.use:
+    description: Allow giving Millenaire custom blocks
+    default: op
+  geminicat.millprotect.use:
+    description: Allow managing explosion protection regions and anti-creeper aura
+    default: op
+  geminicat.millshop.use:
+    description: Allow managing hourly Norman shop chest restocks
+    default: op
+  geminicat.millmarvel.use:
+    description: Allow viewing Ender Dragon Notre Dame marvel milestone status
+    default: true

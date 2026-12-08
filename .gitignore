@@ -26,3 +26,8 @@ paper_server_1.21.11/
 Thumbs.db
 *.tmp
 *.bak
+
+# Orchestrator ledgers & local Java plugin build artifacts
+.argon/
+paper_plugin_wand/build/
+paper_plugin_wand/tools/

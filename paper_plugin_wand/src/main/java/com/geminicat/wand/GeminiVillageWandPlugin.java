@@ -1,0 +1,2866 @@
+package com.geminicat.wand;
+
+import com.google.gson.Gson;
+import com.google.gson.GsonBuilder;
+import com.google.gson.JsonArray;
+import com.google.gson.JsonElement;
+import com.google.gson.JsonObject;
+import com.google.gson.JsonParser;
+import org.bukkit.Bukkit;
+import org.bukkit.Instrument;
+import org.bukkit.Location;
+import org.bukkit.Material;
+import org.bukkit.NamespacedKey;
+import org.bukkit.Note;
+import org.bukkit.Particle;
+import org.bukkit.Registry;
+import org.bukkit.Sound;
+import org.bukkit.World;
+import org.bukkit.block.Block;
+import org.bukkit.block.BlockState;
+import org.bukkit.block.Container;
+import org.bukkit.block.data.type.NoteBlock;
+import org.bukkit.command.Command;
+import org.bukkit.command.CommandSender;
+import org.bukkit.command.ConsoleCommandSender;
+import org.bukkit.enchantments.Enchantment;
+import org.bukkit.entity.Creeper;
+import org.bukkit.entity.EnderDragon;
+import org.bukkit.entity.Entity;
+import org.bukkit.entity.Player;
+import org.bukkit.entity.Wither;
+import org.bukkit.event.Event;
+import org.bukkit.event.EventHandler;
+import org.bukkit.event.EventPriority;
+import org.bukkit.event.Listener;
+import org.bukkit.event.block.Action;
+import org.bukkit.event.block.BlockExplodeEvent;
+import org.bukkit.event.block.BlockPhysicsEvent;
+import org.bukkit.event.block.BlockPlaceEvent;
+import org.bukkit.event.block.NotePlayEvent;
+import org.bukkit.event.entity.EntityChangeBlockEvent;
+import org.bukkit.event.entity.EntityDeathEvent;
+import org.bukkit.event.entity.EntityExplodeEvent;
+import org.bukkit.event.entity.EntityTargetLivingEntityEvent;
+import org.bukkit.event.inventory.InventoryClickEvent;
+import org.bukkit.event.player.PlayerAdvancementDoneEvent;
+import org.bukkit.event.player.PlayerInteractEvent;
+import org.bukkit.event.player.PlayerItemConsumeEvent;
+import org.bukkit.event.player.PlayerJoinEvent;
+import org.bukkit.inventory.DoubleChestInventory;
+import org.bukkit.inventory.EquipmentSlot;
+import org.bukkit.inventory.Inventory;
+import org.bukkit.inventory.InventoryHolder;
+import org.bukkit.inventory.ItemFlag;
+import org.bukkit.inventory.ItemStack;
+import org.bukkit.inventory.meta.ItemMeta;
+import org.bukkit.inventory.meta.components.FoodComponent;
+import org.bukkit.persistence.PersistentDataContainer;
+import org.bukkit.persistence.PersistentDataType;
+import org.bukkit.plugin.java.JavaPlugin;
+import org.bukkit.potion.PotionEffect;
+import org.bukkit.potion.PotionEffectType;
+import org.bukkit.scheduler.BukkitRunnable;
+import org.bukkit.scheduler.BukkitTask;
+import org.bukkit.util.Vector;
+
+import java.io.File;
+import java.io.InputStream;
+import java.io.InputStreamReader;
+import java.net.URI;
+import java.net.http.HttpClient;
+import java.net.http.HttpRequest;
+import java.net.http.HttpResponse;
+import java.nio.charset.StandardCharsets;
+import java.nio.file.Files;
+import java.time.Duration;
+import java.time.Instant;
+import java.util.ArrayList;
+import java.util.HashSet;
+import java.util.LinkedHashMap;
+import java.util.List;
+import java.util.Locale;
+import java.util.Map;
+import java.util.Set;
+import java.util.UUID;
+import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.ThreadLocalRandom;
+
+public final class GeminiVillageWandPlugin extends JavaPlugin implements Listener {
+
+    private static final String BOT_BASE_URL = "http://127.0.0.1:8766";
+    private static final String GUI_TITLE = "§6✦ 千年村庄 · 营造与升级总览 ✦";
+    private static final String WAND_DISPLAY_NAME = "§6✦ 千年村庄·营造权杖 ✦";
+    private static final String MARVEL_WAND_DISPLAY_NAME = "§d✦ 诺曼奇观·巴黎圣母院专属权杖 ✦";
+    private static final String NOTRE_DAME_ID = "norman_notre_dame";
+    private static final BlueprintSummary NOTRE_DAME_SUMMARY = new BlueprintSummary(
+            NOTRE_DAME_ID,
+            "诺曼奇观·巴黎圣母院",
+            "norman",
+            "END_ROD",
+            48,
+            53,
+            112,
+            1,
+            0,
+            -1,
+            "marvel",
+            "",
+            ""
+    );
+    private static final long CATALOG_CACHE_TTL_MS = 10_000L;
+    private static final long CONFIRM_WINDOW_MS = 8_000L;
+    private static final int PREVIEW_MAX_TICKS = 200; // 10 seconds at 20 TPS
+    private static final Set<Instrument> MILLENAIRE_INSTRUMENTS = Set.of(
+            Instrument.BANJO,
+            Instrument.DIDGERIDOO,
+            Instrument.COW_BELL,
+            Instrument.IRON_XYLOPHONE
+    );
+    private static final List<String> SAMPLE_PACK_IDS = List.of(
+            "timber_frame_cross",
+            "timber_frame_plain",
+            "thatch",
+            "byzantine_mosaic_red",
+            "paper_wall"
+    );
+
+    private static final int DEFAULT_SPAWN_PROTECTION_RADIUS = 32;
+    private static final int DEFAULT_BUILDING_BUFFER = 8;
+    private static final int MARVEL_BUILDING_BUFFER = 12;
+    private static final double CREEPER_REPEL_RADIUS = 10.0;
+    private static final double CREEPER_FLEE_SPEED = 1.35;
+    private static final long SHOP_RESTOCK_INTERVAL_MS = 3_600_000L;
+    private static final int GUI_PAGE_SIZE = 45;
+
+    private final Gson gson = new GsonBuilder().setPrettyPrinting().create();
+    private final HttpClient httpClient = HttpClient.newBuilder()
+            .connectTimeout(Duration.ofSeconds(3))
+            .build();
+
+    private NamespacedKey wandKey;
+    private NamespacedKey blueprintKey;
+    private NamespacedKey millBlockSpecKey;
+    private NamespacedKey millFoodKey;
+    private NamespacedKey marvelWandKey;
+    private NamespacedKey marvelTokenKey;
+
+    private final Map<String, MillBlockDef> millBlocksById = new LinkedHashMap<>();
+    private final List<MillBlockDef> millBlocks = new ArrayList<>();
+    private final Map<String, MillFoodDef> millFoodsById = new LinkedHashMap<>();
+    private final List<MillFoodDef> millFoods = new ArrayList<>();
+
+    private final Map<UUID, PreviewState> activePreviews = new ConcurrentHashMap<>();
+    private final Map<UUID, List<BlueprintSummary>> playerGuiLayouts = new ConcurrentHashMap<>();
+    private final Map<UUID, Integer> playerGuiPages = new ConcurrentHashMap<>();
+    private final Map<String, ProtectedRegion> protectedRegions = new ConcurrentHashMap<>();
+    private final Map<String, ShopBuildingRecord> shopBuildings = new ConcurrentHashMap<>();
+
+    private File protectedRegionsFile;
+    private File shopBuildingsFile;
+    private File milestonesFile;
+    private volatile int spawnProtectionRadius = DEFAULT_SPAWN_PROTECTION_RADIUS;
+    private volatile String botUsername = "GeminiCat";
+    private volatile boolean dragonSlain = false;
+    private volatile String dragonSlainAt = "";
+    private volatile String dragonSlainBy = "";
+    private volatile boolean notreDameWandGranted = false;
+    private volatile String notreDameWandGrantedTo = "";
+    private volatile String notreDameWandToken = "";
+    private volatile boolean notreDameWandConsumed = false;
+    private volatile String notreDameBuiltAt = "";
+    private volatile String notreDameAnchor = "";
+    private volatile boolean notreDamePendingGrant = false;
+    private volatile boolean notreDameConfirmPending = false;
+    private BukkitTask creeperRepelTask;
+    private BukkitTask shopRestockTask;
+
+    private volatile List<BlueprintSummary> cachedCatalog = defaultCatalog();
+    private volatile long catalogFetchedAtMs = 0L;
+
+    @Override
+    public void onEnable() {
+        this.wandKey = NamespacedKey.fromString("geminicat:village_wand");
+        this.blueprintKey = NamespacedKey.fromString("geminicat:selected_blueprint");
+        this.millBlockSpecKey = NamespacedKey.fromString("geminicat:mill_block_spec");
+        this.millFoodKey = NamespacedKey.fromString("geminicat:mill_food");
+        this.marvelWandKey = NamespacedKey.fromString("geminicat:notre_dame_wand");
+        this.marvelTokenKey = NamespacedKey.fromString("geminicat:notre_dame_token");
+        this.protectedRegionsFile = new File(getDataFolder(), "protected_regions.json");
+        this.shopBuildingsFile = new File(getDataFolder(), "shop_buildings.json");
+        this.milestonesFile = new File(getDataFolder(), "milestones.json");
+        loadMillenaireBlocks();
+        loadMillenaireFoods();
+        loadProtectedRegions();
+        loadShopBuildings();
+        loadMilestones();
+        Bukkit.getPluginManager().registerEvents(this, this);
+        this.creeperRepelTask = Bukkit.getScheduler().runTaskTimer(this, this::tickCreeperRepel, 4L, 4L);
+        this.shopRestockTask = Bukkit.getScheduler().runTaskTimer(this, this::tickShopRestocks, 200L, 1200L);
+        getLogger().info("GeminiVillageWand enabled (" + millBlocks.size() + " Millenaire blocks, "
+                + millFoods.size() + " foods, " + protectedRegions.size() + " protected regions, "
+                + shopBuildings.size() + " shop buildings, spawnRadius="
+                + spawnProtectionRadius + ", antiCreeperBot=" + botUsername + ").");
+    }
+
+    @Override
+    public void onDisable() {
+        if (creeperRepelTask != null) {
+            creeperRepelTask.cancel();
+            creeperRepelTask = null;
+        }
+        if (shopRestockTask != null) {
+            shopRestockTask.cancel();
+            shopRestockTask = null;
+        }
+        for (PreviewState state : activePreviews.values()) {
+            if (state.task != null) {
+                state.task.cancel();
+            }
+        }
+        activePreviews.clear();
+        playerGuiLayouts.clear();
+        playerGuiPages.clear();
+        saveProtectedRegions();
+        saveShopBuildings();
+        saveMilestones();
+    }
+
+    @Override
+    public boolean onCommand(CommandSender sender, Command command, String label, String[] args) {
+        String cmdName = command.getName().toLowerCase(Locale.ROOT);
+        if ("millblock".equals(cmdName)) {
+            return handleMillBlockCommand(sender, args);
+        }
+        if ("millfood".equals(cmdName)) {
+            return handleMillFoodCommand(sender, args);
+        }
+        if ("millprotect".equals(cmdName)) {
+            return handleMillProtectCommand(sender, args);
+        }
+        if ("millshop".equals(cmdName)) {
+            return handleMillShopCommand(sender, args);
+        }
+        if ("millmarvel".equals(cmdName)) {
+            return handleMillMarvelCommand(sender, args);
+        }
+        if (!(sender instanceof Player player)) {
+            sender.sendMessage("Only players can use /wand.");
+            return true;
+        }
+        giveWandIfMissing(player, true);
+        return true;
+    }
+
+    @EventHandler(priority = EventPriority.HIGHEST, ignoreCancelled = true)
+    public void onBlockPhysics(BlockPhysicsEvent event) {
+        if (isMillenaireCustomBlock(event.getBlock())) {
+            event.setCancelled(true);
+        }
+    }
+
+    @EventHandler(priority = EventPriority.HIGHEST, ignoreCancelled = true)
+    public void onNotePlay(NotePlayEvent event) {
+        if (isMillenaireCustomBlock(event.getBlock())) {
+            event.setCancelled(true);
+        }
+    }
+
+    @EventHandler(priority = EventPriority.HIGHEST, ignoreCancelled = true)
+    public void onEntityExplode(EntityExplodeEvent event) {
+        if (event.blockList().isEmpty()) {
+            return;
+        }
+        event.blockList().removeIf(this::isBlockProtectedFromExplosion);
+    }
+
+    @EventHandler(priority = EventPriority.HIGHEST, ignoreCancelled = true)
+    public void onBlockExplode(BlockExplodeEvent event) {
+        if (event.blockList().isEmpty()) {
+            return;
+        }
+        event.blockList().removeIf(this::isBlockProtectedFromExplosion);
+    }
+
+    @EventHandler(priority = EventPriority.HIGHEST, ignoreCancelled = true)
+    public void onEntityChangeBlock(EntityChangeBlockEvent event) {
+        if (event.getEntity() instanceof Wither && isBlockProtectedFromExplosion(event.getBlock())) {
+            event.setCancelled(true);
+        }
+    }
+
+    @EventHandler(priority = EventPriority.HIGHEST, ignoreCancelled = true)
+    public void onEntityTargetLivingEntity(EntityTargetLivingEntityEvent event) {
+        if (!(event.getEntity() instanceof Creeper creeper)) {
+            return;
+        }
+        if (event.getTarget() != null && isGeminiCatBot(event.getTarget())) {
+            event.setCancelled(true);
+            defuseCreeper(creeper);
+        }
+    }
+
+    @EventHandler(priority = EventPriority.HIGHEST, ignoreCancelled = true)
+    public void onBlockPlace(BlockPlaceEvent event) {
+        ItemStack item = event.getItemInHand();
+        if (item == null || !item.hasItemMeta()) {
+            return;
+        }
+        ItemMeta meta = item.getItemMeta();
+        if (meta == null) {
+            return;
+        }
+        String spec = meta.getPersistentDataContainer().get(millBlockSpecKey, PersistentDataType.STRING);
+        if (spec == null || spec.isBlank()) {
+            return;
+        }
+        String[] parts = spec.split(",", 2);
+        if (parts.length != 2) {
+            return;
+        }
+        try {
+            Instrument instrument = Instrument.valueOf(parts[0].trim().toUpperCase(Locale.ROOT));
+            int noteVal = Math.max(0, Math.min(24, Integer.parseInt(parts[1].trim())));
+            Block placed = event.getBlockPlaced();
+            NoteBlock nb = (NoteBlock) Material.NOTE_BLOCK.createBlockData();
+            nb.setInstrument(instrument);
+            nb.setNote(new Note(noteVal));
+            nb.setPowered(true);
+            placed.setBlockData(nb, false);
+        } catch (Exception ex) {
+            getLogger().warning("Failed to apply mill_block_spec '" + spec + "': " + ex.getMessage());
+        }
+    }
+
+    @EventHandler(ignoreCancelled = true)
+    public void onPlayerItemConsume(PlayerItemConsumeEvent event) {
+        ItemStack item = event.getItem();
+        if (item == null || !item.hasItemMeta()) {
+            return;
+        }
+        ItemMeta meta = item.getItemMeta();
+        if (meta == null) {
+            return;
+        }
+        String foodId = meta.getPersistentDataContainer().get(millFoodKey, PersistentDataType.STRING);
+        if (foodId == null || foodId.isBlank()) {
+            return;
+        }
+        MillFoodDef def = millFoodsById.get(foodId.toLowerCase(Locale.ROOT));
+        if (def == null) {
+            return;
+        }
+        Player player = event.getPlayer();
+        for (FoodEffectDef eff : def.effects) {
+            PotionEffectType type = resolvePotionEffectType(eff.type);
+            if (type != null) {
+                player.addPotionEffect(new PotionEffect(type, eff.durationTicks, eff.amplifier));
+            }
+        }
+        player.playSound(player.getLocation(), Sound.ENTITY_PLAYER_LEVELUP, 0.5f, 1.4f);
+        player.sendActionBar("§6🍽 享用了猫猫准备的「" + def.zhName + "」，浑身暖洋洋充满干劲！");
+    }
+
+    @EventHandler
+    public void onPlayerJoin(PlayerJoinEvent event) {
+        Player player = event.getPlayer();
+        Bukkit.getScheduler().runTaskLater(this, () -> {
+            if (player.isOnline()) {
+                giveWandIfMissing(player, false);
+                if (notreDamePendingGrant && !notreDameWandGranted && !notreDameWandConsumed && !isGeminiCatBot(player)) {
+                    tryUnlockNotreDameMilestone(player, player.getLocation(), "pending_join_grant");
+                }
+            }
+        }, 20L);
+    }
+
+    @EventHandler(priority = EventPriority.MONITOR, ignoreCancelled = true)
+    public void onEntityDeath(EntityDeathEvent event) {
+        if (event.getEntity() instanceof EnderDragon dragon) {
+            tryUnlockNotreDameMilestone(dragon.getKiller(), dragon.getLocation(), "ender_dragon_death");
+        }
+    }
+
+    @EventHandler(priority = EventPriority.MONITOR)
+    public void onPlayerAdvancementDone(PlayerAdvancementDoneEvent event) {
+        if ("minecraft:end/kill_dragon".equals(event.getAdvancement().getKey().toString())) {
+            tryUnlockNotreDameMilestone(event.getPlayer(), event.getPlayer().getLocation(), "advancement_kill_dragon");
+        }
+    }
+
+    @EventHandler
+    public void onPlayerInteract(PlayerInteractEvent event) {
+        if (event.getHand() != EquipmentSlot.HAND) {
+            return;
+        }
+        ItemStack item = event.getItem();
+        if (isNotreDameWand(item)) {
+            handleNotreDameWandInteract(event, item);
+            return;
+        }
+        if (!isVillageWand(item)) {
+            if (event.getAction() == Action.RIGHT_CLICK_BLOCK && isMillenaireCustomBlock(event.getClickedBlock())) {
+                if (item == null || !item.getType().isBlock()) {
+                    event.setUseInteractedBlock(Event.Result.DENY);
+                }
+            }
+            return;
+        }
+        Action action = event.getAction();
+        if (action != Action.RIGHT_CLICK_AIR && action != Action.RIGHT_CLICK_BLOCK) {
+            return;
+        }
+        event.setCancelled(true);
+        Player player = event.getPlayer();
+
+        if (player.isSneaking() || action == Action.RIGHT_CLICK_AIR || event.getClickedBlock() == null) {
+            openCatalogGui(player);
+            return;
+        }
+
+        Block clicked = event.getClickedBlock();
+        Location anchor = new Location(clicked.getWorld(), clicked.getX(), clicked.getY() + 1.0, clicked.getZ());
+        String lookDir = yawToCardinal(player.getLocation().getYaw());
+        String doorFacing = oppositeCardinal(lookDir);
+        String blueprintId = getSelectedBlueprintId(item);
+        BlueprintSummary bp = findBlueprint(blueprintId);
+
+        PreviewState existing = activePreviews.get(player.getUniqueId());
+        long now = System.currentTimeMillis();
+        if (existing != null
+                && !NOTRE_DAME_ID.equals(existing.blueprintId())
+                && (now - existing.timestampMs) <= CONFIRM_WINDOW_MS
+                && existing.anchor.getWorld() != null
+                && existing.anchor.getWorld().equals(anchor.getWorld())
+                && existing.anchor.distanceSquared(anchor) <= 9.0) {
+            if (existing.task != null) {
+                existing.task.cancel();
+            }
+            activePreviews.remove(player.getUniqueId());
+            player.playSound(player.getLocation(), Sound.ENTITY_PLAYER_LEVELUP, 0.7f, 1.3f);
+            player.sendActionBar("§a✔ 已确认开工/升级指令，正在通知猫猫建筑师...");
+            sendBuildOrUpgradeAction(player, bp, existing.anchor, existing.lookDir, existing.doorFacing);
+            return;
+        }
+
+        startPreview(player, bp, anchor, lookDir, doorFacing);
+    }
+
+    @EventHandler
+    public void onInventoryClick(InventoryClickEvent event) {
+        if (!(event.getWhoClicked() instanceof Player player)) {
+            return;
+        }
+        if (!(event.getInventory().getHolder() instanceof WandGuiHolder)) {
+            return;
+        }
+        event.setCancelled(true);
+        if (event.getClickedInventory() == null || !event.getClickedInventory().equals(event.getView().getTopInventory())) {
+            return;
+        }
+        int slot = event.getRawSlot();
+        if (slot < 0 || slot >= 54) {
+            return;
+        }
+
+        List<BlueprintSummary> items = playerGuiLayouts.getOrDefault(player.getUniqueId(), cachedCatalog);
+        int totalPages = Math.max(1, (int) Math.ceil(items.size() / (double) GUI_PAGE_SIZE));
+        int page = Math.max(0, Math.min(totalPages - 1, playerGuiPages.getOrDefault(player.getUniqueId(), 0)));
+
+        if (slot < GUI_PAGE_SIZE) {
+            int idx = page * GUI_PAGE_SIZE + slot;
+            if (idx >= 0 && idx < items.size()) {
+                BlueprintSummary chosen = items.get(idx);
+                updateHeldWandBlueprint(player, chosen);
+                player.playSound(player.getLocation(), Sound.UI_BUTTON_CLICK, 1.0f, 1.1f);
+                player.sendMessage("§6[营造权杖] §f已选择蓝图: §e" + chosen.name + " §7(" + chosen.id + ", " + chosen.width + "x" + chosen.height + "x" + chosen.depth + ")");
+                player.closeInventory();
+            }
+            return;
+        }
+
+        player.playSound(player.getLocation(), Sound.UI_BUTTON_CLICK, 1.0f, 1.0f);
+        String selectedBp = getSelectedBlueprintFromInventory(player);
+        PreviewState preview = activePreviews.get(player.getUniqueId());
+
+        switch (slot) {
+            case 45 -> {
+                if (page > 0) {
+                    playerGuiPages.put(player.getUniqueId(), page - 1);
+                    renderGuiOnMainThread(player, items);
+                }
+            }
+            case 46 -> {
+                player.closeInventory();
+                BlueprintSummary chosenBp = findBlueprint(selectedBp);
+                if (preview == null) {
+                    Location loc = player.getLocation().getBlock().getLocation();
+                    String lookDir = yawToCardinal(player.getLocation().getYaw());
+                    String doorFacing = oppositeCardinal(lookDir);
+                    sendBuildOrUpgradeAction(player, chosenBp, loc, lookDir, doorFacing);
+                } else {
+                    if (preview.task != null) {
+                        preview.task.cancel();
+                    }
+                    activePreviews.remove(player.getUniqueId());
+                    sendBuildOrUpgradeAction(player, chosenBp, preview.anchor, preview.lookDir, preview.doorFacing);
+                }
+            }
+            case 47 -> {
+                player.closeInventory();
+                giveMillBlockSamplePack(player, 16);
+            }
+            case 48 -> {
+                player.closeInventory();
+                sendSimpleAction(player, "upgrade_nearest", selectedBp);
+            }
+            case 49 -> {
+                player.closeInventory();
+                sendSimpleAction(player, "toggle_pause", selectedBp);
+            }
+            case 50 -> {
+                player.closeInventory();
+                sendSimpleAction(player, "status", selectedBp);
+            }
+            case 51 -> {
+                player.closeInventory();
+                sendSimpleAction(player, "gift_food", selectedBp);
+            }
+            case 52 -> {
+                player.closeInventory();
+                sendSimpleAction(player, "stop", selectedBp);
+            }
+            case 53 -> {
+                if ((page + 1) * GUI_PAGE_SIZE < items.size()) {
+                    playerGuiPages.put(player.getUniqueId(), page + 1);
+                    renderGuiOnMainThread(player, items);
+                } else {
+                    catalogFetchedAtMs = 0L;
+                    openCatalogGui(player);
+                }
+            }
+            default -> {
+            }
+        }
+    }
+
+    private void startPreview(Player player, BlueprintSummary bp, Location anchor, String lookDir, String doorFacing) {
+        PreviewState prev = activePreviews.remove(player.getUniqueId());
+        if (prev != null && prev.task != null) {
+            prev.task.cancel();
+        }
+
+        int[] box = computeBoundingBox(anchor, bp, lookDir, doorFacing);
+        int surfaceY = anchor.getBlockY();
+        Location entrance = computeEntrance(anchor, lookDir);
+
+        BukkitRunnable runnable = new BukkitRunnable() {
+            int ticks = 0;
+
+            @Override
+            public void run() {
+                if (!player.isOnline() || ticks >= PREVIEW_MAX_TICKS) {
+                    activePreviews.remove(player.getUniqueId());
+                    cancel();
+                    return;
+                }
+                renderBoundingParticles(player, box[0], box[1], box[2], box[3], box[4], box[5], surfaceY, entrance);
+                ticks += 10;
+            }
+        };
+        runnable.runTaskTimer(this, 0L, 10L);
+
+        activePreviews.put(player.getUniqueId(), new PreviewState(bp.id, anchor, lookDir, doorFacing, System.currentTimeMillis(), runnable));
+        player.playSound(player.getLocation(), Sound.BLOCK_NOTE_BLOCK_CHIME, 0.8f, 1.2f);
+        String basementNote = bp.groundLevel < -1 ? " · 含地下室" : "";
+        player.sendActionBar("§e✦ 预览 [" + bp.name + "] (" + bp.width + "x" + bp.height + "x" + bp.depth + ", 门朝向 " + doorFacing + " (面向你)" + basementNote + ") — 8秒内再右键确认开工");
+        player.sendMessage("§6[营造权杖] §e预览蓝图 §f" + bp.name + " §7(西北角锚点 " + box[0] + "," + box[2] + "," + box[4]
+                + ", 占用 X:" + box[0] + "~" + box[1] + " Y:" + box[2] + "~" + box[3] + " Z:" + box[4] + "~" + box[5]
+                + ", 门朝向 " + doorFacing + " (面向你)" + basementNote + ")。§a8秒内再次右键地面确认开工/升级，§7或潜行右键打开菜单。");
+    }
+
+    private void renderBoundingParticles(Player player, int minX, int maxX, int minY, int maxY, int minZ, int maxZ, int surfaceY, Location entrance) {
+        World world = player.getWorld();
+        double yGround = surfaceY + 0.15;
+        double yTop = maxY + 0.15;
+
+        // 4 ground-level edges along X and Z at surfaceY + 0.15 (clear even for basement buildings)
+        for (int x = minX; x <= maxX; x++) {
+            player.spawnParticle(Particle.END_ROD, new Location(world, x + 0.5, yGround, minZ + 0.5), 1, 0, 0, 0, 0);
+            player.spawnParticle(Particle.END_ROD, new Location(world, x + 0.5, yGround, maxZ + 0.5), 1, 0, 0, 0, 0);
+        }
+        for (int z = minZ; z <= maxZ; z++) {
+            player.spawnParticle(Particle.END_ROD, new Location(world, minX + 0.5, yGround, z + 0.5), 1, 0, 0, 0, 0);
+            player.spawnParticle(Particle.END_ROD, new Location(world, maxX + 0.5, yGround, z + 0.5), 1, 0, 0, 0, 0);
+        }
+
+        // 4 vertical corner pillars from minY to maxY
+        int[][] corners = {{minX, minZ}, {maxX, minZ}, {minX, maxZ}, {maxX, maxZ}};
+        for (int[] c : corners) {
+            for (int y = minY; y <= maxY; y++) {
+                player.spawnParticle(Particle.END_ROD, new Location(world, c[0] + 0.5, y + 0.2, c[1] + 0.5), 1, 0, 0, 0, 0);
+            }
+            // Top corners hint
+            player.spawnParticle(Particle.END_ROD, new Location(world, c[0] + 0.5, yTop, c[1] + 0.5), 1, 0, 0, 0, 0);
+        }
+
+        // Entrance indicator
+        player.spawnParticle(Particle.HAPPY_VILLAGER, entrance.clone().add(0.5, 1.0, 0.5), 4, 0.25, 0.3, 0.25, 0.01);
+    }
+
+    private static int cardinalToIndex(String facing) {
+        if (facing == null) {
+            return 0;
+        }
+        return switch (facing.trim().toLowerCase(Locale.ROOT)) {
+            case "east", "1" -> 1;
+            case "south", "2" -> 2;
+            case "west", "3" -> 3;
+            default -> 0;
+        };
+    }
+
+    private static String oppositeCardinal(String facing) {
+        if (facing == null) {
+            return "south";
+        }
+        return switch (facing.trim().toLowerCase(Locale.ROOT)) {
+            case "north", "0" -> "south";
+            case "south", "2" -> "north";
+            case "east", "1" -> "west";
+            case "west", "3" -> "east";
+            default -> "south";
+        };
+    }
+
+    private int[] computeBoundingBox(Location clickedAbove, BlueprintSummary bp, String lookDir, String doorFacing) {
+        int ax = clickedAbove.getBlockX();
+        int ay = clickedAbove.getBlockY();
+        int az = clickedAbove.getBlockZ();
+        int srcOri = ((bp.orientation % 4) + 4) % 4;
+        int dstOri = cardinalToIndex(doorFacing);
+        int steps = ((dstOri - srcOri) % 4 + 4) % 4;
+        int rotW = (steps % 2 == 1) ? bp.depth : bp.width;
+        int rotD = (steps % 2 == 1) ? bp.width : bp.depth;
+        int minX, maxX, minZ, maxZ;
+        switch (lookDir) {
+            case "north" -> { // player looking -Z
+                minX = ax - rotW / 2;
+                maxX = minX + rotW - 1;
+                maxZ = az - 1;
+                minZ = maxZ - rotD + 1;
+            }
+            case "south" -> { // player looking +Z
+                minX = ax - rotW / 2;
+                maxX = minX + rotW - 1;
+                minZ = az + 1;
+                maxZ = minZ + rotD - 1;
+            }
+            case "east" -> { // player looking +X
+                minX = ax + 1;
+                maxX = minX + rotW - 1;
+                minZ = az - rotD / 2;
+                maxZ = minZ + rotD - 1;
+            }
+            default -> { // west (-X)
+                maxX = ax - 1;
+                minX = maxX - rotW + 1;
+                minZ = az - rotD / 2;
+                maxZ = minZ + rotD - 1;
+            }
+        }
+        int yOffset = Math.min(0, bp.groundLevel + 1);
+        int minY = ay + yOffset;
+        int maxY = minY + Math.max(1, bp.height) - 1;
+        return new int[]{minX, maxX, minY, maxY, minZ, maxZ};
+    }
+
+    private Location computeEntrance(Location anchor, String facing) {
+        int ax = anchor.getBlockX();
+        int ay = anchor.getBlockY();
+        int az = anchor.getBlockZ();
+        return switch (facing) {
+            case "north" -> new Location(anchor.getWorld(), ax, ay, az - 1);
+            case "south" -> new Location(anchor.getWorld(), ax, ay, az + 1);
+            case "east" -> new Location(anchor.getWorld(), ax + 1, ay, az);
+            default -> new Location(anchor.getWorld(), ax - 1, ay, az);
+        };
+    }
+
+    private void openCatalogGui(Player player) {
+        long now = System.currentTimeMillis();
+        if (now - catalogFetchedAtMs <= CATALOG_CACHE_TTL_MS && !cachedCatalog.isEmpty()) {
+            renderGuiOnMainThread(player, cachedCatalog);
+            return;
+        }
+
+        player.sendActionBar("§7正在加载村庄蓝图目录...");
+        HttpRequest req = HttpRequest.newBuilder()
+                .uri(URI.create(BOT_BASE_URL + "/wand/catalog"))
+                .timeout(Duration.ofSeconds(3))
+                .GET()
+                .build();
+
+        httpClient.sendAsync(req, HttpResponse.BodyHandlers.ofString(StandardCharsets.UTF_8))
+                .whenComplete((resp, err) -> {
+                    List<BlueprintSummary> resolved = cachedCatalog;
+                    if (err == null && resp != null && resp.statusCode() >= 200 && resp.statusCode() < 300) {
+                        List<BlueprintSummary> parsed = parseCatalogResponse(resp.body());
+                        if (!parsed.isEmpty()) {
+                            cachedCatalog = parsed;
+                            catalogFetchedAtMs = System.currentTimeMillis();
+                            resolved = parsed;
+                        }
+                    }
+                    final List<BlueprintSummary> finalList = resolved;
+                    Bukkit.getScheduler().runTask(this, () -> {
+                        if (player.isOnline()) {
+                            renderGuiOnMainThread(player, finalList);
+                        }
+                    });
+                });
+    }
+
+    private void renderGuiOnMainThread(Player player, List<BlueprintSummary> catalog) {
+        int totalPages = Math.max(1, (int) Math.ceil(catalog.size() / (double) GUI_PAGE_SIZE));
+        int page = Math.max(0, Math.min(totalPages - 1, playerGuiPages.getOrDefault(player.getUniqueId(), 0)));
+        playerGuiPages.put(player.getUniqueId(), page);
+
+        String title = totalPages > 1 ? (GUI_TITLE + " (" + (page + 1) + "/" + totalPages + ")") : GUI_TITLE;
+        Inventory inv = Bukkit.createInventory(new WandGuiHolder(), 54, title);
+        String currentSelected = getSelectedBlueprintFromInventory(player);
+        playerGuiLayouts.put(player.getUniqueId(), new ArrayList<>(catalog));
+
+        int startIdx = page * GUI_PAGE_SIZE;
+        int endIdx = Math.min(catalog.size(), startIdx + GUI_PAGE_SIZE);
+        for (int i = startIdx; i < endIdx; i++) {
+            int slotIdx = i - startIdx;
+            BlueprintSummary bp = catalog.get(i);
+            Material iconMat = Material.matchMaterial(bp.icon);
+            if (iconMat == null || !iconMat.isItem()) {
+                iconMat = Material.OAK_PLANKS;
+            }
+            ItemStack card = new ItemStack(iconMat);
+            ItemMeta meta = card.getItemMeta();
+            if (meta != null) {
+                boolean isSelected = bp.id.equals(currentSelected);
+                meta.setDisplayName((isSelected ? "§a✔ " : "§e") + bp.name);
+                List<String> lore = new ArrayList<>();
+                lore.add("§7ID: §f" + bp.id);
+                String catText = (bp.category != null && !bp.category.isBlank()) ? (" §7| 分类: §f" + bp.category) : "";
+                lore.add("§7文化: §b" + bp.culture + catText + " §7| 等级数: §f" + bp.levelsCount);
+                lore.add("§7尺寸: §f" + bp.width + " x " + bp.height + " x " + bp.depth);
+                if (bp.groundLevel < -1) {
+                    lore.add("§7含地下室结构 §8(ground_level=" + bp.groundLevel + ")");
+                }
+                if (bp.shopSummary != null && !bp.shopSummary.isBlank()) {
+                    lore.add("§6✦ 屋箱定时补货: §f" + bp.shopSummary);
+                }
+                lore.add(isSelected ? "§a▶ 当前已选中" : "§7点击选择此蓝图");
+                meta.setLore(lore);
+                if (isSelected) {
+                    meta.addEnchant(Enchantment.UNBREAKING, 1, true);
+                    meta.addItemFlags(ItemFlag.HIDE_ENCHANTS);
+                }
+                card.setItemMeta(meta);
+            }
+            inv.setItem(slotIdx, card);
+        }
+
+        ItemStack filler = makeToolbarItem(Material.GRAY_STAINED_GLASS_PANE, "§8 ", List.of());
+        for (int s = 45; s < 54; s++) {
+            inv.setItem(s, filler);
+        }
+        if (page > 0) {
+            inv.setItem(45, makeToolbarItem(Material.ARROW, "§e◀ 上一页 (" + page + "/" + totalPages + ")", List.of("§7点击返回上一页蓝图")));
+        } else {
+            inv.setItem(45, makeToolbarItem(Material.PAPER, "§f第 " + (page + 1) + " / " + totalPages + " 页", List.of("§7共 §e" + catalog.size() + " §7张村庄蓝图")));
+        }
+        inv.setItem(46, makeToolbarItem(Material.EMERALD_BLOCK, "§a▶ 在当前预览锚点立即开工", List.of("§7发送开工指令给猫猫 Bot", "§7如未预览则使用当前脚下坐标")));
+        inv.setItem(47, makeToolbarItem(Material.BRICKS, "§e🧱 领取千年村庄古建方块样品包", List.of("§7获得 5 种经典千年村庄原生建材 x16", "§7含诺曼木筋墙、茅草、拜占庭马赛克、和风纸格墙")));
+        inv.setItem(48, makeToolbarItem(Material.NETHER_STAR, "§b▲ 升级最近/指向的村庄建筑 (Lv+1)", List.of("§7对附近已建成的村庄建筑执行下一级升级")));
+        inv.setItem(49, makeToolbarItem(Material.CLOCK, "§e⏸ 暂停 / 继续当前施工", List.of("§7切换建造任务暂停或继续")));
+        inv.setItem(50, makeToolbarItem(Material.BOOK, "§d📊 查看当前建造进度与村庄建筑名册", List.of("§7查询当前工程进度与村庄名册")));
+        inv.setItem(51, makeToolbarItem(Material.COOKED_BEEF, "§6🍲 让猫猫送一份千年村庄特色美食", List.of("§7让猫猫挑选千年村庄名菜并亲手送到你身边")));
+        inv.setItem(52, makeToolbarItem(Material.BARRIER, "§c✖ 停止当前施工（保留已建方块）", List.of("§7中止当前建造任务并保留现场")));
+        if ((page + 1) * GUI_PAGE_SIZE < catalog.size()) {
+            inv.setItem(53, makeToolbarItem(Material.ARROW, "§e下一页 ▶ (" + (page + 2) + "/" + totalPages + ")", List.of("§7点击查看更多村庄蓝图")));
+        } else {
+            inv.setItem(53, makeToolbarItem(Material.COMPASS, "§b🔄 刷新蓝图目录", List.of("§7向猫猫 Bot 重新拉取最新蓝图目录")));
+        }
+
+        player.openInventory(inv);
+    }
+
+    private ItemStack makeToolbarItem(Material mat, String name, List<String> lore) {
+        ItemStack stack = new ItemStack(mat);
+        ItemMeta meta = stack.getItemMeta();
+        if (meta != null) {
+            meta.setDisplayName(name);
+            if (!lore.isEmpty()) {
+                meta.setLore(lore);
+            }
+            stack.setItemMeta(meta);
+        }
+        return stack;
+    }
+
+    private void sendBuildOrUpgradeAction(Player player, BlueprintSummary bp, Location clickedAbove, String lookDir, String doorFacing) {
+        int[] box = computeBoundingBox(clickedAbove, bp, lookDir, doorFacing);
+        String worldName = clickedAbove.getWorld() != null ? clickedAbove.getWorld().getName() : "world";
+        JsonObject payload = new JsonObject();
+        payload.addProperty("action", "build_or_upgrade");
+        payload.addProperty("player", player.getName());
+        payload.addProperty("blueprintId", bp.id);
+        payload.addProperty("world", worldName);
+        JsonObject anchorObj = new JsonObject();
+        anchorObj.addProperty("x", box[0]);
+        anchorObj.addProperty("y", box[2]);
+        anchorObj.addProperty("z", box[4]);
+        payload.add("anchor", anchorObj);
+        JsonObject clickedObj = new JsonObject();
+        clickedObj.addProperty("x", clickedAbove.getBlockX());
+        clickedObj.addProperty("y", clickedAbove.getBlockY());
+        clickedObj.addProperty("z", clickedAbove.getBlockZ());
+        payload.add("clickedPos", clickedObj);
+        JsonObject boxObj = new JsonObject();
+        boxObj.addProperty("minX", box[0]);
+        boxObj.addProperty("maxX", box[1]);
+        boxObj.addProperty("minY", box[2]);
+        boxObj.addProperty("maxY", box[3]);
+        boxObj.addProperty("minZ", box[4]);
+        boxObj.addProperty("maxZ", box[5]);
+        payload.add("box", boxObj);
+        payload.addProperty("facing", doorFacing);
+        payload.addProperty("lookDir", lookDir);
+
+        ProtectedRegion fallbackRegion = new ProtectedRegion(
+                bp.id + "@" + box[0] + "," + box[2] + "," + box[4],
+                bp.name,
+                worldName,
+                box[0], box[2], box[4],
+                box[1], box[3], box[5],
+                DEFAULT_BUILDING_BUFFER,
+                Instant.now().toString()
+        );
+        postWandAction(player, payload, fallbackRegion);
+    }
+
+    private void sendSimpleAction(Player player, String actionName, String blueprintId) {
+        JsonObject payload = new JsonObject();
+        payload.addProperty("action", actionName);
+        payload.addProperty("player", player.getName());
+        payload.addProperty("blueprintId", blueprintId);
+        Location loc = player.getLocation();
+        JsonObject anchorObj = new JsonObject();
+        anchorObj.addProperty("x", loc.getBlockX());
+        anchorObj.addProperty("y", loc.getBlockY());
+        anchorObj.addProperty("z", loc.getBlockZ());
+        payload.add("anchor", anchorObj);
+        payload.addProperty("facing", yawToCardinal(loc.getYaw()));
+        postWandAction(player, payload, null);
+    }
+
+    private void postWandAction(Player player, JsonObject payload, ProtectedRegion fallbackBuildRegion) {
+        HttpRequest req = HttpRequest.newBuilder()
+                .uri(URI.create(BOT_BASE_URL + "/wand/action"))
+                .timeout(Duration.ofSeconds(5))
+                .header("Content-Type", "application/json; charset=utf-8")
+                .POST(HttpRequest.BodyPublishers.ofString(gson.toJson(payload), StandardCharsets.UTF_8))
+                .build();
+
+        httpClient.sendAsync(req, HttpResponse.BodyHandlers.ofString(StandardCharsets.UTF_8))
+                .whenComplete((resp, err) -> Bukkit.getScheduler().runTask(this, () -> {
+                    if (!player.isOnline()) {
+                        return;
+                    }
+                    if (err != null || resp == null) {
+                        player.sendMessage("§c[营造权杖] 无法连接猫猫 Bot (" + BOT_BASE_URL + ")，请确认 Bot 正在运行。");
+                        return;
+                    }
+                    String message = extractMessage(resp.body(), resp.statusCode());
+                    if (resp.statusCode() >= 200 && resp.statusCode() < 300) {
+                        ProtectedRegion registered = tryRegisterRegionFromBotResponse(resp.body(), fallbackBuildRegion, player.getWorld().getName());
+                        if (registered != null) {
+                            player.sendMessage("§6[营造权杖] §a" + message + " §7(已自动注册防爆保护区，缓冲 +" + registered.buffer + " 格)");
+                        } else {
+                            player.sendMessage("§6[营造权杖] §a" + message);
+                        }
+                    } else {
+                        player.sendMessage("§6[营造权杖] §c" + message);
+                    }
+                }));
+    }
+
+    private String extractMessage(String body, int statusCode) {
+        try {
+            JsonElement el = JsonParser.parseString(body);
+            if (el.isJsonObject()) {
+                JsonObject obj = el.getAsJsonObject();
+                if (obj.has("message")) {
+                    return obj.get("message").getAsString();
+                }
+                if (obj.has("reply")) {
+                    return obj.get("reply").getAsString();
+                }
+                if (obj.has("error")) {
+                    return obj.get("error").getAsString();
+                }
+            }
+        } catch (Exception ignored) {
+        }
+        return body == null || body.isBlank() ? ("HTTP " + statusCode) : body;
+    }
+
+    private List<BlueprintSummary> parseCatalogResponse(String body) {
+        List<BlueprintSummary> out = new ArrayList<>();
+        try {
+            JsonElement root = JsonParser.parseString(body);
+            JsonArray arr = null;
+            if (root.isJsonArray()) {
+                arr = root.getAsJsonArray();
+            } else if (root.isJsonObject() && root.getAsJsonObject().has("blueprints")) {
+                arr = root.getAsJsonObject().getAsJsonArray("blueprints");
+            }
+            if (arr == null) {
+                return out;
+            }
+            for (JsonElement el : arr) {
+                if (!el.isJsonObject()) {
+                    continue;
+                }
+                JsonObject o = el.getAsJsonObject();
+                String id = o.has("id") ? o.get("id").getAsString() : "";
+                String name = o.has("name") ? o.get("name").getAsString() : id;
+                String culture = o.has("culture") ? o.get("culture").getAsString() : "norman";
+                String icon = o.has("icon") ? o.get("icon").getAsString() : "OAK_PLANKS";
+                int w = o.has("width") ? o.get("width").getAsInt() : 9;
+                int h = o.has("height") ? o.get("height").getAsInt() : 7;
+                int d = o.has("depth") ? o.get("depth").getAsInt() : 9;
+                int ori = o.has("building_orientation")
+                        ? o.get("building_orientation").getAsInt()
+                        : (o.has("orientation") ? o.get("orientation").getAsInt() : 0);
+                int groundLevel = o.has("ground_level") ? o.get("ground_level").getAsInt() : -1;
+                String category = o.has("category") ? o.get("category").getAsString() : "";
+                String shop = o.has("shop") ? o.get("shop").getAsString() : "";
+                String shopSummary = o.has("shopSummary") ? o.get("shopSummary").getAsString() : "";
+                int levels = o.has("levels") && o.get("levels").isJsonArray()
+                        ? o.getAsJsonArray("levels").size()
+                        : (o.has("levelsCount") ? o.get("levelsCount").getAsInt() : 1);
+                if (!id.isEmpty()) {
+                    out.add(new BlueprintSummary(id, name, culture, icon, w, h, d, levels, ori, groundLevel, category, shop, shopSummary));
+                }
+            }
+        } catch (Exception ignored) {
+        }
+        return out;
+    }
+
+    private void giveWandIfMissing(Player player, boolean notifyIfExists) {
+        for (ItemStack item : player.getInventory().getContents()) {
+            if (isVillageWand(item)) {
+                if (notifyIfExists) {
+                    player.sendMessage("§6[营造权杖] §e你背包里已经有营造权杖啦！右键地面预览，潜行右键打开菜单。");
+                }
+                return;
+            }
+        }
+        ItemStack wand = createWandItem("norman_lumberman");
+        Map<Integer, ItemStack> leftover = player.getInventory().addItem(wand);
+        if (!leftover.isEmpty()) {
+            player.getWorld().dropItemNaturally(player.getLocation(), wand);
+        }
+        player.sendMessage("§6[营造权杖] §a已发放 §6✦ 千年村庄·营造权杖 ✦§a！右键地面预览，8秒内再右键确认开工；潜行右键打开蓝图菜单。");
+    }
+
+    private ItemStack createWandItem(String selectedBlueprintId) {
+        Material mat = Material.matchMaterial("BREEZE_ROD");
+        if (mat == null) {
+            mat = Material.BLAZE_ROD;
+        }
+        ItemStack stack = new ItemStack(mat);
+        applyWandMeta(stack, findBlueprint(selectedBlueprintId));
+        return stack;
+    }
+
+    private void applyWandMeta(ItemStack stack, BlueprintSummary bp) {
+        ItemMeta meta = stack.getItemMeta();
+        if (meta == null) {
+            return;
+        }
+        meta.setDisplayName(WAND_DISPLAY_NAME);
+        meta.addEnchant(Enchantment.UNBREAKING, 1, true);
+        meta.addItemFlags(ItemFlag.HIDE_ENCHANTS);
+        meta.setLore(List.of(
+                "§7当前蓝图: §e" + bp.name + " §8(" + bp.id + ")",
+                "§a• 右键地面: §f预览粒子边界，8秒内再右键确认开工",
+                "§b• 潜行+右键 / 对空右键: §f打开蓝图与施工总览菜单",
+                "§d• 右键已建成建筑: §f触发建筑升级 (Lv+1)"
+        ));
+        PersistentDataContainer pdc = meta.getPersistentDataContainer();
+        pdc.set(wandKey, PersistentDataType.BYTE, (byte) 1);
+        pdc.set(blueprintKey, PersistentDataType.STRING, bp.id);
+        stack.setItemMeta(meta);
+    }
+
+    private boolean isVillageWand(ItemStack item) {
+        if (item == null || item.getType() == Material.AIR || !item.hasItemMeta()) {
+            return false;
+        }
+        ItemMeta meta = item.getItemMeta();
+        if (meta == null) {
+            return false;
+        }
+        Byte flag = meta.getPersistentDataContainer().get(wandKey, PersistentDataType.BYTE);
+        return flag != null && flag == (byte) 1;
+    }
+
+    private String getSelectedBlueprintId(ItemStack item) {
+        if (item == null || !item.hasItemMeta()) {
+            return "norman_lumberman";
+        }
+        ItemMeta meta = item.getItemMeta();
+        if (meta == null) {
+            return "norman_lumberman";
+        }
+        String val = meta.getPersistentDataContainer().get(blueprintKey, PersistentDataType.STRING);
+        return (val != null && !val.isBlank()) ? val : "norman_lumberman";
+    }
+
+    private String getSelectedBlueprintFromInventory(Player player) {
+        ItemStack main = player.getInventory().getItemInMainHand();
+        if (isVillageWand(main)) {
+            return getSelectedBlueprintId(main);
+        }
+        for (ItemStack item : player.getInventory().getContents()) {
+            if (isVillageWand(item)) {
+                return getSelectedBlueprintId(item);
+            }
+        }
+        return "norman_lumberman";
+    }
+
+    private void updateHeldWandBlueprint(Player player, BlueprintSummary bp) {
+        ItemStack main = player.getInventory().getItemInMainHand();
+        if (isVillageWand(main)) {
+            applyWandMeta(main, bp);
+            return;
+        }
+        for (ItemStack item : player.getInventory().getContents()) {
+            if (isVillageWand(item)) {
+                applyWandMeta(item, bp);
+                return;
+            }
+        }
+    }
+
+    private BlueprintSummary findBlueprint(String id) {
+        for (BlueprintSummary bp : cachedCatalog) {
+            if (bp.id.equals(id)) {
+                return bp;
+            }
+        }
+        return cachedCatalog.get(0);
+    }
+
+    private static String yawToCardinal(float yaw) {
+        float rot = ((yaw % 360.0f) + 360.0f) % 360.0f;
+        if (rot >= 315.0f || rot < 45.0f) {
+            return "south";
+        }
+        if (rot < 135.0f) {
+            return "west";
+        }
+        if (rot < 225.0f) {
+            return "north";
+        }
+        return "east";
+    }
+
+    private static List<BlueprintSummary> defaultCatalog() {
+        return List.of(
+                new BlueprintSummary("norman_lumberman", "诺曼樵夫小屋", "norman", "IRON_AXE", 10, 8, 8, 5, 1, -1, "houses", "lumberman", "装饰方块类 64个/小时 (橡木/白桦/云杉原木)"),
+                new BlueprintSummary("norman_carpenter", "诺曼木匠木筋房", "norman", "CRAFTING_TABLE", 15, 10, 15, 5, 2, -1, "houses", "carpenter", "装饰方块类 64个/小时 (诺曼木筋墙/橡木板)"),
+                new BlueprintSummary("norman_forge", "诺曼铁匠工坊", "norman", "ANVIL", 10, 10, 13, 5, 3, -1, "houses", "forge", "工具类 1-2个/小时 (诺曼铁斧/镐/铲/锄)"),
+                new BlueprintSummary("norman_guardhouse", "诺曼卫兵塔楼", "norman", "SHIELD", 8, 12, 9, 3, 2, -1, "houses", "guardhouse", "装饰方块类 64个/小时 (石砖/圆石)"),
+                new BlueprintSummary("norman_watchtower", "诺曼瞭望哨塔", "norman", "TORCH", 9, 14, 9, 3, 3, -1, "extra", "", ""),
+                new BlueprintSummary("norman_fountain", "诺曼广场喷泉", "norman", "WATER_BUCKET", 7, 4, 7, 3, 0, -1, "extra", "", ""),
+                new BlueprintSummary("norman_farm", "诺曼农庄小屋", "norman", "WHEAT", 14, 8, 19, 3, 1, -1, "houses", "farm", "食物类 6-10个/小时 (面包/烤马铃薯/胡萝卜)"),
+                new BlueprintSummary("japanese_peasant", "和风农家町屋", "japanese", "BAMBOO", 12, 8, 11, 5, 0, -1, "houses", "", ""),
+                new BlueprintSummary("japanese_lookout", "和风木造望楼", "japanese", "LANTERN", 17, 9, 13, 3, 0, -1, "houses", "", ""),
+                new BlueprintSummary("byzantine_architect", "拜占庭建筑师邸宅", "byzantines", "BRICKS", 11, 11, 10, 5, 2, -1, "houses", "", ""),
+                new BlueprintSummary("mayan_house", "玛雅石雕民居", "mayan", "MOSSY_STONE_BRICKS", 8, 6, 11, 3, 2, -1, "houses", "", ""),
+                new BlueprintSummary("byzantine_taverna", "拜占庭马赛克酒馆", "byzantines", "CHEST", 19, 9, 22, 5, 3, -1, "houses", "", ""),
+                new BlueprintSummary("indian_sculptor", "拉杰普特雕花白砖工坊", "indian", "CHISELED_SANDSTONE", 10, 8, 10, 2, 2, -1, "houses", "", ""),
+                new BlueprintSummary("norman_small_house", "诺曼温馨小宅", "norman", "OAK_DOOR", 5, 8, 9, 1, 2, -1, "residential", "", ""),
+                new BlueprintSummary("norman_large_house", "诺曼市民大房子", "norman", "DARK_OAK_DOOR", 10, 15, 12, 1, 2, -7, "residential", "", ""),
+                new BlueprintSummary("norman_estate", "诺曼贵族大庄园", "norman", "GOLD_BLOCK", 18, 25, 18, 1, 1, -11, "residential", "", ""),
+                new BlueprintSummary("norman_gift_house", "诺曼花园赠屋", "norman", "FLOWER_POT", 11, 8, 8, 1, 2, -1, "residential", "", ""),
+                new BlueprintSummary("norman_manor", "诺曼领主庄园", "norman", "BELL", 35, 21, 25, 5, 2, -9, "residential", "townhall", "装饰方块类 64个/小时 (木筋墙/茅草/夯土墙)"),
+                new BlueprintSummary("norman_presbytery", "诺曼教区住宅", "norman", "BOOKSHELF", 8, 7, 9, 3, 2, -1, "residential", "", ""),
+                new BlueprintSummary("norman_inn", "诺曼乡村旅馆", "norman", "RED_BED", 12, 14, 7, 5, 2, -1, "residential", "inn", "食物类 6-10个/小时 (慢炖牛肚/煎血肠/苹果酒)"),
+                new BlueprintSummary("norman_guesthouse", "诺曼驿站客栈", "norman", "LANTERN", 7, 8, 6, 4, 0, -1, "residential", "inn", "食物类 6-10个/小时 (慢炖牛肚/煎血肠/苹果酒)"),
+                new BlueprintSummary("norman_armoury", "诺曼军械盔甲铺", "norman", "IRON_CHESTPLATE", 7, 9, 13, 4, 2, -1, "shop", "armoury", "工具装备类 1-2个/小时 (诺曼骑士剑/长弓/盔甲)"),
+                new BlueprintSummary("norman_bakery", "诺曼石炉面包房", "norman", "BREAD", 12, 11, 8, 4, 2, -1, "shop", "bakery", "食物类 6-10个/小时 (诺曼烘烤面包)"),
+                new BlueprintSummary("norman_tavern", "诺曼苹果酒馆", "norman", "HONEY_BOTTLE", 9, 11, 12, 5, 2, -1, "shop", "tavern", "食物类 6-10个/小时 (鲜酿苹果酒/卡尔瓦多斯)"),
+                new BlueprintSummary("norman_cattlefarm", "诺曼牧牛庄园", "norman", "COOKED_BEEF", 23, 11, 16, 5, 3, -1, "shop", "cattlefarm", "食物类 6-10个/小时 (诺曼慢炖牛肚/牛排)"),
+                new BlueprintSummary("norman_pigfarm", "诺曼养猪农舍", "norman", "COOKED_PORKCHOP", 12, 10, 18, 5, 2, -1, "shop", "pigfarm", "食物类 6-10个/小时 (诺曼传统煎血肠/猪排)"),
+                new BlueprintSummary("norman_orchard", "诺曼苹果酒庄", "norman", "APPLE", 19, 8, 23, 5, 0, -1, "shop", "orchard", "食物类 6-10个/小时 (鲜酿苹果酒/苹果)"),
+                new BlueprintSummary("norman_weaver", "诺曼织布坊", "norman", "RED_CARPET", 10, 9, 14, 5, 2, -1, "shop", "weaver", "装饰方块类 64个/小时 (彩色地毯/羊毛)"),
+                new BlueprintSummary("norman_glassblower", "诺曼琉璃工坊", "norman", "YELLOW_STAINED_GLASS", 17, 9, 13, 5, 2, -1, "shop", "glassblower", "装饰方块类 64个/小时 (彩绘玻璃/玻璃)"),
+                new BlueprintSummary("japanese_small_house", "和风雅居小屋", "japanese", "CHERRY_DOOR", 17, 8, 21, 1, 0, -1, "residential", "", ""),
+                new BlueprintSummary("japanese_medium_house", "和风中庭宅邸", "japanese", "BAMBOO_DOOR", 22, 12, 21, 1, 0, -1, "residential", "", ""),
+                new BlueprintSummary("japanese_large_house", "和风大名府邸", "japanese", "SOUL_LANTERN", 24, 12, 30, 1, 0, -1, "residential", "", ""),
+                new BlueprintSummary("byzantine_house", "拜占庭拱廊民宅", "byzantines", "TERRACOTTA", 18, 9, 13, 1, 2, -1, "residential", "", ""),
+                new BlueprintSummary("byzantine_villa", "拜占庭城邦别墅", "byzantines", "QUARTZ_PILLAR", 18, 15, 32, 1, 2, -2, "residential", "", ""),
+                new BlueprintSummary("mayan_small_house", "玛雅丛林小屋", "mayan", "JUNGLE_DOOR", 8, 7, 10, 1, 2, -1, "residential", "", ""),
+                new BlueprintSummary("mayan_large_house", "玛雅贵族大宅", "mayan", "CHISELED_STONE_BRICKS", 18, 15, 18, 1, 1, -1, "residential", "", ""),
+                new BlueprintSummary("indian_small_house", "拉杰普特庭院小屋", "indian", "SANDSTONE", 8, 7, 11, 1, 2, -1, "residential", "", ""),
+                new BlueprintSummary("indian_estate", "拉杰普特王公府邸", "indian", "SMOOTH_RED_SANDSTONE", 24, 16, 23, 1, 1, -1, "residential", "", ""),
+                new BlueprintSummary("inuit_large_house", "因纽特极地大木屋", "inuit", "SPRUCE_DOOR", 16, 6, 11, 1, 2, -1, "residential", "", ""),
+                new BlueprintSummary("seljuk_medium_house", "塞尔柱穹顶大宅", "seljuk", "CYAN_GLAZED_TERRACOTTA", 14, 10, 14, 1, 2, -1, "residential", "", ""),
+                new BlueprintSummary("geminicat_warehouse", "猫猫共享大仓库", "geminicat", "CHEST", 11, 7, 9, 2, 0, -1, "storage", "", "")
+        );
+    }
+
+    private static final class WandGuiHolder implements InventoryHolder {
+        @Override
+        public Inventory getInventory() {
+            return null;
+        }
+    }
+
+    private record PreviewState(String blueprintId, Location anchor, String lookDir, String doorFacing, long timestampMs, BukkitRunnable task) {
+    }
+
+    private record BlueprintSummary(
+            String id,
+            String name,
+            String culture,
+            String icon,
+            int width,
+            int height,
+            int depth,
+            int levelsCount,
+            int orientation,
+            int groundLevel,
+            String category,
+            String shop,
+            String shopSummary
+    ) {
+    }
+
+    private record ShopBuildingRecord(
+            String id,
+            String blueprintId,
+            String name,
+            String world,
+            int minX,
+            int minY,
+            int minZ,
+            int maxX,
+            int maxY,
+            int maxZ,
+            long lastRestockAtMs
+    ) {
+    }
+
+    private record ProtectedRegion(
+            String id,
+            String name,
+            String world,
+            int minX,
+            int minY,
+            int minZ,
+            int maxX,
+            int maxY,
+            int maxZ,
+            int buffer,
+            String createdAt
+    ) {
+        boolean containsWithBuffer(Block b) {
+            if (b == null || b.getWorld() == null) {
+                return false;
+            }
+            if (!world.equalsIgnoreCase(b.getWorld().getName())) {
+                return false;
+            }
+            int x = b.getX();
+            int y = b.getY();
+            int z = b.getZ();
+            int buf = Math.max(0, buffer);
+            return x >= minX - buf && x <= maxX + buf
+                    && z >= minZ - buf && z <= maxZ + buf
+                    && y >= minY - 4 && y <= maxY + buf;
+        }
+    }
+
+    private boolean isGeminiCatBot(Entity entity) {
+        if (!(entity instanceof Player player)) {
+            return false;
+        }
+        String target = botUsername;
+        return target != null && !target.isBlank() && player.getName().equalsIgnoreCase(target);
+    }
+
+    private void defuseCreeper(Creeper creeper) {
+        try {
+            if (creeper.isIgnited()) {
+                creeper.setIgnited(false);
+            }
+            if (creeper.getFuseTicks() > 0) {
+                creeper.setFuseTicks(0);
+            }
+        } catch (Exception ignored) {
+        }
+    }
+
+    private Player findOnlineBotPlayer() {
+        String target = botUsername;
+        if (target == null || target.isBlank()) {
+            return null;
+        }
+        Player exact = Bukkit.getPlayerExact(target);
+        if (exact != null) {
+            return exact;
+        }
+        for (Player p : Bukkit.getOnlinePlayers()) {
+            if (p.getName().equalsIgnoreCase(target)) {
+                return p;
+            }
+        }
+        return null;
+    }
+
+    /** 方案 B：周期检测 GeminiCat 周围 10 格内苦力怕，清除仇恨、重置引信并利用原生 Pathfinder 驱离 */
+    private void tickCreeperRepel() {
+        Player botPlayer = findOnlineBotPlayer();
+        if (botPlayer == null || !botPlayer.isOnline() || botPlayer.isDead()) {
+            return;
+        }
+        Location botLoc = botPlayer.getLocation();
+        double maxDistSq = CREEPER_REPEL_RADIUS * CREEPER_REPEL_RADIUS;
+
+        for (Entity nearby : botPlayer.getNearbyEntities(CREEPER_REPEL_RADIUS, 6.0, CREEPER_REPEL_RADIUS)) {
+            if (!(nearby instanceof Creeper creeper) || !creeper.isValid() || creeper.isDead()) {
+                continue;
+            }
+            Location cLoc = creeper.getLocation();
+            double distSq = cLoc.distanceSquared(botLoc);
+            if (distSq > maxDistSq) {
+                continue;
+            }
+
+            if (creeper.getTarget() != null && (isGeminiCatBot(creeper.getTarget()) || distSq <= 64.0)) {
+                creeper.setTarget(null);
+            }
+            defuseCreeper(creeper);
+
+            Vector away = cLoc.toVector().subtract(botLoc.toVector()).setY(0);
+            if (away.lengthSquared() < 0.01) {
+                away = new Vector(1.0, 0.0, 0.0);
+            }
+            away.normalize();
+
+            Location fleeTarget = cLoc.clone().add(away.clone().multiply(8.0));
+            World world = fleeTarget.getWorld();
+            if (world != null && world.isChunkLoaded(fleeTarget.getBlockX() >> 4, fleeTarget.getBlockZ() >> 4)) {
+                for (int stepUp = 0; stepUp < 2; stepUp++) {
+                    if (!world.getBlockAt(fleeTarget).getType().isSolid()) {
+                        break;
+                    }
+                    fleeTarget.add(0, 1, 0);
+                }
+            }
+            creeper.getPathfinder().moveTo(fleeTarget, CREEPER_FLEE_SPEED);
+
+            if (distSq <= 36.0 && creeper.isOnGround()) {
+                Vector currentVel = creeper.getVelocity();
+                double inwardDot = currentVel.getX() * away.getX() + currentVel.getZ() * away.getZ();
+                if (inwardDot < 0.12) {
+                    creeper.setVelocity(new Vector(away.getX() * 0.26, currentVel.getY(), away.getZ() * 0.26));
+                }
+            }
+        }
+    }
+
+    private boolean isBlockProtectedFromExplosion(Block block) {
+        if (block == null || block.getWorld() == null) {
+            return false;
+        }
+        int spawnRad = spawnProtectionRadius;
+        if (spawnRad > 0 && block.getWorld().getEnvironment() == World.Environment.NORMAL) {
+            Location spawn = block.getWorld().getSpawnLocation();
+            long dx = (long) block.getX() - spawn.getBlockX();
+            long dz = (long) block.getZ() - spawn.getBlockZ();
+            if (dx * dx + dz * dz <= (long) spawnRad * spawnRad) {
+                return true;
+            }
+        }
+        for (ProtectedRegion region : protectedRegions.values()) {
+            if (region.containsWithBuffer(block)) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    private ProtectedRegion tryRegisterRegionFromBotResponse(String body, ProtectedRegion fallbackRegion, String defaultWorld) {
+        ProtectedRegion chosen = fallbackRegion;
+        try {
+            JsonElement el = JsonParser.parseString(body);
+            if (el.isJsonObject()) {
+                JsonObject obj = el.getAsJsonObject();
+                if (obj.has("protectedRegion") && obj.get("protectedRegion").isJsonObject()) {
+                    JsonObject r = obj.getAsJsonObject("protectedRegion");
+                    String id = r.has("id") ? r.get("id").getAsString() : "";
+                    String name = r.has("name") ? r.get("name").getAsString() : id;
+                    String world = r.has("world") ? r.get("world").getAsString() : defaultWorld;
+                    int minX = r.get("minX").getAsInt();
+                    int minY = r.get("minY").getAsInt();
+                    int minZ = r.get("minZ").getAsInt();
+                    int maxX = r.get("maxX").getAsInt();
+                    int maxY = r.get("maxY").getAsInt();
+                    int maxZ = r.get("maxZ").getAsInt();
+                    int buffer = r.has("buffer") ? r.get("buffer").getAsInt() : DEFAULT_BUILDING_BUFFER;
+                    if (!id.isBlank()) {
+                        chosen = new ProtectedRegion(
+                                id, name, world,
+                                Math.min(minX, maxX), Math.min(minY, maxY), Math.min(minZ, maxZ),
+                                Math.max(minX, maxX), Math.max(minY, maxY), Math.max(minZ, maxZ),
+                                Math.max(0, buffer),
+                                Instant.now().toString()
+                        );
+                    }
+                }
+            }
+        } catch (Exception ignored) {
+        }
+        if (chosen != null) {
+            protectedRegions.put(chosen.id(), chosen);
+            saveProtectedRegions();
+        }
+        return chosen;
+    }
+
+    private void loadProtectedRegions() {
+        protectedRegions.clear();
+        if (protectedRegionsFile == null || !protectedRegionsFile.exists()) {
+            saveProtectedRegions();
+            return;
+        }
+        try {
+            String raw = Files.readString(protectedRegionsFile.toPath(), StandardCharsets.UTF_8);
+            JsonElement rootEl = JsonParser.parseString(raw);
+            if (!rootEl.isJsonObject()) {
+                return;
+            }
+            JsonObject root = rootEl.getAsJsonObject();
+            if (root.has("spawnProtectionRadius")) {
+                spawnProtectionRadius = Math.max(0, root.get("spawnProtectionRadius").getAsInt());
+            }
+            if (root.has("botUsername") && !root.get("botUsername").getAsString().isBlank()) {
+                botUsername = root.get("botUsername").getAsString().trim();
+            }
+            if (root.has("regions") && root.get("regions").isJsonArray()) {
+                for (JsonElement el : root.getAsJsonArray("regions")) {
+                    if (!el.isJsonObject()) {
+                        continue;
+                    }
+                    JsonObject o = el.getAsJsonObject();
+                    String id = o.has("id") ? o.get("id").getAsString() : "";
+                    if (id.isBlank()) {
+                        continue;
+                    }
+                    String name = o.has("name") ? o.get("name").getAsString() : id;
+                    String world = o.has("world") ? o.get("world").getAsString() : "world";
+                    int minX = o.get("minX").getAsInt();
+                    int minY = o.get("minY").getAsInt();
+                    int minZ = o.get("minZ").getAsInt();
+                    int maxX = o.get("maxX").getAsInt();
+                    int maxY = o.get("maxY").getAsInt();
+                    int maxZ = o.get("maxZ").getAsInt();
+                    int buffer = o.has("buffer") ? o.get("buffer").getAsInt() : DEFAULT_BUILDING_BUFFER;
+                    String createdAt = o.has("createdAt") ? o.get("createdAt").getAsString() : Instant.now().toString();
+                    protectedRegions.put(id, new ProtectedRegion(id, name, world, minX, minY, minZ, maxX, maxY, maxZ, buffer, createdAt));
+                }
+            }
+        } catch (Exception ex) {
+            getLogger().warning("Failed to load protected_regions.json: " + ex.getMessage());
+        }
+    }
+
+    private synchronized void saveProtectedRegions() {
+        if (protectedRegionsFile == null) {
+            return;
+        }
+        try {
+            File parent = protectedRegionsFile.getParentFile();
+            if (parent != null && !parent.exists()) {
+                parent.mkdirs();
+            }
+            JsonObject root = new JsonObject();
+            root.addProperty("spawnProtectionRadius", spawnProtectionRadius);
+            root.addProperty("botUsername", botUsername);
+            JsonArray arr = new JsonArray();
+            for (ProtectedRegion r : protectedRegions.values()) {
+                JsonObject o = new JsonObject();
+                o.addProperty("id", r.id());
+                o.addProperty("name", r.name());
+                o.addProperty("world", r.world());
+                o.addProperty("minX", r.minX());
+                o.addProperty("minY", r.minY());
+                o.addProperty("minZ", r.minZ());
+                o.addProperty("maxX", r.maxX());
+                o.addProperty("maxY", r.maxY());
+                o.addProperty("maxZ", r.maxZ());
+                o.addProperty("buffer", r.buffer());
+                o.addProperty("createdAt", r.createdAt());
+                arr.add(o);
+            }
+            root.add("regions", arr);
+            Files.writeString(protectedRegionsFile.toPath(), gson.toJson(root), StandardCharsets.UTF_8);
+        } catch (Exception ex) {
+            getLogger().warning("Failed to save protected_regions.json: " + ex.getMessage());
+        }
+    }
+
+    private boolean handleMillProtectCommand(CommandSender sender, String[] args) {
+        if (!hasPrivilegedSenderAccess(sender, "geminicat.millprotect.use")) {
+            sender.sendMessage("§c你没有权限使用 /millprotect。");
+            return true;
+        }
+        if (args.length == 0 || "status".equalsIgnoreCase(args[0]) || "list".equalsIgnoreCase(args[0])) {
+            sender.sendMessage("§6[村庄防爆保护] §f出生点保护半径: §e" + spawnProtectionRadius + " 格 §7| §f防苦力怕 Bot: §b" + botUsername + " §7| §f已登记建筑区: §a" + protectedRegions.size());
+            for (ProtectedRegion r : protectedRegions.values()) {
+                sender.sendMessage("§7 - §e" + r.id() + " §f(" + r.name() + ") [" + r.world() + ": "
+                        + r.minX() + "," + r.minY() + "," + r.minZ() + " ~ " + r.maxX() + "," + r.maxY() + "," + r.maxZ()
+                        + ", 缓冲 +" + r.buffer() + "]");
+            }
+            return true;
+        }
+
+        String sub = args[0].toLowerCase(Locale.ROOT);
+        if ("add".equals(sub)) {
+            if (args.length < 9) {
+                sender.sendMessage("§e用法: /millprotect add <id> <world> <minX> <minY> <minZ> <maxX> <maxY> <maxZ> [buffer] [name...]");
+                return true;
+            }
+            try {
+                String id = args[1].trim();
+                String world = args[2].trim();
+                int x1 = Integer.parseInt(args[3]);
+                int y1 = Integer.parseInt(args[4]);
+                int z1 = Integer.parseInt(args[5]);
+                int x2 = Integer.parseInt(args[6]);
+                int y2 = Integer.parseInt(args[7]);
+                int z2 = Integer.parseInt(args[8]);
+                int buffer = args.length >= 10 ? Math.max(0, Integer.parseInt(args[9])) : DEFAULT_BUILDING_BUFFER;
+                String name = id;
+                if (args.length >= 11) {
+                    name = String.join(" ", java.util.Arrays.copyOfRange(args, 10, args.length));
+                }
+                ProtectedRegion reg = new ProtectedRegion(
+                        id, name, world,
+                        Math.min(x1, x2), Math.min(y1, y2), Math.min(z1, z2),
+                        Math.max(x1, x2), Math.max(y1, y2), Math.max(z1, z2),
+                        buffer, Instant.now().toString()
+                );
+                protectedRegions.put(id, reg);
+                saveProtectedRegions();
+                sender.sendMessage("§6[村庄防爆保护] §a已登记保护区 §e" + id + " §7(缓冲 +" + buffer + " 格)");
+            } catch (NumberFormatException ex) {
+                sender.sendMessage("§c坐标/缓冲参数必须是整数。");
+            }
+            return true;
+        }
+        if ("remove".equals(sub) && args.length >= 2) {
+            ProtectedRegion removed = protectedRegions.remove(args[1].trim());
+            saveProtectedRegions();
+            sender.sendMessage(removed != null
+                    ? "§6[村庄防爆保护] §a已移除保护区 " + args[1]
+                    : "§6[村庄防爆保护] §c未找到保护区 " + args[1]);
+            return true;
+        }
+        if ("spawnradius".equals(sub) && args.length >= 2) {
+            try {
+                spawnProtectionRadius = Math.max(0, Integer.parseInt(args[1]));
+                saveProtectedRegions();
+                sender.sendMessage("§6[村庄防爆保护] §a世界出生点防爆半径已设为 §e" + spawnProtectionRadius + " 格。");
+            } catch (NumberFormatException ex) {
+                sender.sendMessage("§c半径必须是整数。");
+            }
+            return true;
+        }
+        if ("botname".equals(sub) && args.length >= 2) {
+            botUsername = args[1].trim();
+            saveProtectedRegions();
+            sender.sendMessage("§6[村庄防爆保护] §a防苦力怕光环 Bot 已设为 §b" + botUsername);
+            return true;
+        }
+        sender.sendMessage("§e用法: /millprotect <list|status|add|remove|spawnradius|botname>");
+        return true;
+    }
+
+    private boolean handleMillShopCommand(CommandSender sender, String[] args) {
+        if (!hasPrivilegedSenderAccess(sender, "geminicat.millshop.use")) {
+            sender.sendMessage("§c你没有权限使用 /millshop。");
+            return true;
+        }
+        if (args.length == 0 || "list".equalsIgnoreCase(args[0]) || "status".equalsIgnoreCase(args[0])) {
+            sender.sendMessage("§6[诺曼商铺补货] §f已登记商铺/工坊建筑: §a" + shopBuildings.size() + " §7(每 60 分钟自动向屋内箱子补货)");
+            long now = System.currentTimeMillis();
+            for (ShopBuildingRecord rec : shopBuildings.values()) {
+                BlueprintSummary bp = findBlueprint(rec.blueprintId());
+                String rateDesc = (bp != null && bp.id().equals(rec.blueprintId()) && !bp.shopSummary().isBlank())
+                        ? bp.shopSummary()
+                        : getShopRateDescription(rec.blueprintId());
+                String nextStr;
+                if (rec.lastRestockAtMs() <= 0L) {
+                    nextStr = "§e等待首次补货";
+                } else {
+                    long elapsed = Math.max(0L, now - rec.lastRestockAtMs());
+                    long remMs = Math.max(0L, SHOP_RESTOCK_INTERVAL_MS - elapsed);
+                    long remMin = (remMs + 59_999L) / 60_000L;
+                    nextStr = remMs == 0L ? "§a即将补货" : ("§b约 " + remMin + " 分钟后");
+                }
+                sender.sendMessage("§7 - §e" + rec.id() + " §f(" + rec.name() + ", " + rec.blueprintId() + ") [" + rec.world() + ": "
+                        + rec.minX() + "," + rec.minY() + "," + rec.minZ() + " ~ " + rec.maxX() + "," + rec.maxY() + "," + rec.maxZ()
+                        + "] | §6" + rateDesc + " §7| 下次补货: " + nextStr);
+            }
+            return true;
+        }
+
+        String sub = args[0].toLowerCase(Locale.ROOT);
+        if ("register".equals(sub)) {
+            if (args.length < 10) {
+                sender.sendMessage("§e用法: /millshop register <id> <blueprintId> <world> <minX> <minY> <minZ> <maxX> <maxY> <maxZ> [name...]");
+                return true;
+            }
+            try {
+                String id = args[1].trim();
+                String blueprintId = args[2].trim().toLowerCase(Locale.ROOT);
+                String world = args[3].trim();
+                int x1 = Integer.parseInt(args[4]);
+                int y1 = Integer.parseInt(args[5]);
+                int z1 = Integer.parseInt(args[6]);
+                int x2 = Integer.parseInt(args[7]);
+                int y2 = Integer.parseInt(args[8]);
+                int z2 = Integer.parseInt(args[9]);
+                String name = id;
+                if (args.length >= 11) {
+                    name = String.join(" ", java.util.Arrays.copyOfRange(args, 10, args.length)).trim();
+                }
+                ShopBuildingRecord existing = shopBuildings.get(id);
+                long lastRestock = existing != null ? existing.lastRestockAtMs() : 0L;
+                ShopBuildingRecord rec = new ShopBuildingRecord(
+                        id,
+                        blueprintId,
+                        name,
+                        world,
+                        Math.min(x1, x2),
+                        Math.min(y1, y2),
+                        Math.min(z1, z2),
+                        Math.max(x1, x2),
+                        Math.max(y1, y2),
+                        Math.max(z1, z2),
+                        lastRestock
+                );
+                shopBuildings.put(id, rec);
+                saveShopBuildings();
+
+                if (hasNormanShopProfile(blueprintId) && lastRestock == 0L) {
+                    RestockResult res = tryRestockShopBuilding(rec, System.currentTimeMillis());
+                    if (res.ok && res.itemsPlaced > 0) {
+                        sender.sendMessage("§6[诺曼商铺补货] §a已登记商铺 §e" + id + " §a并完成首次补货 (" + res.itemsPlaced + " 件物品写入 " + res.containersFound + " 个容器)。");
+                    } else {
+                        sender.sendMessage("§6[诺曼商铺补货] §a已登记商铺 §e" + id + " §7(待区块加载或箱子就绪后自动首次补货)。");
+                    }
+                } else {
+                    sender.sendMessage("§6[诺曼商铺补货] §a已更新商铺 §e" + id + "§7。");
+                }
+            } catch (NumberFormatException ex) {
+                sender.sendMessage("§c坐标参数必须是整数。");
+            }
+            return true;
+        }
+
+        if ("restock".equals(sub)) {
+            long now = System.currentTimeMillis();
+            if (args.length >= 2) {
+                String id = args[1].trim();
+                ShopBuildingRecord rec = shopBuildings.get(id);
+                if (rec == null) {
+                    sender.sendMessage("§c未找到已登记商铺: " + id);
+                    return true;
+                }
+                RestockResult res = tryRestockShopBuilding(rec, now);
+                if (res.ok) {
+                    sender.sendMessage("§6[诺曼商铺补货] §a已为 §e" + rec.name() + " §a补货 §e" + res.itemsPlaced + " §a件物品 (容器 " + res.containersFound + " 个)。");
+                } else {
+                    sender.sendMessage("§6[诺曼商铺补货] §e未能为 " + rec.name() + " 补货: " + res.reason);
+                }
+                return true;
+            }
+            int okCount = 0;
+            int totalItems = 0;
+            for (ShopBuildingRecord rec : new ArrayList<>(shopBuildings.values())) {
+                RestockResult res = tryRestockShopBuilding(rec, now);
+                if (res.ok) {
+                    okCount++;
+                    totalItems += res.itemsPlaced;
+                }
+            }
+            sender.sendMessage("§6[诺曼商铺补货] §a已完成全部商铺手动补货: §e" + okCount + "/" + shopBuildings.size() + " §a座建筑，共补充 §e" + totalItems + " §a件物品。");
+            return true;
+        }
+
+        if ("remove".equals(sub) && args.length >= 2) {
+            ShopBuildingRecord removed = shopBuildings.remove(args[1].trim());
+            saveShopBuildings();
+            sender.sendMessage(removed != null
+                    ? "§6[诺曼商铺补货] §a已移除商铺记录 " + args[1]
+                    : "§6[诺曼商铺补货] §c未找到商铺记录 " + args[1]);
+            return true;
+        }
+
+        sender.sendMessage("§e用法: /millshop <list|status|register|restock|remove>");
+        return true;
+    }
+
+    private void tickShopRestocks() {
+        if (shopBuildings.isEmpty()) {
+            return;
+        }
+        long now = System.currentTimeMillis();
+        for (ShopBuildingRecord rec : new ArrayList<>(shopBuildings.values())) {
+            if (rec.lastRestockAtMs() == 0L || (now - rec.lastRestockAtMs()) >= SHOP_RESTOCK_INTERVAL_MS) {
+                tryRestockShopBuilding(rec, now);
+            }
+        }
+    }
+
+    private record RestockResult(boolean ok, int containersFound, int itemsPlaced, String reason) {
+    }
+
+    private RestockResult tryRestockShopBuilding(ShopBuildingRecord rec, long nowMs) {
+        if (rec == null || !hasNormanShopProfile(rec.blueprintId())) {
+            return new RestockResult(false, 0, 0, "no_shop_profile");
+        }
+        World world = Bukkit.getWorld(rec.world());
+        if (world == null) {
+            return new RestockResult(false, 0, 0, "world_not_loaded");
+        }
+        int minChunkX = rec.minX() >> 4;
+        int maxChunkX = rec.maxX() >> 4;
+        int minChunkZ = rec.minZ() >> 4;
+        int maxChunkZ = rec.maxZ() >> 4;
+        for (int cx = minChunkX; cx <= maxChunkX; cx++) {
+            for (int cz = minChunkZ; cz <= maxChunkZ; cz++) {
+                if (!world.isChunkLoaded(cx, cz)) {
+                    return new RestockResult(false, 0, 0, "chunks_not_loaded");
+                }
+            }
+        }
+
+        List<Inventory> containers = findContainersInBox(world, rec.minX(), rec.minY(), rec.minZ(), rec.maxX(), rec.maxY(), rec.maxZ());
+        if (containers.isEmpty()) {
+            return new RestockResult(false, 0, 0, "no_containers_in_box");
+        }
+
+        List<ItemStack> goods = generateShopRestockItems(rec.blueprintId());
+        if (goods.isEmpty()) {
+            return new RestockResult(false, containers.size(), 0, "no_goods_generated");
+        }
+
+        int placedCount = 0;
+        int rrIndex = 0;
+        for (ItemStack stack : goods) {
+            if (stack == null || stack.getType() == Material.AIR || stack.getAmount() <= 0) {
+                continue;
+            }
+            int added = insertStackSafelyAcrossContainers(containers, stack.clone(), rrIndex);
+            placedCount += added;
+            rrIndex = (rrIndex + 1) % containers.size();
+        }
+
+        ShopBuildingRecord updated = new ShopBuildingRecord(
+                rec.id(),
+                rec.blueprintId(),
+                rec.name(),
+                rec.world(),
+                rec.minX(),
+                rec.minY(),
+                rec.minZ(),
+                rec.maxX(),
+                rec.maxY(),
+                rec.maxZ(),
+                nowMs
+        );
+        shopBuildings.put(rec.id(), updated);
+        saveShopBuildings();
+        if (placedCount > 0) {
+            getLogger().info("[MillShop] Restocked " + rec.id() + " (" + rec.blueprintId() + "): +" + placedCount + " items across " + containers.size() + " container(s).");
+        }
+        return new RestockResult(true, containers.size(), placedCount, placedCount > 0 ? "ok" : "containers_full_skipped");
+    }
+
+    private static List<Inventory> findContainersInBox(World world, int minX, int minY, int minZ, int maxX, int maxY, int maxZ) {
+        List<Inventory> result = new ArrayList<>();
+        Set<Location> seen = new HashSet<>();
+        for (int y = minY; y <= maxY; y++) {
+            for (int x = minX; x <= maxX; x++) {
+                for (int z = minZ; z <= maxZ; z++) {
+                    Block blk = world.getBlockAt(x, y, z);
+                    Material mat = blk.getType();
+                    if (mat != Material.CHEST && mat != Material.TRAPPED_CHEST && mat != Material.BARREL) {
+                        continue;
+                    }
+                    BlockState state = blk.getState();
+                    if (!(state instanceof Container container)) {
+                        continue;
+                    }
+                    Inventory inv = container.getInventory();
+                    Location keyLoc = null;
+                    if (inv instanceof DoubleChestInventory dci) {
+                        keyLoc = dci.getLeftSide().getLocation();
+                    }
+                    if (keyLoc == null) {
+                        keyLoc = inv.getLocation();
+                    }
+                    if (keyLoc == null) {
+                        keyLoc = blk.getLocation();
+                    }
+                    if (seen.add(keyLoc)) {
+                        result.add(inv);
+                    }
+                }
+            }
+        }
+        return result;
+    }
+
+    private static int countEmptySlots(Inventory inv) {
+        int empty = 0;
+        for (int i = 0; i < inv.getSize(); i++) {
+            ItemStack cur = inv.getItem(i);
+            if (cur == null || cur.getType() == Material.AIR || cur.getAmount() <= 0) {
+                empty++;
+            }
+        }
+        return empty;
+    }
+
+    private static int insertStackSafelyAcrossContainers(List<Inventory> containers, ItemStack stack, int startIndex) {
+        int remaining = stack.getAmount();
+        int maxStack = Math.max(1, stack.getMaxStackSize());
+        int totalInserted = 0;
+        int n = containers.size();
+
+        // 1) Merge into existing similar partial stacks without consuming empty slots
+        for (int offset = 0; offset < n && remaining > 0; offset++) {
+            Inventory inv = containers.get((startIndex + offset) % n);
+            for (int slot = 0; slot < inv.getSize() && remaining > 0; slot++) {
+                ItemStack existing = inv.getItem(slot);
+                if (existing == null || existing.getType() == Material.AIR) {
+                    continue;
+                }
+                if (existing.getAmount() < maxStack && existing.isSimilar(stack)) {
+                    int space = maxStack - existing.getAmount();
+                    int add = Math.min(remaining, space);
+                    existing.setAmount(existing.getAmount() + add);
+                    inv.setItem(slot, existing);
+                    remaining -= add;
+                    totalInserted += add;
+                }
+            }
+        }
+
+        // 2) Place remaining into empty slots ONLY in chests that currently have >= 2 empty slots
+        for (int offset = 0; offset < n && remaining > 0; offset++) {
+            Inventory inv = containers.get((startIndex + offset) % n);
+            while (remaining > 0 && countEmptySlots(inv) >= 2) {
+                int emptySlot = -1;
+                for (int slot = 0; slot < inv.getSize(); slot++) {
+                    ItemStack cur = inv.getItem(slot);
+                    if (cur == null || cur.getType() == Material.AIR || cur.getAmount() <= 0) {
+                        emptySlot = slot;
+                        break;
+                    }
+                }
+                if (emptySlot < 0) {
+                    break;
+                }
+                int add = Math.min(remaining, maxStack);
+                ItemStack piece = stack.clone();
+                piece.setAmount(add);
+                inv.setItem(emptySlot, piece);
+                remaining -= add;
+                totalInserted += add;
+            }
+        }
+        return totalInserted;
+    }
+
+    private static boolean hasNormanShopProfile(String blueprintId) {
+        if (blueprintId == null || blueprintId.isBlank()) {
+            return false;
+        }
+        return switch (blueprintId.trim().toLowerCase(Locale.ROOT)) {
+            case "norman_forge", "norman_armoury",
+                    "norman_bakery", "norman_tavern", "norman_cattlefarm", "norman_pigfarm",
+                    "norman_orchard", "norman_farm", "norman_inn", "norman_guesthouse",
+                    "norman_manor", "norman_carpenter", "norman_lumberman",
+                    "norman_glassblower", "norman_weaver", "norman_guardhouse" -> true;
+            default -> false;
+        };
+    }
+
+    private static String getShopRateDescription(String blueprintId) {
+        if (blueprintId == null) {
+            return "";
+        }
+        return switch (blueprintId.trim().toLowerCase(Locale.ROOT)) {
+            case "norman_forge" -> "工具类 1-2个/小时 (诺曼铁斧/镐/铲/锄)";
+            case "norman_armoury" -> "工具装备类 1-2个/小时 (诺曼骑士剑/长弓/盔甲)";
+            case "norman_bakery" -> "食物类 6-10个/小时 (诺曼烘烤面包)";
+            case "norman_tavern" -> "食物类 6-10个/小时 (鲜酿苹果酒/卡尔瓦多斯)";
+            case "norman_cattlefarm" -> "食物类 6-10个/小时 (诺曼慢炖牛肚/牛排)";
+            case "norman_pigfarm" -> "食物类 6-10个/小时 (诺曼传统煎血肠/猪排)";
+            case "norman_orchard" -> "食物类 6-10个/小时 (鲜酿苹果酒/苹果)";
+            case "norman_farm" -> "食物类 6-10个/小时 (面包/烤马铃薯/胡萝卜)";
+            case "norman_inn", "norman_guesthouse" -> "食物类 6-10个/小时 (慢炖牛肚/煎血肠/苹果酒)";
+            case "norman_manor" -> "装饰方块类 64个/小时 (木筋墙/茅草/夯土墙)";
+            case "norman_carpenter" -> "装饰方块类 64个/小时 (诺曼木筋墙/橡木板)";
+            case "norman_lumberman" -> "装饰方块类 64个/小时 (橡木/白桦/云杉原木)";
+            case "norman_glassblower" -> "装饰方块类 64个/小时 (彩绘玻璃/玻璃)";
+            case "norman_weaver" -> "装饰方块类 64个/小时 (彩色地毯/羊毛)";
+            case "norman_guardhouse" -> "装饰方块类 64个/小时 (石砖/圆石)";
+            default -> "";
+        };
+    }
+
+    private List<ItemStack> generateShopRestockItems(String blueprintId) {
+        List<ItemStack> items = new ArrayList<>();
+        if (blueprintId == null) {
+            return items;
+        }
+        ThreadLocalRandom rnd = ThreadLocalRandom.current();
+        String id = blueprintId.trim().toLowerCase(Locale.ROOT);
+
+        switch (id) {
+            // 工具类 (1-2 个/小时)
+            case "norman_forge" -> {
+                int count = rnd.nextInt(1, 3);
+                for (int i = 0; i < count; i++) {
+                    items.add(createNormanToolItem(rnd.nextInt(4)));
+                }
+            }
+            case "norman_armoury" -> {
+                int count = rnd.nextInt(1, 3);
+                for (int i = 0; i < count; i++) {
+                    items.add(createNormanArmouryItem(rnd.nextInt(6)));
+                }
+            }
+
+            // 食物类 (6-10 个/小时)
+            case "norman_bakery" -> {
+                int count = rnd.nextInt(6, 11);
+                items.add(createNamedItem(Material.BREAD, count, "§6🥖 诺曼石炉烘烤面包", List.of("§7诺曼面包房石炉现烤香麦面包", "§8每小时商铺补货产出")));
+            }
+            case "norman_tavern" -> {
+                int total = rnd.nextInt(6, 11);
+                int[] parts = splitCountAcross(total, 2, rnd);
+                addMillFoodOrFallback(items, "cider", Material.APPLE, parts[0]);
+                addMillFoodOrFallback(items, "calva", Material.HONEY_BOTTLE, parts[1]);
+            }
+            case "norman_cattlefarm" -> {
+                int total = rnd.nextInt(6, 11);
+                int[] parts = splitCountAcross(total, 2, rnd);
+                addMillFoodOrFallback(items, "tripes", Material.COOKED_BEEF, parts[0]);
+                if (parts[1] > 0) {
+                    items.add(new ItemStack(Material.COOKED_BEEF, parts[1]));
+                }
+            }
+            case "norman_pigfarm" -> {
+                int total = rnd.nextInt(6, 11);
+                int[] parts = splitCountAcross(total, 2, rnd);
+                addMillFoodOrFallback(items, "boudin", Material.COOKED_PORKCHOP, parts[0]);
+                if (parts[1] > 0) {
+                    items.add(new ItemStack(Material.COOKED_PORKCHOP, parts[1]));
+                }
+            }
+            case "norman_orchard" -> {
+                int total = rnd.nextInt(6, 11);
+                int[] parts = splitCountAcross(total, 2, rnd);
+                addMillFoodOrFallback(items, "cider", Material.APPLE, parts[0]);
+                if (parts[1] > 0) {
+                    items.add(new ItemStack(Material.APPLE, parts[1]));
+                }
+            }
+            case "norman_farm" -> {
+                int total = rnd.nextInt(6, 11);
+                int[] parts = splitCountAcross(total, 3, rnd);
+                if (parts[0] > 0) items.add(new ItemStack(Material.BREAD, parts[0]));
+                if (parts[1] > 0) items.add(new ItemStack(Material.BAKED_POTATO, parts[1]));
+                if (parts[2] > 0) items.add(new ItemStack(Material.CARROT, parts[2]));
+            }
+            case "norman_inn", "norman_guesthouse" -> {
+                int total = rnd.nextInt(6, 11);
+                int[] parts = splitCountAcross(total, 4, rnd);
+                addMillFoodOrFallback(items, "tripes", Material.COOKED_BEEF, parts[0]);
+                addMillFoodOrFallback(items, "boudin", Material.COOKED_PORKCHOP, parts[1]);
+                addMillFoodOrFallback(items, "cider", Material.APPLE, parts[2]);
+                if (parts[3] > 0) items.add(new ItemStack(Material.BREAD, parts[3]));
+            }
+
+            // 装饰方块类 (64 个/小时)
+            case "norman_manor" -> {
+                String[] candidates = {"timber_frame_plain", "timber_frame_cross", "thatch", "dirt_wall"};
+                addMillBlockOrFallback(items, candidates[rnd.nextInt(candidates.length)], Material.OAK_PLANKS, 64);
+            }
+            case "norman_carpenter" -> {
+                int pick = rnd.nextInt(3);
+                if (pick == 0) {
+                    addMillBlockOrFallback(items, "timber_frame_cross", Material.STRIPPED_OAK_WOOD, 64);
+                } else if (pick == 1) {
+                    addMillBlockOrFallback(items, "timber_frame_plain", Material.WHITE_TERRACOTTA, 64);
+                } else {
+                    items.add(new ItemStack(Material.OAK_PLANKS, 64));
+                }
+            }
+            case "norman_lumberman" -> {
+                Material[] logs = {Material.OAK_LOG, Material.BIRCH_LOG, Material.SPRUCE_LOG};
+                items.add(new ItemStack(logs[rnd.nextInt(logs.length)], 64));
+            }
+            case "norman_glassblower" -> {
+                Material[] glasses = {
+                        Material.WHITE_STAINED_GLASS,
+                        Material.YELLOW_STAINED_GLASS,
+                        Material.RED_STAINED_GLASS,
+                        Material.BLUE_STAINED_GLASS,
+                        Material.GLASS
+                };
+                items.add(new ItemStack(glasses[rnd.nextInt(glasses.length)], 64));
+            }
+            case "norman_weaver" -> {
+                Material[] textiles = {Material.RED_CARPET, Material.WHITE_CARPET, Material.YELLOW_CARPET, Material.WHITE_WOOL};
+                items.add(new ItemStack(textiles[rnd.nextInt(textiles.length)], 64));
+            }
+            case "norman_guardhouse" -> {
+                items.add(new ItemStack(rnd.nextBoolean() ? Material.STONE_BRICKS : Material.COBBLESTONE, 64));
+            }
+            default -> {
+            }
+        }
+        return items;
+    }
+
+    private static int[] splitCountAcross(int total, int buckets, ThreadLocalRandom rnd) {
+        int[] counts = new int[buckets];
+        for (int i = 0; i < total; i++) {
+            counts[rnd.nextInt(buckets)]++;
+        }
+        return counts;
+    }
+
+    private void addMillFoodOrFallback(List<ItemStack> out, String foodId, Material fallbackMat, int count) {
+        if (count <= 0) {
+            return;
+        }
+        MillFoodDef def = millFoodsById.get(foodId);
+        if (def != null) {
+            out.add(createMillFoodItem(def, count));
+        } else {
+            out.add(new ItemStack(fallbackMat, count));
+        }
+    }
+
+    private void addMillBlockOrFallback(List<ItemStack> out, String blockId, Material fallbackMat, int count) {
+        if (count <= 0) {
+            return;
+        }
+        MillBlockDef def = millBlocksById.get(blockId);
+        if (def != null) {
+            out.add(createMillBlockItem(def, count));
+        } else {
+            out.add(new ItemStack(fallbackMat, count));
+        }
+    }
+
+    private static ItemStack createNamedItem(Material mat, int count, String name, List<String> lore) {
+        ItemStack stack = new ItemStack(mat, count);
+        ItemMeta meta = stack.getItemMeta();
+        if (meta != null) {
+            meta.setDisplayName(name);
+            if (lore != null && !lore.isEmpty()) {
+                meta.setLore(lore);
+            }
+            stack.setItemMeta(meta);
+        }
+        return stack;
+    }
+
+    private static ItemStack createNormanToolItem(int kind) {
+        Material mat;
+        String title;
+        switch (kind) {
+            case 0 -> {
+                mat = Material.IRON_AXE;
+                title = "§b⚒ 诺曼精锻·铁斧";
+            }
+            case 1 -> {
+                mat = Material.IRON_PICKAXE;
+                title = "§b⚒ 诺曼精锻·铁镐";
+            }
+            case 2 -> {
+                mat = Material.IRON_SHOVEL;
+                title = "§b⚒ 诺曼精锻·铁铲";
+            }
+            default -> {
+                mat = Material.IRON_HOE;
+                title = "§b⚒ 诺曼精锻·铁锄";
+            }
+        }
+        ItemStack stack = createNamedItem(mat, 1, title, List.of("§7诺曼铁匠工坊出品的精良农工用具", "§8每小时商铺补货产出"));
+        ItemMeta meta = stack.getItemMeta();
+        if (meta != null) {
+            meta.addEnchant(Enchantment.EFFICIENCY, 1, true);
+            meta.addEnchant(Enchantment.UNBREAKING, 1, true);
+            stack.setItemMeta(meta);
+        }
+        return stack;
+    }
+
+    private static ItemStack createNormanArmouryItem(int kind) {
+        ItemStack stack;
+        switch (kind) {
+            case 0 -> {
+                stack = createNamedItem(Material.IRON_SWORD, 1, "§b⚔ 诺曼骑士·长剑", List.of("§7诺曼军械盔甲铺锻造", "§8每小时商铺补货产出"));
+                ItemMeta meta = stack.getItemMeta();
+                if (meta != null) {
+                    meta.addEnchant(Enchantment.SHARPNESS, 1, true);
+                    meta.addEnchant(Enchantment.UNBREAKING, 1, true);
+                    stack.setItemMeta(meta);
+                }
+            }
+            case 1 -> {
+                stack = createNamedItem(Material.BOW, 1, "§b🏹 诺曼猎兵·长弓", List.of("§7诺曼军械盔甲铺锻造", "§8每小时商铺补货产出"));
+                ItemMeta meta = stack.getItemMeta();
+                if (meta != null) {
+                    meta.addEnchant(Enchantment.POWER, 1, true);
+                    stack.setItemMeta(meta);
+                }
+            }
+            case 2 -> {
+                stack = createNamedItem(Material.IRON_HELMET, 1, "§b🛡 诺曼骑士·铁盔", List.of("§7诺曼军械盔甲铺锻造", "§8每小时商铺补货产出"));
+                ItemMeta meta = stack.getItemMeta();
+                if (meta != null) {
+                    meta.addEnchant(Enchantment.PROTECTION, 1, true);
+                    meta.addEnchant(Enchantment.UNBREAKING, 1, true);
+                    stack.setItemMeta(meta);
+                }
+            }
+            case 3 -> {
+                stack = createNamedItem(Material.IRON_CHESTPLATE, 1, "§b🛡 诺曼骑士·胸甲", List.of("§7诺曼军械盔甲铺锻造", "§8每小时商铺补货产出"));
+                ItemMeta meta = stack.getItemMeta();
+                if (meta != null) {
+                    meta.addEnchant(Enchantment.PROTECTION, 1, true);
+                    meta.addEnchant(Enchantment.UNBREAKING, 1, true);
+                    stack.setItemMeta(meta);
+                }
+            }
+            case 4 -> {
+                stack = createNamedItem(Material.IRON_LEGGINGS, 1, "§b🛡 诺曼骑士·护腿", List.of("§7诺曼军械盔甲铺锻造", "§8每小时商铺补货产出"));
+                ItemMeta meta = stack.getItemMeta();
+                if (meta != null) {
+                    meta.addEnchant(Enchantment.PROTECTION, 1, true);
+                    meta.addEnchant(Enchantment.UNBREAKING, 1, true);
+                    stack.setItemMeta(meta);
+                }
+            }
+            default -> {
+                stack = createNamedItem(Material.IRON_BOOTS, 1, "§b🛡 诺曼骑士·战靴", List.of("§7诺曼军械盔甲铺锻造", "§8每小时商铺补货产出"));
+                ItemMeta meta = stack.getItemMeta();
+                if (meta != null) {
+                    meta.addEnchant(Enchantment.PROTECTION, 1, true);
+                    meta.addEnchant(Enchantment.UNBREAKING, 1, true);
+                    stack.setItemMeta(meta);
+                }
+            }
+        }
+        return stack;
+    }
+
+    private void loadShopBuildings() {
+        shopBuildings.clear();
+        if (shopBuildingsFile == null || !shopBuildingsFile.exists()) {
+            saveShopBuildings();
+            return;
+        }
+        try {
+            String raw = Files.readString(shopBuildingsFile.toPath(), StandardCharsets.UTF_8);
+            JsonElement rootEl = JsonParser.parseString(raw);
+            if (!rootEl.isJsonObject()) {
+                return;
+            }
+            JsonObject root = rootEl.getAsJsonObject();
+            if (root.has("buildings") && root.get("buildings").isJsonArray()) {
+                for (JsonElement el : root.getAsJsonArray("buildings")) {
+                    if (!el.isJsonObject()) {
+                        continue;
+                    }
+                    JsonObject o = el.getAsJsonObject();
+                    String id = o.has("id") ? o.get("id").getAsString() : "";
+                    String blueprintId = o.has("blueprintId") ? o.get("blueprintId").getAsString() : "";
+                    if (id.isBlank() || blueprintId.isBlank()) {
+                        continue;
+                    }
+                    String name = o.has("name") ? o.get("name").getAsString() : id;
+                    String world = o.has("world") ? o.get("world").getAsString() : "world";
+                    int minX = o.get("minX").getAsInt();
+                    int minY = o.get("minY").getAsInt();
+                    int minZ = o.get("minZ").getAsInt();
+                    int maxX = o.get("maxX").getAsInt();
+                    int maxY = o.get("maxY").getAsInt();
+                    int maxZ = o.get("maxZ").getAsInt();
+                    long lastRestockAtMs = o.has("lastRestockAtMs") ? o.get("lastRestockAtMs").getAsLong() : 0L;
+                    shopBuildings.put(id, new ShopBuildingRecord(id, blueprintId, name, world, minX, minY, minZ, maxX, maxY, maxZ, lastRestockAtMs));
+                }
+            }
+        } catch (Exception ex) {
+            getLogger().warning("Failed to load shop_buildings.json: " + ex.getMessage());
+        }
+    }
+
+    private synchronized void saveShopBuildings() {
+        if (shopBuildingsFile == null) {
+            return;
+        }
+        try {
+            File parent = shopBuildingsFile.getParentFile();
+            if (parent != null && !parent.exists()) {
+                parent.mkdirs();
+            }
+            JsonObject root = new JsonObject();
+            JsonArray arr = new JsonArray();
+            for (ShopBuildingRecord rec : shopBuildings.values()) {
+                JsonObject o = new JsonObject();
+                o.addProperty("id", rec.id());
+                o.addProperty("blueprintId", rec.blueprintId());
+                o.addProperty("name", rec.name());
+                o.addProperty("world", rec.world());
+                o.addProperty("minX", rec.minX());
+                o.addProperty("minY", rec.minY());
+                o.addProperty("minZ", rec.minZ());
+                o.addProperty("maxX", rec.maxX());
+                o.addProperty("maxY", rec.maxY());
+                o.addProperty("maxZ", rec.maxZ());
+                o.addProperty("lastRestockAtMs", rec.lastRestockAtMs());
+                arr.add(o);
+            }
+            root.add("buildings", arr);
+            Files.writeString(shopBuildingsFile.toPath(), gson.toJson(root), StandardCharsets.UTF_8);
+        } catch (Exception ex) {
+            getLogger().warning("Failed to save shop_buildings.json: " + ex.getMessage());
+        }
+    }
+
+    private record MillBlockDef(String id, String zhName, String culture, Instrument instrument, int note) {
+    }
+
+    private record FoodEffectDef(String type, int durationTicks, int amplifier) {
+    }
+
+    private record MillFoodDef(
+            String id,
+            String zhName,
+            String culture,
+            String kind,
+            int nutrition,
+            float saturation,
+            List<FoodEffectDef> effects,
+            String description
+    ) {
+    }
+
+    private boolean isMillenaireCustomBlock(Block b) {
+        if (b == null || b.getType() != Material.NOTE_BLOCK) {
+            return false;
+        }
+        if (!(b.getBlockData() instanceof NoteBlock nb)) {
+            return false;
+        }
+        return nb.isPowered() && MILLENAIRE_INSTRUMENTS.contains(nb.getInstrument());
+    }
+
+    private static boolean hasPrivilegedSenderAccess(CommandSender sender, String perm) {
+        return sender instanceof ConsoleCommandSender || sender.isOp() || sender.hasPermission(perm);
+    }
+
+    private boolean handleMillBlockCommand(CommandSender sender, String[] args) {
+        if (!hasPrivilegedSenderAccess(sender, "geminicat.millblock.use")) {
+            sender.sendMessage("§c你没有权限使用 /millblock。");
+            return true;
+        }
+        if (args.length < 2) {
+            sender.sendMessage("§e用法: /millblock <player> <millBlockId|sample_pack> [count]");
+            return true;
+        }
+        Player target = Bukkit.getPlayerExact(args[0]);
+        if (target == null) {
+            target = Bukkit.getPlayer(args[0]);
+        }
+        if (target == null) {
+            sender.sendMessage("§c找不到在线玩家: " + args[0]);
+            return true;
+        }
+        String blockArg = args[1].trim().toLowerCase(Locale.ROOT);
+        int count = 16;
+        if (args.length >= 3) {
+            try {
+                count = Math.max(1, Math.min(64, Integer.parseInt(args[2].trim())));
+            } catch (NumberFormatException ex) {
+                sender.sendMessage("§c数量必须是 1~64 的整数。");
+                return true;
+            }
+        } else if (!"sample_pack".equals(blockArg)) {
+            count = 1;
+        }
+
+        if ("sample_pack".equals(blockArg)) {
+            giveMillBlockSamplePack(target, count);
+            sender.sendMessage("§6[千年建材] §a已向 " + target.getName() + " 发放 5 种千年村庄代表建材 x" + count + "。");
+            return true;
+        }
+
+        MillBlockDef def = millBlocksById.get(blockArg);
+        if (def == null) {
+            sender.sendMessage("§c未知千年方块 ID: " + args[1]);
+            return true;
+        }
+        giveItemOrDrop(target, createMillBlockItem(def, count));
+        sender.sendMessage("§6[千年建材] §a已发放 §e" + def.zhName + " §7x" + count + " §a给 " + target.getName() + "。");
+        return true;
+    }
+
+    private boolean handleMillFoodCommand(CommandSender sender, String[] args) {
+        if (!hasPrivilegedSenderAccess(sender, "geminicat.millfood.use")) {
+            sender.sendMessage("§c你没有权限使用 /millfood。");
+            return true;
+        }
+        if (args.length < 2) {
+            sender.sendMessage("§e用法: /millfood <player> <foodId|random> [count]");
+            return true;
+        }
+        Player target = Bukkit.getPlayerExact(args[0]);
+        if (target == null) {
+            target = Bukkit.getPlayer(args[0]);
+        }
+        if (target == null) {
+            sender.sendMessage("§c找不到在线玩家: " + args[0]);
+            return true;
+        }
+        if (millFoods.isEmpty()) {
+            sender.sendMessage("§c千年美食目录未加载。");
+            return true;
+        }
+        String foodArg = args[1].trim().toLowerCase(Locale.ROOT);
+        MillFoodDef def;
+        if ("random".equals(foodArg)) {
+            def = millFoods.get(ThreadLocalRandom.current().nextInt(millFoods.size()));
+        } else {
+            def = millFoodsById.get(foodArg);
+        }
+        if (def == null) {
+            sender.sendMessage("§c未知千年美食 ID: " + args[1]);
+            return true;
+        }
+        int count = 1;
+        if (args.length >= 3) {
+            try {
+                count = Math.max(1, Math.min(64, Integer.parseInt(args[2].trim())));
+            } catch (NumberFormatException ex) {
+                sender.sendMessage("§c数量必须是 1~64 的整数。");
+                return true;
+            }
+        }
+        giveItemOrDrop(target, createMillFoodItem(def, count));
+        sender.sendMessage("§6[千年美食] §a已发放 §e" + def.zhName + " §7x" + count + " §a给 " + target.getName() + "。");
+        return true;
+    }
+
+    private void giveMillBlockSamplePack(Player player, int count) {
+        int given = 0;
+        for (String id : SAMPLE_PACK_IDS) {
+            MillBlockDef def = millBlocksById.get(id);
+            if (def != null) {
+                giveItemOrDrop(player, createMillBlockItem(def, count));
+                given++;
+            }
+        }
+        player.playSound(player.getLocation(), Sound.ENTITY_ITEM_PICKUP, 0.8f, 1.15f);
+        player.sendMessage("§6[千年建材] §a已领取 §e" + given + " 种千年村庄古建方块样品包 §7(各 x" + count + ")§a，直接放置即可呈现原生材质！");
+    }
+
+    private ItemStack createMillBlockItem(MillBlockDef def, int count) {
+        ItemStack stack = new ItemStack(Material.NOTE_BLOCK, count);
+        ItemMeta meta = stack.getItemMeta();
+        if (meta != null) {
+            meta.setItemModel(NamespacedKey.fromString("millenaire:" + def.id));
+            meta.setDisplayName("§e🧱 千年建材 · " + def.zhName);
+            meta.setLore(List.of(
+                    "§7千年村庄原生建筑方块",
+                    "§8文化: " + def.culture + " | ID: " + def.id
+            ));
+            meta.getPersistentDataContainer().set(
+                    millBlockSpecKey,
+                    PersistentDataType.STRING,
+                    def.instrument.name() + "," + def.note
+            );
+            stack.setItemMeta(meta);
+        }
+        return stack;
+    }
+
+    private ItemStack createMillFoodItem(MillFoodDef def, int count) {
+        ItemStack stack = new ItemStack(Material.COOKED_BEEF, count);
+        ItemMeta meta = stack.getItemMeta();
+        if (meta != null) {
+            meta.setItemModel(NamespacedKey.fromString("millenaire:" + def.id));
+            String prefix = "drink".equalsIgnoreCase(def.kind) ? "§b🍶 千年饮品 · " : "§6🍲 千年美食 · ";
+            meta.setDisplayName(prefix + def.zhName);
+            meta.setLore(List.of(
+                    "§7文化: §e" + def.culture,
+                    "§7" + def.description
+            ));
+            meta.getPersistentDataContainer().set(millFoodKey, PersistentDataType.STRING, def.id);
+            FoodComponent food = meta.getFood();
+            food.setNutrition(def.nutrition);
+            food.setSaturation(def.saturation);
+            food.setCanAlwaysEat(true);
+            meta.setFood(food);
+            stack.setItemMeta(meta);
+        }
+        return stack;
+    }
+
+    private void giveItemOrDrop(Player player, ItemStack stack) {
+        Map<Integer, ItemStack> leftover = player.getInventory().addItem(stack);
+        if (!leftover.isEmpty()) {
+            for (ItemStack rem : leftover.values()) {
+                player.getWorld().dropItemNaturally(player.getLocation(), rem);
+            }
+        }
+    }
+
+    @SuppressWarnings("deprecation")
+    private static PotionEffectType resolvePotionEffectType(String rawType) {
+        if (rawType == null || rawType.isBlank()) {
+            return null;
+        }
+        NamespacedKey key = NamespacedKey.minecraft(rawType.trim().toLowerCase(Locale.ROOT));
+        PotionEffectType found = Registry.EFFECT.get(key);
+        if (found != null) {
+            return found;
+        }
+        return PotionEffectType.getByName(rawType.trim().toUpperCase(Locale.ROOT));
+    }
+
+    private void loadMillenaireBlocks() {
+        millBlocksById.clear();
+        millBlocks.clear();
+        try (InputStream is = getResource("millenaire_blocks_registry.json")) {
+            if (is == null) {
+                getLogger().warning("Bundled resource millenaire_blocks_registry.json not found.");
+                return;
+            }
+            JsonElement root = JsonParser.parseReader(new InputStreamReader(is, StandardCharsets.UTF_8));
+            if (!root.isJsonArray()) {
+                return;
+            }
+            for (JsonElement el : root.getAsJsonArray()) {
+                if (!el.isJsonObject()) {
+                    continue;
+                }
+                JsonObject obj = el.getAsJsonObject();
+                String id = obj.has("id") ? obj.get("id").getAsString().trim().toLowerCase(Locale.ROOT) : "";
+                String zhName = obj.has("zhName") ? obj.get("zhName").getAsString().trim() : id;
+                String culture = obj.has("culture") ? obj.get("culture").getAsString().trim() : "norman";
+                String instStr = obj.has("instrument") ? obj.get("instrument").getAsString().trim().toUpperCase(Locale.ROOT) : "BANJO";
+                int note = obj.has("note") ? Math.max(0, Math.min(24, Integer.parseInt(obj.get("note").getAsString().trim()))) : 1;
+                if (id.isEmpty()) {
+                    continue;
+                }
+                Instrument instrument = Instrument.valueOf(instStr);
+                MillBlockDef def = new MillBlockDef(id, zhName, culture, instrument, note);
+                millBlocksById.put(id, def);
+                millBlocks.add(def);
+            }
+        } catch (Exception ex) {
+            getLogger().warning("Failed to load millenaire_blocks_registry.json: " + ex.getMessage());
+        }
+    }
+
+    private void loadMillenaireFoods() {
+        millFoodsById.clear();
+        millFoods.clear();
+        try (InputStream is = getResource("millenaire_foods_registry.json")) {
+            if (is == null) {
+                getLogger().warning("Bundled resource millenaire_foods_registry.json not found.");
+                return;
+            }
+            JsonElement root = JsonParser.parseReader(new InputStreamReader(is, StandardCharsets.UTF_8));
+            if (!root.isJsonArray()) {
+                return;
+            }
+            for (JsonElement el : root.getAsJsonArray()) {
+                if (!el.isJsonObject()) {
+                    continue;
+                }
+                JsonObject obj = el.getAsJsonObject();
+                String id = obj.has("id") ? obj.get("id").getAsString().trim().toLowerCase(Locale.ROOT) : "";
+                if (id.isEmpty()) {
+                    continue;
+                }
+                String zhName = obj.has("zhName") ? obj.get("zhName").getAsString().trim() : id;
+                String culture = obj.has("culture") ? obj.get("culture").getAsString().trim() : "norman";
+                String kind = obj.has("kind") ? obj.get("kind").getAsString().trim() : "food";
+                int nutrition = obj.has("nutrition") ? obj.get("nutrition").getAsInt() : 6;
+                float saturation = obj.has("saturation") ? obj.get("saturation").getAsFloat() : 8.0f;
+                String description = obj.has("description") ? obj.get("description").getAsString().trim() : "";
+                List<FoodEffectDef> effects = new ArrayList<>();
+                if (obj.has("effects") && obj.get("effects").isJsonArray()) {
+                    for (JsonElement effEl : obj.getAsJsonArray("effects")) {
+                        if (!effEl.isJsonObject()) {
+                            continue;
+                        }
+                        JsonObject effObj = effEl.getAsJsonObject();
+                        String type = effObj.has("type") ? effObj.get("type").getAsString().trim() : "";
+                        int durationTicks = effObj.has("durationTicks") ? effObj.get("durationTicks").getAsInt() : 200;
+                        int amplifier = effObj.has("amplifier") ? effObj.get("amplifier").getAsInt() : 0;
+                        if (!type.isEmpty()) {
+                            effects.add(new FoodEffectDef(type, durationTicks, amplifier));
+                        }
+                    }
+                }
+                MillFoodDef def = new MillFoodDef(id, zhName, culture, kind, nutrition, saturation, List.copyOf(effects), description);
+                millFoodsById.put(id, def);
+                millFoods.add(def);
+            }
+        } catch (Exception ex) {
+            getLogger().warning("Failed to load millenaire_foods_registry.json: " + ex.getMessage());
+        }
+    }
+
+    private boolean isNotreDameWand(ItemStack item) {
+        if (item == null || item.getType() == Material.AIR || !item.hasItemMeta()) {
+            return false;
+        }
+        ItemMeta meta = item.getItemMeta();
+        if (meta == null) {
+            return false;
+        }
+        Byte flag = meta.getPersistentDataContainer().get(marvelWandKey, PersistentDataType.BYTE);
+        return flag != null && flag == (byte) 1;
+    }
+
+    private String getNotreDameWandToken(ItemStack item) {
+        if (item == null || !item.hasItemMeta()) {
+            return "";
+        }
+        ItemMeta meta = item.getItemMeta();
+        if (meta == null) {
+            return "";
+        }
+        String token = meta.getPersistentDataContainer().get(marvelTokenKey, PersistentDataType.STRING);
+        return token != null ? token : "";
+    }
+
+    private ItemStack createNotreDameMarvelWand(String token) {
+        ItemStack stack = new ItemStack(Material.END_ROD);
+        ItemMeta meta = stack.getItemMeta();
+        if (meta != null) {
+            meta.setDisplayName(MARVEL_WAND_DISPLAY_NAME);
+            meta.addEnchant(Enchantment.UNBREAKING, 1, true);
+            meta.addItemFlags(ItemFlag.HIDE_ENCHANTS);
+            meta.setLore(List.of(
+                    "§6屠龙里程碑唯一信物 · 诺曼终极奇观",
+                    "§7建筑尺寸: §f48 × 53 × 112 (双钟楼正门朝向玩家)",
+                    "§a• 右键开阔平地: §f预览圣母院轮廓 (10秒)",
+                    "§e• 8秒内再右键确认: §f立即开工建造",
+                    "§c⚠ 单次使用 · 用完即刻消散 · 永久无法再次获得"
+            ));
+            PersistentDataContainer pdc = meta.getPersistentDataContainer();
+            pdc.set(marvelWandKey, PersistentDataType.BYTE, (byte) 1);
+            pdc.set(marvelTokenKey, PersistentDataType.STRING, token);
+            stack.setItemMeta(meta);
+        }
+        return stack;
+    }
+
+    private Player resolveMilestoneRecipient(Player triggerPlayer, Location loc) {
+        if (triggerPlayer != null && triggerPlayer.isOnline() && !isGeminiCatBot(triggerPlayer)) {
+            return triggerPlayer;
+        }
+        if (loc != null && loc.getWorld() != null) {
+            Player nearest = null;
+            double bestDistSq = Double.MAX_VALUE;
+            for (Player p : loc.getWorld().getPlayers()) {
+                if (!p.isOnline() || isGeminiCatBot(p)) {
+                    continue;
+                }
+                double dSq = p.getLocation().distanceSquared(loc);
+                if (dSq < bestDistSq) {
+                    bestDistSq = dSq;
+                    nearest = p;
+                }
+            }
+            if (nearest != null) {
+                return nearest;
+            }
+        }
+        for (Player p : Bukkit.getOnlinePlayers()) {
+            if (p.isOnline() && !isGeminiCatBot(p)) {
+                return p;
+            }
+        }
+        return null;
+    }
+
+    private synchronized void tryUnlockNotreDameMilestone(Player triggerPlayer, Location loc, String source) {
+        if (notreDameWandGranted || notreDameWandConsumed) {
+            return;
+        }
+        Player recipient = resolveMilestoneRecipient(triggerPlayer, loc);
+        if (recipient == null) {
+            dragonSlain = true;
+            if (dragonSlainAt == null || dragonSlainAt.isBlank()) {
+                dragonSlainAt = Instant.now().toString();
+            }
+            notreDamePendingGrant = true;
+            saveMilestones();
+            getLogger().info("[MillMarvel] Ender Dragon milestone triggered (" + source + ") with no non-Bot player online; marked pending grant.");
+            return;
+        }
+
+        String nowIso = Instant.now().toString();
+        String token = UUID.randomUUID().toString();
+        dragonSlain = true;
+        if (dragonSlainAt == null || dragonSlainAt.isBlank()) {
+            dragonSlainAt = nowIso;
+        }
+        if (dragonSlainBy == null || dragonSlainBy.isBlank()) {
+            dragonSlainBy = recipient.getName();
+        }
+        notreDameWandGranted = true;
+        notreDameWandGrantedTo = recipient.getName();
+        notreDameWandToken = token;
+        notreDamePendingGrant = false;
+        saveMilestones();
+
+        ItemStack wand = createNotreDameMarvelWand(token);
+        giveItemOrDrop(recipient, wand);
+
+        String chatMsg = "§6✦ [屠龙里程碑解锁] §f勇者 §b" + recipient.getName()
+                + " §f获赐本世界唯一一张 §d「诺曼奇观·巴黎圣母院专属权杖」§f！(单次使用，用完即消散)";
+        for (Player online : Bukkit.getOnlinePlayers()) {
+            online.sendMessage(chatMsg);
+            online.sendTitle("§6✦ 屠龙奇观解锁 ✦", "§d" + recipient.getName() + " 获赐「巴黎圣母院」唯一权杖", 10, 80, 20);
+            online.playSound(online.getLocation(), Sound.UI_TOAST_CHALLENGE_COMPLETE, 1.0f, 1.0f);
+        }
+        getLogger().info("[MillMarvel] Granted unique Notre Dame Marvel Wand to " + recipient.getName() + " via " + source);
+    }
+
+    private void handleNotreDameWandInteract(PlayerInteractEvent event, ItemStack item) {
+        Action action = event.getAction();
+        if (action != Action.RIGHT_CLICK_AIR && action != Action.RIGHT_CLICK_BLOCK) {
+            return;
+        }
+        event.setCancelled(true);
+        Player player = event.getPlayer();
+
+        String itemToken = getNotreDameWandToken(item);
+        boolean tokenMismatch = !notreDameWandToken.isBlank() && !notreDameWandToken.equals(itemToken);
+        if (notreDameWandConsumed || tokenMismatch) {
+            player.getInventory().setItemInMainHand(null);
+            player.playSound(player.getLocation(), Sound.ENTITY_ITEM_BREAK, 0.9f, 0.9f);
+            player.sendMessage("§c[奇观权杖] 巴黎圣母院专属权杖已消耗或失效，本世界无法再次使用或获得。");
+            return;
+        }
+
+        if (player.isSneaking() || action == Action.RIGHT_CLICK_AIR || event.getClickedBlock() == null) {
+            player.sendMessage("§d[奇观权杖] §f请面向开阔平地§a右键地面§f预览「诺曼奇观·巴黎圣母院」(48×53×112，双钟楼正门面向你)，§e8秒内再右键同一位置§f即可奠基开工（单次使用后即刻消散）。");
+            return;
+        }
+
+        if (notreDameConfirmPending) {
+            player.sendMessage("§e[奇观权杖] 正在通知猫猫启动巴黎圣母院施工，请稍候...");
+            return;
+        }
+
+        Block clicked = event.getClickedBlock();
+        Location anchor = new Location(clicked.getWorld(), clicked.getX(), clicked.getY() + 1.0, clicked.getZ());
+        String lookDir = yawToCardinal(player.getLocation().getYaw());
+        String doorFacing = oppositeCardinal(lookDir);
+
+        PreviewState existing = activePreviews.get(player.getUniqueId());
+        long now = System.currentTimeMillis();
+        if (existing != null
+                && NOTRE_DAME_ID.equals(existing.blueprintId())
+                && (now - existing.timestampMs()) <= CONFIRM_WINDOW_MS
+                && existing.anchor().getWorld() != null
+                && existing.anchor().getWorld().equals(anchor.getWorld())
+                && existing.anchor().distanceSquared(anchor) <= 9.0) {
+            notreDameConfirmPending = true;
+            if (existing.task() != null) {
+                existing.task().cancel();
+            }
+            activePreviews.remove(player.getUniqueId());
+            player.sendActionBar("§d✦ 正在激活巴黎圣母院奇观权杖，通知猫猫开工...");
+            sendBuildMarvelAction(player, existing.anchor(), existing.lookDir(), existing.doorFacing());
+            return;
+        }
+
+        startMarvelPreview(player, anchor, lookDir, doorFacing);
+    }
+
+    private void startMarvelPreview(Player player, Location anchor, String lookDir, String doorFacing) {
+        PreviewState prev = activePreviews.remove(player.getUniqueId());
+        if (prev != null && prev.task() != null) {
+            prev.task().cancel();
+        }
+
+        int[] box = computeBoundingBox(anchor, NOTRE_DAME_SUMMARY, lookDir, doorFacing);
+        int surfaceY = anchor.getBlockY();
+        Location entrance = computeEntrance(anchor, lookDir);
+
+        BukkitRunnable runnable = new BukkitRunnable() {
+            int ticks = 0;
+
+            @Override
+            public void run() {
+                if (!player.isOnline() || ticks >= PREVIEW_MAX_TICKS) {
+                    activePreviews.remove(player.getUniqueId());
+                    cancel();
+                    return;
+                }
+                renderMarvelBoundingParticles(player, box[0], box[1], box[2], box[3], box[4], box[5], surfaceY, entrance);
+                ticks += 10;
+            }
+        };
+        runnable.runTaskTimer(this, 0L, 10L);
+
+        activePreviews.put(player.getUniqueId(), new PreviewState(NOTRE_DAME_ID, anchor, lookDir, doorFacing, System.currentTimeMillis(), runnable));
+        player.playSound(player.getLocation(), Sound.BLOCK_BELL_USE, 0.9f, 1.15f);
+        player.sendActionBar("§d✦ 预览 [诺曼奇观·巴黎圣母院] (48x53x112, 正门朝向 " + doorFacing + ") — 8秒内再右键确认将永久消耗权杖");
+        player.sendMessage("§d[奇观权杖] §e已预览「诺曼奇观·巴黎圣母院」§7(锚点 " + box[0] + "," + box[2] + "," + box[4]
+                + ", 占用 X:" + box[0] + "~" + box[1] + " Y:" + box[2] + "~" + box[3] + " Z:" + box[4] + "~" + box[5]
+                + ", 双钟楼正门朝向 " + doorFacing + ")。§c⚠ 8秒内再次右键地面确认开工，权杖将永久消散！");
+    }
+
+    private void renderMarvelBoundingParticles(Player player, int minX, int maxX, int minY, int maxY, int minZ, int maxZ, int surfaceY, Location entrance) {
+        World world = player.getWorld();
+        double yGround = surfaceY + 0.2;
+        double yTop = maxY + 0.2;
+
+        // Sample every 2 blocks on the 48x112 ground perimeter so particles stay crisp without lag
+        for (int x = minX; x <= maxX; x += 2) {
+            player.spawnParticle(Particle.END_ROD, new Location(world, x + 0.5, yGround, minZ + 0.5), 1, 0, 0, 0, 0);
+            player.spawnParticle(Particle.END_ROD, new Location(world, x + 0.5, yGround, maxZ + 0.5), 1, 0, 0, 0, 0);
+        }
+        player.spawnParticle(Particle.END_ROD, new Location(world, maxX + 0.5, yGround, minZ + 0.5), 1, 0, 0, 0, 0);
+        player.spawnParticle(Particle.END_ROD, new Location(world, maxX + 0.5, yGround, maxZ + 0.5), 1, 0, 0, 0, 0);
+
+        for (int z = minZ; z <= maxZ; z += 2) {
+            player.spawnParticle(Particle.END_ROD, new Location(world, minX + 0.5, yGround, z + 0.5), 1, 0, 0, 0, 0);
+            player.spawnParticle(Particle.END_ROD, new Location(world, maxX + 0.5, yGround, z + 0.5), 1, 0, 0, 0, 0);
+        }
+
+        // 4 vertical corner pillars sampled every 2 blocks
+        int[][] corners = {{minX, minZ}, {maxX, minZ}, {minX, maxZ}, {maxX, maxZ}};
+        for (int[] c : corners) {
+            for (int y = minY; y <= maxY; y += 2) {
+                player.spawnParticle(Particle.END_ROD, new Location(world, c[0] + 0.5, y + 0.2, c[1] + 0.5), 1, 0, 0, 0, 0);
+            }
+            player.spawnParticle(Particle.END_ROD, new Location(world, c[0] + 0.5, yTop, c[1] + 0.5), 1, 0, 0, 0, 0);
+        }
+
+        // Front portal entrance highlight
+        Location portalCenter = entrance.clone().add(0.5, 1.2, 0.5);
+        player.spawnParticle(Particle.TOTEM_OF_UNDYING, portalCenter, 6, 0.4, 0.5, 0.4, 0.02);
+        player.spawnParticle(Particle.HAPPY_VILLAGER, portalCenter, 4, 0.35, 0.4, 0.35, 0.01);
+    }
+
+    private void sendBuildMarvelAction(Player player, Location clickedAbove, String lookDir, String doorFacing) {
+        int[] box = computeBoundingBox(clickedAbove, NOTRE_DAME_SUMMARY, lookDir, doorFacing);
+        String worldName = clickedAbove.getWorld() != null ? clickedAbove.getWorld().getName() : "world";
+
+        JsonObject payload = new JsonObject();
+        payload.addProperty("action", "build_marvel");
+        payload.addProperty("blueprintId", NOTRE_DAME_ID);
+        payload.addProperty("marvelWandAuthorized", true);
+        payload.addProperty("player", player.getName());
+        payload.addProperty("world", worldName);
+
+        JsonObject anchorObj = new JsonObject();
+        anchorObj.addProperty("x", box[0]);
+        anchorObj.addProperty("y", box[2]);
+        anchorObj.addProperty("z", box[4]);
+        payload.add("anchor", anchorObj);
+
+        JsonObject clickedObj = new JsonObject();
+        clickedObj.addProperty("x", clickedAbove.getBlockX());
+        clickedObj.addProperty("y", clickedAbove.getBlockY());
+        clickedObj.addProperty("z", clickedAbove.getBlockZ());
+        payload.add("clickedPos", clickedObj);
+
+        JsonObject boxObj = new JsonObject();
+        boxObj.addProperty("minX", box[0]);
+        boxObj.addProperty("maxX", box[1]);
+        boxObj.addProperty("minY", box[2]);
+        boxObj.addProperty("maxY", box[3]);
+        boxObj.addProperty("minZ", box[4]);
+        boxObj.addProperty("maxZ", box[5]);
+        payload.add("box", boxObj);
+
+        payload.addProperty("facing", doorFacing);
+        payload.addProperty("lookDir", lookDir);
+
+        ProtectedRegion fallbackRegion = new ProtectedRegion(
+                NOTRE_DAME_ID + "@" + box[0] + "," + box[2] + "," + box[4],
+                NOTRE_DAME_SUMMARY.name(),
+                worldName,
+                box[0], box[2], box[4],
+                box[1], box[3], box[5],
+                MARVEL_BUILDING_BUFFER,
+                Instant.now().toString()
+        );
+
+        HttpRequest req = HttpRequest.newBuilder()
+                .uri(URI.create(BOT_BASE_URL + "/wand/action"))
+                .timeout(Duration.ofSeconds(6))
+                .header("Content-Type", "application/json; charset=utf-8")
+                .POST(HttpRequest.BodyPublishers.ofString(gson.toJson(payload), StandardCharsets.UTF_8))
+                .build();
+
+        httpClient.sendAsync(req, HttpResponse.BodyHandlers.ofString(StandardCharsets.UTF_8))
+                .whenComplete((resp, err) -> Bukkit.getScheduler().runTask(this, () -> {
+                    notreDameConfirmPending = false;
+                    if (err != null || resp == null) {
+                        if (player.isOnline()) {
+                            player.sendMessage("§c[奇观权杖] 无法连接猫猫 Bot (" + BOT_BASE_URL + ")，请确认 Bot 在线后再试（权杖未消耗）。");
+                        }
+                        return;
+                    }
+                    String message = extractMessage(resp.body(), resp.statusCode());
+                    if (resp.statusCode() >= 200 && resp.statusCode() < 300) {
+                        synchronized (this) {
+                            notreDameWandConsumed = true;
+                            notreDameBuiltAt = Instant.now().toString();
+                            notreDameAnchor = box[0] + "," + box[2] + "," + box[4];
+                            saveMilestones();
+                        }
+                        ProtectedRegion registered = tryRegisterRegionFromBotResponse(resp.body(), fallbackRegion, worldName);
+                        if (player.isOnline()) {
+                            removeAllNotreDameWands(player);
+                            player.playSound(player.getLocation(), Sound.UI_TOAST_CHALLENGE_COMPLETE, 1.0f, 1.0f);
+                            player.playSound(player.getLocation(), Sound.BLOCK_BELL_USE, 1.0f, 1.0f);
+                            player.sendTitle("§6✦ 巴黎圣母院 · 奇观奠基 ✦", "§f唯一权杖已化作圣光消散", 10, 70, 20);
+                            String bufText = registered != null ? (" §7(防爆保护 +" + registered.buffer() + " 格已激活)") : "";
+                            player.sendMessage("§d[奇观权杖] §a" + message + bufText);
+                        }
+                    } else {
+                        if (player.isOnline()) {
+                            player.sendMessage("§c[奇观权杖] 启动巴黎圣母院建造失败: " + message + "（权杖未消耗）");
+                        }
+                    }
+                }));
+    }
+
+    private void removeAllNotreDameWands(Player player) {
+        Inventory inv = player.getInventory();
+        for (int i = 0; i < inv.getSize(); i++) {
+            if (isNotreDameWand(inv.getItem(i))) {
+                inv.setItem(i, null);
+            }
+        }
+        if (isNotreDameWand(player.getInventory().getItemInMainHand())) {
+            player.getInventory().setItemInMainHand(null);
+        }
+        if (isNotreDameWand(player.getInventory().getItemInOffHand())) {
+            player.getInventory().setItemInOffHand(null);
+        }
+    }
+
+    private boolean handleMillMarvelCommand(CommandSender sender, String[] args) {
+        if (!sender.hasPermission("geminicat.millmarvel.use") && !(sender instanceof ConsoleCommandSender) && !sender.isOp()) {
+            sender.sendMessage("§c你没有权限查看 /millmarvel 状态。");
+            return true;
+        }
+        sender.sendMessage("§6✦ [末影龙奇观里程碑 · 诺曼巴黎圣母院] ✦");
+        sender.sendMessage("§7 - 末影龙击杀解锁: " + (dragonSlain
+                ? ("§a已解锁 §7(" + (dragonSlainBy.isBlank() ? "未知" : dragonSlainBy) + " @ " + dragonSlainAt + ")")
+                : "§c尚未击杀末影龙"));
+        sender.sendMessage("§7 - 唯一奇观权杖发放: " + (notreDameWandGranted
+                ? ("§a已发放给 §b" + notreDameWandGrantedTo)
+                : (notreDamePendingGrant ? "§e待上线自动补发" : "§7未发放")));
+        sender.sendMessage("§7 - 权杖使用状态: " + (notreDameWandConsumed
+                ? ("§d已消耗并奠基 §7(锚点: §f" + notreDameAnchor + " §7@ " + notreDameBuiltAt + ")")
+                : (notreDameWandGranted ? "§a持有中（单次使用）" : "§7未获得")));
+        return true;
+    }
+
+    private synchronized void loadMilestones() {
+        if (milestonesFile == null || !milestonesFile.exists()) {
+            saveMilestones();
+            return;
+        }
+        try {
+            String raw = Files.readString(milestonesFile.toPath(), StandardCharsets.UTF_8);
+            JsonElement rootEl = JsonParser.parseString(raw);
+            if (!rootEl.isJsonObject()) {
+                return;
+            }
+            JsonObject obj = rootEl.getAsJsonObject();
+            dragonSlain = obj.has("dragonSlain") && obj.get("dragonSlain").getAsBoolean();
+            dragonSlainAt = obj.has("dragonSlainAt") ? obj.get("dragonSlainAt").getAsString() : "";
+            dragonSlainBy = obj.has("dragonSlainBy") ? obj.get("dragonSlainBy").getAsString() : "";
+            notreDameWandGranted = obj.has("notreDameWandGranted") && obj.get("notreDameWandGranted").getAsBoolean();
+            notreDameWandGrantedTo = obj.has("notreDameWandGrantedTo") ? obj.get("notreDameWandGrantedTo").getAsString() : "";
+            notreDameWandToken = obj.has("notreDameWandToken") ? obj.get("notreDameWandToken").getAsString() : "";
+            notreDameWandConsumed = obj.has("notreDameWandConsumed") && obj.get("notreDameWandConsumed").getAsBoolean();
+            notreDameBuiltAt = obj.has("notreDameBuiltAt") ? obj.get("notreDameBuiltAt").getAsString() : "";
+            notreDameAnchor = obj.has("notreDameAnchor") ? obj.get("notreDameAnchor").getAsString() : "";
+            notreDamePendingGrant = obj.has("notreDamePendingGrant") && obj.get("notreDamePendingGrant").getAsBoolean();
+        } catch (Exception ex) {
+            getLogger().warning("Failed to load milestones.json: " + ex.getMessage());
+        }
+    }
+
+    private synchronized void saveMilestones() {
+        if (milestonesFile == null) {
+            return;
+        }
+        try {
+            File parent = milestonesFile.getParentFile();
+            if (parent != null && !parent.exists()) {
+                parent.mkdirs();
+            }
+            JsonObject obj = new JsonObject();
+            obj.addProperty("dragonSlain", dragonSlain);
+            obj.addProperty("dragonSlainAt", dragonSlainAt != null ? dragonSlainAt : "");
+            obj.addProperty("dragonSlainBy", dragonSlainBy != null ? dragonSlainBy : "");
+            obj.addProperty("notreDameWandGranted", notreDameWandGranted);
+            obj.addProperty("notreDameWandGrantedTo", notreDameWandGrantedTo != null ? notreDameWandGrantedTo : "");
+            obj.addProperty("notreDameWandToken", notreDameWandToken != null ? notreDameWandToken : "");
+            obj.addProperty("notreDameWandConsumed", notreDameWandConsumed);
+            obj.addProperty("notreDameBuiltAt", notreDameBuiltAt != null ? notreDameBuiltAt : "");
+            obj.addProperty("notreDameAnchor", notreDameAnchor != null ? notreDameAnchor : "");
+            obj.addProperty("notreDamePendingGrant", notreDamePendingGrant);
+            Files.writeString(milestonesFile.toPath(), gson.toJson(obj), StandardCharsets.UTF_8);
+        } catch (Exception ex) {
+            getLogger().warning("Failed to save milestones.json: " + ex.getMessage());
+        }
+    }
+}

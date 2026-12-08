@@ -1,5 +1,6 @@
 import fs from 'node:fs';
 import http from 'node:http';
+import { createRequire } from 'node:module';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import dotenv from 'dotenv';
@@ -11,8 +12,34 @@ import { buildWorldSnapshot } from './snapshot.js';
 import { SandwichContextManager } from './contextManager.js';
 import { BaseStateManager } from './baseState.js';
 import { selectRelevant121Suggestions } from './guide121.js';
-import { runFishingChore, runFarmingChore, runFlattenChore, extractItemEnchants } from './chores.js';
+import { runFishingChore, runFarmingChore, runFlattenChore, breedAnimalsMacro, extractItemEnchants } from './chores.js';
+import { attachBodyLanguage } from './bodyLanguage.js';
+import { attachEventChatter } from './eventChatter.js';
+import { createMillenaireBuilder } from './millenaireBuilder.js';
+import { attachFoodGifter, getFoodsCatalog, giftMillenaireFood, matchFoodByQuery } from './millenaireFoods.js';
 import {
+  syncPersonalKit,
+  refreshOneNearbyStaleChest,
+  isProtectedPersonalGear,
+  isOpSelfKitEnabled,
+  computeWarehouseIronCount,
+  getIronUpgradeThreshold,
+  ensureCommandFeedbackDisabled,
+} from './opKitManager.js';
+import { attachMiningPartner } from './miningPartner.js';
+import { attachVoiceChatClient } from './voiceChatClient.js';
+import { getTtsConfig, getPublicTtsStatus, isTtsEnabled, synthesizeTtsPcm48k } from './ttsProvider.js';
+import { StructuredMemoryManager } from './structuredMemory.js';
+import { describeSceneWithVlm, renderFirstPersonPng } from './visionVlm.js';
+import {
+  buildSafeMovements,
+  isEntityReachableForCombat,
+  isHostileThreatEntity,
+  isEngageableHostile,
+  isUndeadBurningInDaylight,
+  detectImmediateHazard,
+  isTreeMineTarget,
+  patchBotDigTimeFor121,
   mineMacro,
   craftMacro,
   smeltMacro,
@@ -28,9 +55,20 @@ import {
   giveMacro,
   gotoMacro,
   followMacro,
+  stopFollowMacro,
+  isFollowActive,
   fleeMacro,
 } from './macros.js';
 import { requestSlowPlan, getPlannerTelemetry, testProviderConnection } from './plannerBridge.js';
+
+const require = createRequire(import.meta.url);
+let movementPlugin = null;
+try {
+  const movementPkg = require('mineflayer-movement');
+  movementPlugin = movementPkg?.plugin || movementPkg?.default?.plugin || null;
+} catch {
+  movementPlugin = null;
+}
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -60,15 +98,57 @@ const GATEKEEPER_URL = `http://${process.env.GATEKEEPER_HOST || '127.0.0.1'}:${p
 const BOT_CONTROL_PORT = Number(process.env.BOT_CONTROL_PORT || 8766);
 const OWNER_USERNAME = (process.env.OWNER_USERNAME || '').trim();
 
+function isEnvFlagEnabled(name, defaultEnabled = true) {
+  const raw = process.env[name];
+  if (raw === undefined || raw === null || String(raw).trim() === '') return defaultEnabled;
+  return !['0', 'false', 'no', 'off'].includes(String(raw).trim().toLowerCase());
+}
+
+function getWoodSearchRadius() {
+  return Math.max(24, Math.min(256, Number(process.env.WOOD_SEARCH_RADIUS || 128) || 128));
+}
+
+function isSleepableNight(bot) {
+  const thunderstorm = Boolean(bot.isRaining && (bot.thunderState ?? 0) > 0);
+  if (thunderstorm) return true;
+  const tod = bot.time?.timeOfDay;
+  if (typeof tod !== 'number' || !Number.isFinite(tod)) return false;
+  return tod >= 12542 && tod <= 23459;
+}
+
+function getNightCycleKey(bot) {
+  const day = Number.isFinite(bot.time?.day) ? bot.time.day : 0;
+  const thunderstorm = Boolean(bot.isRaining && (bot.thunderState ?? 0) > 0);
+  const tod = Number.isFinite(bot.time?.timeOfDay) ? bot.time.timeOfDay : 0;
+  if (thunderstorm && !(tod >= 12542 && tod <= 23459)) {
+    return `storm:${day}:${Math.floor(tod / 6000)}`;
+  }
+  return `night:${day}`;
+}
+
 // 运行时可由控制面板实时热调整的参数（每次启动默认主动陪伴开启，仅手动点击暂停才暂停）
+const initialTtsConfig = getTtsConfig();
 const runtimeConfig = {
   plannerCooldownMs: Number(process.env.PLANNER_COOLDOWN_MS || 4000),
   proactiveIntervalMs: Number(process.env.PROACTIVE_TASK_INTERVAL_MS || 120000),
   progressCheckinIntervalMs: Number(process.env.PROGRESS_CHECKIN_INTERVAL_MS || 900000),
   offlineChoreMaxMinutes: Number(process.env.OFFLINE_CHORE_MAX_MINUTES ?? 60),
+  voiceHearDistance: Number(process.env.VOICE_HEAR_MAX_DISTANCE || 20),
+  buildStepDelayMs: Number(process.env.BUILD_STEP_DELAY_MS || 140),
+  tts: {
+    provider: initialTtsConfig.provider,
+    baseUrl: initialTtsConfig.baseUrl,
+    apiKey: initialTtsConfig.apiKey,
+    model: initialTtsConfig.model,
+    voice: initialTtsConfig.voice,
+    format: initialTtsConfig.format,
+    sampleRate: initialTtsConfig.sampleRate,
+    timeoutMs: initialTtsConfig.timeoutMs,
+    extraHeadersJson: initialTtsConfig.extraHeadersJson,
+  },
 };
 
-// 控制面板可实时查看与调整的功能开关（默认全部开启）
+// 控制面板可实时查看与调整的功能开关（TTS 输出默认关闭，其余陪伴功能默认开启）
 const featureFlags = {
   autoTpOnJoin: true,
   offlineBaseChores: true,
@@ -78,11 +158,34 @@ const featureFlags = {
   guide121Enabled: true,
   advancementCheers: true,
   autoArmorEquip: true,
+  autoNightHome: isEnvFlagEnabled('AUTO_NIGHT_HOME', true),
+  bodyLanguage: isEnvFlagEnabled('BODY_LANGUAGE', true),
+  eventChatter: isEnvFlagEnabled('EVENT_CHATTER', true),
+  smoothFollow: isEnvFlagEnabled('SMOOTH_FOLLOW', true),
+  voiceChat: isEnvFlagEnabled('VOICE_ENABLED', true),
+  ttsOutput: isEnvFlagEnabled('TTS_ENABLED', false),
+  opSelfKit: isEnvFlagEnabled('OP_SELF_KIT', true),
+  miningPartner: isEnvFlagEnabled('MINING_PARTNER', true),
+  millenaireFoodGift: isEnvFlagEnabled('MILLENAIRE_FOOD_GIFT', true),
 };
 
-let activeSessionApi = null;
+function getLiveTtsConfig() {
+  return {
+    ...runtimeConfig.tts,
+    enabled: featureFlags.ttsOutput,
+  };
+}
 
-const ctx = new SandwichContextManager(path.join(PROJECT_ROOT, 'data', 'memory.json'));
+let activeSessionApi = null;
+let lastVisionAt = null;
+
+const structuredMemory = new StructuredMemoryManager(
+  path.join(PROJECT_ROOT, 'data', 'structured_memory.json'),
+  path.join(PROJECT_ROOT, 'data', 'memory.json')
+);
+const ctx = new SandwichContextManager(path.join(PROJECT_ROOT, 'data', 'memory.json'), {
+  structuredMemory,
+});
 const baseState = new BaseStateManager(path.join(PROJECT_ROOT, 'data', 'base_state.json'));
 
 // 跨重连保留“本次开服周期玩家是否进过游戏”状态
@@ -106,6 +209,14 @@ const FAST_COMMANDS = {
   set_home: new Set(['设家', '定家', '安家', 'sethome']),
   go_home: new Set(['回家', '回基地', 'home']),
   go_back: new Set(['回去', 'back']),
+  mine_wood: new Set(['砍树', '砍点树', '砍木头', 'kanshu', 'chop', 'wood']),
+  give_wand: new Set(['权杖', '给权杖', '营造权杖', '村杖', 'wand']),
+  upgrade_building: new Set(['升级建筑', '升级房子', 'upgrade']),
+  pause_build: new Set(['暂停建造', '暂停施工']),
+  resume_build: new Set(['继续建造', '继续施工']),
+  cancel_build: new Set(['取消建造', '停止建造']),
+  gift_food: new Set(['送吃的', '给牛肚', '给炖肉', '做好吃的', '投喂']),
+  look_scene: new Set(['看看', '看看这个', '好看吗', '风景怎么样', '看看我盖的']),
 };
 
 // 玩家关键进度欢呼词（命中时自然庆祝并把里程碑记入长期记忆）
@@ -121,9 +232,14 @@ const ADVANCEMENT_CHEERS = [
 ];
 
 function matchFastCommand(rawMessage) {
-  const cmd = rawMessage.trim().toLowerCase();
+  const trimmed = String(rawMessage || '').trim();
+  const cmd = trimmed.toLowerCase();
   for (const [intent, aliases] of Object.entries(FAST_COMMANDS)) {
-    if (aliases.has(cmd)) return intent;
+    if (aliases.has(cmd)) return { intent, meta: {} };
+  }
+  const lmMatch = trimmed.match(/^(?:记住这里叫|记地标)\s*(.+)$/);
+  if (lmMatch && lmMatch[1].trim()) {
+    return { intent: 'mark_landmark', meta: { name: lmMatch[1].trim().slice(0, 60) } };
   }
   return null;
 }
@@ -157,6 +273,8 @@ function startBotSession() {
   let lastPlannerWakeAt = 0;
   let lastPlayerChatAt = 0;
   let lastFleeAt = 0;
+  let lastFleeLogAt = 0;
+  let lastHurtAt = 0;
   let lastTpAcceptAt = 0;
   let lastProactiveSayAt = 0;
   let lastOwnerDeathTipAt = 0;
@@ -168,13 +286,65 @@ function startBotSession() {
   let isPlanning = false;
   let proactiveEnabled = true; // 每次打开默认开启，只有手动暂停才暂停
   let pausedAtHome = false;
+  let nightHomeStandby = false; // 夜间无人自动归巢睡觉/待机临时状态（不覆盖手动暂停语义）
+  let nightHomeTriggeredKey = null;
+  let nightSleepRetryAt = 0;
+  let nightHomeBusy = false;
   let guardMode = false;
   let guardOwner = OWNER_USERNAME;
   let activeTaskController = null;
+  let activeTaskLabel = null;
   let activePlan = null;
+  let threatLoopBusy = false;
+  let deathRecoveryPromise = null;
+  let interruptedBuildResumeAfter = 0;
   const intervals = [];
   let proactiveTimerId = null;
   let progressTimerId = null;
+  let scaleFixTimerId = null;
+  let bodyLanguage = null;
+  let eventChatter = null;
+  let millenaireBuilder = null;
+  let foodGifter = null;
+  let miningPartner = null;
+  let voiceChatClient = null;
+  let kitSyncTimerId = null;
+
+  function cleanupSessionModules() {
+    if (kitSyncTimerId) {
+      clearTimeout(kitSyncTimerId);
+      kitSyncTimerId = null;
+    }
+    bodyLanguage?.stop();
+    bodyLanguage = null;
+    eventChatter?.stop();
+    eventChatter = null;
+    miningPartner?.stop();
+    miningPartner = null;
+    voiceChatClient?.stop();
+    voiceChatClient = null;
+    if (millenaireBuilder?.getStatus?.()?.building) {
+      millenaireBuilder.pauseBuild({ reason: 'disconnect' });
+    }
+    foodGifter = null;
+    ctx.setMillenaireBuilder(null);
+    stopFollowMacro(bot);
+  }
+
+  function schedulePhysicsScaleFix(reason = 'spawn') {
+    if (!isEnvFlagEnabled('PHYSICS_SCALE_FIX', true)) return;
+    if (scaleFixTimerId) clearTimeout(scaleFixTimerId);
+    scaleFixTimerId = setTimeout(() => {
+      scaleFixTimerId = null;
+      if (shuttingDown || !bot.entity || !bot.username) return;
+      try {
+        bot.chat(`/attribute ${bot.username} minecraft:scale base set 0.9999999`);
+        console.log(`[Physics] 已发送 Paper 1.21.11 scale 微调 (${reason}): /attribute ${bot.username} minecraft:scale base set 0.9999999`);
+      } catch (err) {
+        console.warn(`[Physics] 发送 scale 修复指令失败 (${reason}):`, err.message);
+      }
+    }, 1500);
+  }
 
   const bot = mineflayer.createBot({
     host: process.env.MC_HOST || '127.0.0.1',
@@ -183,11 +353,19 @@ function startBotSession() {
     auth: process.env.MC_AUTH || 'offline',
     version: process.env.MC_VERSION || false,
   });
+  patchBotDigTimeFor121(bot);
   currentBot = bot;
 
   bot.loadPlugin(pathfinder);
   bot.loadPlugin(pvp);
   bot.loadPlugin(autoEat);
+  if (movementPlugin) {
+    try {
+      bot.loadPlugin(movementPlugin);
+    } catch (err) {
+      console.warn('[Movement] 加载 mineflayer-movement 跳过:', err.message);
+    }
+  }
 
   function getOnlineOwnerName() {
     const names = Object.keys(bot.players ?? {}).filter((n) => n !== bot.username);
@@ -202,25 +380,127 @@ function startBotSession() {
     return Boolean(getOnlineOwnerName());
   }
 
-  function cancelActiveTask() {
+  function cancelActiveTask({ preserveBuild = true } = {}) {
+    if (preserveBuild && millenaireBuilder?.getStatus?.()?.building) {
+      millenaireBuilder.pauseBuild({ reason: 'interrupted' });
+    }
     if (activeTaskController) {
       activeTaskController.abort();
       activeTaskController = null;
     }
     try {
-      bot.pvp?.stop();
+      if (typeof bot.pvp?.forceStop === 'function') bot.pvp.forceStop();
+      else bot.pvp?.stop();
     } catch {
       // ignore
     }
+    stopFollowMacro(bot);
     bot.pathfinder?.setGoal(null);
     activePlan = null;
+    activeTaskLabel = null;
     isBusy = false;
   }
 
-  function safeChat(message) {
+  function deliverFoodWithoutInterruptingBuild({ query = '', culture = '', reason = 'owner_request' } = {}) {
+    const ownerName = getOnlineOwnerName() || OWNER_USERNAME;
+    const food = matchFoodByQuery(query, culture);
+    if (!ownerName || !food || !bot?.entity) return { ok: false, reason: 'cannot_deliver' };
+    ensureCommandFeedbackDisabled(bot);
+    const count = food.id === 'inuitmeatystew' || food.id === 'tripes' ? 2 : 1;
+    bot.chat(`/millfood ${ownerName} ${food.id} ${count}`);
+    safeChat(`猫猫正在专心盖房子腾不开手，先把刚炖好的「${food.zhName}」直接端到你背包里喵~`);
+    return { ok: true, food, count, deliveredMode: 'non_interrupting_build' };
+  }
+
+  const NORMAN_SHOP_BLUEPRINT_IDS = new Set([
+    'norman_forge',
+    'norman_carpenter',
+    'norman_lumberman',
+    'norman_farm',
+    'norman_guardhouse',
+    'norman_manor',
+    'norman_inn',
+    'norman_guesthouse',
+    'norman_armoury',
+    'norman_bakery',
+    'norman_tavern',
+    'norman_cattlefarm',
+    'norman_pigfarm',
+    'norman_orchard',
+    'norman_weaver',
+    'norman_glassblower',
+  ]);
+
+  function registerProtectedRegionInPaper(spec, worldName = 'world') {
+    if (!spec || !bot?.entity) return;
+    try {
+      const cleanName = String(spec.name || spec.id || 'village_building').replace(/[\r\n]+/g, ' ').trim();
+      const buf = Number.isFinite(Number(spec.buffer)) ? Number(spec.buffer) : 8;
+      bot.chat(
+        `/millprotect add ${spec.id} ${worldName} ${spec.minX} ${spec.minY} ${spec.minZ} ${spec.maxX} ${spec.maxY} ${spec.maxZ} ${buf} ${cleanName}`
+      );
+    } catch {
+      // ignore command send error
+    }
+  }
+
+  function registerShopBuildingInPaper(buildingRecord, worldName = 'world') {
+    if (!buildingRecord || !buildingRecord.anchor || !bot?.entity) return;
+    const bpId = String(buildingRecord.blueprintId || '').trim();
+    const hasShop = Boolean(buildingRecord.shop) || NORMAN_SHOP_BLUEPRINT_IDS.has(bpId);
+    if (!hasShop || !bpId) return;
+    try {
+      const a = buildingRecord.anchor;
+      const id = String(buildingRecord.id || `${bpId}@${a.x},${a.y},${a.z}`).replace(/\s+/g, '_');
+      const minX = Math.floor(Number(a.x));
+      const minY = Math.floor(Number(a.y));
+      const minZ = Math.floor(Number(a.z));
+      const maxX = minX + Math.max(1, Number(buildingRecord.width || 8)) - 1;
+      const maxY = minY + Math.max(1, Number(buildingRecord.height || 8)) - 1;
+      const maxZ = minZ + Math.max(1, Number(buildingRecord.depth || 8)) - 1;
+      const cleanName = String(buildingRecord.name || bpId).replace(/[\r\n]+/g, ' ').trim();
+      bot.chat(
+        `/millshop register ${id} ${bpId} ${worldName} ${minX} ${minY} ${minZ} ${maxX} ${maxY} ${maxZ} ${cleanName}`
+      );
+    } catch {
+      // ignore command send error
+    }
+  }
+
+  function safeChat(message, opts = {}) {
     const clean = String(message || '').replace(/[\r\n]+/g, ' ').trim();
     if (!clean) return;
     bot.chat(clean.slice(0, 240));
+    if (
+      featureFlags.voiceChat &&
+      featureFlags.ttsOutput &&
+      isTtsEnabled(getLiveTtsConfig()) &&
+      !opts.silentVoice &&
+      !clean.startsWith('/')
+    ) {
+      voiceChatClient
+        ?.speakText(clean, {
+          urgent: Boolean(opts.urgent),
+          moodStyle: opts.moodStyle || structuredMemory.getMood().ttsStyle,
+        })
+        .catch(() => {});
+    }
+  }
+
+  function schedulePersonalKitSync(delayMs = 2500) {
+    if (kitSyncTimerId) clearTimeout(kitSyncTimerId);
+    kitSyncTimerId = setTimeout(() => {
+      kitSyncTimerId = null;
+      if (shuttingDown || !bot.entity) return;
+      syncPersonalKit(bot, {
+        baseState,
+        structuredMemory,
+        say: safeChat,
+        bodyLanguage,
+        isEnabled: () => featureFlags.opSelfKit,
+        isBusy: () => isBusy || Boolean(activePlan),
+      }).catch(() => {});
+    }, delayMs);
   }
 
   function formatStatusReport() {
@@ -229,6 +509,7 @@ function startBotSession() {
       ownerUsername: OWNER_USERNAME,
       baseState,
       ownerOnline: isOwnerOnline(),
+      millenaireBuilder,
     });
     const posStr = snap.pos ? `(${snap.pos.join(',')})` : '(未知)';
     const home = baseState.getHome();
@@ -250,6 +531,7 @@ function startBotSession() {
     cancelActiveTask();
     const controller = new AbortController();
     activeTaskController = controller;
+    activeTaskLabel = label;
     isBusy = true;
     try {
       return await fn(controller.signal);
@@ -263,6 +545,7 @@ function startBotSession() {
     } finally {
       if (activeTaskController === controller) {
         activeTaskController = null;
+        activeTaskLabel = null;
         isBusy = false;
       }
     }
@@ -285,11 +568,15 @@ function startBotSession() {
 
       case 'follow': {
         const targetUser = args.player || defaultSender;
-        if (targetUser && followMacro(bot, targetUser, Number(args.range) || 2)) {
+        if (targetUser && followMacro(bot, targetUser, Number(args.range) || 2, {
+          smoothEnabled: featureFlags.smoothFollow,
+          isSmoothEnabled: () => featureFlags.smoothFollow,
+        })) {
           return { ok: true, keepBusy: true };
         }
         if (triggerEvent?.type === 'chat') {
           safeChat('看不到你在哪儿，发个 tpwo 让我传过去吧~');
+          bodyLanguage?.trigger('shake');
         }
         return { ok: false, reason: 'player_not_visible' };
       }
@@ -320,14 +607,22 @@ function startBotSession() {
         return await gotoMacro(bot, { ...args, player: args.player || undefined, signal });
 
       case 'mine': {
+        const rawTarget = args.target || args.block || 'log';
+        const isTree = isTreeMineTarget(rawTarget);
+        const defaultRadius = isTree ? getWoodSearchRadius() : 48;
+        const mineMaxDist = isTree
+          ? Math.max(24, Math.min(256, Number(args.maxDistance) || defaultRadius))
+          : Math.min(48, Number(args.maxDistance) || 48);
         const res = await mineMacro(bot, {
-          target: args.target || args.block || 'log',
+          target: rawTarget,
           count: Number(args.count) || 4,
-          maxDistance: Number(args.maxDistance) || 64,
+          maxDistance: mineMaxDist,
+          onRareMine: () => bodyLanguage?.trigger('celebrate'),
           signal,
         });
         if (res && !res.ok && triggerEvent?.type === 'chat') {
-          safeChat(`附近 64 格内好像找不到能走过去的 ${res.target} 呀~`);
+          safeChat(`附近 ${mineMaxDist} 格内好像找不到能走过去的 ${res.target} 呀~`);
+          bodyLanguage?.trigger('shake');
         }
         return res;
       }
@@ -341,6 +636,7 @@ function startBotSession() {
         });
         if (res && !res.ok && triggerEvent?.type === 'chat') {
           safeChat(`背包和共享箱子里的材料还差一点，暂时合不成 ${res.item} 呢~`);
+          bodyLanguage?.trigger('shake');
         }
         return res;
       }
@@ -353,6 +649,7 @@ function startBotSession() {
         });
         if (res && !res.ok && triggerEvent?.type === 'chat') {
           safeChat('现在缺熔炉、燃料或者可烧的材料呢~');
+          bodyLanguage?.trigger('shake');
         }
         return res;
       }
@@ -365,6 +662,7 @@ function startBotSession() {
         });
         if (res && !res.ok && triggerEvent?.type === 'chat') {
           safeChat(res.reason === 'no_chest' ? '附近 24 格没找到共享箱子或木桶呀~' : '背包里都是随身工具和食物，没多余东西要存~');
+          bodyLanguage?.trigger('shake');
         }
         return res;
       }
@@ -382,6 +680,7 @@ function startBotSession() {
         const res = await placeTorchMacro(bot, { signal });
         if (res && !res.ok && triggerEvent?.type === 'chat') {
           safeChat('我背包里没有火把，也没有煤和木棍现搓呢~');
+          bodyLanguage?.trigger('shake');
         }
         return res;
       }
@@ -390,6 +689,7 @@ function startBotSession() {
         const res = await sleepMacro(bot, { radius: Number(args.radius) || 20, signal });
         if (res && !res.ok && triggerEvent?.type === 'chat') {
           safeChat('附近没找到空床，或者现在还不能睡觉呢~');
+          bodyLanguage?.trigger('shake');
         }
         return res;
       }
@@ -401,19 +701,27 @@ function startBotSession() {
           signal,
         });
 
-      case 'give':
-        return await giveMacro(bot, {
+      case 'give': {
+        const res = await giveMacro(bot, {
           item: args.item || args.name,
           count: Number(args.count) || 1,
           player: args.player || defaultSender,
+          baseState,
           signal,
         });
+        if (res && !res.ok && res.reason === 'personal_op_gear' && triggerEvent?.type === 'chat') {
+          safeChat('这件是我的随身工具/装备喵，不能直接交出去啦~');
+          bodyLanguage?.trigger('shake');
+        }
+        return res;
+      }
 
       case 'fish':
         return await runFishingChore(bot, {
           maxCasts: Number(args.maxCasts) || 5,
           signal,
           onRareLoot: async (loot) => {
+            bodyLanguage?.trigger('celebrate');
             await wakeSlowPlanner({ type: 'rare_fishing_loot', loot });
           },
         });
@@ -432,6 +740,118 @@ function startBotSession() {
           signal,
         });
 
+      case 'build': {
+        if (!millenaireBuilder) return { ok: false, reason: 'builder_not_ready' };
+        if (args._wandAuthorized !== true) {
+          if (triggerEvent?.type === 'chat') {
+            const targetPlayer = args.player || defaultSender || getOnlineOwnerName() || OWNER_USERNAME;
+            if (targetPlayer) {
+              bot.chat(`/execute as ${targetPlayer} run wand`);
+            }
+            safeChat('新建筑需要你用「营造权杖 (/wand)」右键地面选址预览并二次右键确认开工，猫猫才好动工不误拆你原来的房子喵~');
+          }
+          return { ok: false, reason: 'wand_authorization_required' };
+        }
+        return await millenaireBuilder.startBuild({
+          blueprintId: args.blueprintId || args.blueprint || args.id || 'norman_lumberman',
+          anchor: args.anchor,
+          facing: args.facing || 'north',
+          level: Number(args.level || 0),
+          player: args.player || defaultSender,
+          wandAuthorized: true,
+          signal,
+        });
+      }
+
+      case 'upgrade_building': {
+        if (!millenaireBuilder) return { ok: false, reason: 'builder_not_ready' };
+        const authorized =
+          args._wandAuthorized === true ||
+          (triggerEvent?.type === 'chat' && isOwner(defaultSender));
+        if (!authorized) {
+          return { ok: false, reason: 'upgrade_authorization_required' };
+        }
+        return await millenaireBuilder.upgradeBuilding({
+          player: args.player || defaultSender,
+          targetPos: args.targetPos || args.anchor,
+          signal,
+        });
+      }
+
+      case 'give_wand': {
+        const targetPlayer = args.player || defaultSender || getOnlineOwnerName() || OWNER_USERNAME;
+        if (!targetPlayer) return { ok: false, reason: 'no_player' };
+        bot.chat(`/execute as ${targetPlayer} run wand`);
+        safeChat('已给你发放 ✦ 千年村庄·营造权杖 ✦ 啦！右键地面预览，8秒内再右键确认开工，潜行右键打开蓝图菜单喵~');
+        return { ok: true };
+      }
+
+      case 'gift_food': {
+        const query = args.dish || args.food || args.query || args.item || '';
+        const culture = args.culture || '';
+        if (millenaireBuilder?.getStatus?.()?.building) {
+          return deliverFoodWithoutInterruptingBuild({ query, culture, reason: args.reason || 'owner_request' });
+        }
+        if (foodGifter) {
+          return await foodGifter.giftNow({
+            query,
+            culture,
+            reason: args.reason || 'owner_request',
+            signal,
+          });
+        }
+        return await giftMillenaireFood(bot, {
+          query,
+          culture,
+          reason: args.reason || 'owner_request',
+          ownerName: args.player || defaultSender || getOnlineOwnerName() || OWNER_USERNAME,
+          say: safeChat,
+          bodyLanguage,
+          structuredMemory,
+          signal,
+        });
+      }
+
+      case 'breed':
+        return await breedAnimalsMacro(bot, {
+          radius: Number(args.radius) || 20,
+          signal,
+        });
+
+      case 'look_at_scene': {
+        const ownerPos =
+          defaultSender && bot.players?.[defaultSender]?.entity?.position
+            ? bot.players[defaultSender].entity.position.offset(0, 1.2, 0)
+            : null;
+        const targetPos = args.targetPos || ctx.latestSnapshot?.playerLookingAt?.pos || ownerPos;
+        const vis = await describeSceneWithVlm(bot, {
+          question: args.question || triggerEvent?.message || '看看周围',
+          targetPos,
+          outPath: path.join(PROJECT_ROOT, 'data', 'last_vision.png'),
+          snapshot: ctx.latestSnapshot,
+        });
+        if (vis.ok) lastVisionAt = new Date().toISOString();
+        safeChat(vis.description);
+        return { ok: vis.ok };
+      }
+
+      case 'mark_landmark': {
+        const ownerPos =
+          defaultSender && bot.players?.[defaultSender]?.entity?.position
+            ? bot.players[defaultSender].entity.position
+            : null;
+        const lmPos = args.pos || ownerPos || bot.entity?.position;
+        const lm = structuredMemory.addLandmark(
+          args.name || '纪念地标',
+          lmPos,
+          args.category || 'landmark'
+        );
+        if (lm) {
+          safeChat(`记住啦！永久地标「${lm.name}」已记录在 (${lm.x},${lm.y},${lm.z}) 喵~`);
+        }
+        return { ok: Boolean(lm) };
+      }
+
       default:
         console.log(`[Planner] 未识别的动作: ${action}`);
         return { ok: false, reason: 'unknown_action' };
@@ -441,6 +861,21 @@ function startBotSession() {
   async function dispatchPlannerDecision(decision, triggerEvent) {
     if (!decision) return;
 
+    if (decision.mood) {
+      structuredMemory.setMood(decision.mood, decision.goal || decision.say || '');
+    }
+    if (decision.landmark?.name) {
+      const senderName = triggerEvent?.sender || getOnlineOwnerName() || OWNER_USERNAME;
+      const lmPos =
+        decision.landmark.pos ||
+        (senderName && bot.players?.[senderName]?.entity?.position) ||
+        bot.entity?.position;
+      structuredMemory.addLandmark(
+        decision.landmark.name,
+        lmPos,
+        decision.landmark.category || 'landmark'
+      );
+    }
     if (decision.memory) {
       ctx.addMemory(decision.memory);
       console.log(`[Memory] 已记录: ${decision.memory}`);
@@ -461,9 +896,15 @@ function startBotSession() {
     }
 
     const defaultSender = triggerEvent?.sender || getOnlineOwnerName() || OWNER_USERNAME || '';
-    const steps = Array.isArray(decision.steps) && decision.steps.length
+    const rawSteps = Array.isArray(decision.steps) && decision.steps.length
       ? decision.steps
       : [{ action: decision.action, args: decision.args || {} }];
+
+    const isAutonomousTick =
+      triggerEvent?.type === 'proactive_idle_tick' || triggerEvent?.type === 'progress_checkin_15m';
+    const steps = isAutonomousTick
+      ? rawSteps.filter((s) => s.action !== 'build' && s.action !== 'upgrade_building')
+      : rawSteps;
 
     const actionable = steps.filter((s) => !['chat', 'memory', 'idle'].includes(s.action));
     if (!actionable.length) return;
@@ -516,6 +957,9 @@ function startBotSession() {
       } finally {
         activePlan = null;
       }
+      if (allOk && triggerEvent?.type === 'chat') {
+        bodyLanguage?.trigger('nod');
+      }
     });
   }
 
@@ -535,12 +979,14 @@ function startBotSession() {
     lastPlannerWakeAt = now;
     isPlanning = true;
 
+    let decision = null;
     try {
       const snap = buildWorldSnapshot(bot, {
         includeEnv: true,
         ownerUsername: OWNER_USERNAME,
         baseState,
         ownerOnline: isOwnerOnline(),
+        millenaireBuilder,
       });
       if (activePlan) {
         snap.activePlan = {
@@ -551,34 +997,45 @@ function startBotSession() {
       ctx.updateSnapshot(snap);
       const prompt = ctx.buildPlannerPrompt(triggerEvent);
       console.log(`[Planner] 唤醒慢规划层 (trigger=${triggerEvent.type}, mode=${snap.companionMode})...`);
-      const decision = await requestSlowPlan(prompt, triggerEvent, ctx.latestSnapshot);
+      decision = await requestSlowPlan(prompt, triggerEvent, ctx.latestSnapshot);
       console.log(
         `[Planner] 决策完成 (backend=${decision.backend}, ${decision.latencyMs}ms): goal="${decision.goal || ''}" steps=${JSON.stringify(decision.steps)}`
       );
-      await dispatchPlannerDecision(decision, triggerEvent);
     } catch (err) {
       console.error('[Planner] 慢规划层异常:', err.message);
     } finally {
+      // 拿到规划结果后立刻解锁 isPlanning，避免耗时任务执行期间吞掉玩家公屏聊天！
       isPlanning = false;
+    }
+
+    if (decision) {
+      dispatchPlannerDecision(decision, triggerEvent).catch((err) => {
+        console.error('[Plan] 计划调度异常:', err.message);
+      });
     }
   }
 
-  async function executeLocalIntent(intent, username) {
+  async function executeLocalIntent(intent, username, meta = {}) {
     const actor = username || getOnlineOwnerName() || OWNER_USERNAME;
 
     if (intent === 'follow_player') {
       guardMode = false;
       cancelActiveTask();
-      if (followMacro(bot, actor, 2)) {
+      if (followMacro(bot, actor, 2, {
+        smoothEnabled: featureFlags.smoothFollow,
+        isSmoothEnabled: () => featureFlags.smoothFollow,
+      })) {
         isBusy = true;
         safeChat('来啦，我跟着你！');
       } else {
         safeChat('你离得有点远我看不到你呀，发个 tpwo 我直接传过去~');
+        bodyLanguage?.trigger('shake');
       }
     } else if (intent === 'stop_action') {
       guardMode = false;
       cancelActiveTask();
       safeChat('好哒，先原地停下~');
+      bodyLanguage?.trigger('nod');
     } else if (intent === 'tpa_to_player') {
       if (!actor) return;
       cancelActiveTask();
@@ -589,6 +1046,7 @@ function startBotSession() {
       if (res.ok) {
         ctx.addMemory(`已在 (${res.pos.join(',')}) 设置基地 /sethome`);
         safeChat(`好耶，把 (${res.pos.join(',')}) 设为咱们的家咯！以后你去下矿我就自己 /home 回来干活~`);
+        bodyLanguage?.trigger('nod');
       }
     } else if (intent === 'go_home') {
       guardMode = false;
@@ -598,6 +1056,7 @@ function startBotSession() {
         safeChat('嗖~回到咱们的小家啦，我先帮着打理基地！');
       } else {
         safeChat('我还没设过家呢，在基地附近发一句「设家」我就记住位置啦~');
+        bodyLanguage?.trigger('shake');
       }
     } else if (intent === 'go_back') {
       cancelActiveTask();
@@ -614,25 +1073,31 @@ function startBotSession() {
       } else {
         safeChat('明白，我先原地安静挂机不乱跑啦，需要时点恢复或喊「继续」~');
       }
+      bodyLanguage?.trigger('nod');
     } else if (intent === 'resume_proactive') {
       proactiveEnabled = true;
       pausedAtHome = false;
       safeChat('好耶，恢复自由活动和进度提醒模式！');
+      bodyLanguage?.trigger('nod');
     } else if (intent === 'report_status') {
       safeChat(formatStatusReport());
     } else if (intent === 'deposit_chest') {
       const res = await runExclusiveTask('store', (signal) => depositMacro(bot, { radius: 24, baseState, signal }));
       if (res?.ok) {
         safeChat(`已把 ${res.deposited} 件多余物资存进共享箱子啦（工具和食物留着呢）~`);
+        bodyLanguage?.trigger('nod');
       } else {
         safeChat(res?.reason === 'no_chest' ? '附近 24 格没找到共享箱子或木桶呀~' : '背包里没有多余东西需要存进箱子~');
+        bodyLanguage?.trigger('shake');
       }
     } else if (intent === 'place_torch') {
       const res = await runExclusiveTask('torch', (signal) => placeTorchMacro(bot, { signal }));
       if (res?.ok) {
         safeChat('插好火把啦，亮堂多了~');
+        bodyLanguage?.trigger('nod');
       } else {
         safeChat('我身上没火把也没煤和木棍呀~');
+        bodyLanguage?.trigger('shake');
       }
     } else if (intent === 'toggle_guard') {
       guardMode = !guardMode;
@@ -640,11 +1105,15 @@ function startBotSession() {
       if (guardMode) {
         cancelActiveTask();
         await equipBestArmor(bot);
-        followMacro(bot, guardOwner, 3);
+        followMacro(bot, guardOwner, 3, {
+          smoothEnabled: featureFlags.smoothFollow,
+          isSmoothEnabled: () => featureFlags.smoothFollow,
+        });
         safeChat('护卫模式已开启！我会跟在你旁边帮打近身小怪（遇到苦力怕还是得一起跑哦）~');
       } else {
         cancelActiveTask();
         safeChat('已关闭护卫模式~');
+        bodyLanguage?.trigger('nod');
       }
     } else if (intent === 'go_sleep') {
       const res = await runExclusiveTask('sleep', (signal) => sleepMacro(bot, { radius: 20, signal }));
@@ -652,6 +1121,7 @@ function startBotSession() {
         safeChat('晚安喵~');
       } else {
         safeChat('附近没找到空床，或者现在还不能睡呢（你直接躺床就能跳过夜晚啦）~');
+        bodyLanguage?.trigger('shake');
       }
     } else if (intent === 'start_fishing') {
       safeChat('收到，我去水边甩两杆看看手气~');
@@ -660,21 +1130,264 @@ function startBotSession() {
           maxCasts: 5,
           signal,
           onRareLoot: async (loot) => {
+            bodyLanguage?.trigger('celebrate');
             await wakeSlowPlanner({ type: 'rare_fishing_loot', loot });
           },
         })
       );
       if (res && !res.ok && res.reason === 'no_fishing_rod') {
         safeChat('我背包里还没有钓竿呢，丢我一根钓竿就能去钓啦~');
+        bodyLanguage?.trigger('shake');
       } else if (res && !res.ok && res.reason === 'no_water') {
         safeChat('附近 28 格内好像没看到露天水域呀~');
+        bodyLanguage?.trigger('shake');
+      }
+    } else if (intent === 'mine_wood') {
+      const woodRadius = getWoodSearchRadius();
+      safeChat('收到，这就去附近砍点木头回来喵~');
+      const res = await runExclusiveTask('mine_wood', (signal) =>
+        mineMacro(bot, {
+          target: 'log',
+          count: 6,
+          maxDistance: woodRadius,
+          onRareMine: () => bodyLanguage?.trigger('celebrate'),
+          signal,
+        })
+      );
+      if (res && res.ok) {
+        safeChat(`砍回来 ${res.mined} 根原木并尽量捡干净啦~`);
+        bodyLanguage?.trigger('nod');
+      } else if (res && !res.ok) {
+        safeChat(`附近 ${woodRadius} 格内好像找不到能走过去的树呀~`);
+        bodyLanguage?.trigger('shake');
+      }
+    } else if (intent === 'give_wand') {
+      if (!actor) {
+        safeChat('我看不到你的玩家名呀，你在游戏里打 /wand 也能直接领营造权杖哦~');
+        return;
+      }
+      bot.chat(`/execute as ${actor} run wand`);
+      safeChat('给你递上 ✦ 千年村庄·营造权杖 ✦ 啦！右键地面预览，8秒内再右键确认开工，潜行右键打开蓝图菜单喵~');
+      bodyLanguage?.trigger('nod');
+    } else if (intent === 'upgrade_building') {
+      if (!millenaireBuilder) {
+        safeChat('建筑管理器还没准备好呢，稍等一下喵~');
+        return;
+      }
+      const res = await runExclusiveTask('upgrade_building', (signal) =>
+        millenaireBuilder.upgradeBuilding({ player: actor, signal })
+      );
+      if (res && !res.ok && res.reason !== 'cancelled' && res.reason !== 'paused') {
+        safeChat(
+          res.reason === 'already_max_level'
+            ? '附近这座建筑已经是最高等级啦喵~'
+            : res.reason === 'no_built_buildings' || res.reason === 'no_building_nearby'
+              ? '附近好像没有已登记的可升级村庄建筑呀~'
+              : `暂时没法升级建筑（${res.reason}）~`
+        );
+      }
+    } else if (intent === 'pause_build') {
+      const res = millenaireBuilder?.pauseBuild({ reason: 'manual' });
+      if (res?.ok) {
+        safeChat('好哒，先把建造进度保存暂停啦，喊「继续建造」就能断点续建喵~');
+        bodyLanguage?.trigger('nod');
+      } else {
+        safeChat('目前没有正在施工的建筑哦~');
+      }
+    } else if (intent === 'resume_build') {
+      if (!millenaireBuilder) return;
+      safeChat('收到，继续刚才的断点施工喵！');
+      const res = await runExclusiveTask('resume_build', (signal) =>
+        millenaireBuilder.resumeBuild({ signal })
+      );
+      if (res && !res.ok && res.reason === 'no_paused_job') {
+        safeChat('目前没有已暂停的建造任务呀~');
+      }
+    } else if (intent === 'cancel_build') {
+      const res = await millenaireBuilder?.cancelBuild();
+      if (res?.cancelled) {
+        safeChat('已停止当前建造并清理好临时箱、脚手架与余料啦~');
+      } else {
+        safeChat('当前没有正在进行的建造任务~');
+      }
+    } else if (intent === 'gift_food') {
+      if (!foodGifter) {
+        safeChat('我还在准备村庄小厨房，稍等一下下喵~');
+        return;
+      }
+      const query = meta?.query || meta?.message || '';
+      const culture = meta?.culture || '';
+      if (millenaireBuilder?.getStatus?.()?.building) {
+        deliverFoodWithoutInterruptingBuild({ query, culture, reason: 'owner_request' });
+        return;
+      }
+      await runExclusiveTask('gift_food', (signal) =>
+        foodGifter.giftNow({
+          query,
+          culture,
+          reason: 'owner_request',
+          signal,
+        })
+      );
+    } else if (intent === 'look_scene') {
+      const ownerPos =
+        actor && bot.players?.[actor]?.entity?.position
+          ? bot.players[actor].entity.position.offset(0, 1.2, 0)
+          : null;
+      const targetPos = ctx.latestSnapshot?.playerLookingAt?.pos || ownerPos;
+      const vis = await describeSceneWithVlm(bot, {
+        question: meta?.message || '看看周围',
+        targetPos,
+        outPath: path.join(PROJECT_ROOT, 'data', 'last_vision.png'),
+        snapshot: ctx.latestSnapshot,
+      });
+      if (vis.ok) lastVisionAt = new Date().toISOString();
+      safeChat(vis.description);
+    } else if (intent === 'mark_landmark') {
+      const lmPos =
+        (actor && bot.players?.[actor]?.entity?.position) ||
+        bot.entity?.position;
+      const lm = structuredMemory.addLandmark(meta?.name, lmPos, 'landmark');
+      if (lm) {
+        safeChat(`记住啦！永久地标「${lm.name}」已登记在 (${lm.x},${lm.y},${lm.z}) 喵~`);
+        bodyLanguage?.trigger('nod');
+      } else {
+        safeChat('告诉我这个地标想叫什么名字呀~');
       }
     } else if (intent === 'flee_danger') {
-      if (Date.now() - lastFleeAt < 6000) return;
-      lastFleeAt = Date.now();
+      const now = Date.now();
+      if (now - lastFleeAt < 10000) return;
+      lastFleeAt = now;
+      const wasBuilding = Boolean(millenaireBuilder?.getStatus?.()?.building);
+      const reasonText = meta?.reason ? String(meta.reason) : '';
+      structuredMemory.setMood('shaken', reasonText || 'encountered danger');
       cancelActiveTask();
-      fleeMacro(bot, 12);
-      if (isOwnerOnline()) safeChat('呜哇好危险，先撤一下！');
+      if (wasBuilding) {
+        interruptedBuildResumeAfter = now + 8000;
+      }
+      fleeMacro(bot, 12, { threatPos: meta?.threatPos || null });
+      if (now - lastFleeLogAt >= 10000) {
+        lastFleeLogAt = now;
+        console.log(`[Threat] 触发保命撤离${reasonText ? `：${reasonText}` : ''}`);
+        if (isOwnerOnline()) {
+          safeChat(reasonText ? `好危险先撤：${reasonText}！` : '呜哇好危险，先撤一下！', { urgent: true });
+        }
+      }
+    }
+  }
+
+  async function exitNightHomeStandby(reason) {
+    if (!nightHomeStandby) return;
+    nightHomeStandby = false;
+    nightSleepRetryAt = 0;
+    if (bot.isSleeping) {
+      try {
+        await bot.wake();
+      } catch {
+        // server may already wake bot at dawn
+      }
+    }
+    console.log(`[NightHome] ${reason}，自动醒来并恢复原有陪伴/杂活行为`);
+
+    const pausedJob = millenaireBuilder?.getStatus?.()?.activeJob;
+    if (
+      pausedJob &&
+      pausedJob.pausedReason === 'night' &&
+      !pausedAtHome &&
+      !isSleepableNight(bot) &&
+      !millenaireBuilder?.getStatus?.()?.building
+    ) {
+      if (isOwnerOnline()) {
+        safeChat(`天亮啦喵！继续回去施工「${pausedJob.name}」~`);
+      }
+      setTimeout(() => {
+        if (shuttingDown || !bot.entity || pausedAtHome || isSleepableNight(bot)) return;
+        runExclusiveTask('resume_night_build', (signal) =>
+          millenaireBuilder.resumeBuild({ signal })
+        ).catch(() => {});
+      }, 1200);
+    }
+  }
+
+  async function checkNightHomeState() {
+    if (!hasSpawned || !bot.entity || (bot.health ?? 0) <= 0) return;
+    if (nightHomeBusy) return;
+
+    const ownerNowOnline = isOwnerOnline();
+    const sleepable = isSleepableNight(bot);
+    const buildStatus = millenaireBuilder?.getStatus?.();
+    const isBuildingNow = Boolean(buildStatus?.building);
+    const hasNightPausedBuild = buildStatus?.activeJob?.pausedReason === 'night';
+    const shouldSleepNow =
+      featureFlags.autoNightHome &&
+      sleepable &&
+      !pausedAtHome &&
+      (!ownerNowOnline || isBuildingNow || hasNightPausedBuild);
+
+    if (!shouldSleepNow) {
+      if (nightHomeStandby) {
+        const reason = !sleepable
+          ? '天亮啦'
+          : !featureFlags.autoNightHome
+            ? '已关闭夜间自动回家开关'
+            : pausedAtHome
+              ? '已切换到手动暂停'
+              : '主人已上线';
+        await exitNightHomeStandby(reason);
+      }
+      return;
+    }
+
+    const cycleKey = getNightCycleKey(bot);
+    nightHomeStandby = true;
+
+    if (nightHomeTriggeredKey !== cycleKey || isBuildingNow) {
+      nightHomeTriggeredKey = cycleKey;
+      nightHomeBusy = true;
+      try {
+        guardMode = false;
+        if (isBuildingNow) {
+          millenaireBuilder.pauseBuild({ reason: 'night' });
+          if (ownerNowOnline) {
+            safeChat('天黑啦喵！先把施工进度存好，回家睡一觉天亮继续盖~');
+          }
+        }
+        cancelActiveTask({ preserveBuild: true });
+        if (baseState.getHome()) {
+          console.log('[NightHome] 入夜，暂停施工/杂活并 /home 回家准备睡觉');
+          await goHomeMacro(bot, { baseState });
+        } else {
+          console.log('[NightHome] 入夜（未设家），就地找床睡觉或安全待机');
+        }
+        if (!isSleepableNight(bot) || !featureFlags.autoNightHome || pausedAtHome) return;
+        const sleepRes = await runExclusiveTask('night_sleep', (signal) =>
+          sleepMacro(bot, { radius: 24, signal })
+        );
+        if (sleepRes?.ok) {
+          console.log('[NightHome] 已成功上床睡觉，等待天亮继续');
+        } else {
+          nightSleepRetryAt = Date.now() + 30000;
+          console.log(`[NightHome] 暂未能入睡 (${sleepRes?.reason || 'no_bed'})，安全待机并将按冷却重试`);
+        }
+      } finally {
+        nightHomeBusy = false;
+      }
+      return;
+    }
+
+    if (!bot.isSleeping && !isBusy && Date.now() >= nightSleepRetryAt) {
+      nightSleepRetryAt = Date.now() + 30000;
+      nightHomeBusy = true;
+      try {
+        const sleepRes = await runExclusiveTask('night_sleep', (signal) =>
+          sleepMacro(bot, { radius: 24, signal })
+        );
+        if (sleepRes?.ok) {
+          console.log('[NightHome] 重试找床成功，已躺上床睡觉');
+        }
+      } finally {
+        nightHomeBusy = false;
+      }
     }
   }
 
@@ -689,6 +1402,7 @@ function startBotSession() {
 
       let foundBrandNewChest = false;
       for (const cp of chests) {
+        if (millenaireBuilder?.isTempChestPos?.(cp)) continue;
         if (baseState.upsertSharedChest(cp)) {
           foundBrandNewChest = true;
         }
@@ -731,52 +1445,61 @@ function startBotSession() {
     const checkinMs = Math.max(60000, Number(runtimeConfig.progressCheckinIntervalMs) || 900000);
 
     proactiveTimerId = setInterval(async () => {
-      if (!proactiveEnabled) return;
-      if (!hasOwnerJoinedThisSession) return;
+      try {
+        if (!proactiveEnabled) return;
+        if (nightHomeStandby) return;
+        if (!hasOwnerJoinedThisSession) return;
 
-      const ownerNowOnline = isOwnerOnline();
-      if (!ownerNowOnline) {
-        if (!featureFlags.offlineBaseChores) return;
-        if (
-          runtimeConfig.offlineChoreMaxMinutes > 0 &&
-          ownerLeftAt > 0 &&
-          Date.now() - ownerLeftAt > runtimeConfig.offlineChoreMaxMinutes * 60000
-        ) {
-          if (!offlineCapLogged) {
-            offlineCapLogged = true;
-            console.log(`[Proactive] 玩家已离线超过 ${runtimeConfig.offlineChoreMaxMinutes} 分钟，自动进入省电休眠待命`);
+        const ownerNowOnline = isOwnerOnline();
+        if (!ownerNowOnline) {
+          if (!featureFlags.offlineBaseChores) return;
+          if (
+            runtimeConfig.offlineChoreMaxMinutes > 0 &&
+            ownerLeftAt > 0 &&
+            Date.now() - ownerLeftAt > runtimeConfig.offlineChoreMaxMinutes * 60000
+          ) {
+            if (!offlineCapLogged) {
+              offlineCapLogged = true;
+              console.log(`[Proactive] 玩家已离线超过 ${runtimeConfig.offlineChoreMaxMinutes} 分钟，自动进入省电休眠待命`);
+            }
+            return;
+          }
+        }
+
+        if (guardMode) return;
+        if (activePlan || isBusy || isPlanning || bot.pathfinder.isMoving()) {
+          if (activePlan) {
+            console.log(
+              `[Proactive] 当前正在执行计划「${activePlan.goal}」(步骤 ${activePlan.currentIndex + 1}/${activePlan.steps.length})，继续实施，跳过重规划`
+            );
           }
           return;
         }
-      }
+        if (ownerNowOnline && Date.now() - lastPlayerChatAt < 30000) return;
 
-      if (guardMode) return;
-      if (activePlan || isBusy || isPlanning || bot.pathfinder.isMoving()) {
-        if (activePlan) {
-          console.log(
-            `[Proactive] 当前正在执行计划「${activePlan.goal}」(步骤 ${activePlan.currentIndex + 1}/${activePlan.steps.length})，继续实施，跳过重规划`
-          );
-        }
-        return;
+        await wakeSlowPlanner({
+          type: 'proactive_idle_tick',
+          note: ownerNowOnline
+            ? 'Plan 1-4 coherent survival steps (or home-keeping chores if player is away mining, or gift a craftable 1.21 item).'
+            : 'Owner logged off temporarily; quietly tend the base (mine wood/farm/fish/smelt/store into shared chests) with say="".',
+        });
+      } catch (err) {
+        console.warn('[Proactive] 巡检定时器异常:', err.message);
       }
-      if (ownerNowOnline && Date.now() - lastPlayerChatAt < 30000) return;
-
-      await wakeSlowPlanner({
-        type: 'proactive_idle_tick',
-        note: ownerNowOnline
-          ? 'Plan 1-4 coherent survival steps (or home-keeping chores if player is away mining, or gift a craftable 1.21 item).'
-          : 'Owner logged off temporarily; quietly tend the base (mine wood/farm/fish/smelt/store into shared chests) with say="".',
-      });
     }, taskMs);
 
     progressTimerId = setInterval(async () => {
-      if (!proactiveEnabled || !featureFlags.guide121Enabled) return;
-      if (!isOwnerOnline()) return;
-      if (isPlanning) return;
-      await wakeSlowPlanner({
-        type: 'progress_checkin_15m',
-        note: 'Share 1 fresh 1.21.11 tip from guide121 (set tipId). If canCraftNow=true and player is nearby, offer or craft+give it!',
-      });
+      try {
+        if (!proactiveEnabled || !featureFlags.guide121Enabled) return;
+        if (!isOwnerOnline()) return;
+        if (isPlanning) return;
+        await wakeSlowPlanner({
+          type: 'progress_checkin_15m',
+          note: 'Share 1 fresh 1.21.11 tip from guide121 (set tipId). If canCraftNow=true and player is nearby, offer or craft+give it!',
+        });
+      } catch (err) {
+        console.warn('[Proactive] 进度科普定时器异常:', err.message);
+      }
     }, checkinMs);
   }
 
@@ -786,6 +1509,7 @@ function startBotSession() {
       ownerUsername: OWNER_USERNAME,
       baseState,
       ownerOnline: isOwnerOnline(),
+      millenaireBuilder,
     });
     const invItems = (bot.inventory?.items() ?? []).map((it) => ({
       name: it.name,
@@ -806,9 +1530,11 @@ function startBotSession() {
       hasOwnerJoinedThisSession,
       companionMode: pausedAtHome
         ? 'paused_at_home'
-        : !hasOwnerJoinedThisSession
-          ? 'waiting_first_join'
-          : snap.companionMode,
+        : nightHomeStandby
+          ? 'night_standby'
+          : !hasOwnerJoinedThisSession
+            ? 'waiting_first_join'
+            : snap.companionMode,
       proactiveEnabled,
       pausedAtHome,
       guardMode,
@@ -855,13 +1581,345 @@ function startBotSession() {
         }),
       },
       planner: getPlannerTelemetry(),
-      runtimeConfig: { ...runtimeConfig },
+      voice: voiceChatClient
+        ? voiceChatClient.getStatus()
+        : {
+            enabled: featureFlags.voiceChat,
+            connected: false,
+            handshakeStage: 'offline',
+            serverPort: null,
+            hearDistance: runtimeConfig.voiceHearDistance,
+            speaking: false,
+            lastTranscript: null,
+            lastTranscriptAt: null,
+            lastSpokenAt: null,
+            recentTranscripts: [],
+            error: null,
+            tts: getPublicTtsStatus(getLiveTtsConfig()),
+          },
+      tts: getPublicTtsStatus(getLiveTtsConfig()),
+      village: millenaireBuilder
+        ? millenaireBuilder.getStatus()
+        : { building: false, paused: false, activeJob: null, buildings: [] },
+      foodsCatalog: getFoodsCatalog(),
+      opKit: {
+        enabled: featureFlags.opSelfKit && isOpSelfKitEnabled(),
+        ironKitUnlocked: baseState.isIronKitUnlocked(),
+        warehouseIron: computeWarehouseIronCount(baseState, bot),
+        threshold: getIronUpgradeThreshold(),
+        protectedItems: (bot.inventory?.items() ?? []).filter((it) =>
+          isProtectedPersonalGear(it, { ironKitUnlocked: baseState.isIronKitUnlocked() })
+        ).length,
+      },
+      structuredMemory: structuredMemory.getStateForPanel(),
+      lastVisionAt,
+      runtimeConfig: {
+        ...runtimeConfig,
+        tts: getPublicTtsStatus(getLiveTtsConfig()),
+      },
       featureFlags: { ...featureFlags },
     };
   }
 
   activeSessionApi = {
     getState: buildPanelState,
+    getCatalog: () => (millenaireBuilder ? millenaireBuilder.getCatalogSummaries() : []),
+    handleWandAction: async (payload = {}) => {
+      const action = String(payload.action || '').trim().toLowerCase();
+      const player = payload.player || getOnlineOwnerName() || OWNER_USERNAME;
+      const anchor = payload.anchor || null;
+      const facing = payload.facing || 'north';
+      const blueprintId = payload.blueprintId || payload.blueprint || 'norman_lumberman';
+
+      if (action === 'give_wand') {
+        if (!player || !bot?.entity) return { ok: false, error: 'Bot 或玩家不在线' };
+        bot.chat(`/execute as ${player} run wand`);
+        return { ok: true, message: `已向 ${player} 发放营造权杖！` };
+      }
+
+      if (action === 'gift_food') {
+        if (!bot?.entity) return { ok: false, error: 'Bot 未上线' };
+        if (!foodGifter) return { ok: false, error: '美食投喂模块尚未就绪' };
+        const query = payload.dish || payload.food || payload.query || '';
+        const culture = payload.culture || '';
+        if (millenaireBuilder?.getStatus?.()?.building) {
+          const res = deliverFoodWithoutInterruptingBuild({ query, culture, reason: 'owner_request' });
+          return { ok: true, message: res.ok ? '猫猫正在盖房子，先把千年特色美食直接端到你背包里啦喵~' : '目前无法送达美食。' };
+        }
+        runExclusiveTask('wand_gift_food', (signal) =>
+          foodGifter.giftNow({ query, culture, reason: 'owner_request', signal })
+        ).catch(() => {});
+        return { ok: true, message: '猫猫正在挑选一道千年村庄特色美食并亲自送到你身边喵~' };
+      }
+
+      if (!millenaireBuilder) {
+        return { ok: false, error: 'MillenaireBuilder not initialized' };
+      }
+
+      if (action === 'status') {
+        const st = millenaireBuilder.getStatus();
+        const msg = st.activeJob
+          ? `施工中「${st.activeJob.name}」Lv.${st.activeJob.level} (${st.activeJob.placed}/${st.activeJob.total}, ${st.paused ? '已暂停' : st.activeJob.phase}) | 已建成 ${st.buildings.length} 座`
+          : `当前空闲，村庄已建成 ${st.buildings.length} 座建筑`;
+        return { ok: true, status: st, message: msg };
+      }
+
+      if (action === 'pause_resume_build' || action === 'toggle_pause') {
+        const st = millenaireBuilder.getStatus();
+        if (st.paused && st.activeJob) {
+          runExclusiveTask('wand_resume', (signal) => millenaireBuilder.resumeBuild({ signal })).catch(() => {});
+          return { ok: true, message: `已恢复建造「${st.activeJob.name}」！` };
+        }
+        const r = millenaireBuilder.pauseBuild({ reason: 'manual' });
+        return r.ok
+          ? { ok: true, message: '已暂停当前施工并保留断点进度。' }
+          : { ok: false, message: '目前没有正在施工的建筑。' };
+      }
+
+      if (action === 'cancel_build' || action === 'stop') {
+        const r = await millenaireBuilder.cancelBuild();
+        return { ok: true, cancelled: r.cancelled, message: r.cancelled ? '已停止建造并清理临时施工箱、脚手架与余料。' : '当前没有施工任务。' };
+      }
+
+      if (action === 'upgrade_nearest') {
+        const st = millenaireBuilder.getStatus();
+        if (!st.buildings.length) {
+          return { ok: false, message: '目前还没有已建成的村庄建筑可以升级。' };
+        }
+        runExclusiveTask('wand_upgrade', (signal) =>
+          millenaireBuilder.upgradeBuilding({ player, targetPos: anchor, signal })
+        ).catch(() => {});
+        return { ok: true, message: '已收到升级指令，猫猫正在检查附近建筑并准备扩建！' };
+      }
+
+      if (action === 'build_marvel') {
+        if (payload.marvelWandAuthorized !== true || blueprintId !== 'norman_notre_dame') {
+          return {
+            ok: false,
+            error: 'marvel_wand_required',
+            message: '需要屠龙唯一专属「诺曼奇观·巴黎圣母院」奇观权杖才能启动建造！',
+          };
+        }
+        const catalogAll = millenaireBuilder.getCatalogSummaries({ includeHidden: true });
+        const marvelBp = catalogAll.find((c) => c.id === 'norman_notre_dame');
+        if (!marvelBp) {
+          return { ok: false, error: 'marvel_blueprint_missing', message: '找不到奇观蓝图 norman_notre_dame' };
+        }
+        const worldName = String(payload.world || 'world');
+        const resolvedAnchor = anchor || { x: 0, y: 64, z: 0 };
+        const box = payload.box;
+        const rotSwap = facing === 'east' || facing === 'west';
+        const rotW = rotSwap ? marvelBp.depth : marvelBp.width;
+        const rotD = rotSwap ? marvelBp.width : marvelBp.depth;
+        const protectedRegion = {
+          id: `${marvelBp.id}@${resolvedAnchor.x},${resolvedAnchor.y},${resolvedAnchor.z}`,
+          name: marvelBp.name,
+          world: worldName,
+          minX: box ? Number(box.minX) : resolvedAnchor.x,
+          minY: box ? Number(box.minY) : resolvedAnchor.y,
+          minZ: box ? Number(box.minZ) : resolvedAnchor.z,
+          maxX: box ? Number(box.maxX) : resolvedAnchor.x + Math.max(1, rotW) - 1,
+          maxY: box ? Number(box.maxY) : resolvedAnchor.y + Math.max(1, marvelBp.height) - 1,
+          maxZ: box ? Number(box.maxZ) : resolvedAnchor.z + Math.max(1, rotD) - 1,
+          buffer: 12,
+        };
+        registerProtectedRegionInPaper(protectedRegion, worldName);
+        runExclusiveTask('wand_marvel_build', (signal) =>
+          millenaireBuilder.startBuild({
+            blueprintId: 'norman_notre_dame',
+            anchor,
+            facing,
+            level: 0,
+            player,
+            wandAuthorized: true,
+            marvelWandAuthorized: true,
+            signal,
+          })
+        ).catch(() => {});
+        safeChat('✨ 屠龙者激活了唯一奇观权杖！猫猫开始为「诺曼奇观·巴黎圣母院」(48×53×112) 奠基开工啦喵！');
+        return {
+          ok: true,
+          mode: 'build_marvel',
+          blueprintId: 'norman_notre_dame',
+          protectedRegion,
+          message: `已启动「诺曼奇观·巴黎圣母院」建造（朝向 ${facing}，防爆缓冲 +12 格）！`,
+        };
+      }
+
+      if (action === 'build_or_upgrade' || action === 'start_build') {
+        if (blueprintId === 'norman_notre_dame') {
+          return {
+            ok: false,
+            error: 'marvel_wand_required',
+            message: '「诺曼奇观·巴黎圣母院」仅限屠龙唯一奇观权杖激活建造。',
+          };
+        }
+        const catalog = millenaireBuilder.getCatalogSummaries();
+        const st = millenaireBuilder.getStatus();
+        const worldName = String(payload.world || 'world');
+        const checkPos = payload.clickedPos || anchor;
+
+        if (action === 'build_or_upgrade' && checkPos && st.buildings.length) {
+          const ax = Number(checkPos.x);
+          const ay = Number(checkPos.y ?? 64);
+          const az = Number(checkPos.z);
+          const nearbyBuilding = st.buildings.find((b) => {
+            const ba = b.anchor || { x: 0, y: 0, z: 0 };
+            const inFootprint =
+              ax >= ba.x - 3 &&
+              ax <= ba.x + (b.width || 10) + 3 &&
+              az >= ba.z - 3 &&
+              az <= ba.z + (b.depth || 10) + 3 &&
+              ay >= ba.y - 3 &&
+              ay <= ba.y + (b.height || 8) + 4;
+            if (!inFootprint) return false;
+            const bpMeta = catalog.find((c) => c.id === b.blueprintId);
+            return bpMeta && Number(b.level || 0) < Number(bpMeta.maxLevel || 0);
+          });
+
+          if (nearbyBuilding) {
+            const protectedRegion = {
+              id: nearbyBuilding.id || `${nearbyBuilding.blueprintId}@${nearbyBuilding.anchor.x},${nearbyBuilding.anchor.y},${nearbyBuilding.anchor.z}`,
+              name: nearbyBuilding.name,
+              world: worldName,
+              minX: nearbyBuilding.anchor.x,
+              minY: nearbyBuilding.anchor.y,
+              minZ: nearbyBuilding.anchor.z,
+              maxX: nearbyBuilding.anchor.x + Math.max(1, Number(nearbyBuilding.width || 8)) - 1,
+              maxY: nearbyBuilding.anchor.y + Math.max(1, Number(nearbyBuilding.height || 8)) - 1,
+              maxZ: nearbyBuilding.anchor.z + Math.max(1, Number(nearbyBuilding.depth || 8)) - 1,
+              buffer: 8,
+            };
+            registerProtectedRegionInPaper(protectedRegion, worldName);
+            runExclusiveTask('wand_upgrade', (signal) =>
+              millenaireBuilder.upgradeBuilding({ player, targetPos: nearbyBuilding.anchor, signal })
+            ).catch(() => {});
+            return {
+              ok: true,
+              mode: 'upgrade',
+              protectedRegion,
+              message: `检测到已建「${nearbyBuilding.name}」，已启动升至 Lv.${Number(nearbyBuilding.level || 0) + 1}！`,
+            };
+          }
+        }
+
+        const bpMeta =
+          catalog.find((c) => c.id === blueprintId || c.name === blueprintId) || catalog[0];
+        if (!bpMeta) {
+          return { ok: false, message: `找不到蓝图 ${blueprintId}` };
+        }
+        const level = Number(payload.level || 0);
+        const box = payload.box;
+        const resolvedAnchor = anchor || { x: 0, y: 64, z: 0 };
+        const protectedRegion = box
+          ? {
+              id: `${bpMeta.id}@${resolvedAnchor.x},${resolvedAnchor.y},${resolvedAnchor.z}`,
+              name: bpMeta.name,
+              world: worldName,
+              minX: Number(box.minX),
+              minY: Number(box.minY),
+              minZ: Number(box.minZ),
+              maxX: Number(box.maxX),
+              maxY: Number(box.maxY),
+              maxZ: Number(box.maxZ),
+              buffer: 8,
+            }
+          : null;
+        if (protectedRegion) {
+          registerProtectedRegionInPaper(protectedRegion, worldName);
+        }
+        runExclusiveTask('wand_build', (signal) =>
+          millenaireBuilder.startBuild({
+            blueprintId: bpMeta.id,
+            anchor,
+            facing,
+            level,
+            player,
+            wandAuthorized: true,
+            signal,
+          })
+        ).catch(() => {});
+        return {
+          ok: true,
+          mode: 'build',
+          blueprintId: bpMeta.id,
+          protectedRegion,
+          message: `猫猫开始建造「${bpMeta.name}」Lv.${level}（朝向 ${facing}）！`,
+        };
+      }
+
+      return { ok: false, error: `Unknown wand action: ${action}` };
+    },
+    testVoice: async ({ text, moodStyle, speak = true } = {}) => {
+      const liveTtsCfg = getLiveTtsConfig();
+      if (!isTtsEnabled(liveTtsCfg)) {
+        return {
+          ok: false,
+          pcmSamples: 0,
+          reason: 'tts_disabled',
+          message: 'TTS 语音输出当前已关闭；可在 .env 或控制面板填写自定义 TTS 接口并开启 TTS 开关后试听。',
+          voiceStatus: voiceChatClient ? voiceChatClient.getStatus() : null,
+        };
+      }
+      const sampleText = String(text || '喵呜~ 语音与简单语音链路测试一切正常哟！').trim();
+      try {
+        const ttsRes = await synthesizeTtsPcm48k(sampleText, {
+          moodStyle: moodStyle || structuredMemory.getMood().ttsStyle,
+          configOverride: liveTtsCfg,
+        });
+        if (!ttsRes.ok || !ttsRes.pcm?.length) {
+          return {
+            ok: false,
+            pcmSamples: 0,
+            reason: ttsRes.reason || 'tts_failed',
+            voiceStatus: voiceChatClient ? voiceChatClient.getStatus() : null,
+            error: ttsRes.reason || 'TTS synthesis failed',
+          };
+        }
+        let speakRes = null;
+        if (speak && voiceChatClient?.getStatus?.()?.connected) {
+          speakRes = await voiceChatClient.speakText(sampleText, { urgent: false, moodStyle });
+        }
+        return {
+          ok: true,
+          provider: ttsRes.provider,
+          pcmSamples: ttsRes.pcm.length,
+          speakResult: speakRes,
+          voiceStatus: voiceChatClient ? voiceChatClient.getStatus() : null,
+          error: null,
+        };
+      } catch (err) {
+        return {
+          ok: false,
+          pcmSamples: 0,
+          voiceStatus: voiceChatClient ? voiceChatClient.getStatus() : null,
+          error: err.message,
+        };
+      }
+    },
+    captureVision: async ({ question = '看看周围', targetPos = null, describe = true } = {}) => {
+      const outPath = path.join(PROJECT_ROOT, 'data', 'last_vision.png');
+      if (describe === false) {
+        const ren = await renderFirstPersonPng(bot, { targetPos, outPath });
+        if (ren.ok) lastVisionAt = new Date().toISOString();
+        return {
+          ok: ren.ok,
+          imagePath: ren.path || outPath,
+          description: null,
+          renderMs: ren.renderMs || 0,
+          width: ren.width || 640,
+          height: ren.height || 360,
+        };
+      }
+      const vis = await describeSceneWithVlm(bot, {
+        question,
+        targetPos,
+        outPath,
+        snapshot: ctx.latestSnapshot,
+      });
+      if (vis.ok) lastVisionAt = new Date().toISOString();
+      return vis;
+    },
     pauseAtHome: async () => {
       await executeLocalIntent('pause_proactive', OWNER_USERNAME);
       return buildPanelState();
@@ -890,6 +1948,12 @@ function startBotSession() {
       if (Number.isFinite(Number(patch.plannerCooldownMs))) {
         runtimeConfig.plannerCooldownMs = Math.max(1000, Number(patch.plannerCooldownMs));
       }
+      if (Number.isFinite(Number(patch.voiceHearDistance))) {
+        runtimeConfig.voiceHearDistance = Math.max(2, Math.min(64, Number(patch.voiceHearDistance)));
+      }
+      if (Number.isFinite(Number(patch.buildStepDelayMs))) {
+        runtimeConfig.buildStepDelayMs = Math.max(0, Math.min(2000, Number(patch.buildStepDelayMs)));
+      }
       if (patch.features && typeof patch.features === 'object') {
         for (const [k, v] of Object.entries(patch.features)) {
           if (k in featureFlags) featureFlags[k] = Boolean(v);
@@ -899,6 +1963,90 @@ function startBotSession() {
         for (const [k, v] of Object.entries(patch.envPatch)) {
           if (v !== undefined && v !== null) process.env[k] = String(v);
         }
+        if ('AUTO_NIGHT_HOME' in patch.envPatch && !(patch.features && 'autoNightHome' in patch.features)) {
+          featureFlags.autoNightHome = isEnvFlagEnabled('AUTO_NIGHT_HOME', true);
+        }
+        if ('BODY_LANGUAGE' in patch.envPatch && !(patch.features && 'bodyLanguage' in patch.features)) {
+          featureFlags.bodyLanguage = isEnvFlagEnabled('BODY_LANGUAGE', true);
+        }
+        if ('EVENT_CHATTER' in patch.envPatch && !(patch.features && 'eventChatter' in patch.features)) {
+          featureFlags.eventChatter = isEnvFlagEnabled('EVENT_CHATTER', true);
+        }
+        if ('SMOOTH_FOLLOW' in patch.envPatch && !(patch.features && 'smoothFollow' in patch.features)) {
+          featureFlags.smoothFollow = isEnvFlagEnabled('SMOOTH_FOLLOW', true);
+        }
+        if ('VOICE_ENABLED' in patch.envPatch && !(patch.features && 'voiceChat' in patch.features)) {
+          featureFlags.voiceChat = isEnvFlagEnabled('VOICE_ENABLED', true);
+        }
+        if ('TTS_ENABLED' in patch.envPatch && !(patch.features && 'ttsOutput' in patch.features)) {
+          featureFlags.ttsOutput = isEnvFlagEnabled('TTS_ENABLED', false);
+        }
+        if (
+          'TTS_PROVIDER' in patch.envPatch ||
+          'TTS_BASE_URL' in patch.envPatch ||
+          'TTS_API_KEY' in patch.envPatch ||
+          'TTS_MODEL' in patch.envPatch ||
+          'TTS_VOICE' in patch.envPatch ||
+          'TTS_FORMAT' in patch.envPatch ||
+          'TTS_SAMPLE_RATE' in patch.envPatch ||
+          'TTS_TIMEOUT_MS' in patch.envPatch ||
+          'TTS_EXTRA_HEADERS_JSON' in patch.envPatch
+        ) {
+          const envTts = getTtsConfig();
+          runtimeConfig.tts = {
+            ...runtimeConfig.tts,
+            provider: envTts.provider,
+            baseUrl: envTts.baseUrl,
+            apiKey: envTts.apiKey,
+            model: envTts.model,
+            voice: envTts.voice,
+            format: envTts.format,
+            sampleRate: envTts.sampleRate,
+            timeoutMs: envTts.timeoutMs,
+            extraHeadersJson: envTts.extraHeadersJson,
+          };
+        }
+        if ('OP_SELF_KIT' in patch.envPatch && !(patch.features && 'opSelfKit' in patch.features)) {
+          featureFlags.opSelfKit = isEnvFlagEnabled('OP_SELF_KIT', true);
+        }
+        if ('MINING_PARTNER' in patch.envPatch && !(patch.features && 'miningPartner' in patch.features)) {
+          featureFlags.miningPartner = isEnvFlagEnabled('MINING_PARTNER', true);
+        }
+        if ('MILLENAIRE_FOOD_GIFT' in patch.envPatch && !(patch.features && 'millenaireFoodGift' in patch.features)) {
+          featureFlags.millenaireFoodGift = isEnvFlagEnabled('MILLENAIRE_FOOD_GIFT', true);
+        }
+      }
+      const ttsPatch = patch.ttsConfig || patch.tts;
+      if (ttsPatch && typeof ttsPatch === 'object') {
+        if ('enabled' in ttsPatch) {
+          featureFlags.ttsOutput = Boolean(ttsPatch.enabled);
+        }
+        const merged = getTtsConfig({
+          ...runtimeConfig.tts,
+          ...(ttsPatch.provider !== undefined ? { provider: ttsPatch.provider } : {}),
+          ...(ttsPatch.baseUrl !== undefined ? { baseUrl: ttsPatch.baseUrl } : {}),
+          ...(ttsPatch.model !== undefined ? { model: ttsPatch.model } : {}),
+          ...(ttsPatch.voice !== undefined ? { voice: ttsPatch.voice } : {}),
+          ...(ttsPatch.format !== undefined ? { format: ttsPatch.format } : {}),
+          ...(ttsPatch.sampleRate !== undefined ? { sampleRate: ttsPatch.sampleRate } : {}),
+          ...(ttsPatch.timeoutMs !== undefined ? { timeoutMs: ttsPatch.timeoutMs } : {}),
+          ...(ttsPatch.extraHeadersJson !== undefined ? { extraHeadersJson: ttsPatch.extraHeadersJson } : {}),
+          ...(typeof ttsPatch.apiKey === 'string' && ttsPatch.apiKey.trim() !== ''
+            ? { apiKey: ttsPatch.apiKey.trim() }
+            : {}),
+          ...(ttsPatch.clearApiKey === true || ttsPatch.clear_ttsApiKey === true ? { apiKey: '' } : {}),
+        });
+        runtimeConfig.tts = {
+          provider: merged.provider,
+          baseUrl: merged.baseUrl,
+          apiKey: merged.apiKey,
+          model: merged.model,
+          voice: merged.voice,
+          format: merged.format,
+          sampleRate: merged.sampleRate,
+          timeoutMs: merged.timeoutMs,
+          extraHeadersJson: merged.extraHeadersJson,
+        };
       }
       if (timerChanged && hasSpawned) {
         rescheduleProactiveTimers();
@@ -912,6 +2060,7 @@ function startBotSession() {
 
   bot.once('spawn', async () => {
     hasSpawned = true;
+    patchBotDigTimeFor121(bot);
     console.log(`[MC] Bot ${bot.username} 已上线（version=${bot.version}, auth=${process.env.MC_AUTH || 'offline'}）！`);
     try {
       bot.autoEat.setOpts({
@@ -925,57 +2074,347 @@ function startBotSession() {
     }
 
     if (featureFlags.autoArmorEquip) await equipBestArmor(bot);
+    // 初始化寻路快失败上限 & 给 mineflayer-pvp 注入安全寻路配置（防拆家/搭土塔）
+    bot.pathfinder.thinkTimeout = 1500;
+    bot.pathfinder.searchRadius = 48;
+    if (bot.pvp) {
+      bot.pvp.movements = buildSafeMovements(bot, { allowClearFoliage: true, canOpenDoors: true });
+    }
+    if (bot.movement?.goals?.Default) {
+      try {
+        bot.movement.setGoal(bot.movement.goals.Default);
+      } catch {
+        // ignore
+      }
+    }
+    schedulePhysicsScaleFix('spawn');
+
+    bodyLanguage?.stop();
+    bodyLanguage = attachBodyLanguage(bot, {
+      ownerUsername: OWNER_USERNAME,
+      isEnabled: () => featureFlags.bodyLanguage,
+      isBusy: () =>
+        isBusy ||
+        isPlanning ||
+        Boolean(activePlan) ||
+        guardMode ||
+        nightHomeStandby ||
+        isFollowActive(bot),
+      getLastPlayerChatAt: () => lastPlayerChatAt,
+      getOwnerName: () => getOnlineOwnerName() || OWNER_USERNAME,
+    });
+
+    eventChatter?.stop();
+    eventChatter = attachEventChatter(bot, {
+      ownerUsername: OWNER_USERNAME,
+      isEnabled: () => featureFlags.eventChatter,
+      isOwnerOnline,
+      isNightStandby: () => nightHomeStandby,
+      isPausedAtHome: () => pausedAtHome,
+      getLastFleeAt: () => lastFleeAt,
+      getOwnerName: () => getOnlineOwnerName() || OWNER_USERNAME,
+      say: safeChat,
+    });
+
+    foodGifter = attachFoodGifter(bot, {
+      isEnabled: () => featureFlags.millenaireFoodGift,
+      isBusy: () =>
+        isBusy ||
+        isPlanning ||
+        Boolean(activePlan) ||
+        nightHomeStandby ||
+        Boolean(millenaireBuilder?.getStatus?.()?.building),
+      getOwnerEntity: () => {
+        const name = getOnlineOwnerName() || OWNER_USERNAME;
+        if (!name || name === 'YourMainMCName') {
+          return Object.values(bot.players ?? {}).find((p) => p?.username !== bot.username && p?.entity)?.entity || null;
+        }
+        return bot.players?.[name]?.entity || null;
+      },
+      getOwnerName: () => getOnlineOwnerName() || OWNER_USERNAME,
+      say: safeChat,
+      bodyLanguage,
+      structuredMemory,
+    });
+
+    millenaireBuilder = createMillenaireBuilder({
+      bot,
+      baseState,
+      structuredMemory,
+      say: safeChat,
+      bodyLanguage,
+      getStepDelayMs: () => runtimeConfig.buildStepDelayMs,
+      onBuildComplete: ({ blueprint, building }) => {
+        if (building) {
+          registerShopBuildingInPaper(building, 'world');
+        }
+        if (!featureFlags.millenaireFoodGift || !foodGifter) return;
+        setTimeout(() => {
+          if (shuttingDown || !bot.entity || !isOwnerOnline()) return;
+          foodGifter.triggerHousewarmingGift(blueprint?.culture || '', blueprint?.name || '').catch(() => {});
+        }, 1200);
+      },
+    });
+    ctx.setMillenaireBuilder(millenaireBuilder);
+
+    miningPartner?.stop();
+    miningPartner = attachMiningPartner(bot, {
+      isEnabled: () => featureFlags.miningPartner,
+      isFollowing: () => guardMode || isFollowActive(bot),
+      say: (msg) => safeChat(msg),
+      getOwnerEntity: () => {
+        const name = getOnlineOwnerName() || OWNER_USERNAME;
+        if (!name || name === 'YourMainMCName') {
+          return Object.values(bot.players ?? {}).find((p) => p?.username !== bot.username && p?.entity)?.entity || null;
+        }
+        return bot.players?.[name]?.entity || null;
+      },
+    });
+
+    voiceChatClient?.stop();
+    voiceChatClient = attachVoiceChatClient(bot, {
+      ownerUsername: OWNER_USERNAME,
+      isEnabled: () => featureFlags.voiceChat,
+      getHearDistance: () => runtimeConfig.voiceHearDistance,
+      getSpeakDistance: () => Number(process.env.VOICE_SPEAK_MAX_DISTANCE || 32),
+      getOwnerName: () => getOnlineOwnerName() || OWNER_USERNAME,
+      getMoodStyle: () => structuredMemory.getMood().ttsStyle,
+      getTtsConfig: getLiveTtsConfig,
+      onTranscript: async (ownerName, text, dist) => {
+        await handleIncomingPlayerMessage(ownerName, text, { source: 'voice', dist });
+      },
+      onStateChange: () => {},
+    });
+
+    schedulePersonalKitSync(2500);
+
+    // 同步已建成/施工中村庄建筑到 Paper 插件防爆保护表，并检查断点续建
+    setTimeout(() => {
+      if (shuttingDown || !bot.entity || !millenaireBuilder) return;
+      const specs = millenaireBuilder.getProtectedRegionSpecs?.() || [];
+      for (const sp of specs) {
+        registerProtectedRegionInPaper(sp, 'world');
+      }
+      const builtList = millenaireBuilder.getStatus?.()?.buildings || [];
+      for (const b of builtList) {
+        registerShopBuildingInPaper(b, 'world');
+      }
+      const resumable = millenaireBuilder.getResumableJob?.();
+      if (resumable && !pausedAtHome && !millenaireBuilder.getStatus().building) {
+        if (featureFlags.autoNightHome && isSleepableNight(bot)) {
+          millenaireBuilder.pauseBuild({ reason: 'night' });
+          console.log(`[VillageResume] 检测到未完施工「${resumable.name}」，当前为夜晚，待入睡天亮后自动续建`);
+        } else {
+          console.log(`[VillageResume] 检测到未完施工「${resumable.name}」(${resumable.placed}/${resumable.total}, layer=${resumable.currentLayer})，自动断点续建！`);
+          if (isOwnerOnline()) {
+            safeChat(`我回来啦喵！继续从断点续建「${resumable.name}」（第 ${resumable.currentLayer ?? 0} 层，${resumable.placed}/${resumable.total}）~`);
+          }
+          runExclusiveTask('auto_resume_build', (signal) =>
+            millenaireBuilder.resumeBuild({ signal })
+          ).catch(() => {});
+        }
+      }
+    }, 3500);
 
     if (isOwnerOnline()) {
       hasOwnerJoinedThisSession = true;
       ownerLeftAt = 0;
     }
 
-    // 1) 每 2 秒覆写环境快照 + 智能威胁响应
+    // 1) 每 2 秒覆写环境快照 + 夜间无人归巢检查 + 智能威胁响应（带重入锁）
     intervals.push(setInterval(async () => {
-      if (!bot.entity) return;
+      if (!bot.entity || !bot.entity.position) return;
       const snap = buildWorldSnapshot(bot, {
         includeEnv: false,
         ownerUsername: OWNER_USERNAME,
         baseState,
         ownerOnline: isOwnerOnline(),
+        millenaireBuilder,
       });
       ctx.updateSnapshot(snap);
 
-      if (guardMode && !isBusy) {
-        const guardRes = await runExclusiveTask('guard', (signal) =>
-          defendNearbyHostiles(bot, { maxRange: 9, protectPlayer: guardOwner, signal })
-        );
-        if (!guardRes?.ok && guardOwner && !bot.pathfinder.isMoving()) {
-          followMacro(bot, guardOwner, 3);
-        }
-        return;
-      }
+      if (threatLoopBusy) return;
+      threatLoopBusy = true;
+      try {
+        await checkNightHomeState();
 
-      const threat = await callGatekeeper('/score_threat', { snapshot: snap });
-      if (threat && threat.score >= 4.0) {
-        const hasCloseCreeper = (snap.nearby || []).some((e) => e.type === 'creeper' && e.dist <= 6.5);
-        const hasWeapon = Object.keys(snap.inv).some((k) => k.endsWith('_sword') || k.endsWith('_axe'));
+        if ((bot.health ?? 0) <= 0 || bot.isSleeping) return;
 
-        if (!hasCloseCreeper && snap.hp >= 11 && hasWeapon && !isBusy) {
-          console.log(`[Threat] 威胁评分 ${threat.score.toFixed(2)}，血量健康且有武器，触发自卫反击`);
-          await runExclusiveTask('self_defense', (signal) =>
-            defendNearbyHostiles(bot, { maxRange: 6, signal })
-          );
-        } else {
-          console.log(`[Threat] 高危评分 ${threat.score.toFixed(2)}，触发本地保命撤离`);
-          await executeLocalIntent('flee_danger', '');
+        if (guardMode && !isBusy && !nightHomeStandby) {
+          const guardAnchor = (guardOwner && bot.players[guardOwner]?.entity?.position) || bot.entity.position;
+          const hasGuardThreat =
+            (bot.health ?? 20) < 9 ||
+            Object.values(bot.entities ?? {}).some(
+              (e) =>
+                e !== bot.entity &&
+                e.position &&
+                isEngageableHostile(e) &&
+                isEntityReachableForCombat(bot, e, 9, guardAnchor)
+            );
+          if (hasGuardThreat) {
+            const guardRes = await runExclusiveTask('guard', (signal) =>
+              defendNearbyHostiles(bot, { maxRange: 9, protectPlayer: guardOwner, signal })
+            );
+            if (!guardRes?.ok && guardOwner && !bot.pathfinder.isMoving() && !isFollowActive(bot)) {
+              followMacro(bot, guardOwner, 3, {
+                smoothEnabled: featureFlags.smoothFollow,
+                isSmoothEnabled: () => featureFlags.smoothFollow,
+              });
+            }
+          } else if (guardOwner && !bot.pathfinder.isMoving() && !isFollowActive(bot)) {
+            followMacro(bot, guardOwner, 3, {
+              smoothEnabled: featureFlags.smoothFollow,
+              isSmoothEnabled: () => featureFlags.smoothFollow,
+            });
+          }
+          return;
         }
+
+        // 严格过滤真实近距离可达敌对生物（排除被动生物/掉落物/经验球/玩家/未激怒中立/隔墙与地下怪/白天远处阳光下自燃亡灵）
+        const reachableHostiles = Object.values(bot.entities ?? {})
+          .filter((e) => {
+            if (e === bot.entity || !isHostileThreatEntity(e)) return false;
+            const dist = e.position.distanceTo(bot.entity.position);
+            if (dist > 12) return false;
+            if (!isEntityReachableForCombat(bot, e, 12)) return false;
+            if (isUndeadBurningInDaylight(bot, e, dist)) return false;
+            return true;
+          })
+          .map((e) => ({
+            entity: e,
+            name: String(e.name || e.type || 'hostile'),
+            dist: e.position.distanceTo(bot.entity.position),
+            dy: Number((e.position.y - bot.entity.position.y).toFixed(1)),
+          }))
+          .sort((a, b) => a.dist - b.dist);
+
+        const hazard = detectImmediateHazard(bot);
+        const hp = Math.round(bot.health ?? 20);
+        const recentlyHurt = Date.now() - lastHurtAt <= 8000;
+        const realLowHp = hp <= 6 && (recentlyHurt || reachableHostiles.length > 0 || Boolean(hazard));
+
+        if (hazard) {
+          await executeLocalIntent('flee_danger', '', { reason: hazard.reason });
+          return;
+        }
+
+        if (reachableHostiles.length === 0 && !realLowHp) {
+          // 危险解除后，自动恢复因避险/自卫而临时中断的施工任务
+          const job = millenaireBuilder?.getStatus?.()?.activeJob;
+          if (
+            job &&
+            job.pausedReason === 'interrupted' &&
+            !isBusy &&
+            !activePlan &&
+            !guardMode &&
+            !nightHomeStandby &&
+            !pausedAtHome &&
+            !millenaireBuilder?.getStatus?.()?.building &&
+            hp >= 10 &&
+            Date.now() >= interruptedBuildResumeAfter
+          ) {
+            interruptedBuildResumeAfter = Date.now() + 15000;
+            console.log(`[VillageResume] 危险解除，自动续建此前被打断的「${job.name}」`);
+            runExclusiveTask('resume_interrupted_build', (signal) =>
+              millenaireBuilder.resumeBuild({ signal })
+            ).catch(() => {});
+          }
+          return;
+        }
+
+        if (realLowHp && reachableHostiles.length === 0) {
+          await executeLocalIntent('flee_danger', '', { reason: `血量危急(${hp}/20)` });
+          return;
+        }
+
+        const visibleNearby = reachableHostiles.slice(0, 8).map((h) => ({
+          type: h.name,
+          kind: h.entity.type,
+          dist: Number(h.dist.toFixed(1)),
+          dy: h.dy,
+        }));
+        const threat = await callGatekeeper('/score_threat', {
+          snapshot: { ...snap, nearby: visibleNearby },
+        });
+
+        const nearest = reachableHostiles[0];
+        const hasCloseCreeper = reachableHostiles.some((h) => h.name === 'creeper' && h.dist <= 3.8);
+        const hasCloseThreat = Boolean(nearest && nearest.dist <= 5.5);
+        const scoreHigh = Boolean(threat && threat.score >= 4.0);
+        const inOwnCombat = activeTaskLabel === 'self_defense' || activeTaskLabel === 'guard';
+
+        // 正在进行自卫/护卫战斗时，除非贴脸苦力怕或真残血，否则绝不把自身反击误判为“忙碌遇袭”而改逃跑
+        if (inOwnCombat && !hasCloseCreeper && !realLowHp) {
+          return;
+        }
+
+        if (hasCloseCreeper || realLowHp || scoreHigh || (hasCloseThreat && (hp < 14 || isBusy))) {
+          const hasWeapon = Object.keys(snap.inv).some((k) => k.endsWith('_sword') || k.endsWith('_axe'));
+          const canEngage = nearest && isEngageableHostile(nearest.entity);
+
+          if (!hasCloseCreeper && !realLowHp && hp >= 11 && hasWeapon && canEngage && !isBusy) {
+            console.log(`[Threat] 附近有 ${nearest.name} (${Math.round(nearest.dist)}格)，血量健康且有武器，触发自卫反击`);
+            await runExclusiveTask('self_defense', (signal) =>
+              defendNearbyHostiles(bot, { maxRange: 6, signal })
+            );
+          } else {
+            const reason = nearest
+              ? `附近有 ${nearest.name} ${Math.max(1, Math.round(nearest.dist))}格`
+              : `血量危急(${hp}/20)`;
+            await executeLocalIntent('flee_danger', '', {
+              reason,
+              threatPos: nearest?.entity?.position || null,
+            });
+          }
+        }
+      } catch (err) {
+        console.warn('[ThreatLoop] 巡检异常:', err.message);
+      } finally {
+        threatLoopBusy = false;
       }
     }, 2000));
 
     // 2) 每 15 秒轻量检测玩家新放的共享箱子与基地自动 /sethome
     intervals.push(setInterval(async () => {
-      if (!hasOwnerJoinedThisSession) return;
-      if (featureFlags.sharedChestEnabled || featureFlags.autoSethome) {
-        await checkBaseAndSharedChests();
+      try {
+        if (!hasOwnerJoinedThisSession) return;
+        if (featureFlags.sharedChestEnabled || featureFlags.autoSethome) {
+          await checkBaseAndSharedChests();
+        }
+      } catch (err) {
+        console.warn('[BaseScan] 异常:', err.message);
       }
     }, 15000));
+
+    // 2.5) 每 60 秒空闲静默刷新 1 个过期共享箱子库存摘要 + 检测千年美食暖心投喂
+    intervals.push(setInterval(async () => {
+      try {
+        if (!hasSpawned || isBusy || activePlan || nightHomeStandby) return;
+        await refreshOneNearbyStaleChest(bot, baseState);
+        if (hasOwnerJoinedThisSession && isOwnerOnline() && !pausedAtHome) {
+          await foodGifter?.maybeTriggerOccasionalGift?.();
+        }
+      } catch (err) {
+        console.warn('[IdleRefresh] 异常:', err.message);
+      }
+    }, 60000));
+
+    // 2.6) 每 30 秒空闲同步随身 OP 工具/护甲与铁套晋级检测
+    intervals.push(setInterval(async () => {
+      try {
+        if (!hasSpawned || nightHomeStandby) return;
+        await syncPersonalKit(bot, {
+          baseState,
+          structuredMemory,
+          say: safeChat,
+          bodyLanguage,
+          isEnabled: () => featureFlags.opSelfKit,
+          isBusy: () => isBusy || Boolean(activePlan),
+        });
+      } catch (err) {
+        console.warn('[OpKit] 同步异常:', err.message);
+      }
+    }, 30000));
 
     // 3 & 4) 启动可热重置的 2 分钟自主多步规划 + 15 分钟新版本小向导
     rescheduleProactiveTimers();
@@ -993,9 +2432,14 @@ function startBotSession() {
     offlineCapLogged = false;
     const ownerName = player.username;
 
+    if (nightHomeStandby) {
+      exitNightHomeStandby('主人已上线').catch(() => {});
+    }
+
     console.log(`[Presence] 检测到主人 ${ownerName} 上线，2.5 秒后自动传送汇合...`);
     setTimeout(async () => {
       if (!isOwnerOnline()) return;
+      await exitNightHomeStandby('主人上线汇合');
       cancelActiveTask();
 
       const ownerEnt = bot.players[ownerName]?.entity;
@@ -1031,9 +2475,9 @@ function startBotSession() {
     guardMode = false;
     console.log(`[Presence] 主人 ${player.username} 暂时下线，猫猫切换为看家留守杂活模式（上限 ${runtimeConfig.offlineChoreMaxMinutes} 分钟）`);
 
-    if (!activePlan && baseState.getHome()) {
+    if (!activePlan && baseState.getHome() && !nightHomeStandby) {
       setTimeout(() => {
-        if (!isOwnerOnline() && !activePlan) {
+        if (!isOwnerOnline() && !activePlan && !nightHomeStandby) {
           goHomeMacro(bot, { baseState }).catch(() => {});
         }
       }, 2000);
@@ -1056,32 +2500,47 @@ function startBotSession() {
     }, 300);
   });
 
+  bot.on('entityHurt', (entity) => {
+    if (entity === bot.entity) {
+      lastHurtAt = Date.now();
+    }
+  });
+
   // 死亡智能恢复：白天且非岩浆死亡时自动 /back 回去捡装备；夜晚则安全回基地/等待 tpwo
   bot.on('death', () => {
     const pos = bot.entity?.position;
     const posText = pos ? `(${Math.round(pos.x)},${Math.round(pos.y)},${Math.round(pos.z)})` : '';
     const isDay = Boolean(bot.time?.isDay);
     console.log(`[MC] Bot 死亡于 ${posText} (isDay=${isDay}, lava=${lastDeathCauseWasLava})`);
+    nightHomeBusy = false;
     guardMode = false;
     cancelActiveTask();
     ctx.pushOutcome(`[死亡] 在 ${posText} 阵亡`);
 
-    setTimeout(async () => {
-      if (isDay && !lastDeathCauseWasLava && featureFlags.autoBackOnDayDeath) {
-        if (isOwnerOnline()) {
-          safeChat(`呜呜刚才在 ${posText} 大意倒下了，趁白天我先自己 /back 回去捡装备喵~`);
+    deathRecoveryPromise = new Promise((resolve) => {
+      setTimeout(async () => {
+        try {
+          if (isDay && !lastDeathCauseWasLava && featureFlags.autoBackOnDayDeath) {
+            if (isOwnerOnline()) {
+              safeChat(`呜呜刚才在 ${posText} 大意倒下了，趁白天我先自己 /back 回去捡装备喵~`);
+            }
+            await goBackMacro(bot);
+          } else {
+            if (baseState.getHome()) {
+              await goHomeMacro(bot, { baseState });
+            }
+            if (isOwnerOnline()) {
+              safeChat(`呜呜在 ${posText} 阵亡了，那边现在太危险我先避一避，你随时发 tpwo 拉我呀~`);
+            }
+          }
+        } catch {
+          // ignore recovery error
+        } finally {
+          lastDeathCauseWasLava = false;
+          resolve();
         }
-        await goBackMacro(bot);
-      } else {
-        if (baseState.getHome()) {
-          await goHomeMacro(bot, { baseState });
-        }
-        if (isOwnerOnline()) {
-          safeChat(`呜呜在 ${posText} 阵亡了，那边现在太危险我先避一避，你随时发 tpwo 拉我呀~`);
-        }
-      }
-      lastDeathCauseWasLava = false;
-    }, 3500);
+      }, 3500);
+    });
   });
 
   // 监听系统消息：自动 /tpaccept（3s 去抖）+ 玩家进度欢呼 + 玩家阵亡 /back 提醒 + 识别自身岩浆死因
@@ -1103,6 +2562,9 @@ function startBotSession() {
       for (const item of ADVANCEMENT_CHEERS) {
         if (item.match.test(text)) {
           if (item.memory) ctx.addMemory(item.memory);
+          if (/Diamonds!|钻石！/i.test(text)) {
+            bodyLanguage?.trigger('celebrate');
+          }
           if (Date.now() - lastCheerAt > 45000) {
             lastCheerAt = Date.now();
             safeChat(item.say);
@@ -1113,13 +2575,16 @@ function startBotSession() {
       return;
     }
 
-    // 玩家阵亡温馨提醒 /back（3 分钟冷却）
+    // 玩家阵亡温馨提醒 /back（优先由 eventChatter 100% 播报并与 /back 提示去重）
     if (
       ownerName &&
       text.startsWith(ownerName) &&
       /(was slain|was shot|fell from|drowned|burned|blew up|hit the ground|tried to swim in lava|died)/i.test(text)
     ) {
-      if (Date.now() - lastOwnerDeathTipAt > 180000) {
+      const spokeViaChatter = eventChatter?.notifyOwnerDeath?.() || false;
+      if (spokeViaChatter) {
+        lastOwnerDeathTipAt = Date.now();
+      } else if (!featureFlags.eventChatter && Date.now() - lastOwnerDeathTipAt > 180000) {
         lastOwnerDeathTipAt = Date.now();
         safeChat('摸摸头！输入 /back 可以直接传回刚才阵亡的地方捡装备哦~');
       }
@@ -1146,58 +2611,120 @@ function startBotSession() {
     bot.chat('/tpaccept');
   });
 
-  bot.on('chat', async (username, message) => {
-    if (username === bot.username) return;
+  async function handleIncomingPlayerMessage(username, message, { source = 'chat', dist = null } = {}) {
+    if (!username || username === bot.username) return;
+    const cleanMsg = String(message || '').trim();
+    if (!cleanMsg) return;
+
     if (isOwner(username)) {
       hasOwnerJoinedThisSession = true;
       ownerLeftAt = 0;
     }
     lastPlayerChatAt = Date.now();
-    ctx.pushChat(username, message);
+    ctx.pushChat(username, source === 'voice' ? `[语音] ${cleanMsg}` : cleanMsg);
 
     // 0. 0ms 快捷指令直通
-    const fastIntent = matchFastCommand(message);
-    if (fastIntent) {
+    const fastMatched = matchFastCommand(cleanMsg);
+    if (fastMatched) {
       if (!isOwner(username)) return;
-      console.log(`[FastCmd] 0ms 命中快捷指令: ${message} -> ${fastIntent}`);
-      await executeLocalIntent(fastIntent, username);
+      console.log(
+        `[FastCmd:${source}] 0ms 命中快捷指令: ${cleanMsg} -> ${fastMatched.intent}${dist !== null ? ` (dist=${dist.toFixed(1)})` : ''}`
+      );
+      await executeLocalIntent(fastMatched.intent, username, {
+        ...fastMatched.meta,
+        message: cleanMsg,
+        source,
+      });
       return;
     }
 
     // 1. 毫秒级唤醒门控（Boolean）
     const gate = await callGatekeeper('/should_wake', {
       sender: username,
-      message,
+      message: cleanMsg,
       snapshot: ctx.latestSnapshot,
     });
 
     if (gate && !gate.wake) {
-      console.log(`[Gatekeeper] 忽略闲聊/低优先级消息 (p=${gate.probability?.toFixed(2)}, ${gate.latency_ms}ms): ${message}`);
+      console.log(`[Gatekeeper:${source}] 忽略闲聊/低优先级消息 (p=${gate.probability?.toFixed(2)}, ${gate.latency_ms}ms): ${cleanMsg}`);
       return;
     }
 
     // 2. 毫秒级意图直通（Choice）
     const route = await callGatekeeper('/route_intent', {
       sender: username,
-      message,
+      message: cleanMsg,
     });
 
     if (route && route.intent && route.intent !== 'escalate_to_planner' && route.confidence >= 0.65) {
-      console.log(`[Gatekeeper] 本地直通意图: ${route.intent} (${(route.confidence * 100).toFixed(1)}%, ${route.latency_ms}ms)`);
-      await executeLocalIntent(route.intent, username);
+      console.log(`[Gatekeeper:${source}] 本地直通意图: ${route.intent} (${(route.confidence * 100).toFixed(1)}%, ${route.latency_ms}ms)`);
+      await executeLocalIntent(route.intent, username, { message: cleanMsg, source });
       return;
     }
 
-    // 3. 复杂规划/多步合成/1.21科普与送道具/深度聊天 -> 唤醒 Hydrogen low thinking
-    await wakeSlowPlanner({ type: 'chat', sender: username, message });
+    // 3. 复杂规划/多步合成/1.21科普与送道具/深度聊天 -> 唤醒慢规划层
+    await wakeSlowPlanner({ type: 'chat', sender: username, message: cleanMsg, source });
+  }
+
+  bot.on('chat', async (username, message) => {
+    await handleIncomingPlayerMessage(username, message, { source: 'chat' });
   });
 
-  bot.on('kicked', (reason) => console.log('[MC] 被踢出:', reason));
+  bot.on('respawn', () => {
+    schedulePhysicsScaleFix('respawn');
+    schedulePersonalKitSync(2500);
+
+    // 同步已建成/施工中村庄建筑到 Paper 插件防爆保护表，并在死亡恢复完成后再检查断点续建
+    setTimeout(async () => {
+      if (deathRecoveryPromise) {
+        try {
+          await deathRecoveryPromise;
+        } catch {
+          // ignore
+        }
+        deathRecoveryPromise = null;
+      }
+      if (shuttingDown || !bot.entity || !millenaireBuilder) return;
+      const specs = millenaireBuilder.getProtectedRegionSpecs?.() || [];
+      for (const sp of specs) {
+        registerProtectedRegionInPaper(sp, 'world');
+      }
+      const builtList = millenaireBuilder.getStatus?.()?.buildings || [];
+      for (const b of builtList) {
+        registerShopBuildingInPaper(b, 'world');
+      }
+      const resumable = millenaireBuilder.getResumableJob?.();
+      if (resumable && !pausedAtHome && !millenaireBuilder.getStatus().building) {
+        if (featureFlags.autoNightHome && isSleepableNight(bot)) {
+          millenaireBuilder.pauseBuild({ reason: 'night' });
+          console.log(`[VillageResume] 检测到未完施工「${resumable.name}」，当前为夜晚，待入睡天亮后自动续建`);
+        } else {
+          console.log(`[VillageResume] 检测到未完施工「${resumable.name}」(${resumable.placed}/${resumable.total}, layer=${resumable.currentLayer})，自动断点续建！`);
+          if (isOwnerOnline()) {
+            safeChat(`我回来啦喵！继续从断点续建「${resumable.name}」（第 ${resumable.currentLayer ?? 0} 层，${resumable.placed}/${resumable.total}）~`);
+          }
+          runExclusiveTask('auto_resume_build', (signal) =>
+            millenaireBuilder.resumeBuild({ signal })
+          ).catch(() => {});
+        }
+      }
+    }, 3500);
+  });
+
+  bot.on('kicked', (reason) => {
+    cleanupSessionModules();
+    console.log('[MC] 被踢出:', reason);
+  });
   bot.on('error', (err) => console.error('[MC] 错误:', err.message || err));
   bot.on('end', (reason) => {
     for (const id of intervals) clearInterval(id);
     if (proactiveTimerId) clearInterval(proactiveTimerId);
     if (progressTimerId) clearInterval(progressTimerId);
+    if (scaleFixTimerId) {
+      clearTimeout(scaleFixTimerId);
+      scaleFixTimerId = null;
+    }
+    cleanupSessionModules();
     cancelActiveTask();
     console.log('[MC] 连接断开:', reason);
     if (!shuttingDown) {
@@ -1209,9 +2736,27 @@ function startBotSession() {
   });
 }
 
+function readJsonBody(req) {
+  return new Promise((resolve, reject) => {
+    let body = '';
+    req.on('data', (chunk) => {
+      body += chunk.toString('utf-8');
+    });
+    req.on('end', () => {
+      try {
+        resolve(JSON.parse(body || '{}'));
+      } catch (err) {
+        reject(err);
+      }
+    });
+    req.on('error', reject);
+  });
+}
+
 // 启动本地控制面板通信桥（仅监听 127.0.0.1:8766）
 function startBotControlServer() {
   const server = http.createServer(async (req, res) => {
+    const urlPath = (req.url || '/').split('?')[0];
     res.setHeader('Content-Type', 'application/json; charset=utf-8');
     res.setHeader('Access-Control-Allow-Origin', 'http://127.0.0.1:' + (process.env.PANEL_PORT || 8780));
     if (req.method === 'OPTIONS') {
@@ -1222,53 +2767,137 @@ function startBotControlServer() {
       return;
     }
 
-    if (req.method === 'GET' && req.url === '/state') {
+    if (req.method === 'GET' && urlPath === '/state') {
       const data = activeSessionApi ? activeSessionApi.getState() : { connected: false };
       res.writeHead(200);
       res.end(JSON.stringify(data));
       return;
     }
 
-    if (req.method === 'POST' && req.url === '/control') {
-      let body = '';
-      req.on('data', (chunk) => { body += chunk.toString('utf-8'); });
-      req.on('end', async () => {
-        try {
-          const payload = JSON.parse(body || '{}');
-          if (!activeSessionApi) {
-            res.writeHead(503);
-            res.end(JSON.stringify({ ok: false, error: 'Bot session not ready' }));
-            return;
-          }
-          if (payload.action === 'pause_at_home') {
-            const state = await activeSessionApi.pauseAtHome();
-            res.writeHead(200);
-            res.end(JSON.stringify({ ok: true, state }));
-          } else if (payload.action === 'resume') {
-            const state = await activeSessionApi.resume();
-            res.writeHead(200);
-            res.end(JSON.stringify({ ok: true, state }));
-          } else if (payload.action === 'quick_cmd' && payload.command) {
-            const state = await activeSessionApi.quickCmd(payload.command);
-            res.writeHead(200);
-            res.end(JSON.stringify({ ok: true, state }));
-          } else if (payload.action === 'update_settings') {
-            const state = activeSessionApi.applySettings(payload.settings || {});
-            res.writeHead(200);
-            res.end(JSON.stringify({ ok: true, state }));
-          } else if (payload.action === 'test_provider' && payload.provider) {
-            const result = await testProviderConnection(payload.provider);
-            res.writeHead(200);
-            res.end(JSON.stringify(result));
-          } else {
-            res.writeHead(400);
-            res.end(JSON.stringify({ ok: false, error: 'Unknown control action' }));
-          }
-        } catch (err) {
-          res.writeHead(500);
-          res.end(JSON.stringify({ ok: false, error: err.message }));
+    if (req.method === 'GET' && urlPath === '/wand/catalog') {
+      try {
+        let blueprints = activeSessionApi ? activeSessionApi.getCatalog() : [];
+        if (!blueprints.length) {
+          const fallbackBuilder = createMillenaireBuilder({ baseState, structuredMemory });
+          blueprints = fallbackBuilder.getCatalogSummaries();
         }
-      });
+        res.writeHead(200);
+        res.end(JSON.stringify({ ok: true, blueprints }));
+      } catch (err) {
+        res.writeHead(500);
+        res.end(JSON.stringify({ ok: false, error: err.message }));
+      }
+      return;
+    }
+
+    if (req.method === 'POST' && urlPath === '/wand/action') {
+      try {
+        const payload = await readJsonBody(req);
+        if (!activeSessionApi) {
+          res.writeHead(503);
+          res.end(JSON.stringify({ ok: false, error: 'Bot session not ready' }));
+          return;
+        }
+        const result = await activeSessionApi.handleWandAction(payload);
+        res.writeHead(result.ok ? 200 : 400);
+        res.end(JSON.stringify(result));
+      } catch (err) {
+        res.writeHead(500);
+        res.end(JSON.stringify({ ok: false, error: err.message }));
+      }
+      return;
+    }
+
+    if (req.method === 'POST' && urlPath === '/voice/test') {
+      try {
+        const payload = await readJsonBody(req);
+        if (!activeSessionApi) {
+          res.writeHead(503);
+          res.end(JSON.stringify({ ok: false, error: 'Bot session not ready' }));
+          return;
+        }
+        const result = await activeSessionApi.testVoice(payload);
+        res.writeHead(200);
+        res.end(JSON.stringify(result));
+      } catch (err) {
+        res.writeHead(500);
+        res.end(JSON.stringify({ ok: false, error: err.message }));
+      }
+      return;
+    }
+
+    if (req.method === 'POST' && urlPath === '/vision/capture') {
+      try {
+        const payload = await readJsonBody(req);
+        if (!activeSessionApi) {
+          res.writeHead(503);
+          res.end(JSON.stringify({ ok: false, error: 'Bot session not ready' }));
+          return;
+        }
+        const result = await activeSessionApi.captureVision(payload);
+        res.writeHead(200);
+        res.end(JSON.stringify(result));
+      } catch (err) {
+        res.writeHead(500);
+        res.end(JSON.stringify({ ok: false, error: err.message }));
+      }
+      return;
+    }
+
+    if (req.method === 'POST' && urlPath === '/config') {
+      try {
+        const payload = await readJsonBody(req);
+        if (!activeSessionApi) {
+          res.writeHead(503);
+          res.end(JSON.stringify({ ok: false, error: 'Bot session not ready' }));
+          return;
+        }
+        const state = activeSessionApi.applySettings(payload || {});
+        res.writeHead(200);
+        res.end(JSON.stringify({ ok: true, state }));
+      } catch (err) {
+        res.writeHead(500);
+        res.end(JSON.stringify({ ok: false, error: err.message }));
+      }
+      return;
+    }
+
+    if (req.method === 'POST' && urlPath === '/control') {
+      try {
+        const payload = await readJsonBody(req);
+        if (!activeSessionApi) {
+          res.writeHead(503);
+          res.end(JSON.stringify({ ok: false, error: 'Bot session not ready' }));
+          return;
+        }
+        if (payload.action === 'pause_at_home') {
+          const state = await activeSessionApi.pauseAtHome();
+          res.writeHead(200);
+          res.end(JSON.stringify({ ok: true, state }));
+        } else if (payload.action === 'resume') {
+          const state = await activeSessionApi.resume();
+          res.writeHead(200);
+          res.end(JSON.stringify({ ok: true, state }));
+        } else if (payload.action === 'quick_cmd' && payload.command) {
+          const state = await activeSessionApi.quickCmd(payload.command);
+          res.writeHead(200);
+          res.end(JSON.stringify({ ok: true, state }));
+        } else if (payload.action === 'update_settings') {
+          const state = activeSessionApi.applySettings(payload.settings || {});
+          res.writeHead(200);
+          res.end(JSON.stringify({ ok: true, state }));
+        } else if (payload.action === 'test_provider' && payload.provider) {
+          const result = await testProviderConnection(payload.provider);
+          res.writeHead(200);
+          res.end(JSON.stringify(result));
+        } else {
+          res.writeHead(400);
+          res.end(JSON.stringify({ ok: false, error: 'Unknown control action' }));
+        }
+      } catch (err) {
+        res.writeHead(500);
+        res.end(JSON.stringify({ ok: false, error: err.message }));
+      }
       return;
     }
 

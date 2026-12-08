@@ -1,0 +1,1074 @@
+#!/usr/bin/env node
+/**
+ * 综合系统验收脚本（bot/scripts/verify_all_systems.mjs）
+ * 用法：
+ *   node bot/scripts/verify_all_systems.mjs [--live-mimo | --skip-live-mimo]
+ */
+import assert from 'node:assert/strict';
+import { spawnSync } from 'node:child_process';
+import fs from 'node:fs';
+import http from 'node:http';
+import os from 'node:os';
+import path from 'node:path';
+import { createRequire } from 'node:module';
+import { fileURLToPath } from 'node:url';
+import dotenv from 'dotenv';
+import minecraftData from 'minecraft-data';
+import { Vec3 } from 'vec3';
+
+import {
+  buildTempChestCandidates,
+  buildTransformedPlan,
+  computeGroundYOffset,
+  computeMaterialManifest,
+  computeRotationSteps,
+  createMillenaireBuilder,
+  oppositeFacing,
+  rotateBlockStateProps,
+  transformLocalCoords,
+} from '../src/millenaireBuilder.js';
+import {
+  isEngageableHostile,
+  isHostileThreatEntity,
+  NON_ENGAGEABLE_HOSTILES,
+  normalizeItemEnchants,
+  patchBotDigTimeFor121,
+} from '../src/macros.js';
+import * as choresMod from '../src/chores.js';
+import {
+  normalizeEchoText,
+  isLikelyEchoTranscript,
+} from '../src/voiceChatClient.js';
+import {
+  isProtectedPersonalGear,
+  computeWarehouseIronCount,
+} from '../src/opKitManager.js';
+import { StructuredMemoryManager } from '../src/structuredMemory.js';
+import {
+  synthesizeMiaPcm48k,
+  transcribePcm48k,
+} from '../src/mimoSpeech.js';
+import {
+  getPublicTtsStatus,
+  isTtsEnabled,
+  synthesizeTtsPcm48k,
+} from '../src/ttsProvider.js';
+
+const __filename = fileURLToPath(import.meta.url);
+const __dirname = path.dirname(__filename);
+const BOT_ROOT = path.resolve(__dirname, '..');
+const PROJECT_ROOT = path.resolve(BOT_ROOT, '..');
+const COMPANION_ROOT = path.resolve(PROJECT_ROOT, '..');
+
+const envFilePath = path.join(PROJECT_ROOT, '.env');
+if (fs.existsSync(envFilePath)) {
+  dotenv.config({ path: envFilePath });
+}
+
+const args = new Set(process.argv.slice(2));
+const runLiveMimo = args.has('--skip-live-mimo') ? false : true;
+
+const require = createRequire(import.meta.url);
+
+function collectJsFiles(dir) {
+  const out = [];
+  if (!fs.existsSync(dir)) return out;
+  for (const entry of fs.readdirSync(dir, { withFileTypes: true })) {
+    if (entry.name === 'node_modules' || entry.name.startsWith('.')) continue;
+    const full = path.join(dir, entry.name);
+    if (entry.isDirectory()) {
+      out.push(...collectJsFiles(full));
+    } else if (entry.isFile() && (entry.name.endsWith('.js') || entry.name.endsWith('.mjs'))) {
+      out.push(full);
+    }
+  }
+  return out;
+}
+
+function checkSyntaxAll() {
+  const files = [
+    ...collectJsFiles(path.join(BOT_ROOT, 'src')),
+    ...collectJsFiles(path.join(PROJECT_ROOT, 'panel')),
+  ];
+  assert.ok(files.length >= 10, `Expected >=10 JS files, got ${files.length}`);
+  const failed = [];
+  for (const f of files) {
+    const res = spawnSync(process.execPath, ['--check', f], { encoding: 'utf-8' });
+    if (res.status !== 0) {
+      failed.push({ file: path.relative(PROJECT_ROOT, f), error: (res.stderr || res.stdout || '').trim() });
+    }
+  }
+  assert.equal(failed.length, 0, `Syntax check failures: ${JSON.stringify(failed)}`);
+  return { checkedFiles: files.length };
+}
+
+function checkBlueprintsAndRotation() {
+  const mcData = minecraftData('1.21.11');
+  assert.ok(mcData && mcData.blocksByName, 'minecraft-data 1.21.11 blocksByName missing');
+
+  const catalogPath = path.join(BOT_ROOT, 'blueprints', 'millenaire_catalog.json');
+  const catalog = JSON.parse(fs.readFileSync(catalogPath, 'utf-8'));
+  assert.equal(catalog.length, 41, `Expected 41 blueprints, got ${catalog.length}`);
+
+  const blocksReg = JSON.parse(
+    fs.readFileSync(path.join(BOT_ROOT, 'blueprints', 'millenaire_blocks_registry.json'), 'utf-8')
+  );
+  const foodsReg = JSON.parse(
+    fs.readFileSync(path.join(BOT_ROOT, 'blueprints', 'millenaire_foods_registry.json'), 'utf-8')
+  );
+  assert.equal(blocksReg.length, 35, `Expected 35 Millenaire blocks, got ${blocksReg.length}`);
+  assert.equal(foodsReg.length, 20, `Expected 20 Millenaire foods, got ${foodsReg.length}`);
+
+  let totalBlocksChecked = 0;
+  for (const bp of catalog) {
+    assert.ok(bp.id && bp.name, 'Blueprint missing id/name');
+    assert.ok(bp.width > 0 && bp.height > 0 && bp.depth > 0, `Invalid dimensions for ${bp.id}`);
+    assert.ok(Array.isArray(bp.levels) && bp.levels.length > 0, `Blueprint ${bp.id} has no levels`);
+
+    for (const lvl of bp.levels) {
+      assert.ok(Array.isArray(lvl.blocks) && lvl.blocks.length > 0, `${bp.id} lv.${lvl.level} empty blocks`);
+      for (const blk of lvl.blocks) {
+        const shortName = String(blk.name || '').split('[')[0].replace(/^minecraft:/, '');
+        assert.ok(
+          Boolean(mcData.blocksByName[shortName]),
+          `Invalid 1.21.11 block "${blk.name}" in ${bp.id} lv.${lvl.level}`
+        );
+        totalBlocksChecked += 1;
+      }
+    }
+  }
+
+  // Unit assertions for rotateBlockStateProps & transformLocalCoords
+  const r1 = rotateBlockStateProps(
+    { facing: 'north', axis: 'x', north: 'true', south: 'false', rotation: '0', shape: 'north_south' },
+    1
+  );
+  assert.equal(r1.facing, 'east');
+  assert.equal(r1.axis, 'z');
+  assert.equal(r1.east, 'true');
+  assert.equal(r1.west, 'false');
+  assert.equal(r1.north, undefined);
+  assert.equal(r1.rotation, '4');
+  assert.equal(r1.shape, 'east_west');
+
+  const r4 = rotateBlockStateProps(rotateBlockStateProps(r1, 1), 2);
+  assert.equal(r4.facing, 'north');
+  assert.equal(r4.axis, 'x');
+  assert.equal(r4.north, 'true');
+  assert.equal(r4.rotation, '0');
+  assert.equal(r4.shape, 'north_south');
+
+  const c1 = transformLocalCoords(2, 3, 1, 10, 8, 1);
+  assert.deepEqual(c1, { dx: 6, dy: 3, dz: 2, rotWidth: 8, rotDepth: 10 });
+  const c2 = transformLocalCoords(c1.dx, c1.dy, c1.dz, c1.rotWidth, c1.rotDepth, 3);
+  assert.equal(c2.dx, 2);
+  assert.equal(c2.dy, 3);
+  assert.equal(c2.dz, 1);
+
+  // Extended BlockState rotation assertions (stairs / door / trapdoor / log / fence / slab / bed / note_block)
+  const stairRot = rotateBlockStateProps({ facing: 'north', half: 'top', shape: 'inner_left' }, 1);
+  assert.deepEqual(stairRot, { facing: 'east', half: 'top', shape: 'inner_left' });
+
+  const doorLowerRot = rotateBlockStateProps({ facing: 'west', half: 'lower', hinge: 'right', open: 'false' }, 2);
+  assert.deepEqual(doorLowerRot, { facing: 'east', half: 'lower', hinge: 'right', open: 'false' });
+
+  const trapdoorRot = rotateBlockStateProps({ facing: 'south', half: 'bottom', open: 'false' }, 3);
+  assert.deepEqual(trapdoorRot, { facing: 'east', half: 'bottom', open: 'false' });
+
+  const logRot = rotateBlockStateProps({ axis: 'z' }, 1);
+  assert.equal(logRot.axis, 'x');
+  const logYRot = rotateBlockStateProps({ axis: 'y' }, 1);
+  assert.equal(logYRot.axis, 'y');
+
+  const slabRot = rotateBlockStateProps({ type: 'top' }, 3);
+  assert.equal(slabRot.type, 'top');
+
+  const noteBlockRot = rotateBlockStateProps({ instrument: 'banjo', note: '2', powered: 'true' }, 2);
+  assert.deepEqual(noteBlockRot, { instrument: 'banjo', note: '2', powered: 'true' });
+
+  // Norman blueprints full 4-facing buildTransformedPlan + manifest verification
+  const normanBlueprints = catalog.filter((b) => b.culture === 'norman');
+  assert.equal(normanBlueprints.length, 23, `Expected 23 Norman blueprints, got ${normanBlueprints.length}`);
+  const facings = ['north', 'east', 'south', 'west'];
+  let normanPlansVerified = 0;
+
+  for (const bp of normanBlueprints) {
+    for (const facing of facings) {
+      const anchor = { x: 100, y: 64, z: -200 };
+      const plan = buildTransformedPlan(bp, { anchor, facing, targetLevel: 0, isUpgrade: false });
+      assert.ok(plan.total > 0, `Empty plan for ${bp.id} facing=${facing}`);
+      assert.ok(plan.rotWidth > 0 && plan.rotDepth > 0);
+      for (const t of [...plan.pass1, ...plan.pass2]) {
+        assert.ok(t.dx >= 0 && t.dx < plan.rotWidth, `dx out of bounds in ${bp.id} ${facing}: ${t.dx}`);
+        assert.ok(t.dz >= 0 && t.dz < plan.rotDepth, `dz out of bounds in ${bp.id} ${facing}: ${t.dz}`);
+        assert.equal(t.wx, anchor.x + t.dx);
+        assert.equal(t.wy, anchor.y + t.dy);
+        assert.equal(t.wz, anchor.z + t.dz);
+        if (t.props?.facing) {
+          assert.ok(['north', 'east', 'south', 'west', 'up', 'down'].includes(t.props.facing));
+        }
+      }
+      // Verify pass1 is monotonically non-decreasing in dy (layer-by-layer)
+      for (let i = 1; i < plan.pass1.length; i++) {
+        assert.ok(plan.pass1[i].dy >= plan.pass1[i - 1].dy, `pass1 not sorted by dy in ${bp.id}`);
+      }
+      const manifest = computeMaterialManifest(plan, true);
+      assert.ok(manifest.total.size > 0 && manifest.byLayer.size > 0);
+      normanPlansVerified += 1;
+    }
+    // Verify upgrade plan (lv1) preserves air carve tasks when present
+    if (bp.levels.some((l) => Number(l.level) === 1)) {
+      const upPlan = buildTransformedPlan(bp, {
+        anchor: { x: 0, y: 64, z: 0 },
+        facing: 'south',
+        targetLevel: 1,
+        isUpgrade: true,
+      });
+      assert.ok(upPlan.total > 0, `Empty upgrade lv1 plan for ${bp.id}`);
+    }
+  }
+
+  // Door-facing-player orientation verification across all 4 look directions
+  assert.equal(oppositeFacing('north'), 'south');
+  assert.equal(oppositeFacing('south'), 'north');
+  assert.equal(oppositeFacing('east'), 'west');
+  assert.equal(oppositeFacing('west'), 'east');
+
+  const doorCheckIds = [
+    'geminicat_warehouse',
+    'norman_guardhouse',
+    'norman_forge',
+    'norman_small_house',
+    'norman_large_house',
+    'norman_bakery',
+    'norman_armoury',
+  ];
+  let doorOrientationsVerified = 0;
+  for (const id of doorCheckIds) {
+    const bp = catalog.find((b) => b.id === id);
+    assert.ok(bp, `Missing blueprint ${id}`);
+    for (const lookDir of facings) {
+      const doorFacing = oppositeFacing(lookDir);
+      const plan = buildTransformedPlan(bp, {
+        anchor: { x: 0, y: 64, z: 0 },
+        facing: doorFacing,
+        targetLevel: 0,
+        isUpgrade: false,
+      });
+      const lowerDoors = plan.pass2.filter(
+        (t) => t.name.endsWith('_door') && t.props?.half === 'lower'
+      );
+      assert.ok(lowerDoors.length > 0, `No lower doors found in ${id}`);
+      const hasDoorFacingPlayer = lowerDoors.some((d) => {
+        if (lookDir === 'north') return d.dz >= plan.rotDepth - 3;
+        if (lookDir === 'south') return d.dz <= 2;
+        if (lookDir === 'east') return d.dx <= 2;
+        return d.dx >= plan.rotWidth - 3; // lookDir === 'west'
+      });
+      assert.ok(
+        hasDoorFacingPlayer,
+        `${id} lookDir=${lookDir} doorFacing=${doorFacing} did not place exterior door on player-facing edge`
+      );
+      doorOrientationsVerified += 1;
+    }
+  }
+
+  // Basement ground_level & isAirCarve verification
+  const basementCases = [
+    { id: 'norman_large_house', expectedGroundLevel: -7, expectedOffset: -6, targetLevel: 0 },
+    { id: 'norman_estate', expectedGroundLevel: -11, expectedOffset: -10, targetLevel: 0 },
+    { id: 'norman_manor', expectedGroundLevel: -9, expectedOffset: -8, targetLevel: 1 },
+  ];
+  let basementsVerified = 0;
+  for (const bc of basementCases) {
+    const bp = catalog.find((b) => b.id === bc.id);
+    assert.ok(bp, `Missing basement blueprint ${bc.id}`);
+    assert.equal(bp.ground_level, bc.expectedGroundLevel, `Unexpected ground_level for ${bc.id}`);
+    assert.equal(computeGroundYOffset(bp.ground_level), bc.expectedOffset);
+    const plan = buildTransformedPlan(bp, {
+      anchor: { x: 0, y: 64 + bc.expectedOffset, z: 0 },
+      facing: 'south',
+      targetLevel: bc.targetLevel,
+      isUpgrade: false,
+    });
+    assert.equal(plan.groundYOffset, bc.expectedOffset);
+    const airCarves = plan.pass1.filter((t) => t.isAirCarve === true);
+    assert.ok(airCarves.length > 0, `Expected basement isAirCarve tasks in pass1 for ${bc.id}`);
+    assert.ok(
+      airCarves.every((t) => t.dy < Math.abs(bc.expectedGroundLevel)),
+      `Basement isAirCarve dy exceeded |ground_level| in ${bc.id}`
+    );
+    basementsVerified += 1;
+  }
+
+  // Standalone Notre Dame Marvel Wonder verification
+  const marvelPath = path.join(BOT_ROOT, 'blueprints', 'norman_notre_dame.json');
+  assert.ok(fs.existsSync(marvelPath), 'Missing bot/blueprints/norman_notre_dame.json');
+  const marvelBp = JSON.parse(fs.readFileSync(marvelPath, 'utf-8'));
+  assert.equal(marvelBp.id, 'norman_notre_dame');
+  assert.equal(marvelBp.width, 48);
+  assert.equal(marvelBp.height, 53);
+  assert.equal(marvelBp.depth, 112);
+  assert.equal(marvelBp.hidden, true);
+  assert.equal(marvelBp.marvel, true);
+  assert.equal(marvelBp.oneTimeExclusive, true);
+  assert.equal(marvelBp.building_orientation, 0);
+  assert.ok(Array.isArray(marvelBp.levels) && marvelBp.levels.length === 1);
+  const marvelBlocks = marvelBp.levels[0].blocks;
+  assert.ok(marvelBlocks.length > 25000, `Expected >25000 blocks in Notre Dame, got ${marvelBlocks.length}`);
+  for (const blk of marvelBlocks) {
+    const shortName = String(blk.name || '').split('[')[0].replace(/^minecraft:/, '');
+    assert.ok(Boolean(mcData.blocksByName[shortName]), `Invalid 1.21.11 block "${blk.name}" in norman_notre_dame`);
+  }
+  let marvelOrientationsVerified = 0;
+  for (const lookDir of facings) {
+    const doorFacing = oppositeFacing(lookDir);
+    const mPlan = buildTransformedPlan(marvelBp, {
+      anchor: { x: 0, y: 64, z: 0 },
+      facing: doorFacing,
+      targetLevel: 0,
+      isUpgrade: false,
+    });
+    const lowerDoors = mPlan.pass2.filter((t) => t.name.endsWith('_door') && t.props?.half === 'lower');
+    assert.ok(lowerDoors.length > 0, 'No lower doors found in norman_notre_dame');
+    const hasFrontPortalDoor = lowerDoors.some((d) => {
+      if (lookDir === 'north') return d.dz >= mPlan.rotDepth - 5;
+      if (lookDir === 'south') return d.dz <= 4;
+      if (lookDir === 'east') return d.dx <= 4;
+      return d.dx >= mPlan.rotWidth - 5;
+    });
+    assert.ok(hasFrontPortalDoor, `norman_notre_dame lookDir=${lookDir} doorFacing=${doorFacing} portal did not face player`);
+    marvelOrientationsVerified += 1;
+  }
+
+  return {
+    blueprints: catalog.length,
+    millBlocks: blocksReg.length,
+    millFoods: foodsReg.length,
+    totalBlocksChecked,
+    normanBlueprints: normanBlueprints.length,
+    normanPlansVerified,
+    doorOrientationsVerified,
+    basementsVerified,
+    notreDameBlocks: marvelBlocks.length,
+    marvelOrientationsVerified,
+  };
+}
+
+async function checkBuilderAuthorityAndPersistence() {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'geminicat-builder-verify-'));
+  try {
+    const buildingsPath = path.join(tmpDir, 'village_buildings.json');
+    const builder = createMillenaireBuilder({ buildingsPath });
+
+    // 1) Authority gate: startBuild without wandAuthorized must be rejected
+    const blocked = await builder.startBuild({
+      blueprintId: 'norman_lumberman',
+      anchor: { x: 10, y: 64, z: 10 },
+      facing: 'north',
+      wandAuthorized: false,
+    });
+    assert.equal(blocked.ok, false);
+    assert.equal(blocked.reason, 'wand_authorization_required');
+
+    // 1b) Hidden catalog & Marvel Wonder authority gate
+    const publicCatalog = builder.getCatalogSummaries();
+    assert.equal(publicCatalog.length, 41, `Public catalog must stay 41, got ${publicCatalog.length}`);
+    assert.equal(publicCatalog.some((b) => b.id === 'norman_notre_dame'), false);
+    const fullCatalog = builder.getCatalogSummaries({ includeHidden: true });
+    assert.ok(fullCatalog.some((b) => b.id === 'norman_notre_dame' && b.hidden === true && b.marvel === true));
+
+    const marvelBlocked = await builder.startBuild({
+      blueprintId: 'norman_notre_dame',
+      anchor: { x: 10, y: 64, z: 10 },
+      facing: 'north',
+      wandAuthorized: true,
+      marvelWandAuthorized: false,
+    });
+    assert.equal(marvelBlocked.ok, false);
+    assert.equal(marvelBlocked.reason, 'marvel_wand_required');
+
+    // 2) Persistence & breakpoint recovery across reload
+    const persistedSample = {
+      buildings: [
+        {
+          id: 'norman_lumberman@50,64,50',
+          blueprintId: 'norman_lumberman',
+          name: '诺曼樵夫小屋',
+          culture: 'norman',
+          anchor: { x: 50, y: 64, z: 50 },
+          facing: 'east',
+          level: 0,
+          maxLevel: 4,
+          width: 8,
+          height: 8,
+          depth: 10,
+        },
+      ],
+      activeJob: {
+        id: 'norman_forge',
+        name: '诺曼铁匠工坊',
+        level: 0,
+        isUpgrade: false,
+        placed: 42,
+        total: 295,
+        phase: 'pass1',
+        currentLayer: 2,
+        blockIndex: 42,
+        anchor: { x: 120, y: 64, z: -80 },
+        facing: 'south',
+        tempChest: { primary: { x: 118, y: 64, z: -80 }, secondary: { x: 118, y: 64, z: -79 }, facing: 'west' },
+        scaffolds: [{ x: 119, y: 64, z: -80, kind: 'plank' }],
+        paused: true,
+        pausedReason: 'night',
+        completedKeys: ['p1:0,0,0'],
+      },
+    };
+    fs.writeFileSync(buildingsPath, JSON.stringify(persistedSample, null, 2), 'utf-8');
+
+    const reloaded = createMillenaireBuilder({ buildingsPath });
+    const status = reloaded.getStatus();
+    assert.equal(status.buildings.length, 1);
+    assert.equal(status.activeJob.id, 'norman_forge');
+    assert.equal(status.activeJob.currentLayer, 2);
+    assert.equal(status.activeJob.blockIndex, 42);
+    assert.equal(status.activeJob.pausedReason, 'night');
+    assert.equal(status.activeJob.scaffoldCount, 1);
+    assert.equal(reloaded.isTempChestPos({ x: 118, y: 64, z: -80 }), true);
+    assert.equal(reloaded.isTempChestPos({ x: 118, y: 64, z: -79 }), true);
+    assert.equal(reloaded.isTempChestPos({ x: 120, y: 64, z: -80 }), false);
+    assert.ok(reloaded.getResumableJob() !== null);
+
+    const regions = reloaded.getProtectedRegionSpecs();
+    assert.equal(regions.length, 2);
+    assert.equal(computeRotationSteps(3, 'south'), 3);
+
+    // 2b) Marvel +12 explosion protection buffer check
+    const marvelBuilder = createMillenaireBuilder({
+      buildingsPath: path.join(tmpDir, 'marvel_buildings.json'),
+    });
+    fs.writeFileSync(
+      path.join(tmpDir, 'marvel_buildings.json'),
+      JSON.stringify({
+        buildings: [
+          {
+            id: 'norman_notre_dame@0,64,0',
+            blueprintId: 'norman_notre_dame',
+            name: '诺曼奇观·巴黎圣母院',
+            marvel: true,
+            anchor: { x: 0, y: 64, z: 0 },
+            width: 48,
+            height: 53,
+            depth: 112,
+          },
+        ],
+        activeJob: null,
+      }),
+      'utf-8'
+    );
+    const marvelRegions = createMillenaireBuilder({
+      buildingsPath: path.join(tmpDir, 'marvel_buildings.json'),
+    }).getProtectedRegionSpecs();
+    assert.equal(marvelRegions.length, 1);
+    assert.equal(marvelRegions[0].buffer, 12);
+    assert.ok(marvelBuilder);
+
+    // 3) Double-chest placement slot parity (primary=right -> 0..26, secondary=left -> 27..53)
+    const chestSpots = buildTempChestCandidates(10, 8, { x: 100, y: 64, z: 200 });
+    assert.equal(chestSpots.length, 4);
+    for (const spot of chestSpots) {
+      assert.equal(spot.type1, 'right', `Expected primary chest type=right for ${spot.facing}`);
+      assert.equal(spot.type2, 'left', `Expected secondary chest type=left for ${spot.facing}`);
+    }
+
+    // 4) Combat hostile parity & chores export check
+    assert.equal(typeof choresMod.runFlattenChore, 'function');
+    assert.equal(isHostileThreatEntity({ name: 'evoker', position: { x: 0, y: 0, z: 0 } }), true);
+    assert.equal(isEngageableHostile({ name: 'evoker', position: { x: 0, y: 0, z: 0 } }), true);
+    assert.equal(isEngageableHostile({ name: 'creaking', position: { x: 0, y: 0, z: 0 } }), true);
+    assert.equal(isEngageableHostile({ name: 'creeper', position: { x: 0, y: 0, z: 0 } }), false);
+    assert.equal(NON_ENGAGEABLE_HOSTILES.has('creeper'), true);
+
+    return {
+      authorityGateEnforced: true,
+      marvelGateEnforced: true,
+      reloadedBuildings: status.buildings.length,
+      protectedRegionsSynced: regions.length,
+      marvelBuffer: marvelRegions[0].buffer,
+      resumableLayer: status.activeJob.currentLayer,
+      chestParityVerified: chestSpots.length,
+    };
+  } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+}
+
+function checkClientAssetsAndShaders() {
+  const clientRoot = path.join(
+    COMPANION_ROOT,
+    '开玩点这里',
+    '.minecraft',
+    'versions',
+    '1.21.11-Fabric'
+  );
+  const irisJar = path.join(clientRoot, 'mods', 'iris-fabric-1.10.8+mc1.21.11.jar');
+  const rpZip = path.join(clientRoot, 'resourcepacks', 'Millenaire_Heritage_1.21.11.zip');
+  const shader1 = path.join(clientRoot, 'shaderpacks', 'ComplementaryUnbound_r5.9.3.zip');
+  const shader2 = path.join(clientRoot, 'shaderpacks', 'BSL_v10.1.8.zip');
+  const irisProps = path.join(clientRoot, 'config', 'iris.properties');
+  const optionsTxt = path.join(clientRoot, 'options.txt');
+
+  for (const [label, file, minBytes] of [
+    ['iris', irisJar, 500 * 1024],
+    ['resourcepack', rpZip, 100 * 1024],
+    ['shader1', shader1, 500 * 1024],
+    ['shader2', shader2, 500 * 1024],
+  ]) {
+    assert.ok(fs.existsSync(file), `Missing ${label}: ${file}`);
+    assert.ok(fs.statSync(file).size > minBytes, `${label} too small: ${file}`);
+  }
+  assert.ok(fs.existsSync(irisProps), 'Missing iris.properties');
+  assert.ok(
+    fs.readFileSync(irisProps, 'utf-8').includes('ComplementaryUnbound_r5.9.3.zip'),
+    'iris.properties missing ComplementaryUnbound shaderPack'
+  );
+  assert.ok(
+    fs.readFileSync(optionsTxt, 'utf-8').includes('file/Millenaire_Heritage_1.21.11.zip'),
+    'options.txt missing auto-enabled Millenaire_Heritage_1.21.11.zip'
+  );
+  return {
+    irisBytes: fs.statSync(irisJar).size,
+    resourcePackBytes: fs.statSync(rpZip).size,
+    shader1Bytes: fs.statSync(shader1).size,
+    shader2Bytes: fs.statSync(shader2).size,
+  };
+}
+
+function checkRequiredJars() {
+  const targets = [
+    {
+      name: 'GeminiVillageWand.jar',
+      file: path.join(COMPANION_ROOT, 'paper_server_1.21.11', 'plugins', 'GeminiVillageWand.jar'),
+      minBytes: 10 * 1024,
+    },
+    {
+      name: 'voicechat-bukkit-2.6.27.jar',
+      file: path.join(COMPANION_ROOT, 'paper_server_1.21.11', 'plugins', 'voicechat-bukkit-2.6.27.jar'),
+      minBytes: 500 * 1024,
+    },
+    {
+      name: 'voicechat-fabric-1.21.11-2.6.27.jar',
+      file: path.join(
+        COMPANION_ROOT,
+        '开玩点这里',
+        '.minecraft',
+        'versions',
+        '1.21.11-Fabric',
+        'mods',
+        'voicechat-fabric-1.21.11-2.6.27.jar'
+      ),
+      minBytes: 500 * 1024,
+    },
+  ];
+
+  const sizes = {};
+  for (const t of targets) {
+    assert.ok(fs.existsSync(t.file), `Missing required JAR: ${t.file}`);
+    const st = fs.statSync(t.file);
+    assert.ok(st.size > t.minBytes, `JAR too small (${st.size} <= ${t.minBytes}): ${t.name}`);
+    sizes[t.name] = st.size;
+  }
+  return sizes;
+}
+
+function checkOpKitManager() {
+  assert.equal(
+    isProtectedPersonalGear({ name: 'stone_pickaxe' }, { ironKitUnlocked: false }),
+    true
+  );
+  assert.equal(
+    isProtectedPersonalGear({ name: 'stone_pickaxe' }, { ironKitUnlocked: true }),
+    false
+  );
+  assert.equal(
+    isProtectedPersonalGear(
+      { name: 'stone_pickaxe', enchants: [{ name: 'vanishing_curse', lvl: 1 }] },
+      { ironKitUnlocked: true }
+    ),
+    true
+  );
+  assert.equal(
+    isProtectedPersonalGear(
+      { name: 'oak_log', custom_data: { geminicat_personal: 1 } },
+      { ironKitUnlocked: false }
+    ),
+    true
+  );
+  assert.equal(
+    isProtectedPersonalGear({ name: 'iron_chestplate' }, { ironKitUnlocked: true }),
+    true
+  );
+  assert.equal(
+    isProtectedPersonalGear({ name: 'cobblestone' }, { ironKitUnlocked: true }),
+    false
+  );
+
+  const mockBase = {
+    getAggregatedChestItems: () => ({
+      iron_ingot: 38,
+      iron_block: 2, // 18
+      raw_iron: 8,   // 38 + 18 + 8 = 64
+    }),
+  };
+  const mockBot = {
+    inventory: {
+      items: () => [{ name: 'iron_ingot', count: 5 }],
+      slots: [],
+    },
+  };
+  const baseIron = computeWarehouseIronCount(mockBase, null);
+  assert.equal(baseIron, 64);
+  assert.ok(baseIron >= 64, '64 iron should trigger unlock');
+
+  const withBotIron = computeWarehouseIronCount(mockBase, mockBot);
+  assert.equal(withBotIron, 69);
+
+  return { baseIron, withBotIron };
+}
+
+function checkStructuredMemory() {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'geminicat-mem-verify-'));
+  try {
+    const smPath = path.join(tmpDir, 'structured_memory.json');
+    const legacyPath = path.join(tmpDir, 'memory.json');
+    const sm = new StructuredMemoryManager(smPath, legacyPath);
+
+    const lm = sm.addLandmark('樱花温泉', { x: 120, y: 65, z: -40 }, 'landmark');
+    assert.ok(lm && lm.name === '樱花温泉');
+
+    for (let i = 1; i <= 45; i++) {
+      sm.addEpisode(`共同冒险事件 #${i}`, { title: `事件${i}`, mood: 'happy' });
+    }
+    const eps = sm.getEpisodes(100);
+    assert.equal(eps.length, 40, `Episode cap should be 40, got ${eps.length}`);
+
+    // Reload from disk to verify persistence and landmark permanence
+    const smReloaded = new StructuredMemoryManager(smPath, legacyPath);
+    assert.equal(smReloaded.getLandmarks().length, 1);
+    assert.equal(smReloaded.getLandmarks()[0].name, '樱花温泉');
+    assert.equal(smReloaded.getEpisodes(100).length, 40);
+
+    const happyMood = smReloaded.setMood('happy', '找到钻石啦');
+    assert.ok(happyMood.ttsStyle.includes('开心雀跃'));
+    assert.ok(happyMood.valence > 0.8);
+
+    const shakenMood = smReloaded.setMood('shaken', '遇到苦力怕');
+    assert.ok(shakenMood.ttsStyle.includes('紧张'));
+    assert.ok(shakenMood.valence < 0);
+
+    return { landmarks: smReloaded.getLandmarks().length, episodesCap: eps.length };
+  } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+}
+
+function checkVoiceEchoFilter() {
+  assert.equal(normalizeEchoText('  你好，GeminiCat！~ '), '你好geminicat');
+  assert.equal(normalizeEchoText('？！...  '), '');
+
+  const now = 1_700_000_000_000;
+  const recent = [
+    { text: '主人，我这就去帮你砍树啦！', norm: normalizeEchoText('主人，我这就去帮你砍树啦！'), ts: now - 3000 },
+    { text: '欢迎回来喵~', ts: now - 30000 }, // expired (> 25000ms)
+  ];
+
+  // Empty/punctuation-only -> dropped
+  assert.equal(isLikelyEchoTranscript('  ...？！ ', recent, now), true);
+  // Exact match
+  assert.equal(isLikelyEchoTranscript('主人，我这就去帮你砍树啦！', recent, now), true);
+  // Punctuation/whitespace variation
+  assert.equal(isLikelyEchoTranscript('主人我这就去帮你砍树啦', recent, now), true);
+  // Substring echo
+  assert.equal(isLikelyEchoTranscript('这就去帮你砍树啦', recent, now), true);
+  // Short phrase overlap
+  assert.equal(
+    isLikelyEchoTranscript('主人你好呀', [{ text: '主人你好呀喵', ts: now - 1000 }], now),
+    true
+  );
+  // Expired entry -> NOT filtered
+  assert.equal(isLikelyEchoTranscript('欢迎回来喵', recent, now), false);
+  // Genuinely new user speech -> NOT filtered
+  assert.equal(isLikelyEchoTranscript('去帮我挖点铁矿石回来', recent, now), false);
+
+  return { echoFilterVerified: true };
+}
+
+function check121DigTimePatch() {
+  const mcData = minecraftData('1.21.11');
+  const expectedId10Name = mcData.enchantments?.[10]?.name || '10';
+
+  const compEnchants = normalizeItemEnchants(
+    { enchants: { enchantments: [{ id: 10, level: 1 }] } },
+    mcData
+  );
+  assert.ok(Array.isArray(compEnchants));
+  assert.deepEqual(compEnchants, [{ name: expectedId10Name, lvl: 1 }]);
+
+  const tooltipOnly = normalizeItemEnchants({ enchants: { showTooltip: true } }, mcData);
+  assert.deepEqual(tooltipOnly, []);
+
+  const levelsObj = normalizeItemEnchants(
+    { enchants: { levels: { 'minecraft:efficiency': 4 } } },
+    mcData
+  );
+  assert.deepEqual(levelsObj, [{ name: 'efficiency', lvl: 4 }]);
+
+  const throwingWithMap = normalizeItemEnchants(
+    {
+      get enchants() {
+        throw new Error('unsupported');
+      },
+      componentMap: new Map([
+        ['enchantments', { data: { enchantments: [{ id: 'minecraft:efficiency', level: 2 }] } }],
+      ]),
+    },
+    mcData
+  );
+  assert.deepEqual(throwingWithMap, [{ name: 'efficiency', lvl: 2 }]);
+
+  const mockBlock = {
+    name: 'oak_log',
+    digTime(heldItemType, creative, inWater, notOnGround, enchantments = []) {
+      let eff = 0;
+      for (const enchInfo of enchantments) {
+        if (typeof enchInfo?.name === 'string' && enchInfo.name.includes('efficiency')) {
+          eff = enchInfo.lvl;
+        }
+      }
+      assert.ok(heldItemType > 0);
+      assert.equal(creative, false);
+      assert.equal(inWater, false);
+      assert.equal(notOnGround, false);
+      return Math.max(50, 750 - eff * 100);
+    },
+  };
+
+  const mockBot = {
+    registry: mcData,
+    heldItem: {
+      type: mcData.itemsByName?.stone_axe?.id || 1,
+      enchants: { enchantments: [{ id: 10, level: 1 }] },
+    },
+    inventory: {
+      slots: {
+        5: { enchants: { showTooltip: true } },
+      },
+    },
+    getEquipmentDestSlot: () => 5,
+    game: { gameMode: 'survival' },
+    entity: { isInWater: false, onGround: true, effects: {} },
+    digTime() {
+      throw new TypeError('enchantments is not iterable');
+    },
+  };
+
+  patchBotDigTimeFor121(mockBot);
+  patchBotDigTimeFor121(mockBot); // idempotent
+  assert.equal(mockBot._digTimePatched121, true);
+  const dt = mockBot.digTime(mockBlock);
+  assert.ok(Number.isFinite(dt) && dt > 0, `Expected positive finite digTime, got ${dt}`);
+
+  return { normalizedId10: expectedId10Name, digTimeMs: dt };
+}
+
+async function checkChoresNullSafety() {
+  const mcData = minecraftData('1.21.11');
+  const waterId = mcData.blocksByName.water.id;
+  let findBlocksCalledWith = null;
+
+  const blockMap = new Map([
+    ['1,63,1', { name: 'water', position: new Vec3(1, 63, 1) }],
+    ['1,64,1', { name: 'stone', position: new Vec3(1, 64, 1) }], // covered water -> skip
+    ['10,63,10', { name: 'water', position: new Vec3(10, 63, 10) }],
+    ['10,64,10', { name: 'air', position: new Vec3(10, 64, 10) }],
+    ['2,63,2', { name: 'water', position: new Vec3(2, 63, 2) }],
+    ['2,64,2', { name: 'air', position: new Vec3(2, 64, 2) }], // closest open water
+  ]);
+
+  let lookedAtPos = null;
+  const mockFishBot = {
+    registry: mcData,
+    entity: { position: new Vec3(0, 64, 0) },
+    inventory: {
+      items: () => [{ name: 'fishing_rod', count: 1 }],
+    },
+    findBlock() {
+      throw new Error('Legacy findBlock must not be called in runFishingChore');
+    },
+    findBlocks(opts) {
+      findBlocksCalledWith = opts;
+      return [new Vec3(1, 63, 1), new Vec3(10, 63, 10), new Vec3(2, 63, 2)];
+    },
+    blockAt(pos) {
+      if (!pos) return null;
+      return blockMap.get(`${pos.x},${pos.y},${pos.z}`) || { name: 'air', position: pos };
+    },
+    async equip() {},
+    async lookAt(pos) {
+      lookedAtPos = pos;
+    },
+    async fish() {},
+  };
+
+  const fishRes = await choresMod.runFishingChore(mockFishBot, { maxCasts: 1 });
+  assert.equal(findBlocksCalledWith.matching, waterId);
+  assert.equal(fishRes.ok, true);
+  assert.equal(fishRes.casts, 1);
+  assert.ok(lookedAtPos && Math.floor(lookedAtPos.x) === 2 && Math.floor(lookedAtPos.z) === 2);
+
+  // Verify runFarmingChore handles null / nameless blocks in matching callback safely
+  const mockFarmBot = {
+    entity: { position: new Vec3(0, 64, 0) },
+    findBlocks({ matching }) {
+      assert.equal(matching(null), false);
+      assert.equal(matching({}), false);
+      assert.equal(matching({ name: null }), false);
+      return [];
+    },
+  };
+  const farmRes = await choresMod.runFarmingChore(mockFarmBot);
+  assert.equal(farmRes.ok, false);
+  assert.equal(farmRes.reason, 'no_mature_crops');
+
+  return { fishingWaterId: waterId, selectedWater: [2, 63, 2] };
+}
+
+function buildSyntheticMono24kWav(durationMs = 120) {
+  const sampleRate = 24000;
+  const sampleCount = Math.floor((sampleRate * durationMs) / 1000);
+  const pcmBytes = sampleCount * 2;
+  const wav = Buffer.alloc(44 + pcmBytes);
+  wav.write('RIFF', 0, 'ascii');
+  wav.writeUInt32LE(36 + pcmBytes, 4);
+  wav.write('WAVE', 8, 'ascii');
+  wav.write('fmt ', 12, 'ascii');
+  wav.writeUInt32LE(16, 16);
+  wav.writeUInt16LE(1, 20);
+  wav.writeUInt16LE(1, 22);
+  wav.writeUInt32LE(sampleRate, 24);
+  wav.writeUInt32LE(sampleRate * 2, 28);
+  wav.writeUInt16LE(2, 32);
+  wav.writeUInt16LE(16, 34);
+  wav.write('data', 36, 'ascii');
+  wav.writeUInt32LE(pcmBytes, 40);
+  for (let i = 0; i < sampleCount; i++) {
+    const val = Math.round(Math.sin((2 * Math.PI * 440 * i) / sampleRate) * 12000);
+    wav.writeInt16LE(val, 44 + i * 2);
+  }
+  return wav;
+}
+
+async function checkPluggableTtsProvider() {
+  const disabledRes = await synthesizeTtsPcm48k('测试语音关闭', {
+    configOverride: { enabled: false, provider: 'disabled' },
+  });
+  assert.equal(disabledRes.ok, false);
+  assert.equal(disabledRes.pcm, null);
+  assert.equal(disabledRes.reason, 'tts_disabled');
+
+  assert.equal(isTtsEnabled({ enabled: false, provider: 'disabled' }), false);
+
+  const pubStatus = getPublicTtsStatus({
+    enabled: true,
+    provider: 'openai_compatible',
+    baseUrl: 'http://127.0.0.1:1',
+    apiKey: 'secret-test-key',
+  });
+  assert.equal(pubStatus.apiKeyConfigured, true);
+  assert.equal(pubStatus.ready, true);
+  assert.equal('apiKey' in pubStatus, false);
+  assert.equal(JSON.stringify(pubStatus).includes('secret-test-key'), false);
+
+  const wavBuf = buildSyntheticMono24kWav(120);
+  let openAiReqInfo = null;
+  let customReqInfo = null;
+
+  const server = http.createServer((req, res) => {
+    let raw = '';
+    req.on('data', (chunk) => { raw += chunk.toString('utf8'); });
+    req.on('end', () => {
+      let body = {};
+      try { body = JSON.parse(raw || '{}'); } catch {}
+      if (req.url === '/v1/audio/speech' && req.method === 'POST') {
+        openAiReqInfo = {
+          url: req.url,
+          auth: req.headers.authorization,
+          body,
+        };
+        res.writeHead(200, { 'Content-Type': 'audio/wav' });
+        res.end(wavBuf);
+        return;
+      }
+      if (req.url === '/custom-tts' && req.method === 'POST') {
+        customReqInfo = {
+          url: req.url,
+          auth: req.headers.authorization,
+          body,
+        };
+        res.writeHead(200, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ audio_base64: wavBuf.toString('base64') }));
+        return;
+      }
+      res.writeHead(404);
+      res.end('Not found');
+    });
+  });
+
+  await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve));
+  try {
+    const addr = server.address();
+    const port = typeof addr === 'object' && addr ? addr.port : 0;
+    assert.ok(port > 0, 'Mock TTS server failed to bind port');
+
+    const openAiRes = await synthesizeTtsPcm48k('测试兼容接口', {
+      configOverride: {
+        enabled: true,
+        provider: 'openai_compatible',
+        baseUrl: `http://127.0.0.1:${port}/v1`,
+        apiKey: 'mock-bearer-token',
+        model: 'fish-speech',
+        voice: 'mia-custom',
+        format: 'wav',
+      },
+    });
+    assert.equal(openAiRes.ok, true);
+    assert.equal(openAiRes.provider, 'openai_compatible');
+    assert.ok(openAiRes.pcm instanceof Int16Array && openAiRes.pcm.length > 4800);
+    assert.equal(openAiReqInfo?.url, '/v1/audio/speech');
+    assert.equal(openAiReqInfo?.auth, 'Bearer mock-bearer-token');
+    assert.equal(openAiReqInfo?.body?.model, 'fish-speech');
+    assert.equal(openAiReqInfo?.body?.input, '测试兼容接口');
+    assert.equal(openAiReqInfo?.body?.voice, 'mia-custom');
+    assert.equal(openAiReqInfo?.body?.response_format, 'wav');
+
+    const customRes = await synthesizeTtsPcm48k('测试自定义接口', {
+      moodStyle: '温柔',
+      configOverride: {
+        enabled: true,
+        provider: 'http_custom',
+        baseUrl: `http://127.0.0.1:${port}/custom-tts`,
+        model: 'cosyvoice',
+        voice: 'catgirl',
+        format: 'wav',
+      },
+    });
+    assert.equal(customRes.ok, true);
+    assert.equal(customRes.provider, 'http_custom');
+    assert.ok(customRes.pcm instanceof Int16Array && customRes.pcm.length > 4800);
+    assert.equal(customReqInfo?.url, '/custom-tts');
+    assert.equal(customReqInfo?.body?.text, '测试自定义接口');
+
+    return {
+      disabledReason: disabledRes.reason,
+      openAiSamples48k: openAiRes.pcm.length,
+      customSamples48k: customRes.pcm.length,
+    };
+  } finally {
+    await new Promise((resolve) => server.close(resolve));
+  }
+}
+
+async function checkLiveMiMoRoundTrip() {
+  let OpusScriptCtor;
+  try {
+    const mod = await import('opusscript');
+    OpusScriptCtor = mod?.default || mod;
+  } catch {
+    OpusScriptCtor = require('opusscript');
+  }
+  assert.ok(OpusScriptCtor, 'OpusScript unavailable');
+
+  const inputPhrase = '喵呜主人你好';
+  const pcm48k = await synthesizeMiaPcm48k(inputPhrase, {
+    moodStyle: '甜美俏皮、元气满满的二次元猫娘少女',
+  });
+  assert.ok(pcm48k instanceof Int16Array && pcm48k.length >= 4800, `TTS PCM too short: ${pcm48k?.length}`);
+
+  const SAMPLE_RATE = 48000;
+  const CHANNELS = 1;
+  const FRAME_SIZE = 960;
+  const appVoip = OpusScriptCtor.Application?.VOIP ?? 2048;
+  const encoder = new OpusScriptCtor(SAMPLE_RATE, CHANNELS, appVoip);
+  const decoder = new OpusScriptCtor(SAMPLE_RATE, CHANNELS, appVoip);
+
+  const decodedFrames = [];
+  let totalDecodedSamples = 0;
+  try {
+    for (let offset = 0; offset + FRAME_SIZE <= pcm48k.length; offset += FRAME_SIZE) {
+      const slice = pcm48k.subarray(offset, offset + FRAME_SIZE);
+      const frameBuf = Buffer.from(slice.buffer, slice.byteOffset, FRAME_SIZE * 2);
+      const opusPacket = encoder.encode(frameBuf, FRAME_SIZE);
+      assert.ok(Buffer.isBuffer(opusPacket) && opusPacket.length > 0, 'Opus encode returned empty packet');
+      const pcmOutBuf = decoder.decode(opusPacket);
+      assert.ok(pcmOutBuf && pcmOutBuf.length === FRAME_SIZE * 2, 'Opus decode length mismatch');
+      const int16Out = new Int16Array(
+        pcmOutBuf.buffer,
+        pcmOutBuf.byteOffset,
+        Math.floor(pcmOutBuf.length / 2)
+      );
+      decodedFrames.push(new Int16Array(int16Out));
+      totalDecodedSamples += int16Out.length;
+    }
+  } finally {
+    try { encoder.delete?.(); } catch {}
+    try { decoder.delete?.(); } catch {}
+  }
+
+  const roundTripPcm = new Int16Array(totalDecodedSamples);
+  let cursor = 0;
+  for (const fr of decodedFrames) {
+    roundTripPcm.set(fr, cursor);
+    cursor += fr.length;
+  }
+
+  const asrText = await transcribePcm48k(roundTripPcm, { language: 'zh' });
+  assert.ok(typeof asrText === 'string' && asrText.trim().length > 0, 'ASR returned empty text');
+  assert.ok(/[\u4e00-\u9fff]/.test(asrText), `ASR expected Chinese text, got: "${asrText}"`);
+
+  return {
+    ttsSamples: pcm48k.length,
+    opusFrames: decodedFrames.length,
+    asrText,
+  };
+}
+
+async function main() {
+  const report = { ok: true, checks: {} };
+  try {
+    report.checks.syntax = checkSyntaxAll();
+    report.checks.blueprintsAndRotation = checkBlueprintsAndRotation();
+    report.checks.builderAuthorityAndPersistence = await checkBuilderAuthorityAndPersistence();
+    report.checks.jars = checkRequiredJars();
+    report.checks.clientAssetsAndShaders = checkClientAssetsAndShaders();
+    report.checks.opKitManager = checkOpKitManager();
+    report.checks.structuredMemory = checkStructuredMemory();
+    report.checks.voiceEchoFilter = checkVoiceEchoFilter();
+    report.checks.digTime121Patch = check121DigTimePatch();
+    report.checks.choresNullSafety = await checkChoresNullSafety();
+    report.checks.pluggableTts = await checkPluggableTtsProvider();
+    if (runLiveMimo) {
+      report.checks.liveMiMo = await checkLiveMiMoRoundTrip();
+    } else {
+      report.checks.liveMiMo = { skipped: true };
+    }
+    console.log(JSON.stringify(report, null, 2));
+    process.exit(0);
+  } catch (err) {
+    report.ok = false;
+    report.error = err?.stack || err?.message || String(err);
+    console.error(JSON.stringify(report, null, 2));
+    process.exit(1);
+  }
+}
+
+main();

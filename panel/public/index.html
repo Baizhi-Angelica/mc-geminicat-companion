@@ -192,6 +192,19 @@
   .bar > i { display: block; height: 100%; border-radius: 99px; transition: width 0.3s; }
   .bar.hp > i { background: linear-gradient(90deg, #ff4757, #ff7b8a); }
   .bar.food > i { background: linear-gradient(90deg, #e67e22, #ffca64); }
+  .bar.iron > i { background: linear-gradient(90deg, #8e9aaf, #dce3f0); }
+  .bar.build > i { background: linear-gradient(90deg, #9d5cff, #5ce1a6); }
+
+  .split-2 { display: grid; grid-template-columns: 1fr 1fr; gap: 12px; }
+  @media (max-width: 780px) { .split-2 { grid-template-columns: 1fr; } }
+  .vision-box {
+    background: #0f0d17; border: 1px solid #312a4a; border-radius: 10px;
+    padding: 8px; text-align: center; min-height: 150px;
+    display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 6px;
+  }
+  .vision-box img {
+    width: 100%; max-height: 220px; object-fit: contain; border-radius: 7px; display: none;
+  }
 
   .meta-list {
     margin-top: 10px; font-size: 12px; color: var(--muted);
@@ -403,6 +416,7 @@
   <section>
     <div class="tabs">
       <button class="tab active" onclick="switchTab('bag', this)">🎒 背包与活动规划</button>
+      <button class="tab" onclick="switchTab('village', this)">🏰 村庄·语音·记忆</button>
       <button class="tab" onclick="switchTab('engine', this)">🧠 模型配置与备用 API</button>
       <button class="tab" onclick="switchTab('features', this)">✨ 已开启功能</button>
       <button class="tab" onclick="switchTab('params', this)">⚙️ 巡检参数与日志</button>
@@ -449,6 +463,173 @@
       </div>
     </div>
 
+    <!-- Tab 1.5: Village, Voice, OP Kit, Structured Memory & Vision -->
+    <div class="tab-panel" id="tab-village">
+      <div class="split-2">
+        <!-- Card 1: 3D Proximity Voice -->
+        <div class="card">
+          <div class="card-title">
+            <span>🎙️ 3D 近距离语音 (Simple Voice Chat · ASR + 可替换 TTS)</span>
+            <div style="display:flex;gap:6px;align-items:center">
+              <span class="badge" id="voice-conn-badge">未连接</span>
+              <span class="badge" id="voice-speak-badge">待机</span>
+            </div>
+          </div>
+          <div class="meta-list" style="margin-top:0">
+            <div class="meta-row"><span>UDP 握手状态 / 端口</span><b id="voice-handshake">offline</b></div>
+            <div class="meta-row"><span>有效听觉范围</span><b id="voice-hear-dist">20 格</b></div>
+            <div class="meta-row"><span>最近一次识别</span><b id="voice-last-asr">暂无语音输入</b></div>
+          </div>
+          <div style="margin-top:10px;display:flex;gap:8px;align-items:center;flex-wrap:wrap">
+            <button class="btn sm primary" onclick="sendControl({action:'voice_test'})">🔊 试听 TTS 语音</button>
+            <span style="font-size:11px;color:var(--muted)" id="voice-error-note"></span>
+          </div>
+          <div style="margin-top:10px">
+            <div style="font-size:12px;color:var(--muted);margin-bottom:6px">最近语音识别记录 (ASR)</div>
+            <div class="list-mini" id="voice-transcripts"><div>靠近猫猫 20 格内按麦说话即可触发~</div></div>
+          </div>
+        </div>
+
+        <!-- Card 3: OP Self Kit & 64 Iron Progression -->
+        <div class="card">
+          <div class="card-title">
+            <span>⚔️ OP 随身装备库 (不爆不分享)</span>
+            <span class="badge" id="opkit-tier-badge">石器基础套</span>
+          </div>
+          <div class="stat-box" style="margin-bottom:10px">
+            <div class="stat-label"><span>🪨 共享仓库 + 随身铁储量进度</span><b id="opkit-iron-label">0 / 64</b></div>
+            <div class="bar iron"><i id="opkit-iron-bar" style="width:0%"></i></div>
+          </div>
+          <div class="meta-list" style="margin-top:0">
+            <div class="meta-row"><span>OP 自备装备保护</span><b id="opkit-enabled-label">已开启</b></div>
+            <div class="meta-row"><span>背包受保护个人装备数</span><b id="opkit-protected-count">0 件</b></div>
+            <div class="meta-row"><span>晋级机制</span><b>满 64 铁永久解锁全套铁装备+盾牌</b></div>
+          </div>
+          <div style="margin-top:8px;font-size:11.5px;color:var(--muted);line-height:1.45">
+            个人随身工具均带消失诅咒与 <code>geminicat_personal</code> 标记，死亡不爆、不存共享箱、不误转交玩家。
+          </div>
+        </div>
+      </div>
+
+      <!-- Pluggable TTS Provider Configuration -->
+      <div class="card">
+        <div class="card-title">
+          <span>🔊 可替换 TTS 语音接口配置（预留接口）</span>
+          <div style="display:flex;gap:8px;align-items:center">
+            <span class="badge" id="tts-status-badge">已关闭（默认）</span>
+            <label class="switch" title="开启或关闭语音播报输出（不影响 ASR 语音识别）">
+              <input type="checkbox" id="tts-enabled" />
+              <span class="slider"></span>
+            </label>
+          </div>
+        </div>
+        <div style="font-size:11.5px;color:var(--muted);margin-bottom:10px;line-height:1.45">
+          默认关闭小米 MiMo TTS 语音播报（仍保留游戏内玩家语音识别 ASR）。你可以随时开启并切换为本地 FishSpeech / CosyVoice / GPT-SoVITS 等 OpenAI 兼容接口或自定义 HTTP TTS。
+        </div>
+        <div class="form-grid">
+          <div class="field">
+            <label>TTS 提供方 (Provider)</label>
+            <select id="tts-provider">
+              <option value="disabled">disabled — 已关闭（默认）</option>
+              <option value="openai_compatible">openai_compatible — OpenAI 兼容接口 (FishSpeech / CosyVoice / GPT-SoVITS / OpenAI)</option>
+              <option value="http_custom">http_custom — 自定义 HTTP JSON / WAV 接口</option>
+              <option value="mimo">mimo — 小米 MiMo Mia</option>
+            </select>
+          </div>
+          <div class="field">
+            <label>Base URL</label>
+            <input id="tts-base-url" placeholder="http://127.0.0.1:9880/v1/audio/speech" />
+          </div>
+          <div class="field">
+            <label>Model</label>
+            <input id="tts-model" placeholder="tts-1 / fish-speech / cosyvoice" />
+          </div>
+          <div class="field">
+            <label>Voice</label>
+            <input id="tts-voice" placeholder="自定义音色名或 ID" />
+          </div>
+          <div class="field">
+            <label>音频格式 (Format)</label>
+            <select id="tts-format">
+              <option value="wav">wav（推荐，自动识别采样率）</option>
+              <option value="pcm">pcm（Int16LE 原始流）</option>
+            </select>
+          </div>
+          <div class="field">
+            <label>采样率 (Sample Rate，仅 raw pcm 使用)</label>
+            <input type="number" id="tts-sample-rate" min="8000" max="96000" step="1000" value="24000" />
+          </div>
+          <div class="field" style="grid-column:1 / -1">
+            <label>API Key <span id="tts-key-status" style="color:var(--muted)">(未配置密钥)</span></label>
+            <input type="password" id="tts-api-key" placeholder="留空保持不变，不回显密钥" />
+          </div>
+        </div>
+        <div style="margin-top:12px;display:flex;gap:8px;flex-wrap:wrap;align-items:center">
+          <button class="btn primary" onclick="saveTtsSettings()">💾 保存 TTS 接口配置（热生效）</button>
+          <button class="btn sm" onclick="sendControl({action:'voice_test'})">🔊 试听当前 TTS</button>
+        </div>
+      </div>
+
+      <!-- Card 2: Millenaire Village Builder & Wand -->
+      <div class="card">
+        <div class="card-title">
+          <span>🏰 千年村庄营造 &amp; 权杖</span>
+          <span class="badge" id="village-status-badge">空闲</span>
+        </div>
+        <div style="display:flex;gap:8px;flex-wrap:wrap;align-items:center;margin-bottom:10px">
+          <select id="wand-blueprint-select" style="flex:1;min-width:220px;padding:7px 10px;border-radius:9px;background:var(--slot-bg);border:1px solid #372f54;color:var(--text);font-size:12.5px">
+            <option value="norman_lumberman">加载蓝图目录中...</option>
+          </select>
+          <button class="btn sm primary" onclick="sendWandControl('give_wand')">🪄 发放营造权杖</button>
+          <button class="btn sm" onclick="sendWandControl('start_build')">🏗️ 建造所选</button>
+          <button class="btn sm" onclick="sendWandControl('upgrade_nearest')">▲ 升级最近建筑</button>
+          <button class="btn sm" onclick="sendWandControl('pause_resume_build')">⏸ 暂停/继续</button>
+          <button class="btn sm danger" onclick="sendWandControl('cancel_build')">✖ 取消施工</button>
+          <button class="btn sm" onclick="sendControl({action:'wand_action', wandPayload:{action:'gift_food'}})">🍲 送一份千年美食（牛肚/炖肉）</button>
+        </div>
+        <div class="stat-box" style="margin-bottom:10px">
+          <div class="stat-label"><span id="village-job-label">当前无正在施工的建筑</span><b id="village-job-pct">0 / 0</b></div>
+          <div class="bar build"><i id="village-job-bar" style="width:0%"></i></div>
+        </div>
+        <div>
+          <div style="font-size:12px;color:var(--muted);margin-bottom:6px">已建成村庄建筑</div>
+          <div class="list-mini" id="village-buildings-list"><div>尚未建造村庄建筑，可在游戏内输入 /wand 领取营造权杖右键空地！</div></div>
+        </div>
+      </div>
+
+      <!-- Card 4: Structured Memory & First-Person Vision -->
+      <div class="card">
+        <div class="card-title">
+          <span>🧠 三分记忆 &amp; 👁️ 第一人称视觉</span>
+          <div style="display:flex;gap:6px;align-items:center">
+            <span class="badge ok" id="mem-mood-badge">元气满满 (0.80)</span>
+          </div>
+        </div>
+        <div class="split-2">
+          <div>
+            <div style="font-size:11.5px;color:var(--muted);margin-bottom:6px" id="mem-mood-reason">当前心情基线</div>
+            <div style="font-size:12px;color:var(--muted);margin-bottom:5px">📍 永久地标册 (Landmarks)</div>
+            <div class="list-mini" id="mem-landmarks-list" style="margin-bottom:10px;max-height:140px;overflow-y:auto"><div>暂无永久地标</div></div>
+            <div style="font-size:12px;color:var(--muted);margin-bottom:5px">📖 最近共同经历 (Episodes)</div>
+            <div class="list-mini" id="mem-episodes-list" style="max-height:160px;overflow-y:auto"><div>暂无共同经历</div></div>
+          </div>
+          <div>
+            <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:8px;gap:8px">
+              <span style="font-size:12px;color:var(--muted)" id="vision-captured-at">尚未拍摄第一人称视角</span>
+              <button class="btn sm primary" onclick="sendControl({action:'vision_capture'})">📸 拍一张第一人称视角</button>
+            </div>
+            <div class="vision-box">
+              <img id="vision-preview-img" src="/api/last_vision.png" alt="GeminiCat 第一人称视觉" />
+              <div id="vision-empty-hint" style="font-size:12px;color:var(--muted)">点击上方按钮或在游戏中说「看看这个」生成第一人称体素视角图</div>
+            </div>
+            <div class="list-mini" style="margin-top:8px">
+              <div id="vision-vlm-desc" style="color:#e7dfff">暂无 VLM 场景点评</div>
+            </div>
+          </div>
+        </div>
+      </div>
+    </div>
+
     <!-- Tab 2: Primary Engine + Backup API Fallback -->
     <div class="tab-panel" id="tab-engine">
       <div class="card">
@@ -472,6 +653,7 @@
               <option value="deepseek">直接使用 DeepSeek API</option>
               <option value="glm">直接使用 智谱 GLM API</option>
               <option value="gemini">直接使用 Gemini 官方 API</option>
+              <option value="mimo">直接使用 小米 MiMo (mimo-v2.6-flash)</option>
               <option value="custom">直接使用 自定义 OpenAI 兼容 API</option>
               <option value="fallback">仅本地规则兜底（纯离线）</option>
             </select>
@@ -539,6 +721,16 @@
 
         <div class="backup-card">
           <div class="backup-head">
+            <strong>小米 MiMo API (mimo-v2.6-flash · 语音/视觉/备用规划)</strong>
+            <div><span class="badge" id="st-mimo">未配置</span> <button class="btn sm" onclick="testProvider('mimo')">测试连通</button></div>
+          </div>
+          <div style="font-size:11.5px;color:var(--muted);line-height:1.45">
+            用于游戏内 3D 语音（Mia TTS + ASR）、按需第一人称视觉理解，并可在回退链中作为备用规划引擎。API Key 由环境变量或本机安全凭据读取，面板不写入明文密钥。
+          </div>
+        </div>
+
+        <div class="backup-card">
+          <div class="backup-head">
             <strong>自定义 OpenAI 兼容端点（Ollama / 硅基流动 / OpenRouter）</strong>
             <div><span class="badge" id="st-custom">未配置</span> <button class="btn sm" onclick="testProvider('custom')">测试连通</button></div>
           </div>
@@ -598,6 +790,14 @@
             <label>慢规划防连发冷却（秒，默认 4 秒）</label>
             <input type="number" id="param-cooldown-sec" min="1" max="60" step="1" value="4" />
           </div>
+          <div class="field">
+            <label>3D 语音最大听觉距离（2~64 格，默认 20）</label>
+            <input type="number" id="param-voice-dist" min="2" max="64" step="1" value="20" />
+          </div>
+          <div class="field">
+            <label>村庄施工步进间隔（0~2000 毫秒，默认 140）</label>
+            <input type="number" id="param-build-delay" min="0" max="2000" step="10" value="140" />
+          </div>
         </div>
         <div style="margin-top:12px;display:flex;gap:10px;align-items:center;flex-wrap:wrap">
           <button class="btn primary" onclick="saveParams()">💾 应用并保存参数</button>
@@ -631,12 +831,22 @@ const FEATURE_META = [
   { key: 'guide121Enabled', title: '1.21.11 新道具科普与现合送礼', desc: '按发育阶段科普收纳袋、盾牌、考古刷、合成器等，有材料直接合成好递给你！' },
   { key: 'advancementCheers', title: '玩家进度欢呼 & 记忆', desc: '你挖到钻石、进下界、建附魔台、遇试炼密室时会为你欢呼并写入长期记忆。' },
   { key: 'autoArmorEquip', title: '自动穿防具举盾 & 自卫', desc: '捡到或合成防具/盾牌自动穿戴，遇近战怪血量健康时挥剑反击，遇苦力怕自动撤退。' },
+  { key: 'autoNightHome', title: '夜间无人自动回家睡觉', desc: '主人不在线且入夜或雷暴时，自动中止杂活、/home 回基地找床睡觉或安全待机，天亮/上线恢复。' },
+  { key: 'bodyLanguage', title: '活人感肢体语言', desc: '空闲时自动眼神追踪、四处张望、响应连续蹲起礼仪、点头摇头与出货蹦跳（绝不打断寻路/挖矿）。' },
+  { key: 'eventChatter', title: '事件轻度搭话', desc: '主人掉血/阵亡、下雨打雷、日落天亮时按冷却与概率本地猫娘搭话（零模型消耗）。' },
+  { key: 'smoothFollow', title: '近距离平滑跟随', desc: '跟随与护卫模式 16 格内使用视线射线平滑移动，远距/大高差/卡住自动无缝切回 A* 寻路。' },
+  { key: 'voiceChat', title: '🎙️ 游戏内 3D 近距离语音 (Mia)', desc: '靠近 20 格内说话通过小米 mimo-v2.5-asr 识别，走远无效；猫猫以 Mia 音色 3D 空间语音回复，支持紧急打断与插话。' },
+  { key: 'ttsOutput', title: '🔊 语音播报输出 (可替换 TTS)', desc: '默认关闭（不影响玩家语音输入识别 ASR）；开启并配置兼容接口或小米 MiMo 后即可游戏内 3D 语音播报。' },
+  { key: 'opSelfKit', title: '⚔️ OP 随身工具 & 64 铁自动铁套', desc: '自带基础石质工具+弓箭+钓竿（带消失诅咒不爆给玩家）；共享仓库铁满 64 个后自动解锁全套铁装备。' },
+  { key: 'miningPartner', title: '⛏️ 下矿搭档（自动插火把+危险预警）', desc: '跟随下矿光照不足 <7 自动补插火把，提前预警前方岩浆与深坑，并支持喂食繁殖动物。' },
+  { key: 'millenaireFoodGift', title: '🍲 千年村庄特色美食投喂', desc: '主人低血量、黄昏雨天或新建筑完工时，猫猫会亲自端来诺曼炖牛肚、因纽特炖肉等 20 道村庄名菜投喂。' },
 ];
 
 const MODE_LABELS = {
   by_player: '💜 陪伴在玩家身边',
   home_keeping: '🏡 玩家探险中 · 在家看家',
   owner_offline_chore: '🧹 暂离留守 · 自主囤货中',
+  night_standby: '🌙 夜间回巢 · 睡觉/安全待机中',
   paused_at_home: '😴 已回基地暂停挂机',
   waiting_first_join: '⏳ 等待玩家首次进服',
   offline: '⚪ Bot 未运行',
@@ -646,6 +856,7 @@ let latestData = null;
 let currentInvTab = 'bot';
 let showPreviewPhoto = false;
 let formHydrated = false;
+let lastVisionStamp = null;
 let rotX = -10, rotY = -26, dragging = false, lastX = 0, lastY = 0;
 
 function showToast(msg) {
@@ -944,15 +1155,18 @@ function renderDashboard(data) {
 
   // Features grid
   const flags = b.featureFlags || {};
-  document.getElementById('feature-grid').innerHTML = FEATURE_META.map((f) => `
+  document.getElementById('feature-grid').innerHTML = FEATURE_META.map((f) => {
+    const isChecked = f.key === 'ttsOutput' ? Boolean(flags[f.key]) : flags[f.key] !== false;
+    return `
     <div class="feature-item">
       <div><h4>${f.title}</h4><p>${f.desc}</p></div>
       <label class="switch">
-        <input type="checkbox" ${flags[f.key] !== false ? 'checked' : ''} onchange="toggleFeature('${f.key}', this.checked)" />
+        <input type="checkbox" ${isChecked ? 'checked' : ''} onchange="toggleFeature('${f.key}', this.checked)" />
         <span class="slider"></span>
       </label>
     </div>
-  `).join('');
+  `;
+  }).join('');
 
   // Memories & logs
   const mems = b.memories || [];
@@ -962,6 +1176,9 @@ function renderDashboard(data) {
   const lb = document.getElementById('log-box');
   lb.textContent = (logs || []).join('\n') || '暂无日志';
   lb.scrollTop = lb.scrollHeight;
+
+  // Village, Voice, OP Kit, Structured Memory & Vision
+  renderVillageVoiceMemory(data, b, config);
 
   // Hydrate editable inputs once
   if (!formHydrated) {
@@ -984,7 +1201,183 @@ function renderDashboard(data) {
     document.getElementById('param-checkin-min').value = Math.round(rc.progressCheckinIntervalMs / 60000);
     document.getElementById('param-offline-max').value = rc.offlineChoreMaxMinutes ?? 60;
     document.getElementById('param-cooldown-sec').value = Math.round(rc.plannerCooldownMs / 1000);
+    document.getElementById('param-voice-dist').value = rc.voiceHearDistance ?? config.voiceHearDistance ?? 20;
+    document.getElementById('param-build-delay').value = rc.buildStepDelayMs ?? config.buildStepDelayMs ?? 140;
+
+    const tts = data.ttsConfig || config.ttsConfig || b.tts || {};
+    document.getElementById('tts-enabled').checked = Boolean(tts.enabled);
+    document.getElementById('tts-provider').value = tts.provider || 'disabled';
+    document.getElementById('tts-base-url').value = tts.baseUrl || '';
+    document.getElementById('tts-model').value = tts.model || '';
+    document.getElementById('tts-voice').value = tts.voice || '';
+    document.getElementById('tts-format').value = tts.format || 'wav';
+    document.getElementById('tts-sample-rate').value = tts.sampleRate || 24000;
   }
+}
+
+function escapeHtml(str) {
+  return String(str ?? '')
+    .replace(/&/g, '&amp;')
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;')
+    .replace(/"/g, '&quot;');
+}
+
+function renderVillageVoiceMemory(data, b, config) {
+  // 0. TTS Provider Status Badge
+  const tts = b.tts || data.ttsConfig || config.ttsConfig || {};
+  const ttsBadge = document.getElementById('tts-status-badge');
+  if (ttsBadge) {
+    if (!tts.enabled || tts.provider === 'disabled') {
+      ttsBadge.className = 'badge';
+      ttsBadge.textContent = '已关闭（默认）';
+    } else if (tts.ready) {
+      ttsBadge.className = 'badge ok';
+      ttsBadge.textContent = `已就绪 · ${tts.provider}`;
+    } else {
+      ttsBadge.className = 'badge warn';
+      ttsBadge.textContent = `未就绪 · 请填写 Base URL`;
+    }
+  }
+  const ttsKeyStatus = document.getElementById('tts-key-status');
+  if (ttsKeyStatus) {
+    ttsKeyStatus.textContent = tts.apiKeyConfigured ? '(已配置密钥，不回显)' : '(未配置密钥)';
+  }
+
+  // 1. Voice
+  const v = b.voice || {};
+  const vConnBadge = document.getElementById('voice-conn-badge');
+  const vSpeakBadge = document.getElementById('voice-speak-badge');
+  if (vConnBadge) {
+    vConnBadge.className = 'badge ' + (v.connected ? 'ok' : v.enabled === false ? '' : 'warn');
+    vConnBadge.textContent = v.connected ? 'UDP 已连接' : v.enabled === false ? '已关闭' : '等待语音连接';
+  }
+  if (vSpeakBadge) {
+    vSpeakBadge.className = 'badge ' + (v.speaking ? 'ok' : '');
+    vSpeakBadge.textContent = v.speaking ? '🔊 猫猫说话中' : '安静待机';
+  }
+  document.getElementById('voice-handshake').textContent = `${v.handshakeStage || 'offline'}${v.serverPort ? ' :' + v.serverPort : ''}`;
+  document.getElementById('voice-hear-dist').textContent = `${v.hearDistance ?? config.voiceHearDistance ?? 20} 格内有效（走远忽略）`;
+  document.getElementById('voice-last-asr').textContent = v.lastTranscript || '暂无语音输入';
+  document.getElementById('voice-error-note').textContent = v.error ? `提示：${v.error}` : '';
+  const transcripts = v.recentTranscripts || [];
+  document.getElementById('voice-transcripts').innerHTML = transcripts.length
+    ? transcripts.slice(-5).reverse().map((t) => {
+        const text = typeof t === 'string' ? t : `${t.player ? t.player + ': ' : ''}${t.text || ''}`;
+        const meta = typeof t === 'object' && t.dist != null ? ` (${Number(t.dist).toFixed(1)}格)` : '';
+        return `<div>🎙️ ${escapeHtml(text)}${escapeHtml(meta)}</div>`;
+      }).join('')
+    : '<div style="color:var(--muted)">靠近猫猫 20 格内按麦说话即可触发~</div>';
+
+  // 2. OP Self Kit
+  const ok = b.opKit || {};
+  const tierBadge = document.getElementById('opkit-tier-badge');
+  if (tierBadge) {
+    tierBadge.className = 'badge ' + (ok.ironKitUnlocked ? 'ok' : 'warn');
+    tierBadge.textContent = ok.ironKitUnlocked ? '64铁已解锁 · 全套铁装备' : '石器基础套';
+  }
+  const ironCount = Number(ok.warehouseIron || 0);
+  const ironThreshold = Math.max(1, Number(ok.threshold || 64));
+  const ironPct = Math.min(100, Math.round((ironCount / ironThreshold) * 100));
+  document.getElementById('opkit-iron-label').textContent = `${ironCount} / ${ironThreshold}`;
+  document.getElementById('opkit-iron-bar').style.width = `${ironPct}%`;
+  document.getElementById('opkit-enabled-label').textContent = ok.enabled !== false ? '✅ 已开启' : '⚪ 已关闭';
+  document.getElementById('opkit-protected-count').textContent = `${Number(ok.protectedItems || 0)} 件`;
+
+  // 3. Village Builder & Blueprint Selector
+  const sel = document.getElementById('wand-blueprint-select');
+  const catalog = data.wandCatalog || [];
+  if (sel && catalog.length) {
+    const prevVal = sel.value;
+    const expectedSig = catalog.map((c) => c.id).join(',');
+    if (sel.dataset.sig !== expectedSig) {
+      sel.dataset.sig = expectedSig;
+      sel.innerHTML = catalog.map((c) =>
+        `<option value="${escapeHtml(c.id)}">[${escapeHtml(c.culture)}] ${escapeHtml(c.name)} (${c.width}×${c.height}×${c.depth} · Lv.0~${c.maxLevel})</option>`
+      ).join('');
+      if (prevVal && catalog.some((c) => c.id === prevVal)) {
+        sel.value = prevVal;
+      }
+    }
+  }
+
+  const vil = b.village || {};
+  const vBadge = document.getElementById('village-status-badge');
+  const job = vil.activeJob;
+  if (vBadge) {
+    vBadge.className = 'badge ' + (job ? (vil.paused ? 'warn' : 'ok') : '');
+    vBadge.textContent = job ? (vil.paused ? '施工已暂停' : `施工中 (${job.phase || 'building'})`) : '空闲';
+  }
+  if (job) {
+    const placed = Number(job.placed || 0);
+    const total = Math.max(1, Number(job.total || 1));
+    const pct = Math.min(100, Math.round((placed / total) * 100));
+    document.getElementById('village-job-label').textContent = `🔨 ${job.name || job.id} · Lv.${job.level ?? 0} (${job.phase || '施工中'})`;
+    document.getElementById('village-job-pct').textContent = `${placed} / ${total} (${pct}%)`;
+    document.getElementById('village-job-bar').style.width = `${pct}%`;
+  } else {
+    document.getElementById('village-job-label').textContent = '当前无正在施工的建筑';
+    document.getElementById('village-job-pct').textContent = '0 / 0';
+    document.getElementById('village-job-bar').style.width = '0%';
+  }
+
+  const buildings = vil.buildings || [];
+  document.getElementById('village-buildings-list').innerHTML = buildings.length
+    ? buildings.map((bd) => {
+        const a = bd.anchor ? `(${bd.anchor.x}, ${bd.anchor.y}, ${bd.anchor.z})` : '';
+        return `<div>🏠 <b>${escapeHtml(bd.name || bd.blueprintId)}</b> · Lv.${bd.level ?? 0} ${escapeHtml(a)} <span style="color:var(--muted)">[${escapeHtml(bd.facing || 'north')}]</span></div>`;
+      }).join('')
+    : '<div style="color:var(--muted)">尚未建造村庄建筑，可在游戏内输入 /wand 领取营造权杖右键空地！</div>';
+
+  // 4. Structured Memory & Vision
+  const sm = b.structuredMemory || {};
+  const emo = sm.emotion || { mood: 'energetic', label: '元气满满', valence: 0.8 };
+  const moodBadge = document.getElementById('mem-mood-badge');
+  if (moodBadge) {
+    const valNum = Number(emo.valence ?? 0.8);
+    moodBadge.className = 'badge ' + (valNum < 0 ? 'warn' : 'ok');
+    moodBadge.textContent = `${emo.label || emo.mood} (${valNum.toFixed(2)})`;
+  }
+  document.getElementById('mem-mood-reason').textContent = emo.reason ? `心情触发：${emo.reason}` : '当前心情平稳温柔';
+
+  const landmarks = sm.landmarks || [];
+  document.getElementById('mem-landmarks-list').innerHTML = landmarks.length
+    ? landmarks.slice().reverse().map((lm) =>
+        `<div>📍 <b>${escapeHtml(lm.name)}</b> (${lm.x}, ${lm.y}, ${lm.z}) <span style="color:var(--muted)">[${escapeHtml(lm.category || 'landmark')}]</span></div>`
+      ).join('')
+    : '<div style="color:var(--muted)">暂无永久地标（可说「记住这里叫…」保存）</div>';
+
+  const episodes = sm.episodes || [];
+  document.getElementById('mem-episodes-list').innerHTML = episodes.length
+    ? episodes.slice().reverse().slice(0, 12).map((ep) =>
+        `<div>• <b>${escapeHtml(ep.title || '纪事')}</b>：${escapeHtml(ep.summary || '')}</div>`
+      ).join('')
+    : '<div style="color:var(--muted)">暂无共同经历</div>';
+
+  const visionAtEl = document.getElementById('vision-captured-at');
+  if (visionAtEl) {
+    visionAtEl.textContent = b.lastVisionAt
+      ? `最近拍摄：${new Date(b.lastVisionAt).toLocaleTimeString()}`
+      : '尚未拍摄第一人称视角';
+  }
+  if (b.lastVisionAt && b.lastVisionAt !== lastVisionStamp) {
+    lastVisionStamp = b.lastVisionAt;
+    reloadVisionPreview();
+  }
+}
+
+function reloadVisionPreview() {
+  const img = document.getElementById('vision-preview-img');
+  if (!img) return;
+  img.src = '/api/last_vision.png?t=' + Date.now();
+}
+
+function sendWandControl(action) {
+  const bpId = document.getElementById('wand-blueprint-select')?.value || 'norman_lumberman';
+  sendControl({
+    action: 'wand_action',
+    wandPayload: { action, blueprintId: bpId },
+  });
 }
 
 async function refresh() {
@@ -1002,10 +1395,21 @@ async function sendControl(payload) {
   });
   const data = await res.json();
   if (data.ok) {
-    showToast(data.message || '指令已发送成功！');
+    if (payload.action === 'vision_capture') {
+      reloadVisionPreview();
+      const descEl = document.getElementById('vision-vlm-desc');
+      if (descEl && data.description) {
+        descEl.textContent = `👁️ ${data.description}`;
+      }
+      showToast('📸 已拍摄第一人称视角并生成点评！');
+    } else if (payload.action === 'voice_test') {
+      showToast(`🔊 TTS 语音测试成功（${data.provider || 'tts'} · ${data.pcmSamples || 0} 样本${data.speakResult?.ok ? ' · 已游戏内 3D 播报' : ''}）`);
+    } else {
+      showToast(data.message || '指令已发送成功！');
+    }
     refresh();
   } else {
-    showToast('⚠️ ' + (data.error || '操作失败'));
+    showToast('⚠️ ' + (data.error || data.message || '操作失败'));
   }
 }
 
@@ -1026,8 +1430,49 @@ async function toggleFeature(key, enabled) {
     body: JSON.stringify({ features: { [key]: enabled } }),
   });
   const d = await res.json();
+  if (key === 'ttsOutput') {
+    const el = document.getElementById('tts-enabled');
+    if (el) el.checked = Boolean(enabled);
+  }
   showToast(d.ok ? `已${enabled ? '开启' : '关闭'}该功能` : '切换失败');
   refresh();
+}
+
+async function saveTtsSettings() {
+  const enabled = Boolean(document.getElementById('tts-enabled').checked);
+  const provider = document.getElementById('tts-provider').value;
+  const baseUrl = document.getElementById('tts-base-url').value.trim();
+  const model = document.getElementById('tts-model').value.trim();
+  const voice = document.getElementById('tts-voice').value.trim();
+  const format = document.getElementById('tts-format').value;
+  const sampleRate = Math.max(8000, Math.min(96000, Math.round(Number(document.getElementById('tts-sample-rate').value) || 24000)));
+  const apiKey = document.getElementById('tts-api-key').value;
+
+  const res = await fetch('/api/settings', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({
+      features: { ttsOutput: enabled },
+      ttsConfig: {
+        enabled,
+        provider,
+        baseUrl,
+        model,
+        voice,
+        format,
+        sampleRate,
+        apiKey,
+      },
+    }),
+  });
+  const d = await res.json();
+  if (d.ok) {
+    document.getElementById('tts-api-key').value = '';
+    showToast(d.hotReloaded ? '✅ TTS 接口配置已保存并热生效！' : '✅ TTS 接口配置已保存到 .env！');
+    refresh();
+  } else {
+    showToast('⚠️ TTS 配置保存失败');
+  }
 }
 
 async function saveEngineSettings() {
@@ -1066,6 +1511,8 @@ async function saveParams() {
   const checkinMin = Math.max(1, Number(document.getElementById('param-checkin-min').value) || 15);
   const offlineMax = Math.max(0, Number(document.getElementById('param-offline-max').value) || 0);
   const cooldownSec = Math.max(1, Number(document.getElementById('param-cooldown-sec').value) || 4);
+  const voiceDist = Math.max(2, Math.min(64, Math.round(Number(document.getElementById('param-voice-dist').value) || 20)));
+  const buildDelayMs = Math.max(0, Math.min(2000, Math.round(Number(document.getElementById('param-build-delay').value ?? 140))));
 
   const res = await fetch('/api/settings', {
     method: 'POST',
@@ -1075,6 +1522,8 @@ async function saveParams() {
       progressCheckinIntervalMs: Math.round(checkinMin * 60000),
       offlineChoreMaxMinutes: Math.round(offlineMax),
       plannerCooldownMs: Math.round(cooldownSec * 1000),
+      voiceHearDistance: voiceDist,
+      buildStepDelayMs: buildDelayMs,
     }),
   });
   const d = await res.json();
@@ -1095,6 +1544,20 @@ async function testProvider(provider) {
   } else {
     showToast(`❌ ${provider} 测试失败：${d.error || '未知错误'}`);
   }
+}
+
+const visionImg = document.getElementById('vision-preview-img');
+if (visionImg) {
+  visionImg.onload = () => {
+    visionImg.style.display = 'block';
+    const hint = document.getElementById('vision-empty-hint');
+    if (hint) hint.style.display = 'none';
+  };
+  visionImg.onerror = () => {
+    visionImg.style.display = 'none';
+    const hint = document.getElementById('vision-empty-hint');
+    if (hint) hint.style.display = 'block';
+  };
 }
 
 init3DSkin();

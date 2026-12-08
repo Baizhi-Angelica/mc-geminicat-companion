@@ -1,0 +1,380 @@
+/**
+ * 可替换 TTS 语音合成抽象层（bot/src/ttsProvider.js）
+ * - 默认禁用（TTS_ENABLED=false, TTS_PROVIDER=disabled），不触发任何外部 TTS 请求
+ * - 支持多后端热切换：
+ *   - disabled: 关闭语音输出（保留 ASR 听写）
+ *   - openai_compatible: 兼容 OpenAI /v1/audio/speech（FishSpeech / CosyVoice / GPT-SoVITS / OpenAI）
+ *   - http_custom: 自定义 HTTP JSON / 音频流接口
+ *   - mimo: 小米 MiMo Mia（复用 mimoSpeech.js）
+ * - 统一输出 48kHz 单声道 Int16Array，内置 24 条 LRU 缓存，永不返回或打印 API Key
+ */
+import {
+  parseWavToMonoFloat,
+  resampleTo48kInt16,
+  synthesizeMiaPcm48k,
+} from './mimoSpeech.js';
+
+const TTS_CACHE_MAX_ENTRIES = 24;
+const ttsLruCache = new Map();
+const SUPPORTED_PROVIDERS = new Set(['disabled', 'openai_compatible', 'http_custom', 'mimo']);
+
+function getLruEntry(key) {
+  if (!ttsLruCache.has(key)) return null;
+  const val = ttsLruCache.get(key);
+  ttsLruCache.delete(key);
+  ttsLruCache.set(key, val);
+  return val;
+}
+
+function setLruEntry(key, val) {
+  if (ttsLruCache.has(key)) {
+    ttsLruCache.delete(key);
+  } else if (ttsLruCache.size >= TTS_CACHE_MAX_ENTRIES) {
+    const oldestKey = ttsLruCache.keys().next().value;
+    if (oldestKey !== undefined) ttsLruCache.delete(oldestKey);
+  }
+  ttsLruCache.set(key, val);
+}
+
+function sanitizeTtsText(text) {
+  return String(text || '')
+    .replace(/§[0-9a-fk-or]/gi, '')
+    .replace(/[\r\n]+/g, ' ')
+    .replace(/\s+/g, ' ')
+    .trim();
+}
+
+function parseExtraHeaders(rawJson) {
+  const s = String(rawJson || '').trim();
+  if (!s) return {};
+  try {
+    const parsed = JSON.parse(s);
+    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return {};
+    const headers = {};
+    for (const [k, v] of Object.entries(parsed)) {
+      const key = String(k || '').trim();
+      if (!key || v === undefined || v === null) continue;
+      headers[key] = String(v);
+    }
+    return headers;
+  } catch {
+    return {};
+  }
+}
+
+function isWavBuffer(buf) {
+  return (
+    Buffer.isBuffer(buf) &&
+    buf.length >= 12 &&
+    buf.toString('ascii', 0, 4) === 'RIFF' &&
+    buf.toString('ascii', 8, 12) === 'WAVE'
+  );
+}
+
+function pcmInt16LeTo48kInt16(buf, sampleRate) {
+  const sampleCount = Math.floor(buf.length / 2);
+  if (sampleCount <= 0) return new Int16Array(0);
+  const floats = new Float32Array(sampleCount);
+  for (let i = 0; i < sampleCount; i++) {
+    floats[i] = buf.readInt16LE(i * 2) / 32768;
+  }
+  return resampleTo48kInt16(floats, sampleRate);
+}
+
+function decodeAudioBufferTo48kInt16(buf, { format = 'wav', sampleRate = 24000 } = {}) {
+  if (!Buffer.isBuffer(buf) || buf.length === 0) {
+    throw new Error('Empty audio response');
+  }
+  if (isWavBuffer(buf)) {
+    const { samples, sampleRate: wavRate } = parseWavToMonoFloat(buf);
+    return resampleTo48kInt16(samples, wavRate);
+  }
+  if (format === 'pcm') {
+    return pcmInt16LeTo48kInt16(buf, sampleRate);
+  }
+  throw new Error('Response is neither RIFF/WAVE nor configured raw PCM');
+}
+
+function resolveOpenAiSpeechUrl(baseUrl) {
+  const trimmed = String(baseUrl || '').trim();
+  if (!trimmed) return '';
+  if (/\/v1\/?$/i.test(trimmed)) {
+    return `${trimmed.replace(/\/+$/, '')}/audio/speech`;
+  }
+  return trimmed;
+}
+
+/** 读取 TTS 配置（环境变量 + 可选运行时覆盖） */
+export function getTtsConfig(overrides = {}) {
+  const cleanOverrides = {};
+  if (overrides && typeof overrides === 'object') {
+    for (const [k, v] of Object.entries(overrides)) {
+      if (v !== undefined && v !== null) {
+        cleanOverrides[k] = v;
+      }
+    }
+  }
+
+  const rawEnabled =
+    cleanOverrides.enabled !== undefined
+      ? cleanOverrides.enabled
+      : process.env.TTS_ENABLED === 'true';
+  const enabled =
+    typeof rawEnabled === 'string'
+      ? rawEnabled.trim().toLowerCase() === 'true'
+      : Boolean(rawEnabled);
+
+  const rawProvider = String(
+    cleanOverrides.provider ?? process.env.TTS_PROVIDER ?? 'disabled'
+  )
+    .trim()
+    .toLowerCase();
+  const provider = SUPPORTED_PROVIDERS.has(rawProvider) ? rawProvider : rawProvider || 'disabled';
+
+  const rawFormat = String(cleanOverrides.format ?? process.env.TTS_FORMAT ?? 'wav')
+    .trim()
+    .toLowerCase();
+  const format = rawFormat === 'pcm' ? 'pcm' : 'wav';
+
+  const sampleRateRaw = Number(cleanOverrides.sampleRate ?? process.env.TTS_SAMPLE_RATE ?? 24000) || 24000;
+  const sampleRate = Math.max(8000, Math.min(96000, Math.round(sampleRateRaw)));
+
+  const timeoutRaw = Number(cleanOverrides.timeoutMs ?? process.env.TTS_TIMEOUT_MS ?? 25000) || 25000;
+  const timeoutMs = Math.max(3000, Math.min(60000, Math.round(timeoutRaw)));
+
+  return {
+    enabled,
+    provider,
+    baseUrl: String(cleanOverrides.baseUrl ?? process.env.TTS_BASE_URL ?? '').trim(),
+    apiKey: String(cleanOverrides.apiKey ?? process.env.TTS_API_KEY ?? '').trim(),
+    model: String(cleanOverrides.model ?? process.env.TTS_MODEL ?? '').trim(),
+    voice: String(cleanOverrides.voice ?? process.env.TTS_VOICE ?? '').trim(),
+    format,
+    sampleRate,
+    timeoutMs,
+    extraHeadersJson: String(
+      cleanOverrides.extraHeadersJson ?? process.env.TTS_EXTRA_HEADERS_JSON ?? ''
+    ).trim(),
+  };
+}
+
+/** 返回脱敏后的 TTS 状态（绝不返回 apiKey 原文） */
+export function getPublicTtsStatus(overrides = {}) {
+  const cfg = getTtsConfig(overrides);
+  const ready = Boolean(
+    cfg.enabled &&
+      cfg.provider !== 'disabled' &&
+      SUPPORTED_PROVIDERS.has(cfg.provider) &&
+      (cfg.provider === 'mimo' || Boolean(cfg.baseUrl))
+  );
+  return {
+    enabled: cfg.enabled,
+    provider: cfg.provider,
+    baseUrl: cfg.baseUrl,
+    model: cfg.model,
+    voice: cfg.voice,
+    format: cfg.format,
+    sampleRate: cfg.sampleRate,
+    apiKeyConfigured: Boolean(cfg.apiKey),
+    ready,
+  };
+}
+
+/** 当前是否已开启且配置了可用的 TTS 提供方 */
+export function isTtsEnabled(overrides = {}) {
+  return getPublicTtsStatus(overrides).ready;
+}
+
+async function fetchWithTimeout(url, options, timeoutMs) {
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), timeoutMs);
+  try {
+    return await fetch(url, { ...options, signal: controller.signal });
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+/** 统一合成 48kHz 单声道 Int16Array PCM，返回 { ok, pcm, reason, provider } */
+export async function synthesizeTtsPcm48k(text, { moodStyle, configOverride } = {}) {
+  const cfg = getTtsConfig(configOverride);
+
+  if (!cfg.enabled || cfg.provider === 'disabled') {
+    return { ok: false, pcm: null, reason: 'tts_disabled', provider: cfg.provider };
+  }
+
+  const cleanText = sanitizeTtsText(text);
+  if (!cleanText) {
+    return { ok: false, pcm: null, reason: 'empty_text', provider: cfg.provider };
+  }
+
+  const cacheKey = `${cfg.provider}|${cfg.baseUrl}|${cfg.model}|${cfg.voice}|${cfg.format}|${moodStyle || ''}|${cleanText}`;
+  const cached = getLruEntry(cacheKey);
+  if (cached) {
+    return {
+      ok: true,
+      pcm: new Int16Array(cached),
+      reason: null,
+      provider: cfg.provider,
+    };
+  }
+
+  try {
+    if (cfg.provider === 'mimo') {
+      const pcm = await synthesizeMiaPcm48k(cleanText, {
+        moodStyle,
+        ...(cfg.voice ? { voice: cfg.voice } : {}),
+      });
+      if (!pcm || !pcm.length) {
+        return { ok: false, pcm: null, reason: 'empty_pcm', provider: 'mimo' };
+      }
+      setLruEntry(cacheKey, pcm);
+      return { ok: true, pcm: new Int16Array(pcm), reason: null, provider: 'mimo' };
+    }
+
+    if (cfg.provider === 'openai_compatible') {
+      if (!cfg.baseUrl) {
+        return {
+          ok: false,
+          pcm: null,
+          reason: 'tts_base_url_not_configured',
+          provider: cfg.provider,
+        };
+      }
+      const endpoint = resolveOpenAiSpeechUrl(cfg.baseUrl);
+      const headers = {
+        ...parseExtraHeaders(cfg.extraHeadersJson),
+        'Content-Type': 'application/json',
+      };
+      if (cfg.apiKey) {
+        headers.Authorization = `Bearer ${cfg.apiKey}`;
+      }
+
+      const res = await fetchWithTimeout(
+        endpoint,
+        {
+          method: 'POST',
+          headers,
+          body: JSON.stringify({
+            model: cfg.model || 'tts-1',
+            input: cleanText,
+            voice: cfg.voice || 'alloy',
+            response_format: cfg.format === 'pcm' ? 'pcm' : 'wav',
+          }),
+        },
+        cfg.timeoutMs
+      );
+      if (!res.ok) {
+        const errText = await res.text().catch(() => '');
+        return {
+          ok: false,
+          pcm: null,
+          reason: `http_${res.status}${errText ? `: ${errText.slice(0, 160)}` : ''}`,
+          provider: cfg.provider,
+        };
+      }
+
+      const rawBuf = Buffer.from(await res.arrayBuffer());
+      const pcm48k = decodeAudioBufferTo48kInt16(rawBuf, {
+        format: cfg.format,
+        sampleRate: cfg.sampleRate,
+      });
+      if (!pcm48k.length) {
+        return { ok: false, pcm: null, reason: 'empty_pcm', provider: cfg.provider };
+      }
+      setLruEntry(cacheKey, pcm48k);
+      return { ok: true, pcm: new Int16Array(pcm48k), reason: null, provider: cfg.provider };
+    }
+
+    if (cfg.provider === 'http_custom') {
+      if (!cfg.baseUrl) {
+        return {
+          ok: false,
+          pcm: null,
+          reason: 'tts_base_url_not_configured',
+          provider: cfg.provider,
+        };
+      }
+      const headers = {
+        ...parseExtraHeaders(cfg.extraHeadersJson),
+        'Content-Type': 'application/json',
+      };
+      if (cfg.apiKey) {
+        headers.Authorization = `Bearer ${cfg.apiKey}`;
+      }
+
+      const res = await fetchWithTimeout(
+        cfg.baseUrl,
+        {
+          method: 'POST',
+          headers,
+          body: JSON.stringify({
+            text: cleanText,
+            voice: cfg.voice,
+            model: cfg.model,
+            style: moodStyle || '',
+            format: cfg.format,
+          }),
+        },
+        cfg.timeoutMs
+      );
+      if (!res.ok) {
+        const errText = await res.text().catch(() => '');
+        return {
+          ok: false,
+          pcm: null,
+          reason: `http_${res.status}${errText ? `: ${errText.slice(0, 160)}` : ''}`,
+          provider: cfg.provider,
+        };
+      }
+
+      const contentType = String(res.headers.get('content-type') || '').toLowerCase();
+      let audioBuf;
+      let effectiveSampleRate = cfg.sampleRate;
+      if (contentType.includes('application/json')) {
+        const json = await res.json();
+        const b64Raw = json?.audio_base64 || json?.audio || json?.data;
+        if (!b64Raw || typeof b64Raw !== 'string') {
+          return {
+            ok: false,
+            pcm: null,
+            reason: 'json_missing_audio_base64',
+            provider: cfg.provider,
+          };
+        }
+        const b64Clean = b64Raw.replace(/^data:audio\/[^;]+;base64,/i, '').trim();
+        audioBuf = Buffer.from(b64Clean, 'base64');
+        const jsonRate = Number(json?.sample_rate || json?.sampleRate);
+        if (Number.isFinite(jsonRate) && jsonRate >= 8000 && jsonRate <= 96000) {
+          effectiveSampleRate = Math.round(jsonRate);
+        }
+      } else {
+        audioBuf = Buffer.from(await res.arrayBuffer());
+      }
+
+      const pcm48k = decodeAudioBufferTo48kInt16(audioBuf, {
+        format: cfg.format,
+        sampleRate: effectiveSampleRate,
+      });
+      if (!pcm48k.length) {
+        return { ok: false, pcm: null, reason: 'empty_pcm', provider: cfg.provider };
+      }
+      setLruEntry(cacheKey, pcm48k);
+      return { ok: true, pcm: new Int16Array(pcm48k), reason: null, provider: cfg.provider };
+    }
+
+    return {
+      ok: false,
+      pcm: null,
+      reason: `unsupported_tts_provider:${cfg.provider}`,
+      provider: cfg.provider,
+    };
+  } catch (err) {
+    return {
+      ok: false,
+      pcm: null,
+      reason: err?.message || 'tts_synthesis_failed',
+      provider: cfg.provider,
+    };
+  }
+}

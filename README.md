@@ -34,8 +34,39 @@
 - **🖥️ 独立桌面版「GeminiCat 控制面板」**：
   - 零外部前端依赖，内置 **像素风 3D 互动 Slim 皮肤模型**（支持 360° 拖动查看、呼吸与干活摆臂动画）；
   - 实时查看血量/饱食度、36 格背包与装备栏、共享箱库存、正在执行的计划时间轴；
-  - 可视化配置主引擎与 4 路备用 API（带一键测速连通）、开关 8 项陪伴功能、热调整 2 分钟/15 分钟巡检间隔；
+  - 新增 **「🏰 村庄·语音·记忆」** 专页：一键发放营造权杖与选定建筑/升级施工、实时查看 3D 语音连接与 ASR 转写并试听 Mia 语音、追踪 64 铁装备晋级进度、浏览永久地标与拍摄第一人称体素视角；
+  - 可视化配置主引擎与备用 API（含 DeepSeek / 智谱 GLM / Gemini / 小米 MiMo / 自定义端点，带一键测速连通）、开关陪伴功能、热调整巡检间隔、听觉距离与施工延迟；
   - 内置 **「暂时停止（回基地挂机）」** 大按钮——每次启动默认开启主动陪伴，只有手动暂停才中断任务并 `/home` 挂机。
+
+---
+
+## 🆕 核心进阶玩法系统
+
+### 1. 🏰 千年村庄营造权杖（`/wand`）
+- 结合服务端插件 `GeminiVillageWand.jar` 与 Bot 端 `millenaireBuilder.js`，内置 **12 座多文化（诺曼 / 和风 / 拜占庭 / 玛雅 / 猫猫共享仓库）多等级蓝图**，并支持读取 `data/blueprints/*.{nbt,schem,json}` 自定义蓝图。
+- 在游戏内输入 `/wand` 领取「营造权杖」，右键空地即可选定朝向开建；右键已建成建筑底座可直接原址升至下一等级（Lv.0 → Lv.3）。
+- 施工分清场修基、主体蛇形逐格放置、门/床/火把/容器收尾三阶段，自动把新增箱子注册进共享仓库，支持断点续建、暂停与取消清理临时建材。
+
+### 2. ⚔️ OP 随身装备库与 64 铁自动铁套
+- 开启 `OP_SELF_KIT=true` 后，猫猫自带基础石质三件套（剑/斧/镐）+ 弓箭 + 钓竿；所有个人随身装备均附带 `vanishing_curse`（消失诅咒）与 `geminicat_personal` 标记，死亡不爆给玩家、不存入共享箱、不误转交玩家。
+- 一旦检测到共享箱子与随身背包汇总铁储量达到 `IRON_UPGRADE_THRESHOLD=64`（铁锭/粗铁按 1，铁块/粗铁块按 9），永久解锁并自动换装全套铁装备（铁剑/铁斧/铁镐/铁铲 + 铁头胸腿靴 + 盾牌）。
+
+### 3. 🎙️ Simple Voice Chat + 小米 `Mia` 近距离 3D 语音
+- 配合服务端 `voicechat-bukkit-2.6.27.jar` 与客户端 `voicechat-fabric-1.21.11-2.6.27.jar`，Bot 原生接入 Simple Voice Chat UDP 加密音声流与 48kHz Opus 编解码。
+- **3D 空间听觉门限**：只有主人靠近 `VOICE_HEAR_MAX_DISTANCE=20` 格内说话才会被小米 `mimo-v2.5-asr` 识别（低语模式 8 格），走远自动忽略；识别后猫猫以 `Mia` 音色（`mimo-v2.5-tts`）结合当前心情 `<style>` 语音回复，并支持玩家开口插话时 240ms 内立即打断播报（Barge-in）。
+
+### 4. 🛠️ 通用递归合成（`recursiveCraft.js`）
+- 不再硬编码单一配方：支持查询 Minecraft 1.21.11 全配方树并自动递归补齐中间产物（如原木 → 木板 → 木棍 → 工作台/工具/火把/桶/箱子），缺工作台时自动寻找附近或临时放置，并协同共享箱子借料。
+
+### 5. ⛏️ 下矿搭档（`miningPartner.js`）
+- 开启 `MINING_PARTNER=true` 后，跟随主人下矿期间若脚下光照 `<7` 会自动补插火把；提前扫描前方岩浆与深坑发出预警提醒；遇到驯养/农场动物还支持自动识别食物喂食繁殖。
+
+### 6. 🧠 三分记忆 & 👁️ 按需第一人称视觉（`structuredMemory.js` + `visionVlm.js`）
+- **三分仓结构化记忆（`data/structured_memory.json`）**：
+  - **永久地标册（Landmarks）**：记录如「记住这里叫樱花温泉」，永不淘汰；
+  - **共同经历（Episodes）**：保留最近 40 条高价值冒险事件；
+  - **当前情绪（Emotion）**：实时联动 `Mia` TTS 语气，并在 15 分钟后温柔自然回落。
+- **按需第一人称体素视觉**：平时零待机开销；当你在游戏里说「看看这个」或在控制面板点击拍照时，纯 JS 3D DDA 光线投射实时渲染 640×360 PNG 到 `data/last_vision.png`，并由 `mimo-v2.6-flash` 生成自然猫娘场景点评。
 
 ---
 
@@ -103,6 +134,13 @@ cd mc-geminicat-companion
 编辑生成的 `.env` 文件：
 - `OWNER_USERNAME`：填写你的 Minecraft 游戏 ID（留空则本地私服所有玩家均可触发快捷指令）。
 - `MC_HOST` / `MC_PORT`：默认为 `127.0.0.1:25565`。
+- `PHYSICS_SCALE_FIX`：默认 `true`，Bot 上线与重生后自动执行 `/attribute <username> minecraft:scale base set 0.9999999` 缓解 Paper 1.21.11 台阶卡边与移动回弹（需 Bot 为 OP）。
+- `REPLANT_SAPLINGS`：默认 `true`，砍树并捡完掉落物后自动在原树根处补种背包中的对应/任意树苗（失败静默跳过）。
+- `WOOD_SEARCH_RADIUS`：默认 `128`，砍树分级扫描最大半径（`24 -> 64 -> 128` 异步让出事件循环并分段导航；挖矿半径维持 `<= 48` 格不变）。
+- `AUTO_NIGHT_HOME`：默认 `true`，进入可睡觉夜晚（`timeOfDay 12542~23459` 或雷暴）且主人不在线时，自动中止离线杂活并 `/home` 回家找床睡觉（无床则在家里安全待机），天亮或主人上线后自动醒来恢复。
+- `BODY_LANGUAGE`：默认 `true`，开启 0ms 本地肢体语言层（空闲时眼神追踪、四处张望、蹲起打招呼回应、点头/摇头、挖稀矿或钓好货蹦跳；绝不在寻路/挖掘/战斗/睡觉时抢占控制）。
+- `EVENT_CHATTER` / `EVENT_CHATTER_SCALE`：默认 `true` / `1.0`，开启事件驱动的本地猫娘轻度搭话（主人大幅掉血或低血、主人阵亡、下雨/打雷、日落/天亮，带独立冷却、概率倍率与全局 45s 限流，不调 LLM）。
+- `SMOOTH_FOLLOW`：默认 `true`，在 `follow` 与 `guard` 场景且距主人 `<= 16` 格、高差较小时启用 `mineflayer-movement` 视线射线平滑跟随，远距离、跨高差或连续卡住 1.5s 自动回退 `pathfinder`。
 - 备用 API（可选，强烈推荐配置一路防止 5 小时额度耗尽）：可在 `.env` 或启动后的 **控制面板 → 模型配置与备用 API** 页直接填写并测试连通。
 
 #### 3. 启动服务与控制面板
@@ -149,13 +187,25 @@ mc-geminicat-companion/
 ├── assets/skins/             # 紫发猫娘 64x64 Slim 皮肤与 3D 预览图
 ├── bot/src/
 │   ├── index.js              # 主循环、在/离线生命周期、自动 TP、共享箱/设家巡检、本地控制桥
-│   ├── plannerBridge.js      # agy / pi-agy-acp 主引擎 + DeepSeek/GLM/Gemini/Custom 回退链
-│   ├── macros.js             # 砍树挖矿、自动工作台+共享箱借料合成、烧矿、存取箱、护卫等全套宏
+│   ├── bodyLanguage.js       # 0ms 本地肢体语言（眼神追踪/闲置张望/蹲起礼仪/点头摇头/出货蹦跳）
+│   ├── eventChatter.js       # 本地事件驱动轻度搭话（掉血/阵亡/雷雨/日落天亮，冷却+概率+限流）
+│   ├── plannerBridge.js      # agy / pi-agy-acp 主引擎 + DeepSeek/GLM/Gemini/MiMo/Custom 回退链
+│   ├── macros.js             # 砍树挖矿、烧矿、存取箱、平滑跟随与护卫宏
 │   ├── chores.js             # 钓鱼(1.21 Data Components 稀有检测)、种田收割补种、安全整地
-│   ├── baseState.js          # 基地 /sethome、共享箱库存、离线战果持久化
+│   ├── baseState.js          # 基地 /sethome、共享箱库存、64 铁解锁与离线战果持久化
 │   ├── guide121.js           # 1.21.11 新玩法与可合成送礼道具知识库
-│   ├── contextManager.js     # 三明治覆写式上下文 + 近期结果防复读 + 夜间安全提示
-│   └── snapshot.js           # 环境快照与周遭资源/基地设施探测
+│   ├── contextManager.js     # 三明治覆写式上下文 + 准星指向提示 + 近期结果防复读 + 夜间安全提示
+│   ├── snapshot.js           # 环境快照、主人准星射线探测(playerLookingAt)与周遭设施探测
+│   ├── millenaireBuilder.js  # 千年村庄 14 蓝图与自定义 .nbt/.schem 旋转施工管理器（含35种古建方块）
+│   ├── millenaireFoods.js    # 千年村庄 20 种特色菜肴与饮品偶尔主动投喂（牛肚/炖肉等）
+│   ├── mimoSpeech.js         # 小米 MiMo Mia TTS (48kHz+LRU) / ASR 语音与多模态通信桥
+│   ├── miningPartner.js      # 下矿搭档（低光插火把、岩浆深坑预警、动物繁殖）
+│   ├── opKitManager.js       # OP 随身装备保护与满 64 铁自动晋级全套铁装备
+│   ├── recursiveCraft.js     # 通用配方树递归合成与工作台协同
+│   ├── structuredMemory.js   # 三分仓记忆（永久地标 / 40条共同经历 / 情绪语气衰减）
+│   ├── visionVlm.js          # 按需纯 JS 3D DDA 第一人称渲染 + mimo-v2.6-flash 视觉点评
+│   └── voiceChatClient.js    # Simple Voice Chat 2.6.27 UDP AES-128-GCM 音频收发、3D 距离门限与打断
+├── paper_plugin_wand/        # Paper 1.21.11 千年村庄营造权杖插件源码（/wand、/millfood、/millblock）(Barge-in)
 ├── gatekeeper/
 │   ├── server.py             # MediaPipe 1.3.0 DecisionMaker FastAPI 服务 (~46ms CPU)
 │   └── requirements.txt

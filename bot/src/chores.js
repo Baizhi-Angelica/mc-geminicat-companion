@@ -3,9 +3,10 @@
  */
 import pathfinderPkg from 'mineflayer-pathfinder';
 import { Vec3 } from 'vec3';
+import { gotoWithAbort, collectNearbyDrops } from './macros.js';
 
-const { Movements, goals } = pathfinderPkg;
-const { GoalNear, GoalGetToBlock } = goals;
+const { goals } = pathfinderPkg;
+const { GoalNear } = goals;
 
 const RARE_FISHING_ITEMS = new Set([
   'enchanted_book',
@@ -143,19 +144,15 @@ function findNewRareCatches(bot, beforeMap) {
 }
 
 async function moveNear(bot, pos, range = 2, signal) {
-  checkAborted(signal);
-  const movements = new Movements(bot);
-  movements.canDig = false; // 巡检移动默认不乱挖方块
-  movements.allow1by1towers = false;
-  movements.scafoldingBlocks = [];
-  bot.pathfinder.setMovements(movements);
-  const onAbort = () => bot.pathfinder.setGoal(null);
-  signal?.addEventListener('abort', onAbort, { once: true });
-  try {
-    await bot.pathfinder.goto(new GoalNear(pos.x, pos.y, pos.z, range));
-  } finally {
-    signal?.removeEventListener('abort', onAbort);
-  }
+  await gotoWithAbort(bot, new GoalNear(pos.x, pos.y, pos.z, range), {
+    allowClearFoliage: false,
+    canOpenDoors: true,
+    timeoutMs: 8000,
+    thinkTimeout: 1500,
+    searchRadius: 36,
+    stuckTimeoutMs: 2600,
+    signal,
+  });
 }
 
 async function equipBestToolFor(bot, block) {
@@ -189,17 +186,25 @@ export async function runFishingChore(bot, { maxCasts = 5, onRareLoot, signal } 
     return { ok: false, reason: 'no_fishing_rod', casts: 0, rares: [] };
   }
 
-  // 寻找上方为空气的露天水域，避免瞄准地下封闭水源
-  const waterBlock = bot.findBlock({
-    matching: (b) => {
-      if (b.name !== 'water') return false;
-      const above = bot.blockAt(b.position.offset(0, 1, 0));
-      return above && (above.name === 'air' || above.name === 'cave_air');
-    },
+  // 寻找上方为空气的露天水域，避免瞄准地下封闭水源（使用 numeric waterId 避免 Mineflayer findBlock 回调传入 position===null 方块）
+  const waterId = bot.registry?.blocksByName?.water?.id;
+  const waterPositions = bot.findBlocks({
+    matching: typeof waterId === 'number' ? waterId : (b) => Boolean(b && b.position && b.name === 'water'),
     maxDistance: 28,
+    count: 64,
   });
+  const openWaterPositions = (waterPositions || []).filter((pos) => {
+    if (!pos) return false;
+    const above = bot.blockAt(pos.offset(0, 1, 0));
+    return Boolean(above && (above.name === 'air' || above.name === 'cave_air'));
+  });
+  if (bot.entity?.position && openWaterPositions.length > 1) {
+    const origin = bot.entity.position;
+    openWaterPositions.sort((a, b) => a.distanceTo(origin) - b.distanceTo(origin));
+  }
+  const waterBlock = openWaterPositions.length > 0 ? bot.blockAt(openWaterPositions[0]) : null;
 
-  if (!waterBlock) {
+  if (!waterBlock || !waterBlock.position) {
     console.log('[Chore:fish] 附近 28 格没有露天水域，跳过钓鱼');
     return { ok: false, reason: 'no_water', casts: 0, rares: [] };
   }
@@ -239,14 +244,25 @@ export async function runFishingChore(bot, { maxCasts = 5, onRareLoot, signal } 
     };
     signal?.addEventListener('abort', onAbort, { once: true });
 
+    let castTimer = null;
     try {
-      await bot.fish();
+      // 单杆 38 秒超时保护，防止浮漂甩到岸边/荷叶上永久挂死
+      await Promise.race([
+        bot.fish(),
+        new Promise((_, reject) => {
+          castTimer = setTimeout(() => {
+            onAbort();
+            reject(new Error('Fishing cast timed out after 38s'));
+          }, 38000);
+        }),
+      ]);
       completedCasts += 1;
     } catch (err) {
       if (signal?.aborted) break;
       console.log('[Chore:fish] 钓鱼中断:', err.message);
       break;
     } finally {
+      if (castTimer) clearTimeout(castTimer);
       signal?.removeEventListener('abort', onAbort);
     }
 
@@ -290,6 +306,7 @@ export async function runFarmingChore(bot, { radius = 24, maxCrops = 16, signal 
   checkAborted(signal);
   const maturePositions = bot.findBlocks({
     matching: (b) => {
+      if (!b || !b.name) return false;
       const cfg = CROP_CONFIG[b.name];
       if (!cfg) return false;
       return getCropAge(b) >= cfg.maxAge;
@@ -342,6 +359,10 @@ export async function runFarmingChore(bot, { radius = 24, maxCrops = 16, signal 
       if (err.name === 'AbortError') throw err;
       console.log(`[Chore:farm] 处理农田 (${pos.x},${pos.y},${pos.z}) 跳过:`, err.message);
     }
+  }
+
+  if (harvested > 0) {
+    await collectNearbyDrops(bot, origin, signal, { radius: 6, maxDrops: 4 });
   }
 
   console.log(`[Chore:farm] 完成：收割 ${harvested} 株，补种 ${replanted} 株`);
@@ -431,7 +452,7 @@ export async function runFlattenChore(bot, { radius = 4, maxOps = 24, signal } =
 
       try {
         if (bot.entity.position.distanceTo(holePos) > 3.5) {
-          await bot.pathfinder.goto(new GoalGetToBlock(holePos.x, holePos.y, holePos.z));
+          await moveNear(bot, holePos, 2, signal);
         }
         await bot.equip(dirtItem, 'hand');
         await bot.placeBlock(baseBlock, new Vec3(0, 1, 0));
@@ -445,4 +466,86 @@ export async function runFlattenChore(bot, { radius = 4, maxOps = 24, signal } =
 
   console.log(`[Chore:flatten] 完成：清理 ${dug} 格，填平 ${filled} 处小坑`);
   return { ok: dug > 0 || filled > 0, dug, filled };
+}
+
+const ANIMAL_BREED_FOODS = {
+  cow: ['wheat'],
+  mooshroom: ['wheat'],
+  sheep: ['wheat'],
+  pig: ['carrot', 'potato', 'beetroot'],
+  chicken: ['wheat_seeds', 'melon_seeds', 'pumpkin_seeds', 'beetroot_seeds'],
+};
+
+/**
+ * 动物繁殖杂活：用背包里的对应食物喂食附近牛/羊(wheat)、猪(carrot/potato/beetroot)、鸡(wheat_seeds)
+ */
+export async function breedAnimalsMacro(bot, { radius = 20, signal } = {}) {
+  checkAborted(signal);
+  const pos = bot.entity?.position;
+  if (!pos) {
+    return { ok: false, reason: 'no_position', fed: 0 };
+  }
+
+  const maxDist = Math.max(4, Math.min(40, Number(radius) || 20));
+  const findFeedItem = (foods) => {
+    const items = bot.inventory?.items?.() ?? [];
+    for (const foodName of foods) {
+      const found = items.find((i) => i.name === foodName && i.count > 0);
+      if (found) return found;
+    }
+    return null;
+  };
+
+  const candidates = Object.values(bot.entities ?? {})
+    .filter((e) => {
+      if (!e || e === bot.entity || !e.position || e.isValid === false) return false;
+      const foods = ANIMAL_BREED_FOODS[String(e.name || '').toLowerCase()];
+      if (!foods) return false;
+      if (e.position.distanceTo(pos) > maxDist) return false;
+      return Boolean(findFeedItem(foods));
+    })
+    .sort((a, b) => a.position.distanceTo(pos) - b.position.distanceTo(pos));
+
+  if (!candidates.length) {
+    return { ok: false, reason: 'no_breedable_animals_or_food', fed: 0 };
+  }
+
+  let fed = 0;
+  const fedIds = new Set();
+  const fedSpecies = {};
+
+  for (const animal of candidates.slice(0, 12)) {
+    checkAborted(signal);
+    const live = bot.entities?.[animal.id] ?? animal;
+    if (!live?.position || live.isValid === false || fedIds.has(live.id)) continue;
+
+    const species = String(live.name || '').toLowerCase();
+    const foods = ANIMAL_BREED_FOODS[species];
+    if (!foods) continue;
+    const foodItem = findFeedItem(foods);
+    if (!foodItem) continue;
+
+    try {
+      if (bot.entity.position.distanceTo(live.position) > 2.8) {
+        await moveNear(bot, live.position, 2, signal);
+      }
+      const refreshedFood = findFeedItem(foods);
+      if (!refreshedFood) continue;
+
+      await bot.equip(refreshedFood, 'hand');
+      const eyeOffset = Number.isFinite(live.height) ? live.height * 0.7 : 0.7;
+      await bot.lookAt(live.position.offset(0, eyeOffset, 0), true);
+      await bot.activateEntity(live);
+      fedIds.add(live.id);
+      fed += 1;
+      fedSpecies[species] = (fedSpecies[species] || 0) + 1;
+      await sleep(250);
+    } catch (err) {
+      if (err.name === 'AbortError') throw err;
+      console.log(`[Chore:breed] 喂食 ${species} 跳过:`, err.message);
+    }
+  }
+
+  console.log(`[Chore:breed] 完成动物繁殖喂食：共 ${fed} 只`);
+  return { ok: fed > 0, fed, animals: fedSpecies };
 }
