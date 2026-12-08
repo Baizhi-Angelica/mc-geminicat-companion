@@ -1,7 +1,7 @@
 # AGENTS.md — AI Agent 全自动一键部署指南（MC GeminiCat Companion）
 
 > **给接手部署的 AI Coding Agent（Antigravity / Claude Code / Codex / Cursor 等）**：
-> 当用户要求你“自动部署本项目”时，你的最终交付目标**不是**只跑完 `npm install`，而是要帮用户把**本地 Paper 1.21.11 私服 + 便携 Java 21 + 4 个服务端插件 + HMCL 启动器 + 7 个 Fabric 1.21.11 Mod + 紫发猫娘皮肤 + MediaPipe 门控 + GeminiCat Bot + 3D 桌面控制面板**全部配好，并在项目目录下生成一个干净的 **`开玩点这里/`** 文件夹，让用户最终只需按编号双击即可开玩！
+> 当用户要求你“自动部署本项目”时，你的最终交付目标**不是**只跑完 `npm install`，而是要帮用户把**本地 Paper 1.21.11 私服 + 便携 Java 21 + 服务端插件（含编译 `GeminiVillageWand.jar`）+ HMCL 启动器 + 7 个 Fabric 1.21.11 Mod + 紫发猫娘皮肤 + MediaPipe 门控 + GeminiCat Bot + 3D 桌面控制面板**全部配好，并在项目目录下生成一个干净的 **`开玩点这里/`** 文件夹（`setup.ps1` 已自动生成其中的快捷 `.bat`，仓库根目录也自带 `0_GeminiCat控制面板.bat`），让用户最终只需按编号双击即可开玩！
 
 ---
 
@@ -21,7 +21,8 @@
 
 ```text
 $REPO_ROOT/
-├── 开玩点这里/                        # 👈 用户日常唯一需要打开的文件夹
+├── 0_GeminiCat控制面板.bat            # 👈 仓库根目录开箱即用桌面控制面板快捷方式
+├── 开玩点这里/                        # 👈 用户日常唯一需要打开的文件夹（setup.ps1 自动生成 .bat）
 │   ├── 0_GeminiCat控制面板.bat        # 打开独立桌面窗口版控制面板 (127.0.0.1:8780)
 │   ├── 1_启动私服与猫猫Bot.bat        # 一键按顺序启动 Paper + Gatekeeper + GeminiCat Bot
 │   ├── 2_HMCL-<ver>.exe              # 官方最新便携版 HMCL 启动器
@@ -38,8 +39,8 @@ $REPO_ROOT/
 │   ├── server.properties             # online-mode=false, 127.0.0.1, RCON 本地关服等
 │   ├── permissions.yml               # 默认开放 Essentials tpa/home/back/trash 与 chestsort
 │   ├── start_paper_server.ps1        # 自动调用便携 Java 21 (-Xms2G -Xmx4G) 与本机代理
-│   └── plugins/                      # EssentialsX, SkinsRestorer, ChestSort, BackpackPlus
-└── (仓库自带的 bot/, gatekeeper/, panel/, models/, .env ...)
+│   └── plugins/                      # EssentialsX, SkinsRestorer, ChestSort, BackpackPlus, GeminiVillageWand.jar (+ 可选 voicechat-bukkit-2.6.27.jar)
+└── (仓库自带的 bot/, gatekeeper/, panel/, paper_plugin_wand/, models/, setup.ps1, .env ...)
 ```
 
 ---
@@ -56,18 +57,24 @@ $REPO_ROOT/
    - **注意（MediaPipe 1.3.0 已知坑）**：`BooleanQuestion` / `ChoiceQuestion` 不可同时传 `normalize_prior=True` 与 `examples`，且带 `examples` 时需保留 `temperature=0.05`（`gatekeeper/server.py` 已正确写好，勿删）。
 3. **生成 `.env`**：从 `.env.example` 复制生成 `.env`，填入用户的 `OWNER_USERNAME`、代理与主/备用规划引擎配置；若用户选 `agy` 且本机未安装，引导安装官方 Antigravity CLI（`irm https://antigravity.google/cli/install.ps1 | iex`）并完成一次登录。
 
-### 步骤 2：搭建本地 Paper 1.21.11 私服 + 便携 Java 21 + 4 插件
+### 步骤 2：搭建本地 Paper 1.21.11 私服 + 便携 Java 21 + 服务端插件（含 `GeminiVillageWand.jar`）
 1. **下载便携版 OpenJDK 21 JRE**（不改动用户系统 Java）：
    - API：`https://api.adoptium.net/v3/assets/latest/21/hotspot?architecture=x64&image_type=jre&os=windows`
    - 解压到 `paper_server_1.21.11/jre21/`。
 2. **下载 Paper 1.21.11 最新稳定版**（注意：PaperMC v2 API 已下线，**必须使用 Fill v3 API**）：
    - API：`https://fill.papermc.io/v3/projects/paper/versions/1.21.11/builds`
    - 取 `builds[0].downloads['server:default'].url` 下载保存为 `paper_server_1.21.11/paper-1.21.11.jar`。
-3. **下载 4 个服务端插件到 `paper_server_1.21.11/plugins/`（每个 Jar 下载后务必校验 ZIP 完整性！）**：
+3. **部署服务端插件到 `paper_server_1.21.11/plugins/`（每个 Jar 下载后务必校验 ZIP 完整性！）**：
    - `EssentialsX`：从 GitHub Releases `https://api.github.com/repos/EssentialsX/Essentials/releases/latest` 获取 `EssentialsX-<ver>.jar`（主包，~4.8MB）。
    - `SkinsRestorer`：Modrinth API `slug=skinsrestorer&loaders=["paper"]`。
    - `ChestSort`：Modrinth / Spigot 兼容 1.21 的版本（或搜 Modrinth `chestsort` / `chest-sort`）。
    - `BackpackPlus`：Modrinth API 搜 `backpackplus`（`loaders=["paper"]`）。
+   - **`GeminiVillageWand.jar`（仓库内置源码编译部署）**：在 Paper 首次生成 `libraries/` 目录后，执行：
+     ```powershell
+     powershell -ExecutionPolicy Bypass -File paper_plugin_wand/build_plugin.ps1
+     ```
+     自动将 `paper_plugin_wand/` 编译输出到 `paper_server_1.21.11/plugins/GeminiVillageWand.jar`。该插件除营造权杖、41 套建筑、防爆驱离苦力怕与诺曼商铺补货外，还会在**本机回环私服玩家及 `GeminiCat` 进服时自动授予 OP 与执行 `/tpauto <player> on`**（由 `autoOpLocalPlayers=true` 控制，可通过 `/millprotect autoop <on|off>` 开关），并在开服时自动执行 `minecraft:gamerule minecraft:players_sleeping_percentage 1`（同时通过 `TimeSkipEvent` 与 `setSleepingIgnored` 防止有人类玩家在线且未睡觉时被 Bot 误跳夜）。
+   - **可选 `voicechat-bukkit-2.6.27.jar`**：如需 3D 近距离语音，从 Modrinth 下载 Simple Voice Chat Paper 服务端 `voicechat-bukkit-2.6.27.jar` 放入 `plugins/`。
 4. **写入关键服务端配置**：
    - `eula.txt`：`eula=true`
    - `server.properties`：
@@ -77,11 +84,11 @@ $REPO_ROOT/
      - `enable-rcon=true`、`rcon.port=25575`、`rcon.password=mc_local_stop_2026`（仅绑定 127.0.0.1，供一键安全关服发送 `save-all` + `stop`）
    - `permissions.yml`：写好 `companion.default`（`default: true`），授予 `essentials.tpa/tpahere/tpaccept/tpdeny/home/sethome/delhome/back/back.ondeath/disposal/trash` 与 `chestsort.use`。
    - `start_paper_server.ps1`：自动定位 `jre21\...\java.exe`，使用 `-Xms2G -Xmx4G -XX:+UseG1GC` 启动，并在检测到本地代理端口开放时附带 `-Dhttp.proxyHost=... -Dhttps.proxyHost=...` 以便 SkinsRestorer 联网。
-5. **首次启动私服生成配置并自动完成两项核心调优**：
-   - 启动一次 Paper（首次会自动拉取 Mojang 1.21.11 并生成 `plugins/Essentials/config.yml` 与 `plugins/SkinsRestorer/`）。
-   - 通过本地 RCON 执行：
-     - **`gamerule minecraft:players_sleeping_percentage 1`**（⚠️ **1.21.11 已改为 snake_case**，旧版 camelCase 会报 `Incorrect argument`！确保单人躺床即可立刻跳夜！）
-     - 若用户提供了游戏 ID：执行 `op <OWNER_USERNAME>`、`op GeminiCat`、`tpauto <OWNER_USERNAME> on`、`tpauto GeminiCat on`。
+5. **首次启动私服生成配置并自动完成核心调优**：
+   - 启动一次 Paper（首次会自动拉取 Mojang 1.21.11 并生成 `libraries/`、`plugins/Essentials/config.yml` 与 `plugins/SkinsRestorer/`），随后即可运行 `paper_plugin_wand/build_plugin.ps1` 编译部署 `GeminiVillageWand.jar`。
+   - `GeminiVillageWand.jar` 已在开服后自动执行 **`gamerule minecraft:players_sleeping_percentage 1`**（⚠️ **1.21.11 已改为 snake_case**，旧版 camelCase 会报 `Incorrect argument`！确保单人躺床即可立刻跳夜，且玩家在线醒着时 Bot 不会误跳夜），并会在本机私服进服时自动授予 OP 与 `tpauto on`；若需手动提前通过 RCON 预设，可执行：
+     - `gamerule minecraft:players_sleeping_percentage 1`
+     - 若用户提供了游戏 ID：`op <OWNER_USERNAME>`、`op GeminiCat`、`tpauto <OWNER_USERNAME> on`、`tpauto GeminiCat on`。
    - 修改生成的 `plugins/Essentials/config.yml`：
      - `use-bukkit-permissions: false`
      - `register-back-in-listener: true`
@@ -112,9 +119,10 @@ $REPO_ROOT/
    - **提示用户**：如果 HMCL 安装 `1.21.11-Fabric` 时启用了版本隔离，需把 `mods/*.jar` 与 `servers.dat` 也同步一份到 `.minecraft/versions/1.21.11-Fabric/`（或在用户装完版本后由 Agent 顺手同步）。
 5. **生成预设 `servers.dat`**（标准 Minecraft NBT 格式，内置 `GeminiCat 猫猫陪伴私服 (127.0.0.1)`）。
 6. **在 `开玩点这里/` 生成 3 个一键 `.bat` 脚本与 `开玩说明.txt`**：
-   - `0_GeminiCat控制面板.bat`：调用 `..\launch_panel.ps1`
-   - `1_启动私服与猫猫Bot.bat`：调用 `..\launch_everything.ps1`
-   - `3_一键关闭全部.bat`：调用 `..\stop_everything.ps1`
+   - 注意：`setup.ps1` 第 `[6/6]` 步现在会自动在 `开玩点这里/` 生成并刷新这 3 个 `.bat` 脚本（无 BOM UTF-8，双路径兼容 `..\` 与 `..\mc-gemini-companion\`），且仓库根目录本身已自带 `0_GeminiCat控制面板.bat`：
+     - `0_GeminiCat控制面板.bat`：调用 `launch_panel.ps1`
+     - `1_启动私服与猫猫Bot.bat`：调用 `launch_everything.ps1`
+     - `3_一键关闭全部.bat`：调用 `stop_everything.ps1`
    - `开玩说明.txt`：写清首次装 Fabric 1.21.11 的 2 步与全部 0ms 快捷指令。
 
 ---

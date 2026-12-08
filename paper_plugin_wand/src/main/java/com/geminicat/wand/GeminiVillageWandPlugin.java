@@ -163,6 +163,7 @@ public final class GeminiVillageWandPlugin extends JavaPlugin implements Listene
     private File milestonesFile;
     private volatile int spawnProtectionRadius = DEFAULT_SPAWN_PROTECTION_RADIUS;
     private volatile String botUsername = "GeminiCat";
+    private volatile boolean autoOpLocalPlayers = true;
     private volatile boolean dragonSlain = false;
     private volatile String dragonSlainAt = "";
     private volatile String dragonSlainBy = "";
@@ -200,10 +201,20 @@ public final class GeminiVillageWandPlugin extends JavaPlugin implements Listene
         Bukkit.getPluginManager().registerEvents(this, this);
         this.creeperRepelTask = Bukkit.getScheduler().runTaskTimer(this, this::tickCreeperRepel, 4L, 4L);
         this.shopRestockTask = Bukkit.getScheduler().runTaskTimer(this, this::tickShopRestocks, 200L, 1200L);
+        Bukkit.getScheduler().runTaskLater(this, () -> {
+            try {
+                Bukkit.dispatchCommand(
+                        Bukkit.getConsoleSender(),
+                        "minecraft:gamerule minecraft:players_sleeping_percentage 1"
+                );
+            } catch (Exception ignored) {
+            }
+        }, 40L);
         getLogger().info("GeminiVillageWand enabled (" + millBlocks.size() + " Millenaire blocks, "
                 + millFoods.size() + " foods, " + protectedRegions.size() + " protected regions, "
                 + shopBuildings.size() + " shop buildings, spawnRadius="
-                + spawnProtectionRadius + ", antiCreeperBot=" + botUsername + ").");
+                + spawnProtectionRadius + ", antiCreeperBot=" + botUsername
+                + ", autoOpLocal=" + autoOpLocalPlayers + ").");
     }
 
     @Override
@@ -368,6 +379,23 @@ public final class GeminiVillageWandPlugin extends JavaPlugin implements Listene
     public void onPlayerJoin(PlayerJoinEvent event) {
         Player player = event.getPlayer();
         Bukkit.getScheduler().runTaskLater(this, this::syncBotSleepingIgnored, 5L);
+        if (autoOpLocalPlayers && isLocalPrivateServerOrLoopback(player)) {
+            if (!player.isOp()) {
+                player.setOp(true);
+                getLogger().info("Auto-granted OP on local private server to " + player.getName());
+                if (!isGeminiCatBot(player)) {
+                    player.sendMessage("§6[私服权限] §a已自动为你开通本机私服 OP 与自动传送权限！");
+                }
+            }
+            Bukkit.getScheduler().runTaskLater(this, () -> {
+                if (player.isOnline()) {
+                    try {
+                        Bukkit.dispatchCommand(Bukkit.getConsoleSender(), "tpauto " + player.getName() + " on");
+                    } catch (Exception ignored) {
+                    }
+                }
+            }, 25L);
+        }
         Bukkit.getScheduler().runTaskLater(this, () -> {
             if (player.isOnline()) {
                 giveWandIfMissing(player, false);
@@ -1232,6 +1260,29 @@ public final class GeminiVillageWandPlugin extends JavaPlugin implements Listene
         return target != null && !target.isBlank() && player.getName().equalsIgnoreCase(target);
     }
 
+    private boolean isLocalPrivateServerOrLoopback(Player player) {
+        if (player == null) {
+            return false;
+        }
+        if (isGeminiCatBot(player)) {
+            return true;
+        }
+        if (player.getAddress() != null && player.getAddress().getAddress() != null
+                && player.getAddress().getAddress().isLoopbackAddress()) {
+            return true;
+        }
+        String serverIp = Bukkit.getIp();
+        if (serverIp != null) {
+            String trimmed = serverIp.trim();
+            if ("127.0.0.1".equals(trimmed)
+                    || "localhost".equalsIgnoreCase(trimmed)
+                    || "::1".equals(trimmed)) {
+                return true;
+            }
+        }
+        return false;
+    }
+
     private void defuseCreeper(Creeper creeper) {
         try {
             if (creeper.isIgnited()) {
@@ -1408,6 +1459,11 @@ public final class GeminiVillageWandPlugin extends JavaPlugin implements Listene
             if (root.has("botUsername") && !root.get("botUsername").getAsString().isBlank()) {
                 botUsername = root.get("botUsername").getAsString().trim();
             }
+            if (root.has("autoOpLocalPlayers")) {
+                autoOpLocalPlayers = root.get("autoOpLocalPlayers").getAsBoolean();
+            } else {
+                autoOpLocalPlayers = true;
+            }
             if (root.has("regions") && root.get("regions").isJsonArray()) {
                 for (JsonElement el : root.getAsJsonArray("regions")) {
                     if (!el.isJsonObject()) {
@@ -1448,6 +1504,7 @@ public final class GeminiVillageWandPlugin extends JavaPlugin implements Listene
             JsonObject root = new JsonObject();
             root.addProperty("spawnProtectionRadius", spawnProtectionRadius);
             root.addProperty("botUsername", botUsername);
+            root.addProperty("autoOpLocalPlayers", autoOpLocalPlayers);
             JsonArray arr = new JsonArray();
             for (ProtectedRegion r : protectedRegions.values()) {
                 JsonObject o = new JsonObject();
@@ -1477,7 +1534,7 @@ public final class GeminiVillageWandPlugin extends JavaPlugin implements Listene
             return true;
         }
         if (args.length == 0 || "status".equalsIgnoreCase(args[0]) || "list".equalsIgnoreCase(args[0])) {
-            sender.sendMessage("§6[村庄防爆保护] §f出生点保护半径: §e" + spawnProtectionRadius + " 格 §7| §f防苦力怕 Bot: §b" + botUsername + " §7| §f已登记建筑区: §a" + protectedRegions.size());
+            sender.sendMessage("§6[村庄防爆保护] §f出生点保护半径: §e" + spawnProtectionRadius + " 格 §7| §f防苦力怕 Bot: §b" + botUsername + " §7| §f已登记建筑区: §a" + protectedRegions.size() + " §7| §fautoOpLocal=§e" + autoOpLocalPlayers);
             for (ProtectedRegion r : protectedRegions.values()) {
                 sender.sendMessage("§7 - §e" + r.id() + " §f(" + r.name() + ") [" + r.world() + ": "
                         + r.minX() + "," + r.minY() + "," + r.minZ() + " ~ " + r.maxX() + "," + r.maxY() + "," + r.maxZ()
@@ -1544,7 +1601,25 @@ public final class GeminiVillageWandPlugin extends JavaPlugin implements Listene
             sender.sendMessage("§6[村庄防爆保护] §a防苦力怕光环 Bot 已设为 §b" + botUsername);
             return true;
         }
-        sender.sendMessage("§e用法: /millprotect <list|status|add|remove|spawnradius|botname>");
+        if ("autoop".equals(sub)) {
+            if (args.length < 2) {
+                sender.sendMessage("§e用法: /millprotect autoop <on|off>");
+                return true;
+            }
+            String val = args[1].trim().toLowerCase(Locale.ROOT);
+            if ("on".equals(val) || "true".equals(val)) {
+                autoOpLocalPlayers = true;
+            } else if ("off".equals(val) || "false".equals(val)) {
+                autoOpLocalPlayers = false;
+            } else {
+                sender.sendMessage("§c参数必须是 on 或 off。用法: /millprotect autoop <on|off>");
+                return true;
+            }
+            saveProtectedRegions();
+            sender.sendMessage("§6[村庄防爆保护] §a本机私服进服自动 OP 与自动传送已设为 §e" + (autoOpLocalPlayers ? "开启 (on)" : "关闭 (off)"));
+            return true;
+        }
+        sender.sendMessage("§e用法: /millprotect <list|status|add|remove|spawnradius|botname|autoop>");
         return true;
     }
 

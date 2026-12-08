@@ -43,17 +43,20 @@
 ## 🆕 核心进阶玩法系统
 
 ### 1. 🏰 千年村庄营造权杖（`/wand`）
-- 结合服务端插件 `GeminiVillageWand.jar` 与 Bot 端 `millenaireBuilder.js`，内置 **12 座多文化（诺曼 / 和风 / 拜占庭 / 玛雅 / 猫猫共享仓库）多等级蓝图**，并支持读取 `data/blueprints/*.{nbt,schem,json}` 自定义蓝图。
-- 在游戏内输入 `/wand` 领取「营造权杖」，右键空地即可选定朝向开建；右键已建成建筑底座可直接原址升至下一等级（Lv.0 → Lv.3）。
-- 施工分清场修基、主体蛇形逐格放置、门/床/火把/容器收尾三阶段，自动把新增箱子注册进共享仓库，支持断点续建、暂停与取消清理临时建材。
+- 结合服务端插件 `GeminiVillageWand.jar` 与 Bot 端 `millenaireBuilder.js`，内置 **41 套多文化多级蓝图**（覆盖诺曼 / 和风 / 拜占庭 / 玛雅 / 因纽特 / 印度 / 塞尔柱 / 猫猫共享仓库等文化，包含诺曼大房子、庄园与全文化住宅），配备 **54 格分页选择菜单**，并支持读取 `data/blueprints/*.{nbt,schem,json}` 自定义蓝图。
+- 在游戏内输入 `/wand` 领取「营造权杖」（进服未携带时自动补发），右键空地可自动让**大门朝向玩家**预览开建，支持**地下室**向下清场与施工；右键已建成建筑底座可直接原址升至下一等级（Lv.0 → Lv.3）。
+- 施工分清场修基、主体蛇形逐格放置、门/床/火把/容器收尾三阶段，自动把新增箱子注册进共享仓库；**诺曼商铺/工坊屋内箱子每小时自动补货**（`/millshop`），支持断点续建、暂停与取消清理临时建材。
+- **🏆 屠龙里程碑唯一单次「巴黎圣母院」奇观权杖（48×53×112）**：全服首次击杀末影龙后自动发放唯一单次「巴黎圣母院」奇观权杖（48×53×112），施工一次后消耗归档（`/millmarvel` 查看状态）。
+- **🛡️ 出生点/建筑防爆、驱离苦力怕与贴心体验**：`/millprotect` 自动保护出生点与已建建筑免受爆炸破坏，并在 `GeminiCat` 周围自动消除苦力怕引信并驱离；猫猫赠送美食（`/millfood`）或原生建筑方块（`/millblock`）时自动 `/tpa` 传到你身边、5 秒后自动 `/back` 返回原位；有人类玩家在线且未睡觉时严防 Bot 误跳夜；**本机私服进服自动授予 OP 与 `/tpauto on`** 并自动初始化 `players_sleeping_percentage 1`（可用 `/millprotect autoop <on|off>` 开关）。
 
 ### 2. ⚔️ OP 随身装备库与 64 铁自动铁套
 - 开启 `OP_SELF_KIT=true` 后，猫猫自带基础石质三件套（剑/斧/镐）+ 弓箭 + 钓竿；所有个人随身装备均附带 `vanishing_curse`（消失诅咒）与 `geminicat_personal` 标记，死亡不爆给玩家、不存入共享箱、不误转交玩家。
 - 一旦检测到共享箱子与随身背包汇总铁储量达到 `IRON_UPGRADE_THRESHOLD=64`（铁锭/粗铁按 1，铁块/粗铁块按 9），永久解锁并自动换装全套铁装备（铁剑/铁斧/铁镐/铁铲 + 铁头胸腿靴 + 盾牌）。
 
-### 3. 🎙️ Simple Voice Chat + 小米 `Mia` 近距离 3D 语音
+### 3. 🎙️ Simple Voice Chat + 可替换 TTS 语音接口（默认关闭小米 TTS）与近距离 3D 语音
 - 配合服务端 `voicechat-bukkit-2.6.27.jar` 与客户端 `voicechat-fabric-1.21.11-2.6.27.jar`，Bot 原生接入 Simple Voice Chat UDP 加密音声流与 48kHz Opus 编解码。
-- **3D 空间听觉门限**：只有主人靠近 `VOICE_HEAR_MAX_DISTANCE=20` 格内说话才会被小米 `mimo-v2.5-asr` 识别（低语模式 8 格），走远自动忽略；识别后猫猫以 `Mia` 音色（`mimo-v2.5-tts`）结合当前心情 `<style>` 语音回复，并支持玩家开口插话时 240ms 内立即打断播报（Barge-in）。
+- **可替换 TTS 语音接口（默认关闭）**：通过 `bot/src/ttsProvider.js` 抽象层提供热切换能力，默认 `TTS_ENABLED=false`、`TTS_PROVIDER=disabled`（不触发小米 TTS 或任何外部语音合成请求，保留 ASR 语音识别）；按需可在 `.env` 或控制面板切换为 `openai_compatible`（兼容 FishSpeech / CosyVoice / GPT-SoVITS / OpenAI `/v1/audio/speech`）、`http_custom`（自定义 HTTP JSON/音频流接口）或 `mimo`（小米 `Mia` 音色）。
+- **3D 空间听觉门限 & 回声防护**：只有主人靠近 `VOICE_HEAR_MAX_DISTANCE=20` 格内说话才会被识别（低语模式 8 格），走远自动忽略；内置扬声器外放回声防护与可选 Barge-in 打断播报。
 
 ### 4. 🛠️ 通用递归合成（`recursiveCraft.js`）
 - 不再硬编码单一配方：支持查询 Minecraft 1.21.11 全配方树并自动递归补齐中间产物（如原木 → 木板 → 木棍 → 工作台/工具/火把/桶/箱子），缺工作台时自动寻找附近或临时放置，并协同共享箱子借料。
@@ -107,8 +110,8 @@ flowchart TD
 > **复制给你的 AI Agent：**
 > `请帮我克隆 https://github.com/Baizhi-Angelica/mc-geminicat-companion 并严格按照仓库里的 AGENTS.md 全自动部署：配好本地 Paper 1.21.11 私服（含便携 Java 21 与 4 插件）、HMCL 启动器与 7 个 Fabric 1.21.11 Mod、紫发猫娘皮肤、MediaPipe 门控、GeminiCat Bot 和 3D 控制面板，并在本地生成「开玩点这里」一键启动文件夹，跑通实机验收后告诉我怎么开玩！`
 
-部署完成后，你本地会自动生成干净的 **`开玩点这里/`** 文件夹，以后每次开玩只需按编号双击：
-- **`0_GeminiCat控制面板.bat`** — 独立桌面窗口查看 3D 猫娘形象、背包/计划、切换备用 API、热调参数或一键回基地挂机
+仓库根目录已开箱自带 **`0_GeminiCat控制面板.bat`**，运行 `.\setup.ps1` 或完成全自动部署后也会在 **`开玩点这里/`** 自动生成全部快捷脚本，以后每次开玩只需按编号双击：
+- **`0_GeminiCat控制面板.bat`**（仓库根目录 & `开玩点这里/` 均自带）— 独立桌面窗口查看 3D 猫娘形象、背包/计划、切换备用 API / 可替换 TTS、热调参数或一键回基地挂机
 - **`1_启动私服与猫猫Bot.bat`** — 一个脚本自动拉起 Paper 1.21.11 私服 + Gatekeeper + GeminiCat 猫猫
 - **`2_HMCL-3.x.exe`** — 直接进游戏，多人列表已预设好 `127.0.0.1` 私服与全套 7 个 Mod
 - **`3_一键关闭全部.bat`** — 自动安全存档（`save-all` + `stop`）并关闭全部后台服务
@@ -123,7 +126,7 @@ flowchart TD
 git clone https://github.com/Baizhi-Angelica/mc-geminicat-companion.git
 cd mc-geminicat-companion
 
-# 安装 Bot 依赖、配置 Gatekeeper Python 虚拟环境并下载 165MB EmbeddingGemma 模型
+# 安装 Bot 依赖、配置 Gatekeeper Python 虚拟环境、下载 165MB EmbeddingGemma 模型并生成「开玩点这里/」快捷脚本
 .\setup.ps1
 ```
 
@@ -149,13 +152,13 @@ cd mc-geminicat-companion
 # 启动 Gatekeeper (127.0.0.1:8765) + GeminiCat Bot (127.0.0.1:8766)
 .\start_all.ps1
 
-# 启动独立桌面窗口版「GeminiCat 控制面板」(127.0.0.1:8780)
+# 启动独立桌面窗口版「GeminiCat 控制面板」(127.0.0.1:8780) —— 也可直接双击根目录自带的 0_GeminiCat控制面板.bat
 .\launch_panel.ps1
 ```
 
-> 💡 搭配本地 Paper 1.21.11 私服推荐设置：
-> - 服务端输入 `/gamerule minecraft:players_sleeping_percentage 1`，让单人躺床即可立刻跳过夜晚；
-> - 服务端配置 `EssentialsX`（设置 `use-bukkit-permissions: false` 与 `register-back-in-listener: true`），对双方执行 `/tpauto on`，即可享受 `tpwo` 零确认秒传体验；
+> 💡 搭配本地 Paper 1.21.11 私服说明：
+> - 安装了仓库内置的 **`GeminiVillageWand.jar`**（`paper_plugin_wand/build_plugin.ps1` 编译）后，插件会在开服时**自动设置 `gamerule minecraft:players_sleeping_percentage 1`**（且人类玩家在线醒着时不会误跳夜），并在本机回环私服进服时**自动授予 OP 与执行 `/tpauto on`**（`autoOpLocalPlayers=true`，可用 `/millprotect autoop <on|off>` 调整）；
+> - 服务端配置 `EssentialsX`（设置 `use-bukkit-permissions: false` 与 `register-back-in-listener: true`），即可享受 `tpwo` 与猫猫送礼自动 TP→5 秒→`/back` 的零确认秒传体验；
 > - `assets/skins/gemini_mc_skin_slim.png` 为内置紫发猫娘 Slim 皮肤原图，可通过 `SkinsRestorer` 挂载。
 
 ---
@@ -184,6 +187,7 @@ cd mc-geminicat-companion
 ```text
 mc-geminicat-companion/
 ├── AGENTS.md                 # AI Agent 全自动一键部署与实机验收手册
+├── 0_GeminiCat控制面板.bat    # 开箱即用的桌面控制面板快捷启动入口
 ├── assets/skins/             # 紫发猫娘 64x64 Slim 皮肤与 3D 预览图
 ├── bot/src/
 │   ├── index.js              # 主循环、在/离线生命周期、自动 TP、共享箱/设家巡检、本地控制桥
@@ -196,16 +200,17 @@ mc-geminicat-companion/
 │   ├── guide121.js           # 1.21.11 新玩法与可合成送礼道具知识库
 │   ├── contextManager.js     # 三明治覆写式上下文 + 准星指向提示 + 近期结果防复读 + 夜间安全提示
 │   ├── snapshot.js           # 环境快照、主人准星射线探测(playerLookingAt)与周遭设施探测
-│   ├── millenaireBuilder.js  # 千年村庄 14 蓝图与自定义 .nbt/.schem 旋转施工管理器（含35种古建方块）
-│   ├── millenaireFoods.js    # 千年村庄 20 种特色菜肴与饮品偶尔主动投喂（牛肚/炖肉等）
-│   ├── mimoSpeech.js         # 小米 MiMo Mia TTS (48kHz+LRU) / ASR 语音与多模态通信桥
+│   ├── millenaireBuilder.js  # 千年村庄 41 套蓝图与自定义 .nbt/.schem 旋转施工管理器（含大门朝向/地下室）
+│   ├── millenaireFoods.js    # 千年村庄特色菜肴与饮品主动投喂（自动 TP->5秒->/back）
+│   ├── mimoSpeech.js         # 小米 MiMo ASR 语音识别与多模态/Mia TTS 底层模块
+│   ├── ttsProvider.js        # 可替换 TTS 语音合成抽象层（默认 disabled 关闭小米 TTS，支持 OpenAI/HTTP/MiMo 热切）
 │   ├── miningPartner.js      # 下矿搭档（低光插火把、岩浆深坑预警、动物繁殖）
 │   ├── opKitManager.js       # OP 随身装备保护与满 64 铁自动晋级全套铁装备
 │   ├── recursiveCraft.js     # 通用配方树递归合成与工作台协同
 │   ├── structuredMemory.js   # 三分仓记忆（永久地标 / 40条共同经历 / 情绪语气衰减）
 │   ├── visionVlm.js          # 按需纯 JS 3D DDA 第一人称渲染 + mimo-v2.6-flash 视觉点评
-│   └── voiceChatClient.js    # Simple Voice Chat 2.6.27 UDP AES-128-GCM 音频收发、3D 距离门限与打断
-├── paper_plugin_wand/        # Paper 1.21.11 千年村庄营造权杖插件源码（/wand、/millfood、/millblock）(Barge-in)
+│   └── voiceChatClient.js    # Simple Voice Chat 2.6.27 UDP AES-128-GCM 音频收发、3D 距离门限、回声防护与打断
+├── paper_plugin_wand/        # Paper 1.21.11 营造权杖/防爆/商铺补货/巴黎圣母院奇观/本机自动OP插件源码
 ├── gatekeeper/
 │   ├── server.py             # MediaPipe 1.3.0 DecisionMaker FastAPI 服务 (~46ms CPU)
 │   └── requirements.txt
