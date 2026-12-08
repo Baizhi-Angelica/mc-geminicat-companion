@@ -524,6 +524,29 @@ function sleep(ms) {
   return new Promise((resolve) => setTimeout(resolve, ms));
 }
 
+export function sleepWithAbort(ms, signal) {
+  checkAborted(signal);
+  const delay = Math.max(0, Number(ms) || 0);
+  if (delay === 0) return Promise.resolve();
+  return new Promise((resolve, reject) => {
+    let timer = null;
+    const onAbort = () => {
+      if (timer) {
+        clearTimeout(timer);
+        timer = null;
+      }
+      const err = new Error('Macro aborted');
+      err.name = 'AbortError';
+      reject(err);
+    };
+    signal?.addEventListener('abort', onAbort, { once: true });
+    timer = setTimeout(() => {
+      signal?.removeEventListener('abort', onAbort);
+      resolve();
+    }, delay);
+  });
+}
+
 function checkAborted(signal) {
   if (signal?.aborted) {
     const err = new Error('Macro aborted');
@@ -1822,11 +1845,15 @@ export async function goHomeMacro(bot, { baseState } = {}) {
 }
 
 /** 自主返回上一个位置 (/back) */
-export async function goBackMacro(bot) {
+export async function goBackMacro(bot, { waitMs = 1200, signal } = {}) {
   bot.chat('/back');
-  await sleep(1200);
+  await sleepWithAbort(waitMs, signal);
   console.log('[Macro:back] 已执行 /back 返回上一处位置');
   return { ok: true };
+}
+
+export async function backMacro(bot, opts = {}) {
+  return await goBackMacro(bot, opts);
 }
 
 /** 插火把照明宏：背包没火把时会先尝试用煤+木棍现搓 */
@@ -1995,80 +2022,247 @@ export async function defendNearbyHostiles(bot, { maxRange = 10, protectPlayer, 
   }
 }
 
-/** 递交物品宏：支持单品名或 "all"/"材料" 批量把多余资源丢给玩家 */
-export async function giveMacro(bot, { item, count = 1, player, baseState, signal } = {}) {
+function findPlayerRecord(bot, targetName) {
+  const players = bot?.players ?? {};
+  if (targetName && players[targetName]) {
+    return players[targetName];
+  }
+  if (targetName) {
+    const lower = String(targetName).toLowerCase();
+    const matched = Object.values(players).find(
+      (p) => p?.username && p.username.toLowerCase() === lower
+    );
+    if (matched) return matched;
+  }
+  return null;
+}
+
+/**
+ * 赠送物品前靠近目标玩家：若距离 > nearDistance 或实体未加载，先 /tpa（轮询 tpaWaitMs），
+ * 仍未到位则降级 /minecraft:tp（轮询 tpFallbackWaitMs），由 Essentials 自动记录 /back 坐标。
+ */
+export async function teleportNearPlayerForGift(
+  bot,
+  targetName,
+  { nearDistance = 6, tpaWaitMs = 1500, tpFallbackWaitMs = 1500, signal } = {}
+) {
+  checkAborted(signal);
+  const resolvedName = findPlayerRecord(bot, targetName)?.username || targetName;
+
+  const getDist = () => {
+    const ent = findPlayerRecord(bot, resolvedName)?.entity;
+    if (ent?.position && bot.entity?.position) {
+      return bot.entity.position.distanceTo(ent.position);
+    }
+    return Infinity;
+  };
+
+  const initialDist = getDist();
+  if (initialDist <= nearDistance) {
+    return { ok: true, teleported: false, dist: initialDist };
+  }
+
+  const startPos = bot.entity?.position?.clone?.() ?? null;
+  if (startPos) {
+    // 保留起始位置快照以便日志排查；Essentials 会自动在 /tpa 与 /minecraft:tp 时登记 /back
+    console.log(
+      `[Macro:give] 玩家 ${resolvedName} 距离过远/未加载 (${Number.isFinite(initialDist) ? initialDist.toFixed(1) : '∞'} 格)，尝试 /tpa 传送`
+    );
+  }
+
+  bot.chat(`/tpa ${resolvedName}`);
+  const tpaDeadline = Date.now() + Math.max(0, tpaWaitMs);
+  while (Date.now() < tpaDeadline) {
+    checkAborted(signal);
+    const curDist = getDist();
+    if (curDist <= nearDistance) {
+      return { ok: true, teleported: true, dist: curDist };
+    }
+    const stepMs = Math.min(100, Math.max(10, tpaDeadline - Date.now()));
+    await sleepWithAbort(stepMs, signal);
+  }
+
+  let postTpaDist = getDist();
+  if (postTpaDist > nearDistance) {
+    bot.chat(`/minecraft:tp ${bot.username} ${resolvedName}`);
+    const fbDeadline = Date.now() + Math.max(0, tpFallbackWaitMs);
+    while (Date.now() < fbDeadline) {
+      checkAborted(signal);
+      const curDist = getDist();
+      if (curDist <= nearDistance) {
+        return { ok: true, teleported: true, dist: curDist };
+      }
+      const stepMs = Math.min(100, Math.max(10, fbDeadline - Date.now()));
+      await sleepWithAbort(stepMs, signal);
+    }
+    postTpaDist = getDist();
+  }
+
+  return { ok: postTpaDist <= nearDistance, teleported: true, dist: postTpaDist };
+}
+
+/** 递交物品宏：支持单品名或 "all"/"材料" 批量把多余资源丢给玩家（超距时自动 /tpa -> 丢物 -> 等待 -> /back） */
+export async function giveMacro(bot, { item, count = 1, player, baseState, waitAfterGiftMs = 5000, signal } = {}) {
   checkAborted(signal);
   const raw = String(item || '').trim().toLowerCase();
   const isGiveAll = raw === 'all' || raw === 'all_resources' || raw === '材料' || raw === '资源' || raw === '东西';
   const ironKitUnlocked = Boolean(baseState?.isIronKitUnlocked?.());
 
-  let targetEntity = player ? bot.players[player]?.entity : null;
-  if (!targetEntity) {
-    const anyPlayer = Object.values(bot.players).find(
-      (p) => p.username !== bot.username && p.entity
-    );
-    targetEntity = anyPlayer?.entity ?? null;
+  let targetPlayerObj = player ? findPlayerRecord(bot, player) : null;
+  if (targetPlayerObj && targetPlayerObj.username === bot.username) {
+    targetPlayerObj = null;
+  }
+  if (!targetPlayerObj) {
+    targetPlayerObj =
+      Object.values(bot.players ?? {}).find(
+        (p) => p?.username && p.username !== bot.username
+      ) ?? null;
   }
 
-  if (!targetEntity) {
-    console.log('[Macro:give] 附近看不到目标玩家');
-    return { ok: false, reason: 'player_not_visible', item: raw };
+  if (!targetPlayerObj) {
+    console.log('[Macro:give] 目标玩家不在线');
+    return { ok: false, reason: 'player_offline', item: raw };
   }
 
-  if (bot.entity.position.distanceTo(targetEntity.position) > 3.5) {
-    await gotoWithAbort(
-      bot,
-      new GoalNear(targetEntity.position.x, targetEntity.position.y, targetEntity.position.z, 2),
-      { allowClearFoliage: true, signal }
-    );
-  }
-  await bot.lookAt(targetEntity.position.offset(0, 1.4, 0), true);
+  // 传送前先校验并锁定要赠送的物品，避免空手白跑一趟
+  let itemsToGiveAll = [];
+  let invItem = null;
+  let giveCount = 0;
 
   if (isGiveAll) {
-    let tossed = 0;
-    for (const invItem of bot.inventory.items()) {
-      checkAborted(signal);
-      if (
-        isEssentialBotItem(invItem.name) ||
-        isProtectedPersonalGear(invItem, { ironKitUnlocked }) ||
-        hasBuildTag(invItem)
-      ) {
-        continue;
-      }
-      await bot.toss(invItem.type, null, invItem.count);
-      tossed += invItem.count;
-      await sleep(120);
+    itemsToGiveAll = (bot.inventory?.items?.() ?? []).filter(
+      (i) =>
+        !isEssentialBotItem(i.name) &&
+        !isProtectedPersonalGear(i, { ironKitUnlocked }) &&
+        !hasBuildTag(i)
+    );
+    if (!itemsToGiveAll.length) {
+      console.log('[Macro:give] 背包里没有可批量递交的多余资源');
+      return { ok: false, reason: 'no_items_to_give', item: 'resources', count: 0 };
     }
-    console.log(`[Macro:give] 已批量递交多余资源共 ${tossed} 个`);
-    return { ok: tossed > 0, item: 'resources', count: tossed };
+  } else {
+    const itemName = resolveItemName(item);
+    const matching = (bot.inventory?.items?.() ?? []).filter(
+      (i) => i.name === itemName || i.name.includes(itemName)
+    );
+    if (!matching.length) {
+      console.log(`[Macro:give] 背包里没有 ${itemName}`);
+      return { ok: false, reason: 'item_not_in_inventory', item: itemName };
+    }
+
+    // 优先递交非随身 OP / 非建造材料的普通物品；若只有随身个人装备则拒绝交出
+    invItem = matching.find(
+      (i) => !isProtectedPersonalGear(i, { ironKitUnlocked }) && !hasBuildTag(i)
+    );
+    if (!invItem && matching.length > 1) {
+      invItem = matching.find((i) => !isPersonalOpTagged(i) && !hasBuildTag(i));
+    }
+    if (!invItem) {
+      const blockedItem = matching.find((i) => isProtectedPersonalGear(i, { ironKitUnlocked })) || matching[0];
+      console.log(`[Macro:give] 拒绝交出随身自用装备: ${blockedItem.name}`);
+      return { ok: false, reason: 'personal_op_gear', item: blockedItem.name };
+    }
+    giveCount = Math.min(invItem.count, Math.max(1, Number(count) || 1));
   }
 
-  const itemName = resolveItemName(item);
-  const matching = bot.inventory.items().filter(
-    (i) => i.name === itemName || i.name.includes(itemName)
-  );
-  if (!matching.length) {
-    console.log(`[Macro:give] 背包里没有 ${itemName}`);
-    return { ok: false, reason: 'item_not_in_inventory', item: itemName };
+  const getTargetEntity = () =>
+    findPlayerRecord(bot, targetPlayerObj.username)?.entity ?? targetPlayerObj.entity ?? null;
+  const getTargetDist = () => {
+    const ent = getTargetEntity();
+    if (!ent?.position || !bot.entity?.position) return Infinity;
+    return bot.entity.position.distanceTo(ent.position);
+  };
+
+  let teleported = false;
+  if (getTargetDist() > 6) {
+    const tpRes = await teleportNearPlayerForGift(bot, targetPlayerObj.username, {
+      nearDistance: 6,
+      signal,
+    });
+    teleported = Boolean(tpRes?.teleported);
+    if (!tpRes?.ok) {
+      if (teleported) {
+        await backMacro(bot).catch(() => {});
+      }
+      console.log(`[Macro:give] 传送后仍无法接近玩家 ${targetPlayerObj.username}，取消丢出以免掉在空地`);
+      return { ok: false, reason: 'player_not_reachable', item: isGiveAll ? 'resources' : invItem.name };
+    }
   }
 
-  // 优先递交非随身 OP / 非建造材料的普通物品；若只有随身个人装备则拒绝交出
-  let invItem = matching.find(
-    (i) => !isProtectedPersonalGear(i, { ironKitUnlocked }) && !hasBuildTag(i)
-  );
-  if (!invItem && matching.length > 1) {
-    invItem = matching.find((i) => !isPersonalOpTagged(i) && !hasBuildTag(i));
-  }
-  if (!invItem) {
-    const blockedItem = matching.find((i) => isProtectedPersonalGear(i, { ironKitUnlocked })) || matching[0];
-    console.log(`[Macro:give] 拒绝交出随身自用装备: ${blockedItem.name}`);
-    return { ok: false, reason: 'personal_op_gear', item: blockedItem.name };
+  if (getTargetDist() > 3.2) {
+    const ent = getTargetEntity();
+    if (ent?.position) {
+      try {
+        await gotoWithAbort(
+          bot,
+          new GoalNear(ent.position.x, ent.position.y, ent.position.z, 2),
+          {
+            allowClearFoliage: true,
+            timeoutMs: 4500,
+            stuckTimeoutMs: 1800,
+            signal,
+          }
+        );
+      } catch (err) {
+        if (err?.name === 'AbortError' || signal?.aborted) throw err;
+      }
+    }
   }
 
-  const giveCount = Math.min(invItem.count, Math.max(1, Number(count) || 1));
-  await bot.toss(invItem.type, null, giveCount);
-  console.log(`[Macro:give] 已递交 ${invItem.name} x${giveCount}`);
-  return { ok: true, item: invItem.name, count: giveCount };
+  // 丢出前再次确认最终距离 <= 6 格，绝不往空地乱丢
+  if (getTargetDist() > 6) {
+    if (teleported) {
+      await backMacro(bot).catch(() => {});
+    }
+    console.log(`[Macro:give] 玩家 ${targetPlayerObj.username} 已离开 6 格范围，取消丢出`);
+    return { ok: false, reason: 'player_not_reachable', item: isGiveAll ? 'resources' : invItem.name };
+  }
+
+  const finalEntity = getTargetEntity();
+  if (finalEntity?.position) {
+    await bot.lookAt(finalEntity.position.offset(0, 1.4, 0), true);
+  }
+
+  let tossedTotal = 0;
+  if (isGiveAll) {
+    for (const extraItem of itemsToGiveAll) {
+      checkAborted(signal);
+      await bot.toss(extraItem.type, null, extraItem.count);
+      tossedTotal += extraItem.count;
+      await sleepWithAbort(120, signal);
+    }
+    console.log(`[Macro:give] 已批量递交多余资源共 ${tossedTotal} 个`);
+  } else {
+    await bot.toss(invItem.type, null, giveCount);
+    tossedTotal = giveCount;
+    console.log(`[Macro:give] 已递交 ${invItem.name} x${giveCount}`);
+  }
+
+  if (teleported) {
+    console.log(
+      `[Macro:give] 已传送赠送完毕，等待 ${Math.round(waitAfterGiftMs / 1000)} 秒后 /back 返回原位...`
+    );
+    await sleepWithAbort(waitAfterGiftMs, signal);
+    await backMacro(bot);
+  }
+
+  if (isGiveAll) {
+    return {
+      ok: tossedTotal > 0,
+      item: 'resources',
+      count: tossedTotal,
+      teleported,
+      returnedBack: teleported,
+    };
+  }
+
+  return {
+    ok: true,
+    item: invItem.name,
+    count: giveCount,
+    teleported,
+    returnedBack: teleported,
+  };
 }
 
 /** 寻路宏：前往坐标或指定玩家 */

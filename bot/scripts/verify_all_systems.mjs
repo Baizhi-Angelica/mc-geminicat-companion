@@ -28,12 +28,15 @@ import {
   transformLocalCoords,
 } from '../src/millenaireBuilder.js';
 import {
+  giveMacro,
   isEngageableHostile,
   isHostileThreatEntity,
+  mineMacro,
   NON_ENGAGEABLE_HOSTILES,
   normalizeItemEnchants,
   patchBotDigTimeFor121,
 } from '../src/macros.js';
+import { giftMillenaireFood } from '../src/millenaireFoods.js';
 import * as choresMod from '../src/chores.js';
 import {
   normalizeEchoText,
@@ -843,6 +846,323 @@ async function checkChoresNullSafety() {
   return { fishingWaterId: waterId, selectedWater: [2, 63, 2] };
 }
 
+async function checkMineAndFishEndToEnd() {
+  const mcData = minecraftData('1.21.11');
+  const makeBlock = (name, pos) => ({
+    name,
+    type: mcData.blocksByName[name]?.id ?? 1,
+    position: pos.clone(),
+    boundingBox: name === 'air' ? 'empty' : 'block',
+    digTime(heldItemType, creative, inWater, notOnGround, enchantments = []) {
+      assert.ok(Array.isArray(enchantments), 'enchantments passed to block.digTime must be iterable array');
+      assert.ok(heldItemType > 0, 'Expected valid tool item type');
+      assert.equal(creative, false);
+      assert.equal(inWater, false);
+      assert.equal(notOnGround, false);
+      return 80;
+    },
+  });
+
+  // 1) Tree chopping + 2) Ore mining with MC 1.21.11 non-iterable enchants
+  const blockMap = new Map([
+    ['2,64,0', makeBlock('oak_log', new Vec3(2, 64, 0))],
+    ['2,65,0', makeBlock('oak_log', new Vec3(2, 65, 0))],
+    ['-2,64,0', makeBlock('coal_ore', new Vec3(-2, 64, 0))],
+    ['-1,64,0', makeBlock('air', new Vec3(-1, 64, 0))], // exposed to air
+    ['2,63,2', makeBlock('water', new Vec3(2, 63, 2))],
+    ['2,64,2', makeBlock('air', new Vec3(2, 64, 2))],
+  ]);
+
+  const axeItem = {
+    name: 'stone_axe',
+    type: mcData.itemsByName.stone_axe.id,
+    count: 1,
+    enchants: { enchantments: [{ id: 10, level: 1 }] },
+  };
+  const pickItem = {
+    name: 'stone_pickaxe',
+    type: mcData.itemsByName.stone_pickaxe.id,
+    count: 1,
+    enchants: { enchantments: [{ id: 10, level: 1 }] },
+  };
+  const rodItem = {
+    name: 'fishing_rod',
+    type: mcData.itemsByName.fishing_rod.id,
+    count: 1,
+  };
+
+  let fishCastCount = 0;
+  const mockBot = {
+    username: 'GeminiCat',
+    registry: mcData,
+    entity: { position: new Vec3(0, 64, 0), isInWater: false, onGround: true, effects: {} },
+    entities: {},
+    game: { gameMode: 'survival' },
+    heldItem: null,
+    inventory: {
+      items: () => [axeItem, pickItem, rodItem],
+      slots: {},
+    },
+    getEquipmentDestSlot: () => 5,
+    pathfinder: { setGoal() {}, goto: async () => {} },
+    setControlState() {},
+    clearControlStates() {},
+    canDigBlock: () => true,
+    digTime() {
+      throw new TypeError('enchantments is not iterable');
+    },
+    findBlocks({ matching }) {
+      const idSet = new Set(Array.isArray(matching) ? matching : [matching]);
+      const out = [];
+      for (const blk of blockMap.values()) {
+        if (typeof matching === 'function' ? matching(blk) : idSet.has(blk.type)) {
+          out.push(blk.position.clone());
+        }
+      }
+      return out;
+    },
+    blockAt(pos) {
+      if (!pos) return null;
+      const key = `${Math.floor(pos.x)},${Math.floor(pos.y)},${Math.floor(pos.z)}`;
+      return blockMap.get(key) || makeBlock('air', pos);
+    },
+    async equip(item) {
+      mockBot.heldItem = item;
+    },
+    async lookAt() {},
+    async dig(block) {
+      const dt = mockBot.digTime(block);
+      assert.ok(Number.isFinite(dt) && dt > 0);
+      const key = `${block.position.x},${block.position.y},${block.position.z}`;
+      blockMap.set(key, makeBlock('air', block.position));
+    },
+    async fish() {
+      fishCastCount += 1;
+    },
+  };
+
+  const chopRes = await mineMacro(mockBot, { target: 'log', count: 2 });
+  assert.equal(chopRes.ok, true, `Expected chop ok, got ${JSON.stringify(chopRes)}`);
+  assert.equal(chopRes.mined, 2, `Expected 2 logs chopped, got ${chopRes.mined}`);
+  assert.equal(mockBot._digTimePatched121, true);
+
+  const oreRes = await mineMacro(mockBot, { target: 'coal', count: 1 });
+  assert.equal(oreRes.ok, true, `Expected coal mining ok, got ${JSON.stringify(oreRes)}`);
+  assert.equal(oreRes.mined, 1, `Expected 1 coal_ore mined, got ${oreRes.mined}`);
+
+  const fishRes = await choresMod.runFishingChore(mockBot, { maxCasts: 1 });
+  assert.equal(fishRes.ok, true, `Expected fishing ok, got ${JSON.stringify(fishRes)}`);
+  assert.equal(fishRes.casts, 1);
+  assert.equal(fishCastCount, 1);
+
+  return {
+    choppedLogs: chopRes.mined,
+    minedCoalOre: oreRes.mined,
+    fishedCasts: fishRes.casts,
+  };
+}
+
+async function checkGiftTeleportAndBack() {
+  const mcData = minecraftData('1.21.11');
+
+  // 1) giveMacro when player is 40 blocks away -> /tpa -> toss -> wait -> /back
+  {
+    const events = [];
+    const diamondItem = { name: 'diamond', type: mcData.itemsByName.diamond.id, count: 3, slot: 9 };
+    const bot = {
+      username: 'GeminiCat',
+      registry: mcData,
+      entity: { position: new Vec3(0, 64, 0) },
+      players: {
+        OwnerPlayer: {
+          username: 'OwnerPlayer',
+          entity: { position: new Vec3(40, 64, 0), height: 1.8 },
+        },
+      },
+      inventory: { items: () => [diamondItem] },
+      pathfinder: { setGoal() {}, goto: async () => {} },
+      chat(msg) {
+        events.push({ kind: 'chat', msg });
+        if (msg === '/tpa OwnerPlayer') {
+          bot.entity.position = new Vec3(38, 64, 0);
+        } else if (msg === '/back') {
+          bot.entity.position = new Vec3(0, 64, 0);
+        }
+      },
+      async lookAt() {
+        events.push({ kind: 'lookAt' });
+      },
+      async toss(type, _meta, count) {
+        events.push({
+          kind: 'toss',
+          type,
+          count,
+          dist: bot.entity.position.distanceTo(bot.players.OwnerPlayer.entity.position),
+        });
+      },
+    };
+
+    const res = await giveMacro(bot, {
+      item: 'diamond',
+      count: 2,
+      player: 'OwnerPlayer',
+      waitAfterGiftMs: 20,
+    });
+    assert.equal(res.ok, true);
+    assert.equal(res.teleported, true);
+    assert.equal(res.returnedBack, true);
+    assert.equal(res.count, 2);
+
+    const tpaIdx = events.findIndex((e) => e.kind === 'chat' && e.msg === '/tpa OwnerPlayer');
+    const tossIdx = events.findIndex((e) => e.kind === 'toss');
+    const backIdx = events.findIndex((e) => e.kind === 'chat' && e.msg === '/back');
+    assert.ok(tpaIdx >= 0, 'Expected /tpa OwnerPlayer command');
+    assert.ok(tossIdx > tpaIdx, 'Expected toss AFTER /tpa arrival');
+    assert.ok(backIdx > tossIdx, 'Expected /back AFTER toss');
+    assert.ok(events[tossIdx].dist <= 6, 'Expected toss within 6 blocks');
+    assert.equal(bot.entity.position.x, 0, 'Expected bot returned to start X after /back');
+  }
+
+  // 2) giveMacro when player is already 2 blocks away -> NO /tpa, NO /back
+  {
+    const chats = [];
+    let tossCount = 0;
+    const diamondItem = { name: 'diamond', type: mcData.itemsByName.diamond.id, count: 2, slot: 9 };
+    const bot = {
+      username: 'GeminiCat',
+      registry: mcData,
+      entity: { position: new Vec3(0, 64, 0) },
+      players: {
+        OwnerPlayer: {
+          username: 'OwnerPlayer',
+          entity: { position: new Vec3(2, 64, 0), height: 1.8 },
+        },
+      },
+      inventory: { items: () => [diamondItem] },
+      chat(msg) {
+        chats.push(msg);
+      },
+      async lookAt() {},
+      async toss() {
+        tossCount += 1;
+      },
+    };
+    const res = await giveMacro(bot, {
+      item: 'diamond',
+      count: 1,
+      player: 'OwnerPlayer',
+      waitAfterGiftMs: 20,
+    });
+    assert.equal(res.ok, true);
+    assert.equal(res.teleported, false);
+    assert.equal(res.returnedBack, false);
+    assert.equal(tossCount, 1);
+    assert.equal(chats.some((c) => c.startsWith('/tpa') || c === '/back'), false);
+  }
+
+  // 3) giveMacro when player stays unreachable after TP -> NEVER toss
+  {
+    const chats = [];
+    let tossCalls = 0;
+    const diamondItem = { name: 'diamond', type: mcData.itemsByName.diamond.id, count: 1, slot: 9 };
+    const bot = {
+      username: 'GeminiCat',
+      registry: mcData,
+      entity: { position: new Vec3(0, 64, 0) },
+      players: {
+        OwnerPlayer: {
+          username: 'OwnerPlayer',
+          entity: null,
+        },
+      },
+      inventory: { items: () => [diamondItem] },
+      chat(msg) {
+        chats.push(msg);
+      },
+      async lookAt() {},
+      async toss() {
+        tossCalls += 1;
+      },
+    };
+    const res = await giveMacro(bot, {
+      item: 'diamond',
+      count: 1,
+      player: 'OwnerPlayer',
+      waitAfterGiftMs: 20,
+    });
+    assert.equal(res.ok, false);
+    assert.equal(res.reason, 'player_not_reachable');
+    assert.equal(tossCalls, 0, 'Must NEVER toss onto empty ground when player unreachable');
+    assert.ok(chats.includes('/tpa OwnerPlayer'));
+    assert.ok(chats.includes('/minecraft:tp GeminiCat OwnerPlayer'));
+  }
+
+  // 4) giftMillenaireFood when owner entity is unloaded -> /millfood bot -> /tpa -> tossStack -> wait -> /back
+  {
+    const events = [];
+    const invItems = [];
+    const bot = {
+      username: 'GeminiCat',
+      registry: mcData,
+      entity: { position: new Vec3(0, 64, 0) },
+      players: {
+        OwnerPlayer: {
+          username: 'OwnerPlayer',
+          entity: null,
+        },
+      },
+      inventory: { items: () => invItems },
+      pathfinder: { setGoal() {}, goto: async () => {} },
+      chat(msg) {
+        events.push({ kind: 'chat', msg });
+        if (msg.startsWith('/millfood GeminiCat ')) {
+          invItems.push({
+            name: 'cooked_beef',
+            type: mcData.itemsByName.cooked_beef.id,
+            count: 2,
+            slot: 10,
+            custom_data: { mill_food: 1, tripes: 1 },
+          });
+        } else if (msg === '/tpa OwnerPlayer') {
+          bot.players.OwnerPlayer.entity = { position: new Vec3(100, 64, 0), height: 1.8 };
+          bot.entity.position = new Vec3(98, 64, 0);
+        } else if (msg === '/back') {
+          bot.entity.position = new Vec3(0, 64, 0);
+        }
+      },
+      async equip() {},
+      async lookAt() {},
+      async tossStack(item) {
+        events.push({ kind: 'tossStack', itemName: item.name, count: item.count });
+      },
+    };
+
+    const foodRes = await giftMillenaireFood(bot, {
+      query: 'tripes',
+      ownerName: 'OwnerPlayer',
+      waitAfterGiftMs: 20,
+    });
+    assert.equal(foodRes.ok, true);
+    assert.equal(foodRes.deliveredMode, 'tp_tossed_back');
+    assert.equal(foodRes.teleported, true);
+    assert.equal(foodRes.returnedBack, true);
+
+    const tpaIdx = events.findIndex((e) => e.kind === 'chat' && e.msg === '/tpa OwnerPlayer');
+    const tossIdx = events.findIndex((e) => e.kind === 'tossStack');
+    const backIdx = events.findIndex((e) => e.kind === 'chat' && e.msg === '/back');
+    assert.ok(tpaIdx >= 0);
+    assert.ok(tossIdx > tpaIdx);
+    assert.ok(backIdx > tossIdx);
+  }
+
+  return {
+    giveRemoteTpBackVerified: true,
+    giveNearbyNoTpVerified: true,
+    giveUnreachableNoTossVerified: true,
+    millFoodTpBackVerified: true,
+  };
+}
+
 function buildSyntheticMono24kWav(durationMs = 120) {
   const sampleRate = 24000;
   const sampleCount = Math.floor((sampleRate * durationMs) / 1000);
@@ -1055,6 +1375,8 @@ async function main() {
     report.checks.voiceEchoFilter = checkVoiceEchoFilter();
     report.checks.digTime121Patch = check121DigTimePatch();
     report.checks.choresNullSafety = await checkChoresNullSafety();
+    report.checks.mineAndFishEndToEnd = await checkMineAndFishEndToEnd();
+    report.checks.giftTeleportAndBack = await checkGiftTeleportAndBack();
     report.checks.pluggableTts = await checkPluggableTtsProvider();
     if (runLiveMimo) {
       report.checks.liveMiMo = await checkLiveMiMoRoundTrip();

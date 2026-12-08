@@ -9,7 +9,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import pathfinderPkg from 'mineflayer-pathfinder';
-import { gotoWithAbort } from './macros.js';
+import { gotoWithAbort, teleportNearPlayerForGift, backMacro, sleepWithAbort } from './macros.js';
 import { ensureCommandFeedbackDisabled, hasCustomDataFlag } from './opKitManager.js';
 
 const { goals } = pathfinderPkg;
@@ -196,11 +196,11 @@ function buildWarmGiftLine(food, { reason, buildingName } = {}) {
 }
 
 /**
- * 给玩家亲手递上一份千年村庄特色美食/饮品
+ * 给玩家亲手递上一份千年村庄特色美食/饮品（超距或未加载时自动 /tpa -> 丢出 -> 等待 -> /back）
  */
 export async function giftMillenaireFood(
   bot,
-  { query = '', culture = '', reason = 'cozy', buildingName = '', ownerName = '', say, bodyLanguage, structuredMemory, signal } = {}
+  { query = '', culture = '', reason = 'cozy', buildingName = '', ownerName = '', say, bodyLanguage, structuredMemory, waitAfterGiftMs = 5000, signal } = {}
 ) {
   checkAborted(signal);
   if (!bot?.entity || !bot.username) {
@@ -220,18 +220,11 @@ export async function giftMillenaireFood(
   const count = food.id === 'inuitmeatystew' || food.id === 'tripes' ? 2 : 1;
   ensureCommandFeedbackDisabled(bot);
 
-  // 若主人不在视野实体的渲染范围内，直接远程发送到主人背包避免空气抛丢
-  if (!owner.entity) {
-    bot.chat(`/millfood ${owner.name} ${food.id} ${count}`);
-    say?.(buildWarmGiftLine(food, { reason, buildingName }));
-    if (reason === 'housewarming' || reason === 'low_hp') {
-      structuredMemory?.addEpisode?.(
-        `给 ${owner.name} 送了千年村庄特色料理「${food.zhName}」(${reason})`,
-        { title: '美食投喂', mood: 'happy' }
-      );
+  const recordFoodMemory = (msg) => {
+    if (reason === 'housewarming' || reason === 'low_hp' || reason === 'owner_request') {
+      structuredMemory?.addEpisode?.(msg, { title: '美食投喂', mood: 'happy' });
     }
-    return { ok: true, food, count, deliveredMode: 'remote' };
-  }
+  };
 
   const preSlotCounts = new Map();
   for (const it of bot.inventory?.items?.() ?? []) {
@@ -249,14 +242,40 @@ export async function giftMillenaireFood(
     const items = bot.inventory?.items?.() ?? [];
     foodItem = items.find((it) => isMillenaireFoodItem(it, food, preSlotCounts));
     if (foodItem) break;
-    await sleep(60);
+    await sleepWithAbort(60, signal);
   }
 
   if (!foodItem) {
     // 若背包已满未能收到，直接发到主人背包作为兜底
     bot.chat(`/millfood ${owner.name} ${food.id} ${count}`);
     say?.(buildWarmGiftLine(food, { reason, buildingName }));
+    recordFoodMemory(`给 ${owner.name} 送了千年村庄特色料理「${food.zhName}」(${reason})`);
     return { ok: true, food, count, deliveredMode: 'fallback_direct' };
+  }
+
+  const getOwnerEntityFresh = () => resolveOwnerTarget(bot, owner.name).entity;
+  const getOwnerDist = () => {
+    const ent = getOwnerEntityFresh();
+    if (!ent?.position || !bot.entity?.position) return Infinity;
+    return bot.entity.position.distanceTo(ent.position);
+  };
+
+  let teleported = false;
+  if (getOwnerDist() > 6) {
+    const tpRes = await teleportNearPlayerForGift(bot, owner.name, {
+      nearDistance: 6,
+      signal,
+    });
+    teleported = Boolean(tpRes?.teleported);
+    if (!tpRes?.ok) {
+      bot.chat(`/millfood ${owner.name} ${food.id} ${count}`);
+      say?.(buildWarmGiftLine(food, { reason, buildingName }));
+      recordFoodMemory(`给 ${owner.name} 送了千年村庄特色料理「${food.zhName}」(${reason})`);
+      if (teleported) {
+        await backMacro(bot).catch(() => {});
+      }
+      return { ok: true, food, count, deliveredMode: 'remote_fallback' };
+    }
   }
 
   try {
@@ -265,7 +284,7 @@ export async function giftMillenaireFood(
     // ignore equip race
   }
 
-  const ownerEntity = resolveOwnerTarget(bot, owner.name).entity;
+  const ownerEntity = getOwnerEntityFresh();
   if (ownerEntity?.position) {
     const dist = bot.entity.position.distanceTo(ownerEntity.position);
     if (dist > 2.8) {
@@ -275,9 +294,9 @@ export async function giftMillenaireFood(
           new GoalNear(ownerEntity.position.x, ownerEntity.position.y, ownerEntity.position.z, 2),
           {
             allowClearFoliage: true,
-            timeoutMs: 8000,
+            timeoutMs: 4500,
             thinkTimeout: 1200,
-            stuckTimeoutMs: 2200,
+            stuckTimeoutMs: 1800,
             signal,
           }
         );
@@ -285,11 +304,22 @@ export async function giftMillenaireFood(
         if (err?.name === 'AbortError' || signal?.aborted) throw err;
       }
     }
+  }
 
-    const latestOwner = resolveOwnerTarget(bot, owner.name).entity;
-    const eyeTarget = latestOwner?.position
-      ? latestOwner.position.offset(0, (latestOwner.height || 1.8) * 0.85, 0)
-      : ownerEntity.position.offset(0, 1.5, 0);
+  // 抛丢前再次确认主人在 6 格内，绝不往空地抛丢
+  if (getOwnerDist() > 6) {
+    bot.chat(`/millfood ${owner.name} ${food.id} ${count}`);
+    say?.(buildWarmGiftLine(food, { reason, buildingName }));
+    recordFoodMemory(`给 ${owner.name} 送了千年村庄特色料理「${food.zhName}」(${reason})`);
+    if (teleported) {
+      await backMacro(bot).catch(() => {});
+    }
+    return { ok: true, food, count, deliveredMode: 'remote_fallback' };
+  }
+
+  const latestOwner = getOwnerEntityFresh();
+  if (latestOwner?.position) {
+    const eyeTarget = latestOwner.position.offset(0, (latestOwner.height || 1.8) * 0.85, 0);
     try {
       await bot.lookAt(eyeTarget, true);
     } catch {
@@ -308,14 +338,25 @@ export async function giftMillenaireFood(
   }
 
   bodyLanguage?.trigger?.('nod');
-  if (reason === 'housewarming' || reason === 'low_hp' || reason === 'owner_request') {
-    structuredMemory?.addEpisode?.(
-      `亲手向 ${owner.name} 投喂了「${food.zhName}」×${count}`,
-      { title: '美食投喂', mood: 'happy' }
-    );
-  }
+  recordFoodMemory(`亲手向 ${owner.name} 投喂了「${food.zhName}」×${count}`);
   say?.(buildWarmGiftLine(food, { reason, buildingName }));
-  return { ok: true, food, count, deliveredMode: 'tossed' };
+
+  if (teleported) {
+    console.log(
+      `[MillenaireFoods] 已传送投喂「${food.zhName}」，等待 ${Math.round(waitAfterGiftMs / 1000)} 秒后 /back 返回原位...`
+    );
+    await sleepWithAbort(waitAfterGiftMs, signal);
+    await backMacro(bot);
+  }
+
+  return {
+    ok: true,
+    food,
+    count,
+    deliveredMode: teleported ? 'tp_tossed_back' : 'tossed',
+    teleported,
+    returnedBack: teleported,
+  };
 }
 
 /**

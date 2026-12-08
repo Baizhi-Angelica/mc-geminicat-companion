@@ -1349,7 +1349,7 @@ function startBotSession() {
         if (isBuildingNow) {
           millenaireBuilder.pauseBuild({ reason: 'night' });
           if (ownerNowOnline) {
-            safeChat('天黑啦喵！先把施工进度存好，回家睡一觉天亮继续盖~');
+            safeChat('天黑啦喵！先把施工进度存好回床休息，等你也上床睡觉或天亮后我再继续盖~');
           }
         }
         cancelActiveTask({ preserveBuild: true });

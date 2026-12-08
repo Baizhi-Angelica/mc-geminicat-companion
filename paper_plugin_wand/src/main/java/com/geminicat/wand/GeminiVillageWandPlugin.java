@@ -47,6 +47,8 @@ import org.bukkit.event.player.PlayerAdvancementDoneEvent;
 import org.bukkit.event.player.PlayerInteractEvent;
 import org.bukkit.event.player.PlayerItemConsumeEvent;
 import org.bukkit.event.player.PlayerJoinEvent;
+import org.bukkit.event.player.PlayerQuitEvent;
+import org.bukkit.event.world.TimeSkipEvent;
 import org.bukkit.inventory.DoubleChestInventory;
 import org.bukkit.inventory.EquipmentSlot;
 import org.bukkit.inventory.Inventory;
@@ -174,6 +176,7 @@ public final class GeminiVillageWandPlugin extends JavaPlugin implements Listene
     private volatile boolean notreDameConfirmPending = false;
     private BukkitTask creeperRepelTask;
     private BukkitTask shopRestockTask;
+    private int sleepSyncTickCounter = 0;
 
     private volatile List<BlueprintSummary> cachedCatalog = defaultCatalog();
     private volatile long catalogFetchedAtMs = 0L;
@@ -364,6 +367,7 @@ public final class GeminiVillageWandPlugin extends JavaPlugin implements Listene
     @EventHandler
     public void onPlayerJoin(PlayerJoinEvent event) {
         Player player = event.getPlayer();
+        Bukkit.getScheduler().runTaskLater(this, this::syncBotSleepingIgnored, 5L);
         Bukkit.getScheduler().runTaskLater(this, () -> {
             if (player.isOnline()) {
                 giveWandIfMissing(player, false);
@@ -372,6 +376,31 @@ public final class GeminiVillageWandPlugin extends JavaPlugin implements Listene
                 }
             }
         }, 20L);
+    }
+
+    @EventHandler
+    public void onPlayerQuit(PlayerQuitEvent event) {
+        Bukkit.getScheduler().runTaskLater(this, this::syncBotSleepingIgnored, 5L);
+    }
+
+    @EventHandler(priority = EventPriority.HIGHEST, ignoreCancelled = true)
+    public void onTimeSkip(TimeSkipEvent event) {
+        if (event.getSkipReason() != TimeSkipEvent.SkipReason.NIGHT_SKIP) {
+            return;
+        }
+        boolean anyHumanOnline = false;
+        boolean anyHumanSleeping = false;
+        for (Player p : event.getWorld().getPlayers()) {
+            if (!isGeminiCatBot(p)) {
+                anyHumanOnline = true;
+                if (p.isSleeping()) {
+                    anyHumanSleeping = true;
+                }
+            }
+        }
+        if (anyHumanOnline && !anyHumanSleeping) {
+            event.setCancelled(true);
+        }
     }
 
     @EventHandler(priority = EventPriority.MONITOR, ignoreCancelled = true)
@@ -1232,8 +1261,25 @@ public final class GeminiVillageWandPlugin extends JavaPlugin implements Listene
         return null;
     }
 
+    private void syncBotSleepingIgnored() {
+        Player botPlayer = findOnlineBotPlayer();
+        if (botPlayer == null || !botPlayer.isOnline()) {
+            return;
+        }
+        World w = botPlayer.getWorld();
+        boolean anyHumanOnline = w.getPlayers().stream()
+                .anyMatch(p -> p.isOnline() && !isGeminiCatBot(p));
+        if (botPlayer.isSleepingIgnored() != anyHumanOnline) {
+            botPlayer.setSleepingIgnored(anyHumanOnline);
+        }
+    }
+
     /** 方案 B：周期检测 GeminiCat 周围 10 格内苦力怕，清除仇恨、重置引信并利用原生 Pathfinder 驱离 */
     private void tickCreeperRepel() {
+        if (++sleepSyncTickCounter >= 5) {
+            sleepSyncTickCounter = 0;
+            syncBotSleepingIgnored();
+        }
         Player botPlayer = findOnlineBotPlayer();
         if (botPlayer == null || !botPlayer.isOnline() || botPlayer.isDead()) {
             return;
