@@ -3,10 +3,15 @@
 
 from __future__ import annotations
 
+import argparse
 import io
 import json
+import os
 import pathlib
+import re
+import shutil
 import struct
+import urllib.request
 import zipfile
 import zlib
 from typing import Any
@@ -18,20 +23,36 @@ WORKSPACE_DIR = MC_COMPANION_DIR.parent.parent
 
 DEFAULT_PACK_ZIP = WORKSPACE_DIR / ".temp" / "[1.21.1]龙与地上村舰长服.zip"
 MILLENAIRE_JAR_IN_ZIP = ".minecraft/versions/1.21.1-NeoForge_21.1.264/mods/millenaire-9.0.3-zh-cn.jar"
+MILLENAIRE_SITE_URL = "https://www.millenaire.org/"
+MILLENAIRE_FALLBACK_JAR_URL = "https://www.millenaire.org/api/downloads/9.1.1~millenaire-9.1.1.jar"
+DEFAULT_NOTE_BLOCK_INSTRUMENTS = [
+    "harp", "basedrum", "snare", "hat", "bass", "flute", "bell", "guitar",
+    "chime", "xylophone", "iron_xylophone", "cow_bell", "didgeridoo", "bit",
+    "banjo", "pling", "zombie", "skeleton", "creeper", "dragon", "wither_skeleton",
+    "piglin", "custom_head",
+]
 BLOCKS_JSON_PATH = (
     BOT_DIR / "node_modules" / "minecraft-data" / "minecraft-data" / "data" / "pc" / "1.21.11" / "blocks.json"
 )
 BLOCKS_REGISTRY_PATH = BOT_DIR / "blueprints" / "millenaire_blocks_registry.json"
 FOODS_REGISTRY_PATH = BOT_DIR / "blueprints" / "millenaire_foods_registry.json"
-RESOURCEPACK_OUT_PATH = (
-    MC_COMPANION_DIR.parent
-    / "开玩点这里"
-    / ".minecraft"
-    / "versions"
-    / "1.21.11-Fabric"
-    / "resourcepacks"
-    / "Millenaire_Heritage_1.21.11.zip"
-)
+def resolve_default_resourcepack_out() -> pathlib.Path:
+    for base in (MC_COMPANION_DIR / "开玩点这里", MC_COMPANION_DIR.parent / "开玩点这里"):
+        if base.exists():
+            ver_dir = base / ".minecraft" / "versions" / "1.21.11-Fabric"
+            if ver_dir.exists():
+                return ver_dir / "resourcepacks" / "Millenaire_Heritage_1.21.11.zip"
+            return base / ".minecraft" / "resourcepacks" / "Millenaire_Heritage_1.21.11.zip"
+    return (
+        MC_COMPANION_DIR
+        / "开玩点这里"
+        / ".minecraft"
+        / "resourcepacks"
+        / "Millenaire_Heritage_1.21.11.zip"
+    )
+
+
+RESOURCEPACK_OUT_PATH = resolve_default_resourcepack_out()
 
 # 35 Millénaire architectural full-cube blocks mapped to reserved powered note_block states
 BLOCK_SPECS: list[dict[str, str]] = [
@@ -486,16 +507,45 @@ def compute_png_avg_rgb(png_bytes: bytes) -> list[int]:
 
 
 def load_note_block_states() -> tuple[list[str], list[str], list[str]]:
-    """Read exact instrument, note, and powered state values for note_block from 1.21.11 blocks.json."""
-    blocks = json.loads(BLOCKS_JSON_PATH.read_text(encoding="utf-8"))
-    for entry in blocks:
-        if entry.get("name") == "note_block":
-            by_name = {s["name"]: s for s in entry.get("states", [])}
-            instruments = list(by_name["instrument"]["values"])
-            notes = list(by_name["note"]["values"])
-            powered_vals = ["false", "true"]
-            return instruments, notes, powered_vals
-    raise RuntimeError("note_block not found in 1.21.11 blocks.json")
+    """Read exact instrument, note, and powered state values for note_block from 1.21.11 blocks.json (with built-in fallback)."""
+    if BLOCKS_JSON_PATH.exists():
+        blocks = json.loads(BLOCKS_JSON_PATH.read_text(encoding="utf-8"))
+        for entry in blocks:
+            if entry.get("name") == "note_block":
+                by_name = {s["name"]: s for s in entry.get("states", [])}
+                instruments = list(by_name["instrument"]["values"])
+                notes = list(by_name["note"]["values"])
+                powered_vals = ["false", "true"]
+                return instruments, notes, powered_vals
+    return list(DEFAULT_NOTE_BLOCK_INSTRUMENTS), [str(i) for i in range(25)], ["false", "true"]
+
+
+def download_official_millenaire_jar(proxy: str = "") -> bytes:
+    """Download the latest official Millénaire 9.x (1.21.1 NeoForge) JAR from millenaire.org."""
+    handlers = []
+    proxy_url = proxy or os.environ.get("HTTPS_PROXY") or os.environ.get("HTTP_PROXY") or ""
+    if proxy_url:
+        handlers.append(urllib.request.ProxyHandler({"http": proxy_url, "https": proxy_url}))
+    opener = urllib.request.build_opener(*handlers)
+    headers = {"User-Agent": "Mozilla/5.0 (compatible; MC-GeminiCat-Companion/1.0)"}
+
+    jar_url = MILLENAIRE_FALLBACK_JAR_URL
+    try:
+        req = urllib.request.Request(MILLENAIRE_SITE_URL, headers=headers)
+        with opener.open(req, timeout=20) as resp:
+            html = resp.read().decode("utf-8", errors="ignore")
+        matches = re.findall(r'href=["\'](/api/downloads/9\.[^"\']+\.jar)["\']', html)
+        if matches:
+            jar_url = "https://www.millenaire.org" + matches[0]
+    except Exception as exc:
+        print(f"[MillenaireRP] Warning: failed to query {MILLENAIRE_SITE_URL} ({exc}), using fallback URL.")
+
+    print(f"[MillenaireRP] Downloading official Millénaire JAR from {jar_url} ...")
+    req = urllib.request.Request(jar_url, headers=headers)
+    with opener.open(req, timeout=120) as resp:
+        data = resp.read()
+    print(f"[MillenaireRP] Downloaded {len(data):,} bytes.")
+    return data
 
 
 def build_block_model(spec: dict[str, str]) -> dict[str, Any]:
@@ -527,7 +577,22 @@ def build_block_model(spec: dict[str, str]) -> dict[str, Any]:
     }
 
 
+def parse_args() -> argparse.Namespace:
+    parser = argparse.ArgumentParser(
+        description="Build Millenaire_Heritage_1.21.11.zip resource pack from an official Millénaire 9.x JAR."
+    )
+    parser.add_argument("--jar", type=pathlib.Path, default=None, help="Path to a local millenaire-9.x.jar file.")
+    parser.add_argument("--pack-zip", type=pathlib.Path, default=None, help="Legacy path to a modpack zip containing millenaire jar.")
+    parser.add_argument("--download", action="store_true", help="Download official Millénaire 9.x JAR directly from millenaire.org.")
+    parser.add_argument("--proxy", type=str, default="", help="Optional HTTP/HTTPS proxy URL (e.g. http://127.0.0.1:7890).")
+    parser.add_argument("--out", type=pathlib.Path, default=None, help="Output path for Millenaire_Heritage_1.21.11.zip.")
+    parser.add_argument("--no-update-registry", action="store_true", help="Do not overwrite bot/blueprints/millenaire_blocks_registry.json.")
+    return parser.parse_args()
+
+
 def main() -> None:
+    args = parse_args()
+    out_path = args.out if args.out is not None else resolve_default_resourcepack_out()
     instruments, notes, powered_vals = load_note_block_states()
     assert len(BLOCK_SPECS) == 35, f"Expected 35 block specs, got {len(BLOCK_SPECS)}"
 
@@ -546,11 +611,19 @@ def main() -> None:
         assert key not in reserved_map, f"Duplicate note_block key {key}"
         reserved_map[key] = spec["id"]
 
-    with zipfile.ZipFile(DEFAULT_PACK_ZIP, "r") as outer_zip:
-        jar_bytes = outer_zip.read(MILLENAIRE_JAR_IN_ZIP)
+    if args.jar is not None:
+        jar_bytes = args.jar.read_bytes()
+    elif args.pack_zip is not None:
+        with zipfile.ZipFile(args.pack_zip, "r") as outer_zip:
+            jar_bytes = outer_zip.read(MILLENAIRE_JAR_IN_ZIP)
+    elif args.download or not DEFAULT_PACK_ZIP.exists():
+        jar_bytes = download_official_millenaire_jar(proxy=args.proxy)
+    else:
+        with zipfile.ZipFile(DEFAULT_PACK_ZIP, "r") as outer_zip:
+            jar_bytes = outer_zip.read(MILLENAIRE_JAR_IN_ZIP)
 
     blocks_registry: list[dict[str, Any]] = []
-    RESOURCEPACK_OUT_PATH.parent.mkdir(parents=True, exist_ok=True)
+    out_path.parent.mkdir(parents=True, exist_ok=True)
 
     with zipfile.ZipFile(io.BytesIO(jar_bytes), "r") as jar_zip:
         jar_names = set(jar_zip.namelist())
@@ -587,10 +660,10 @@ def main() -> None:
                 }
             )
 
-        BLOCKS_REGISTRY_PATH.write_text(
-            json.dumps(blocks_registry, ensure_ascii=False, indent=2),
-            encoding="utf-8",
-        )
+        if not args.no_update_registry:
+            reg_text = json.dumps(blocks_registry, ensure_ascii=False, indent=2)
+            if not BLOCKS_REGISTRY_PATH.exists() or BLOCKS_REGISTRY_PATH.read_text(encoding="utf-8") != reg_text:
+                BLOCKS_REGISTRY_PATH.write_text(reg_text, encoding="utf-8")
 
         # Build note_block.json blockstates covering every 1.21.11 combination
         variants: dict[str, dict[str, str]] = {}
@@ -604,7 +677,7 @@ def main() -> None:
                     else:
                         variants[state_key] = {"model": "minecraft:block/note_block"}
 
-        with zipfile.ZipFile(RESOURCEPACK_OUT_PATH, "w", compression=zipfile.ZIP_DEFLATED) as out_zip:
+        with zipfile.ZipFile(out_path, "w", compression=zipfile.ZIP_DEFLATED) as out_zip:
             pack_mcmeta = {
                 "pack": {
                     "pack_format": 75,
@@ -671,7 +744,7 @@ def main() -> None:
                 )
 
     # Self-verify generated zip
-    with zipfile.ZipFile(RESOURCEPACK_OUT_PATH, "r") as vz:
+    with zipfile.ZipFile(out_path, "r") as vz:
         assert vz.testzip() is None, "Generated resource pack failed testzip()"
         vnames = set(vz.namelist())
         nb_bs = json.loads(vz.read("assets/minecraft/blockstates/note_block.json").decode("utf-8"))
@@ -700,7 +773,7 @@ def main() -> None:
                     assert m_path in vnames, f"Missing item target model {m_path} referenced by {name}"
 
     print(
-        f"RESOURCEPACK_BUILT={RESOURCEPACK_OUT_PATH} "
+        f"RESOURCEPACK_BUILT={out_path} "
         f"BLOCKS={len(blocks_registry)} FOODS={len(foods)} "
         f"NOTE_BLOCK_VARIANTS={len(nb_bs['variants'])}"
     )

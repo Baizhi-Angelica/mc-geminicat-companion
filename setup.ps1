@@ -1,6 +1,6 @@
 ﻿#Requires -Version 5.1
 param(
-    [string]$Proxy = "http://127.0.0.1:7890",
+    [string]$Proxy = "",
     [switch]$SkipModelDownload,
     [switch]$SkipPiExtensions
 )
@@ -99,4 +99,4 @@ foreach ($entry in $BatEntries) {
 }
 Write-Host "  已就绪: 仓库根目录与「开玩点这里\」均已配备 0_GeminiCat控制面板.bat（含 1_启动私服与猫猫Bot.bat / 3_一键关闭全部.bat）" -ForegroundColor Green
 
-Write-Host "`n=== 初始化完成！可双击 0_GeminiCat控制面板.bat 或查看 HANDOFF_AGY.md ===" -ForegroundColor Cyan
+Write-Host "`n=== 初始化完成！可双击 0_GeminiCat控制面板.bat 或查看 README.md / AGENTS.md ===" -ForegroundColor Cyan

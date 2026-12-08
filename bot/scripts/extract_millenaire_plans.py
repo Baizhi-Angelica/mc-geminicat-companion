@@ -3,12 +3,15 @@
 
 from __future__ import annotations
 
+import argparse
 import gzip
 import io
 import json
+import os
 import pathlib
 import re
 import struct
+import urllib.request
 import zipfile
 from typing import Any
 
@@ -19,6 +22,8 @@ WORKSPACE_DIR = MC_COMPANION_DIR.parent.parent
 
 DEFAULT_PACK_ZIP = WORKSPACE_DIR / ".temp" / "[1.21.1]龙与地上村舰长服.zip"
 MILLENAIRE_JAR_IN_ZIP = ".minecraft/versions/1.21.1-NeoForge_21.1.264/mods/millenaire-9.0.3-zh-cn.jar"
+MILLENAIRE_SITE_URL = "https://www.millenaire.org/"
+MILLENAIRE_FALLBACK_JAR_URL = "https://www.millenaire.org/api/downloads/9.1.1~millenaire-9.1.1.jar"
 BLOCKS_JSON_PATH = (
     BOT_DIR / "node_modules" / "minecraft-data" / "minecraft-data" / "data" / "pc" / "1.21.11" / "blocks.json"
 )
@@ -1131,15 +1136,61 @@ def validate_blueprint_blocks(
     return total_blocks, custom_blocks
 
 
+def download_official_millenaire_jar(proxy: str = "") -> bytes:
+    """Download the latest official Millénaire 9.x (1.21.1 NeoForge) JAR from millenaire.org."""
+    handlers = []
+    proxy_url = proxy or os.environ.get("HTTPS_PROXY") or os.environ.get("HTTP_PROXY") or ""
+    if proxy_url:
+        handlers.append(urllib.request.ProxyHandler({"http": proxy_url, "https": proxy_url}))
+    opener = urllib.request.build_opener(*handlers)
+    headers = {"User-Agent": "Mozilla/5.0 (compatible; MC-GeminiCat-Companion/1.0)"}
+
+    jar_url = MILLENAIRE_FALLBACK_JAR_URL
+    try:
+        req = urllib.request.Request(MILLENAIRE_SITE_URL, headers=headers)
+        with opener.open(req, timeout=20) as resp:
+            html = resp.read().decode("utf-8", errors="ignore")
+        matches = re.findall(r'href=["\'](/api/downloads/9\.[^"\']+\.jar)["\']', html)
+        if matches:
+            jar_url = "https://www.millenaire.org" + matches[0]
+    except Exception as exc:
+        print(f"[MillenairePlans] Warning: failed to query {MILLENAIRE_SITE_URL} ({exc}), using fallback URL.")
+
+    print(f"[MillenairePlans] Downloading official Millénaire JAR from {jar_url} ...")
+    req = urllib.request.Request(jar_url, headers=headers)
+    with opener.open(req, timeout=120) as resp:
+        return resp.read()
+
+
+def parse_args() -> argparse.Namespace:
+    parser = argparse.ArgumentParser(
+        description="Extract Millénaire 9.x multi-level blueprints into vanilla 1.21.11 JSON catalog."
+    )
+    parser.add_argument("--jar", type=pathlib.Path, default=None, help="Path to a local millenaire-9.x.jar file.")
+    parser.add_argument("--pack-zip", type=pathlib.Path, default=None, help="Legacy path to a modpack zip containing millenaire jar.")
+    parser.add_argument("--download", action="store_true", help="Download official Millénaire 9.x JAR directly from millenaire.org.")
+    parser.add_argument("--proxy", type=str, default="", help="Optional HTTP/HTTPS proxy URL.")
+    return parser.parse_args()
+
+
 def main() -> None:
+    args = parse_args()
     mc_blocks = load_mc_blocks()
     mill_registry = load_millenaire_blocks_registry()
     DATA_BLUEPRINTS_DIR.mkdir(parents=True, exist_ok=True)
     OUTPUT_CATALOG_PATH.parent.mkdir(parents=True, exist_ok=True)
 
     catalog: list[dict[str, Any]] = []
-    with zipfile.ZipFile(DEFAULT_PACK_ZIP, "r") as outer_zip:
-        jar_bytes = outer_zip.read(MILLENAIRE_JAR_IN_ZIP)
+    if args.jar is not None:
+        jar_bytes = args.jar.read_bytes()
+    elif args.pack_zip is not None:
+        with zipfile.ZipFile(args.pack_zip, "r") as outer_zip:
+            jar_bytes = outer_zip.read(MILLENAIRE_JAR_IN_ZIP)
+    elif args.download or not DEFAULT_PACK_ZIP.exists():
+        jar_bytes = download_official_millenaire_jar(proxy=args.proxy)
+    else:
+        with zipfile.ZipFile(DEFAULT_PACK_ZIP, "r") as outer_zip:
+            jar_bytes = outer_zip.read(MILLENAIRE_JAR_IN_ZIP)
     with zipfile.ZipFile(io.BytesIO(jar_bytes), "r") as jar_zip:
         for spec in MILLENAIRE_TARGETS:
             bp = extract_millenaire_building(jar_zip, spec, mc_blocks, mill_registry)

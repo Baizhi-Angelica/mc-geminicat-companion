@@ -98,7 +98,7 @@ $pids.bot = $p3.Id
 $pids | ConvertTo-Json | Set-Content (Join-Path $dataDir "running_pids.json") -Encoding UTF8
 
 Write-Host "`n=================================================" -ForegroundColor Green
-Write-Host "  全部就绪！现在打开旁边的 2_HMCL-3.17.3.exe 进服吧~" -ForegroundColor Green
+Write-Host "  全部就绪！现在打开旁边的 2_HMCL-*.exe 进服吧~" -ForegroundColor Green
 Write-Host "  多人游戏列表已预设好：GeminiCat 猫猫陪伴私服 (127.0.0.1)" -ForegroundColor Cyan
 Write-Host "  不玩时双击 3_一键关闭全部.bat 即可安全存档关服！" -ForegroundColor DarkGray
 Write-Host "=================================================" -ForegroundColor Green
