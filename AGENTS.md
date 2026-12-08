@@ -58,9 +58,9 @@ $REPO_ROOT/
 3. **生成 `.env`**：从 `.env.example` 复制生成 `.env`，填入用户的 `OWNER_USERNAME`、代理与主/备用规划引擎配置；若用户选 `agy` 且本机未安装，引导安装官方 Antigravity CLI（`irm https://antigravity.google/cli/install.ps1 | iex`）并完成一次登录。
 
 ### 步骤 2：搭建本地 Paper 1.21.11 私服 + 便携 Java 21 + 服务端插件（含 `GeminiVillageWand.jar`）
-1. **下载便携版 OpenJDK 21 JRE**（不改动用户系统 Java）：
-   - API：`https://api.adoptium.net/v3/assets/latest/21/hotspot?architecture=x64&image_type=jre&os=windows`
-   - 解压到 `paper_server_1.21.11/jre21/`。
+1. **下载便携版 OpenJDK 21 JDK**（不改动用户系统 Java，使用 `image_type=jdk` 以便自带 `javac`/`jar` 编译 `GeminiVillageWand.jar`）：
+   - API：`https://api.adoptium.net/v3/assets/latest/21/hotspot?architecture=x64&image_type=jdk&os=windows`
+   - 解压到 `paper_server_1.21.11/jre21/`（`build_plugin.ps1` 会自动探测该目录下的 `javac.exe` 与 `jar.exe`）。
 2. **下载 Paper 1.21.11 最新稳定版**（注意：PaperMC v2 API 已下线，**必须使用 Fill v3 API**）：
    - API：`https://fill.papermc.io/v3/projects/paper/versions/1.21.11/builds`
    - 取 `builds[0].downloads['server:default'].url` 下载保存为 `paper_server_1.21.11/paper-1.21.11.jar`。
@@ -118,7 +118,14 @@ $REPO_ROOT/
    - 放入 `开玩点这里/.minecraft/mods/`。
    - **提示用户**：如果 HMCL 安装 `1.21.11-Fabric` 时启用了版本隔离，需把 `mods/*.jar` 与 `servers.dat` 也同步一份到 `.minecraft/versions/1.21.11-Fabric/`（或在用户装完版本后由 Agent 顺手同步）。
 5. **生成预设 `servers.dat`**（标准 Minecraft NBT 格式，内置 `GeminiCat 猫猫陪伴私服 (127.0.0.1)`）。
-6. **在 `开玩点这里/` 生成 3 个一键 `.bat` 脚本与 `开玩说明.txt`**：
+6. **自动构建千年村庄特色方块与美食客户端资源包（`Millenaire_Heritage_1.21.11.zip`）**：
+   - 无需任何本地整合包压缩包，直接运行：
+     ```powershell
+     .\gatekeeper\.venv\Scripts\python.exe bot\scripts\build_millenaire_resourcepack.py --download --no-update-registry
+     ```
+   - 脚本会自动从千年村庄官网（`https://www.millenaire.org/`）拉取官方 `millenaire-9.x.jar` 并在本地生成 ~110KB 的 `开玩点这里/.minecraft/resourcepacks/Millenaire_Heritage_1.21.11.zip`（覆盖全部 35 个特色建筑方块与 20 道村庄美食贴图，避免墙面显示原版音符盒或美食显示紫黑块）。若 HMCL 启用了版本隔离，请同步复制一份到 `.minecraft/versions/1.21.11-Fabric/resourcepacks/`，并在游戏「选项 → 资源包」中启用（或在 `options.txt` 的 `resourcePacks` 中加入 `"file/Millenaire_Heritage_1.21.11.zip"`）。
+   - **可选光影**：如用户希望开箱启用光影，请从 Modrinth API 额外下载 `iris`（Fabric 1.21.11）放入 `mods/`，并将推荐光影包（如 Complementary / BSL）下载到 `shaderpacks/`。
+7. **在 `开玩点这里/` 生成 3 个一键 `.bat` 脚本与 `开玩说明.txt`**：
    - 注意：`setup.ps1` 第 `[6/6]` 步现在会自动在 `开玩点这里/` 生成并刷新这 3 个 `.bat` 脚本（无 BOM UTF-8，双路径兼容 `..\` 与 `..\mc-gemini-companion\`），且仓库根目录本身已自带 `0_GeminiCat控制面板.bat`：
      - `0_GeminiCat控制面板.bat`：调用 `launch_panel.ps1`
      - `1_启动私服与猫猫Bot.bat`：调用 `launch_everything.ps1`

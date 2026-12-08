@@ -1,16 +1,26 @@
-$ErrorActionPreference = "Stop"
+param(
+    [string]$ServerDir = ""
+)
 
-$Jdk17Bin = "C:\Program Files\Java\jdk-17.0.4.1\bin"
-$Jar = Join-Path $Jdk17Bin "jar.exe"
-if (-not (Test-Path $Jar)) {
-    $Jar = "jar"
-}
+$ErrorActionPreference = "Stop"
 
 $PluginRoot = Split-Path -Parent $MyInvocation.MyCommand.Path
 $CompanionRoot = Split-Path -Parent $PluginRoot
 $McRoot = Split-Path -Parent $CompanionRoot
 
-$ServerDir = Join-Path $McRoot "paper_server_1.21.11"
+# 同时兼容仓库内子目录布局 (.\paper_server_1.21.11) 与同级目录布局 (..\paper_server_1.21.11)
+if (-not $ServerDir) {
+    $CandidateInRepo = Join-Path $CompanionRoot "paper_server_1.21.11"
+    $CandidateSibling = Join-Path $McRoot "paper_server_1.21.11"
+    if (Test-Path $CandidateInRepo) {
+        $ServerDir = $CandidateInRepo
+    } elseif (Test-Path $CandidateSibling) {
+        $ServerDir = $CandidateSibling
+    } else {
+        throw "Paper server directory not found. Checked: $CandidateInRepo and $CandidateSibling (or pass -ServerDir)."
+    }
+}
+
 $LibsDir = Join-Path $ServerDir "libraries"
 $OutJar = Join-Path $ServerDir "plugins\GeminiVillageWand.jar"
 
@@ -21,9 +31,9 @@ if (Test-Path $BuildDir) {
 }
 New-Item -ItemType Directory -Force -Path $ClassesDir | Out-Null
 
-$JarFiles = @(Get-ChildItem -Path $LibsDir -Recurse -Filter "*.jar" | Select-Object -ExpandProperty FullName)
+$JarFiles = @(Get-ChildItem -Path $LibsDir -Recurse -Filter "*.jar" -ErrorAction SilentlyContinue | Select-Object -ExpandProperty FullName)
 if ($JarFiles.Count -eq 0) {
-    throw "No dependency JARs found under $LibsDir"
+    throw "No dependency JARs found under $LibsDir. Please start Paper 1.21.11 once to generate libraries/ first."
 }
 $Classpath = ($JarFiles -join ";")
 
@@ -32,13 +42,31 @@ if ($JavaSources.Count -eq 0) {
     throw "No Java sources found under src/main/java"
 }
 
-# Paper 1.21.11 API classes use Java 21 bytecode (65.0). Prefer JDK 21+ javac if present,
-# otherwise invoke Eclipse ECJ 3.39.0 on the bundled Paper JRE 21 to emit Java 17 bytecode.
-$Jdk21Javac = Get-ChildItem -Path "C:\Program Files\Java" -Directory -Filter "jdk-2*" -ErrorAction SilentlyContinue |
-    Sort-Object Name -Descending |
-    ForEach-Object { Join-Path $_.FullName "bin\javac.exe" } |
-    Where-Object { Test-Path $_ } |
-    Select-Object -First 1
+# 优先顺序：便携 jdk21/jre21 目录内的 javac -> JAVA_HOME -> 系统 JDK 21+ -> PATH 中的 javac -> ECJ 回退
+$JavacCandidates = @()
+foreach ($sub in @("jdk21", "jre21")) {
+    $subPath = Join-Path $ServerDir $sub
+    if (Test-Path $subPath) {
+        $JavacCandidates += Get-ChildItem -Path $subPath -Recurse -Filter "javac.exe" -ErrorAction SilentlyContinue |
+            Select-Object -ExpandProperty FullName
+    }
+}
+if ($env:JAVA_HOME) {
+    $envJavac = Join-Path $env:JAVA_HOME "bin\javac.exe"
+    if (Test-Path $envJavac) { $JavacCandidates += $envJavac }
+}
+foreach ($sysRoot in @("C:\Program Files\Java", "C:\Program Files\Eclipse Adoptium", "C:\Program Files\Microsoft")) {
+    if (Test-Path $sysRoot) {
+        $JavacCandidates += Get-ChildItem -Path $sysRoot -Directory -Filter "jdk-2*" -ErrorAction SilentlyContinue |
+            Sort-Object Name -Descending |
+            ForEach-Object { Join-Path $_.FullName "bin\javac.exe" } |
+            Where-Object { Test-Path $_ }
+    }
+}
+$PathJavac = Get-Command javac -ErrorAction SilentlyContinue
+if ($PathJavac) { $JavacCandidates += $PathJavac.Source }
+
+$Jdk21Javac = $JavacCandidates | Where-Object { $_ -and (Test-Path $_) } | Select-Object -First 1
 
 $ArgFile = Join-Path $BuildDir "javac_args.txt"
 $ArgLines = @(
@@ -48,6 +76,7 @@ $ArgLines = @(
 ) + ($JavaSources | ForEach-Object { "`"$($_.Replace('\', '/'))`"" })
 
 if ($Jdk21Javac) {
+    Write-Host "[build_plugin] Using javac: $Jdk21Javac" -ForegroundColor Cyan
     $AllArgs = @("--release", "17") + $ArgLines
     [System.IO.File]::WriteAllLines($ArgFile, $AllArgs, (New-Object System.Text.UTF8Encoding($false)))
     & $Jdk21Javac "@$ArgFile"
@@ -55,11 +84,11 @@ if ($Jdk21Javac) {
     $Jre21Java = Get-ChildItem -Path (Join-Path $ServerDir "jre21") -Recurse -Filter "java.exe" -ErrorAction SilentlyContinue |
         Select-Object -First 1 -ExpandProperty FullName
     if (-not $Jre21Java) {
-        throw "Neither JDK 21 javac nor bundled jre21 java.exe was found."
+        throw "Neither JDK 21 javac nor bundled jre21 java.exe was found. Download Adoptium JDK 21 into $ServerDir\jre21 (or install JDK 21)."
     }
     $EcjJar = Join-Path $PluginRoot "tools\ecj-3.39.0.jar"
     if (-not (Test-Path $EcjJar)) {
-        throw "Missing ECJ compiler jar at $EcjJar"
+        throw "JDK 21 javac not found and ECJ compiler jar is missing at $EcjJar. Please download portable Adoptium JDK 21 (image_type=jdk) into $ServerDir\jre21."
     }
     $AllArgs = @("-17", "-nowarn") + $ArgLines
     [System.IO.File]::WriteAllLines($ArgFile, $AllArgs, (New-Object System.Text.UTF8Encoding($false)))
@@ -79,10 +108,29 @@ $OutDir = Split-Path -Parent $OutJar
 if (-not (Test-Path $OutDir)) {
     New-Item -ItemType Directory -Force -Path $OutDir | Out-Null
 }
-
-& $Jar --create --file $OutJar -C $ClassesDir .
-if ($LASTEXITCODE -ne 0) {
-    throw "jar failed with exit code $LASTEXITCODE"
+if (Test-Path $OutJar) {
+    Remove-Item -Force $OutJar
 }
 
-Write-Host "Built $OutJar successfully."
+# 优先使用同目录 jar.exe 或 PATH 中的 jar，否则纯 PowerShell .NET ZipFile 打包（零 JDK 17 依赖）
+$JarExe = $null
+if ($Jdk21Javac) {
+    $SiblingJar = Join-Path (Split-Path -Parent $Jdk21Javac) "jar.exe"
+    if (Test-Path $SiblingJar) { $JarExe = $SiblingJar }
+}
+if (-not $JarExe) {
+    $PathJar = Get-Command jar -ErrorAction SilentlyContinue
+    if ($PathJar) { $JarExe = $PathJar.Source }
+}
+
+if ($JarExe) {
+    & $JarExe --create --file $OutJar -C $ClassesDir .
+    if ($LASTEXITCODE -ne 0) {
+        throw "jar failed with exit code $LASTEXITCODE"
+    }
+} else {
+    Add-Type -AssemblyName System.IO.Compression.FileSystem
+    [System.IO.Compression.ZipFile]::CreateFromDirectory($ClassesDir, $OutJar, [System.IO.Compression.CompressionLevel]::Optimal, $false)
+}
+
+Write-Host "Built $OutJar successfully." -ForegroundColor Green
