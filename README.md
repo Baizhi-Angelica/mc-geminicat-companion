@@ -108,12 +108,12 @@ flowchart TD
 本项目内置了完整的 Agent 自动部署手册 **[AGENTS.md](AGENTS.md)**。如果你正在使用 **Antigravity / Claude Code / Codex / Cursor** 等 AI Coding Agent，不需要自己手动折腾 Java 21、Paper 私服、Mod、皮肤或启动器——**直接把下面这句话发给你的 Agent 即可**：
 
 > **复制给你的 AI Agent：**
-> `请帮我克隆 https://github.com/Baizhi-Angelica/mc-geminicat-companion 并严格按照仓库里的 AGENTS.md 全自动部署：配好本地 Paper 1.21.11 私服（含便携 Java 21 与 4 插件）、HMCL 启动器与 7 个 Fabric 1.21.11 Mod、紫发猫娘皮肤、MediaPipe 门控、GeminiCat Bot 和 3D 控制面板，并在本地生成「开玩点这里」一键启动文件夹，跑通实机验收后告诉我怎么开玩！`
+> `请帮我克隆 https://github.com/Baizhi-Angelica/mc-geminicat-companion 并严格按照仓库里的 AGENTS.md 全自动部署：配好本地 Paper 1.21.11 私服（含便携 Java 21 与服务端插件）、HMCL 启动器与 8 个 Fabric 1.21.11 Mod（含 Iris 光影引擎）、Complementary Unbound 流畅光影预设（+ BSL 备用）、千年村庄资源包、紫发猫娘皮肤、MediaPipe 门控、GeminiCat Bot 和 3D 控制面板，并在本地生成「开玩点这里」一键启动文件夹，跑通实机验收后告诉我怎么开玩！`
 
 仓库根目录已开箱自带 **`0_GeminiCat控制面板.bat`**，运行 `.\setup.ps1` 或完成全自动部署后也会在 **`开玩点这里/`** 自动生成全部快捷脚本，以后每次开玩只需按编号双击：
 - **`0_GeminiCat控制面板.bat`**（仓库根目录 & `开玩点这里/` 均自带）— 独立桌面窗口查看 3D 猫娘形象、背包/计划、切换备用 API / 可替换 TTS、热调参数或一键回基地挂机
 - **`1_启动私服与猫猫Bot.bat`** — 一个脚本自动拉起 Paper 1.21.11 私服 + Gatekeeper + GeminiCat 猫猫
-- **`2_HMCL-3.x.exe`** — 直接进游戏，多人列表已预设好 `127.0.0.1` 私服与全套 7 个 Mod
+- **`2_HMCL-3.x.exe`** — 直接进游戏，多人列表已预设好 `127.0.0.1` 私服、全套 8 个 Mod 与开箱光影（按 `K` 随时开关）
 - **`3_一键关闭全部.bat`** — 自动安全存档（`save-all` + `stop`）并关闭全部后台服务
 
 ---
@@ -161,6 +161,7 @@ cd mc-geminicat-companion
 > - 服务端配置 `EssentialsX`（设置 `use-bukkit-permissions: false` 与 `register-back-in-listener: true`），即可享受 `tpwo` 与猫猫送礼自动 TP→5 秒→`/back` 的零确认秒传体验；
 > - `assets/skins/gemini_mc_skin_slim.png` 为内置紫发猫娘 Slim 皮肤原图，可通过 `SkinsRestorer` 挂载；
 > - **千年村庄自定义方块与美食贴图**：`setup.ps1` 会自动从 `millenaire.org` 官方源生成 `开玩点这里/.minecraft/resourcepacks/Millenaire_Heritage_1.21.11.zip`（含全部 35 种自定义古建方块与 20 种特色菜肴贴图，也可随时手动执行 `python bot/scripts/build_millenaire_resourcepack.py --download`）；进入 Minecraft 1.21.11 后在 **选项 → 资源包** 中启用该资源包，即可完整显示木筋墙、茅草、和风纸格墙、拜占庭马赛克等方块材质（未启用时客户端会显示为原版音符盒）。
+> - **✨ 一键光影配置（Iris + Complementary Unbound 流畅预设 + BSL 备用）**：`setup.ps1` 会自动调用 `python bot/scripts/setup_shaders.py` 从 Modrinth 官方源下载并校验 Fabric 1.21.11 版的 **[Sodium](https://modrinth.com/mod/sodium)** + **[Iris Shaders](https://modrinth.com/mod/iris)**、主光影 **[Complementary Shaders - Unbound](https://modrinth.com/shader/complementary-unbound)** 与备用光影 **[BSL Shaders](https://modrinth.com/shader/bsl-shaders)**，自动写入 `config/iris.properties` 与实机调优流畅预设（8 区块阴影 `shadowDistance=128.0`、关闭高耗实体阴影 `ENTITY_SHADOW=-1`、低档反射与光柱、开启自动法线贴图 `GENERATED_NORMALS=true`），并兼容 HMCL 版本隔离目录。进游戏按 **`K`** 可随时开/关光影，按 **`O`** 打开光影切换与画质菜单；若使用核显或想跳过，可在初始化时执行 `.\setup.ps1 -SkipShaders`。
 
 ---
 
@@ -211,7 +212,11 @@ mc-geminicat-companion/
 │   ├── structuredMemory.js   # 三分仓记忆（永久地标 / 40条共同经历 / 情绪语气衰减）
 │   ├── visionVlm.js          # 按需纯 JS 3D DDA 第一人称渲染 + mimo-v2.6-flash 视觉点评
 │   └── voiceChatClient.js    # Simple Voice Chat 2.6.27 UDP AES-128-GCM 音频收发、3D 距离门限、回声防护与打断
-├── paper_plugin_wand/        # Paper 1.21.11 营造权杖/防爆/商铺补货/巴黎圣母院奇观/本机自动OP插件源码
+├── bot/scripts/
+│   ├── build_millenaire_resourcepack.py # 自动从 millenaire.org 生成 1.21.11 千年方块与美食资源包
+│   ├── setup_shaders.py                 # 一键从 Modrinth 拉取 Iris/Sodium + Complementary Unbound/BSL 并写入流畅预设
+│   └── verify_all_systems.mjs           # 端到端与离线全量校验套件
+├── paper_plugin_wand/        # Paper 1.21.11 营造权杖/全息预览/拆除/防爆/商铺补货/巴黎圣母院奇观/本机自动OP插件源码
 ├── gatekeeper/
 │   ├── server.py             # MediaPipe 1.3.0 DecisionMaker FastAPI 服务 (~46ms CPU)
 │   └── requirements.txt

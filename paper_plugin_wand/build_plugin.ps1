@@ -1,4 +1,4 @@
-param(
+﻿param(
     [string]$ServerDir = ""
 )
 
@@ -43,6 +43,21 @@ if ($JavaSources.Count -eq 0) {
 }
 
 # 优先顺序：便携 jdk21/jre21 目录内的 javac -> JAVA_HOME -> 系统 JDK 21+ -> PATH 中的 javac -> ECJ 回退
+# 注意：Paper 1.21.11 API 使用 Java 21 字节码 (class file version 65.0)，必须过滤掉 JDK 17 等旧版本 javac
+function Test-JavacAtLeast21 {
+    param([string]$JavacPath)
+    if (-not $JavacPath -or -not (Test-Path $JavacPath)) { return $false }
+    try {
+        $verOut = (& $JavacPath -version 2>&1) -join " "
+        if ($verOut -match 'javac\s+(\d+)') {
+            return ([int]$Matches[1] -ge 21)
+        }
+    } catch {
+        return $false
+    }
+    return $false
+}
+
 $JavacCandidates = @()
 foreach ($sub in @("jdk21", "jre21")) {
     $subPath = Join-Path $ServerDir $sub
@@ -66,7 +81,7 @@ foreach ($sysRoot in @("C:\Program Files\Java", "C:\Program Files\Eclipse Adopti
 $PathJavac = Get-Command javac -ErrorAction SilentlyContinue
 if ($PathJavac) { $JavacCandidates += $PathJavac.Source }
 
-$Jdk21Javac = $JavacCandidates | Where-Object { $_ -and (Test-Path $_) } | Select-Object -First 1
+$Jdk21Javac = $JavacCandidates | Where-Object { Test-JavacAtLeast21 $_ } | Select-Object -First 1
 
 $ArgFile = Join-Path $BuildDir "javac_args.txt"
 $ArgLines = @(

@@ -1,7 +1,7 @@
 # AGENTS.md — AI Agent 全自动一键部署指南（MC GeminiCat Companion）
 
 > **给接手部署的 AI Coding Agent（Antigravity / Claude Code / Codex / Cursor 等）**：
-> 当用户要求你“自动部署本项目”时，你的最终交付目标**不是**只跑完 `npm install`，而是要帮用户把**本地 Paper 1.21.11 私服 + 便携 Java 21 + 服务端插件（含编译 `GeminiVillageWand.jar`）+ HMCL 启动器 + 7 个 Fabric 1.21.11 Mod + 紫发猫娘皮肤 + MediaPipe 门控 + GeminiCat Bot + 3D 桌面控制面板**全部配好，并在项目目录下生成一个干净的 **`开玩点这里/`** 文件夹（`setup.ps1` 已自动生成其中的快捷 `.bat`，仓库根目录也自带 `0_GeminiCat控制面板.bat`），让用户最终只需按编号双击即可开玩！
+> 当用户要求你“自动部署本项目”时，你的最终交付目标**不是**只跑完 `npm install`，而是要帮用户把**本地 Paper 1.21.11 私服 + 便携 Java 21 + 服务端插件（含编译 `GeminiVillageWand.jar`）+ HMCL 启动器 + 8 个 Fabric 1.21.11 Mod（含 Iris 光影引擎）+ 预调优光影包（Complementary Unbound + BSL）+ 千年村庄资源包 + 紫发猫娘皮肤 + MediaPipe 门控 + GeminiCat Bot + 3D 桌面控制面板**全部配好，并在项目目录下生成一个干净的 **`开玩点这里/`** 文件夹（`setup.ps1` 已自动生成其中的快捷 `.bat`，仓库根目录也自带 `0_GeminiCat控制面板.bat`），让用户最终只需按编号双击即可开玩！
 
 ---
 
@@ -31,7 +31,10 @@ $REPO_ROOT/
 │   ├── 开玩说明.txt                   # 极简开玩与 0ms 快捷指令速查卡
 │   └── .minecraft/
 │       ├── servers.dat               # 预设好 127.0.0.1「GeminiCat 猫猫陪伴私服」
-│       └── mods/                     # 已校验完整的 7 个 Fabric 1.21.11 客户端 Mod
+│       ├── mods/                     # 已校验完整的 8 个 Fabric 1.21.11 客户端 Mod（含 Sodium + Iris）
+│       ├── config/iris.properties    # 预激活 Complementary Unbound 光影配置
+│       ├── resourcepacks/            # Millenaire_Heritage_1.21.11.zip（35 特色方块 + 20 美食贴图）
+│       └── shaderpacks/              # ComplementaryUnbound_*.zip（+流畅预设 .txt）与 BSL_*.zip 备用
 ├── paper_server_1.21.11/             # 本地 Paper 1.21.11 私服（与系统 Java 隔离）
 │   ├── jre21/                        # 便携版 Adoptium OpenJDK 21 JRE
 │   ├── paper-1.21.11.jar             # Paper 1.21.11 最新 STABLE 构建
@@ -107,16 +110,16 @@ $REPO_ROOT/
      ```
    - 删除可能误拉到的同名正版缓存 `cache/GeminiCat.mojangcache`。
 
-### 步骤 3：打造「开玩点这里」极简启动中心 + HMCL + 7 个 Fabric 1.21.11 Mod
+### 步骤 3：打造「开玩点这里」极简启动中心 + HMCL + 8 个 Fabric 1.21.11 Mod + 一键光影配置
 1. 创建 `$REPO_ROOT/开玩点这里/`、`.minecraft/mods/`。
 2. **下载官方最新便携版 HMCL**：
    - 查询 `https://hmcl.huangyuhui.net/api/update_link?channel=stable` 获取版本号 `<ver>`，下载 `https://hmcl.glavo.site/download/HMCL-<ver>.exe` 为 `开玩点这里/2_HMCL-<ver>.exe`。
 3. **预配置 `开玩点这里/hmcl.json`**：
    - 指向当前目录 `.minecraft`、`downloadType: "bmclapi"`、`java: "Custom"` + `javaDir: "<绝对路径到 jre21\\...\\java.exe>"`、`maxMemory: 6144`、`gameDirType: 0`。
-4. **从 Modrinth 下载并校验全部 7 个 Fabric 1.21.11 客户端 Mod**（`loaders=["fabric"]&game_versions=["1.21.11"]`，每个必须做 ZIP 完整性检查！）：
-   - `fabric-api`、`fabric-language-kotlin`、`sodium`、`xaeros-minimap`、`xaeros-world-map`、`libipn`、`inventory-profiles-next`
-   - 放入 `开玩点这里/.minecraft/mods/`。
-   - **提示用户**：如果 HMCL 安装 `1.21.11-Fabric` 时启用了版本隔离，需把 `mods/*.jar` 与 `servers.dat` 也同步一份到 `.minecraft/versions/1.21.11-Fabric/`（或在用户装完版本后由 Agent 顺手同步）。
+4. **从 Modrinth 下载并校验全部 8 个 Fabric 1.21.11 客户端 Mod**（`loaders=["fabric"]&game_versions=["1.21.11"]`，每个必须做 ZIP 完整性检查！）：
+   - `fabric-api`、`fabric-language-kotlin`、`sodium`、`iris`、`xaeros-minimap`、`xaeros-world-map`、`libipn`、`inventory-profiles-next`
+   - 放入 `开玩点这里/.minecraft/mods/`（其中 `sodium` + `iris` 也可直接由下方第 7 步脚本自动拉取校验）。
+   - **提示用户**：如果 HMCL 安装 `1.21.11-Fabric` 时启用了版本隔离，需把 `mods/*.jar`、`servers.dat`、`resourcepacks/`、`shaderpacks/` 与 `config/iris.properties` 同步到 `.minecraft/versions/1.21.11-Fabric/`（或在用户装完版本后重跑一次 `setup_shaders.py` 自动同步）。
 5. **生成预设 `servers.dat`**（标准 Minecraft NBT 格式，内置 `GeminiCat 猫猫陪伴私服 (127.0.0.1)`）。
 6. **自动构建千年村庄特色方块与美食客户端资源包（`Millenaire_Heritage_1.21.11.zip`）**：
    - 无需任何本地整合包压缩包，直接运行：
@@ -124,13 +127,29 @@ $REPO_ROOT/
      .\gatekeeper\.venv\Scripts\python.exe bot\scripts\build_millenaire_resourcepack.py --download --no-update-registry
      ```
    - 脚本会自动从千年村庄官网（`https://www.millenaire.org/`）拉取官方 `millenaire-9.x.jar` 并在本地生成 ~110KB 的 `开玩点这里/.minecraft/resourcepacks/Millenaire_Heritage_1.21.11.zip`（覆盖全部 35 个特色建筑方块与 20 道村庄美食贴图，避免墙面显示原版音符盒或美食显示紫黑块）。若 HMCL 启用了版本隔离，请同步复制一份到 `.minecraft/versions/1.21.11-Fabric/resourcepacks/`，并在游戏「选项 → 资源包」中启用（或在 `options.txt` 的 `resourcePacks` 中加入 `"file/Millenaire_Heritage_1.21.11.zip"`）。
-   - **可选光影**：如用户希望开箱启用光影，请从 Modrinth API 额外下载 `iris`（Fabric 1.21.11）放入 `mods/`，并将推荐光影包（如 Complementary / BSL）下载到 `shaderpacks/`。
-7. **在 `开玩点这里/` 生成 3 个一键 `.bat` 脚本与 `开玩说明.txt`**：
-   - 注意：`setup.ps1` 第 `[6/6]` 步现在会自动在 `开玩点这里/` 生成并刷新这 3 个 `.bat` 脚本（无 BOM UTF-8，双路径兼容 `..\` 与 `..\mc-gemini-companion\`），且仓库根目录本身已自带 `0_GeminiCat控制面板.bat`：
+7. **一键下载与配置客户端光影（Iris + Complementary Unbound 实机流畅预设 + BSL 备用）**：
+   - 直接运行仓库内置脚本（仅用 Python 标准库，自动查询 Modrinth 官方 API 下载并做 ZIP 完整性校验，同时自动适配 HMCL 版本隔离目录）：
+     ```powershell
+     .\gatekeeper\.venv\Scripts\python.exe bot\scripts\setup_shaders.py
+     ```
+     （如有代理则追加 `--proxy http://127.0.0.1:7890`；仅需单光影可加 `--no-bsl`；核显/低配机器不想开光影可在游戏内按 **`K`** 一键关闭，或在 `setup.ps1` 时传 `-SkipShaders`。）
+   - **脚本会自动完成以下 4 件事**：
+     1. 从 Modrinth 下载校验 Fabric 1.21.11 对应版本的 **Sodium**（`https://modrinth.com/mod/sodium`）与 **Iris Shaders**（`https://modrinth.com/mod/iris`）到 `mods/`（若目录内已有可用版本则保留不重复下载）。
+     2. 从 Modrinth 下载校验主光影 **Complementary Shaders - Unbound**（`https://modrinth.com/shader/complementary-unbound`，实测稳定版 `r5.9.3` 及 `1.21.11` 最新版均兼容）与备用光影 **BSL Shaders**（`https://modrinth.com/shader/bsl-shaders`，实测稳定版 `v10.1.8` 及 `1.21.11` 最新版均兼容）到 `shaderpacks/`。
+     3. 写入 `config/iris.properties` 自动启用光影（`enableShaders=true`、`maxShadowRenderDistance=16`、`colorSpace=SRGB`、`shaderPack=ComplementaryUnbound_<ver>.zip`）。
+     4. 写入同款实机流畅预设 `shaderpacks/ComplementaryUnbound_<ver>.zip.txt`：
+        - `shadowDistance=128.0`（8 区块实时阴影，兼顾流畅与光柱无漏光）
+        - `ENTITY_SHADOW=-1`（关闭实体阴影，村庄/生物较多时可省 30%~50% FPS）
+        - `BLOCK_REFLECT_QUALITY=1`（低档方块反射，保留日月高光）
+        - `LIGHTSHAFT_QUALI_DEFINE=1`（低档丁达尔体积光柱）
+        - `GENERATED_NORMALS=true`（自动法线贴图，让原版与千年村庄建筑方块拥有立体微凹凸质感）
+   - 交付时告知用户快捷键：进游戏按 **`K`** 随时一键开/关光影，按 **`O`** 打开 Iris 光影菜单切换 Complementary / BSL 或微调画质。
+8. **在 `开玩点这里/` 生成 3 个一键 `.bat` 脚本与 `开玩说明.txt`**：
+   - 注意：`setup.ps1` 第 `[8/8]` 步现在会自动在 `开玩点这里/` 生成并刷新这 3 个 `.bat` 脚本（无 BOM UTF-8，双路径兼容 `..\` 与 `..\mc-gemini-companion\`），且仓库根目录本身已自带 `0_GeminiCat控制面板.bat`：
      - `0_GeminiCat控制面板.bat`：调用 `launch_panel.ps1`
      - `1_启动私服与猫猫Bot.bat`：调用 `launch_everything.ps1`
      - `3_一键关闭全部.bat`：调用 `stop_everything.ps1`
-   - `开玩说明.txt`：写清首次装 Fabric 1.21.11 的 2 步与全部 0ms 快捷指令。
+   - `开玩说明.txt`：写清首次装 Fabric 1.21.11 的 2 步、光影快捷键（`K` 开关 / `O` 菜单）与全部 0ms 快捷指令。
 
 ---
 
