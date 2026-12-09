@@ -2430,25 +2430,30 @@ export function createMillenaireBuilder({
     });
   }
 
-  async function upgradeBuilding({ player, targetPos, signal } = {}) {
+  async function upgradeBuilding({ player, buildingId, targetPos, signal } = {}) {
     await initialCustomReady;
     if (!store.buildings.length) {
       return { ok: false, reason: 'no_built_buildings' };
     }
 
+    let matched = buildingId
+      ? store.buildings.find((b) => b.id === buildingId) || null
+      : null;
+
     let refPos = null;
-    if (targetPos && Number.isFinite(Number(targetPos.x)) && Number.isFinite(Number(targetPos.z))) {
-      refPos = new Vec3(Number(targetPos.x), Number(targetPos.y ?? 64), Number(targetPos.z));
-    } else if (Array.isArray(targetPos) && targetPos.length >= 3) {
-      refPos = new Vec3(Number(targetPos[0]), Number(targetPos[1]), Number(targetPos[2]));
-    } else if (player && bot?.players?.[player]?.entity?.position) {
-      refPos = bot.players[player].entity.position;
-    } else if (bot?.entity?.position) {
-      refPos = bot.entity.position;
+    if (!matched) {
+      if (targetPos && Number.isFinite(Number(targetPos.x)) && Number.isFinite(Number(targetPos.z))) {
+        refPos = new Vec3(Number(targetPos.x), Number(targetPos.y ?? 64), Number(targetPos.z));
+      } else if (Array.isArray(targetPos) && targetPos.length >= 3) {
+        refPos = new Vec3(Number(targetPos[0]), Number(targetPos[1]), Number(targetPos[2]));
+      } else if (player && bot?.players?.[player]?.entity?.position) {
+        refPos = bot.players[player].entity.position;
+      } else if (bot?.entity?.position) {
+        refPos = bot.entity.position;
+      }
     }
 
-    let matched = null;
-    if (refPos) {
+    if (!matched && refPos) {
       matched = store.buildings.find((b) => {
         const a = b.anchor || { x: 0, y: 0, z: 0 };
         const w = b.width || 10;
