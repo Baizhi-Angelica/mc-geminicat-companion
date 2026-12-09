@@ -481,6 +481,10 @@ public final class GeminiVillageWandPlugin extends JavaPlugin implements Listene
         String doorFacing = oppositeCardinal(lookDir);
         String blueprintId = getSelectedBlueprintId(item);
         BlueprintSummary bp = findBlueprint(blueprintId);
+        if (bp == null) {
+            player.sendMessage("§c蓝图目录尚未加载，请稍后再试。");
+            return;
+        }
 
         PreviewState existing = activePreviews.get(player.getUniqueId());
         long now = System.currentTimeMillis();
@@ -550,6 +554,10 @@ public final class GeminiVillageWandPlugin extends JavaPlugin implements Listene
             case 46 -> {
                 player.closeInventory();
                 BlueprintSummary chosenBp = findBlueprint(selectedBp);
+                if (chosenBp == null) {
+                    player.sendMessage("§c蓝图目录尚未加载，请稍后再试。");
+                    return;
+                }
                 if (preview == null) {
                     Location loc = player.getLocation().getBlock().getLocation();
                     String lookDir = yawToCardinal(player.getLocation().getYaw());
@@ -1042,7 +1050,7 @@ public final class GeminiVillageWandPlugin extends JavaPlugin implements Listene
 
     private void applyWandMeta(ItemStack stack, BlueprintSummary bp) {
         ItemMeta meta = stack.getItemMeta();
-        if (meta == null) {
+        if (meta == null || bp == null) {
             return;
         }
         meta.setDisplayName(WAND_DISPLAY_NAME);
@@ -1103,9 +1111,12 @@ public final class GeminiVillageWandPlugin extends JavaPlugin implements Listene
             applyWandMeta(main, bp);
             return;
         }
-        for (ItemStack item : player.getInventory().getContents()) {
+        ItemStack[] contents = player.getInventory().getContents();
+        for (int i = 0; i < contents.length; i++) {
+            ItemStack item = contents[i];
             if (isVillageWand(item)) {
                 applyWandMeta(item, bp);
+                player.getInventory().setItem(i, item);
                 return;
             }
         }
@@ -1117,7 +1128,7 @@ public final class GeminiVillageWandPlugin extends JavaPlugin implements Listene
                 return bp;
             }
         }
-        return cachedCatalog.get(0);
+        return cachedCatalog.isEmpty() ? null : cachedCatalog.get(0);
     }
 
     private static String yawToCardinal(float yaw) {

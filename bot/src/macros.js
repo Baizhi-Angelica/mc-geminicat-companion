@@ -1660,7 +1660,7 @@ export async function craftMacro(bot, { item, count = 1, baseState, signal } = {
 }
 
 /** 熔炼/烤肉宏：自动寻找或合成并放置熔炉，放入燃料与矿石/生肉并取回成品 */
-export async function smeltMacro(bot, { item, count = 4, signal } = {}) {
+export async function smeltMacro(bot, { item, count = 4, baseState, signal } = {}) {
   checkAborted(signal);
   let targetName = item ? resolveItemName(item) : null;
   let inputItem = targetName
@@ -1700,7 +1700,7 @@ export async function smeltMacro(bot, { item, count = 4, signal } = {}) {
 
   if (!furnaceBlock) {
     if (!bot.inventory.items().some((i) => i.name === 'furnace')) {
-      const crafted = await craftMacro(bot, { item: 'furnace', count: 1, signal });
+      const crafted = await craftMacro(bot, { item: 'furnace', count: 1, baseState, signal });
       if (!crafted.ok) return { ok: false, reason: 'no_furnace' };
     }
     furnaceBlock = await placeUtilityBlockNearBot(bot, 'furnace', signal);
@@ -1857,10 +1857,10 @@ export async function backMacro(bot, opts = {}) {
 }
 
 /** 插火把照明宏：背包没火把时会先尝试用煤+木棍现搓 */
-export async function placeTorchMacro(bot, { signal } = {}) {
+export async function placeTorchMacro(bot, { baseState, signal } = {}) {
   checkAborted(signal);
   if (!bot.inventory.items().some((i) => i.name === 'torch')) {
-    await craftMacro(bot, { item: 'torch', count: 1, signal });
+    await craftMacro(bot, { item: 'torch', count: 1, baseState, signal });
   }
   const placed = await placeUtilityBlockNearBot(bot, 'torch', signal);
   if (!placed) {
