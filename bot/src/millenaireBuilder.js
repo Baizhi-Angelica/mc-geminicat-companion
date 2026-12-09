@@ -2578,9 +2578,195 @@ export function createMillenaireBuilder({
     return { ok: true, cancelled: hadJob };
   }
 
+  function formatBlockStateString(name, props) {
+    const clean = ensureNamespace(name);
+    if (!props || typeof props !== 'object') return clean;
+    const entries = Object.entries(props).filter(([, v]) => v !== undefined && v !== null && v !== '');
+    if (!entries.length) return clean;
+    return `${clean}[${entries.map(([k, v]) => `${k}=${String(v)}`).join(',')}]`;
+  }
+
+  function isPreviewFeatureBlock(name) {
+    const short = stripNamespace(name);
+    return (
+      short.includes('door') ||
+      short.includes('stairs') ||
+      short.includes('slab') ||
+      short.includes('glass') ||
+      short.includes('fence') ||
+      short.includes('wall') ||
+      short.includes('lantern') ||
+      short.includes('torch') ||
+      short.includes('trapdoor') ||
+      short.includes('pane') ||
+      short.includes('bed') ||
+      short.includes('chest') ||
+      short.includes('banner') ||
+      short.includes('sign') ||
+      short.includes('bell')
+    );
+  }
+
+  async function getPreviewBlocks({
+    blueprintId,
+    buildingId,
+    facing = 'north',
+    level = 0,
+    maxBlocks = 650,
+  } = {}) {
+    await initialCustomReady;
+    const limit = Math.max(100, Math.min(1200, Number(maxBlocks) || 650));
+
+    let bp = null;
+    let resolvedFacing = normalizeFacing(facing);
+    let resolvedLevel = Math.max(0, Number(level) || 0);
+    let isUpgrade = false;
+
+    if (buildingId) {
+      const existing = store.buildings.find((b) => b.id === buildingId);
+      if (!existing) {
+        return { ok: false, reason: 'building_not_found', blocks: [] };
+      }
+      bp = findBlueprint(existing.blueprintId);
+      if (!bp) {
+        return { ok: false, reason: 'unknown_blueprint', blocks: [] };
+      }
+      resolvedFacing = normalizeFacing(existing.facing || 'north');
+      const nextLevel = Number(existing.level || 0) + 1;
+      const hasNext = bp.levels.some((l) => Number(l.level) === nextLevel);
+      if (!hasNext) {
+        return {
+          ok: true,
+          blueprintId: bp.id,
+          name: bp.name,
+          facing: resolvedFacing,
+          level: Number(existing.level || 0),
+          isUpgrade: true,
+          alreadyMaxLevel: true,
+          rotWidth: existing.width || bp.width,
+          height: existing.height || bp.height,
+          rotDepth: existing.depth || bp.depth,
+          totalBlocks: 0,
+          sampled: false,
+          blocks: [],
+        };
+      }
+      resolvedLevel = nextLevel;
+      isUpgrade = true;
+    } else {
+      bp = findBlueprint(blueprintId);
+      if (!bp) {
+        return { ok: false, reason: 'unknown_blueprint', blocks: [] };
+      }
+      const maxLevel = bp.levels.reduce((m, l) => Math.max(m, Number(l.level || 0)), 0);
+      resolvedLevel = Math.max(0, Math.min(maxLevel, resolvedLevel));
+    }
+
+    const plan = buildTransformedPlan(bp, {
+      anchor: { x: 0, y: 0, z: 0 },
+      facing: resolvedFacing,
+      targetLevel: resolvedLevel,
+      isUpgrade,
+    });
+
+    const solidMap = new Map();
+    const candidates = [];
+    for (const item of plan.allGrid.values()) {
+      if (item.isAirCarve || AIR_NAMES.has(stripNamespace(item.name))) continue;
+      candidates.push(item);
+      if (!isPreviewFeatureBlock(item.name)) {
+        solidMap.set(`${item.dx},${item.dy},${item.dz}`, true);
+      }
+    }
+
+    // 6 邻面剔除：移除完全被实心方块包裹在内部、从外部看不见的方块
+    const visible = [];
+    const dirs = [
+      [1, 0, 0],
+      [-1, 0, 0],
+      [0, 1, 0],
+      [0, -1, 0],
+      [0, 0, 1],
+      [0, 0, -1],
+    ];
+    for (const item of candidates) {
+      if (isPreviewFeatureBlock(item.name)) {
+        visible.push(item);
+        continue;
+      }
+      let occluded = true;
+      for (const [ox, oy, oz] of dirs) {
+        if (!solidMap.has(`${item.dx + ox},${item.dy + oy},${item.dz + oz}`)) {
+          occluded = false;
+          break;
+        }
+      }
+      if (!occluded) {
+        visible.push(item);
+      }
+    }
+
+    let selected = visible;
+    if (visible.length > limit) {
+      const priority = [];
+      const rest = [];
+      const topThreshold = Math.max(1, (plan.height || 6) - 2);
+      for (const item of visible) {
+        const isEdge =
+          item.dx === 0 ||
+          item.dx === plan.rotWidth - 1 ||
+          item.dz === 0 ||
+          item.dz === plan.rotDepth - 1 ||
+          item.dy === 0 ||
+          item.dy >= topThreshold;
+        if (isPreviewFeatureBlock(item.name) || isEdge) {
+          priority.push(item);
+        } else {
+          rest.push(item);
+        }
+      }
+      const sampleEvenly = (arr, target) => {
+        if (arr.length <= target) return arr;
+        const out = [];
+        const step = arr.length / target;
+        for (let i = 0; i < target; i++) {
+          out.push(arr[Math.min(arr.length - 1, Math.floor(i * step))]);
+        }
+        return out;
+      };
+      if (priority.length >= limit) {
+        selected = sampleEvenly(priority, limit);
+      } else {
+        selected = [...priority, ...sampleEvenly(rest, limit - priority.length)];
+      }
+    }
+
+    return {
+      ok: true,
+      blueprintId: bp.id,
+      name: bp.name,
+      facing: resolvedFacing,
+      level: resolvedLevel,
+      isUpgrade,
+      alreadyMaxLevel: false,
+      rotWidth: plan.rotWidth,
+      height: plan.height,
+      rotDepth: plan.rotDepth,
+      totalBlocks: visible.length,
+      sampled: selected.length < visible.length,
+      blocks: selected.map((item) => ({
+        dx: item.dx,
+        dy: item.dy,
+        dz: item.dz,
+        state: formatBlockStateString(item.name, item.props),
+      })),
+    };
+  }
+
   return {
     loadAllBlueprints,
     getCatalogSummaries,
+    getPreviewBlocks,
     getStatus,
     getResumableJob,
     getProtectedRegionSpecs,

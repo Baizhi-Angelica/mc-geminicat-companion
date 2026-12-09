@@ -7,6 +7,7 @@ import com.google.gson.JsonElement;
 import com.google.gson.JsonObject;
 import com.google.gson.JsonParser;
 import org.bukkit.Bukkit;
+import org.bukkit.Color;
 import org.bukkit.Instrument;
 import org.bukkit.Location;
 import org.bukkit.Material;
@@ -19,12 +20,15 @@ import org.bukkit.World;
 import org.bukkit.block.Block;
 import org.bukkit.block.BlockState;
 import org.bukkit.block.Container;
+import org.bukkit.block.data.BlockData;
 import org.bukkit.block.data.type.NoteBlock;
 import org.bukkit.command.Command;
 import org.bukkit.command.CommandSender;
 import org.bukkit.command.ConsoleCommandSender;
 import org.bukkit.enchantments.Enchantment;
+import org.bukkit.entity.BlockDisplay;
 import org.bukkit.entity.Creeper;
+import org.bukkit.entity.Display;
 import org.bukkit.entity.EnderDragon;
 import org.bukkit.entity.Entity;
 import org.bukkit.entity.Player;
@@ -64,12 +68,16 @@ import org.bukkit.potion.PotionEffect;
 import org.bukkit.potion.PotionEffectType;
 import org.bukkit.scheduler.BukkitRunnable;
 import org.bukkit.scheduler.BukkitTask;
+import org.bukkit.util.Transformation;
 import org.bukkit.util.Vector;
+import org.joml.AxisAngle4f;
+import org.joml.Vector3f;
 
 import java.io.File;
 import java.io.InputStream;
 import java.io.InputStreamReader;
 import java.net.URI;
+import java.net.URLEncoder;
 import java.net.http.HttpClient;
 import java.net.http.HttpRequest;
 import java.net.http.HttpResponse;
@@ -111,8 +119,19 @@ public final class GeminiVillageWandPlugin extends JavaPlugin implements Listene
             ""
     );
     private static final long CATALOG_CACHE_TTL_MS = 10_000L;
-    private static final long CONFIRM_WINDOW_MS = 8_000L;
-    private static final int PREVIEW_MAX_TICKS = 200; // 10 seconds at 20 TPS
+    private static final long CONFIRM_WINDOW_MS = 12_000L;
+    private static final int PREVIEW_MAX_TICKS = 240; // 12 seconds at 20 TPS
+    private static final int MAX_HOLOGRAM_BLOCKS = 650;
+    private static final int MAX_MARVEL_HOLOGRAM_BLOCKS = 900;
+    private static final Transformation HOLOGRAM_TRANSFORM = new Transformation(
+            new Vector3f(0.07f, 0.07f, 0.07f),
+            new AxisAngle4f(),
+            new Vector3f(0.86f, 0.86f, 0.86f),
+            new AxisAngle4f()
+    );
+    private static final Color BUILD_HOLOGRAM_GLOW = Color.fromRGB(0x55E6FF);
+    private static final Color UPGRADE_HOLOGRAM_GLOW = Color.fromRGB(0xD88CFF);
+    private static final Color MARVEL_HOLOGRAM_GLOW = Color.fromRGB(0xFFD966);
     private static final Set<Instrument> MILLENAIRE_INSTRUMENTS = Set.of(
             Instrument.BANJO,
             Instrument.DIDGERIDOO,
@@ -227,10 +246,8 @@ public final class GeminiVillageWandPlugin extends JavaPlugin implements Listene
             shopRestockTask.cancel();
             shopRestockTask = null;
         }
-        for (PreviewState state : activePreviews.values()) {
-            if (state.task != null) {
-                state.task.cancel();
-            }
+        for (PreviewState state : new ArrayList<>(activePreviews.values())) {
+            clearPreviewState(state);
         }
         activePreviews.clear();
         playerGuiLayouts.clear();
@@ -408,6 +425,7 @@ public final class GeminiVillageWandPlugin extends JavaPlugin implements Listene
 
     @EventHandler
     public void onPlayerQuit(PlayerQuitEvent event) {
+        clearPreview(event.getPlayer().getUniqueId());
         Bukkit.getScheduler().runTaskLater(this, this::syncBotSleepingIgnored, 5L);
     }
 
@@ -485,10 +503,7 @@ public final class GeminiVillageWandPlugin extends JavaPlugin implements Listene
             if (existing != null
                     && hitRegion.id().equals(existing.upgradeRegionId())
                     && (now - existing.timestampMs()) <= CONFIRM_WINDOW_MS) {
-                if (existing.task() != null) {
-                    existing.task().cancel();
-                }
-                activePreviews.remove(player.getUniqueId());
+                clearPreview(player.getUniqueId());
                 player.playSound(player.getLocation(), Sound.ENTITY_PLAYER_LEVELUP, 0.7f, 1.3f);
                 player.sendActionBar("§a✔ 已确认升级「" + hitRegion.name() + "」，正在通知猫猫建筑师...");
                 sendUpgradeBuildingAction(player, hitRegion, clicked.getLocation());
@@ -515,10 +530,7 @@ public final class GeminiVillageWandPlugin extends JavaPlugin implements Listene
                 && existing.anchor().getWorld() != null
                 && existing.anchor().getWorld().equals(anchor.getWorld())
                 && existing.anchor().distanceSquared(anchor) <= 9.0) {
-            if (existing.task() != null) {
-                existing.task().cancel();
-            }
-            activePreviews.remove(player.getUniqueId());
+            clearPreview(player.getUniqueId());
             player.playSound(player.getLocation(), Sound.ENTITY_PLAYER_LEVELUP, 0.7f, 1.3f);
             player.sendActionBar("§a✔ 已确认开工/升级指令，正在通知猫猫建筑师...");
             sendBuildOrUpgradeAction(player, bp, existing.anchor(), existing.lookDir(), existing.doorFacing());
@@ -585,10 +597,7 @@ public final class GeminiVillageWandPlugin extends JavaPlugin implements Listene
                     String doorFacing = oppositeCardinal(lookDir);
                     sendBuildOrUpgradeAction(player, chosenBp, loc, lookDir, doorFacing);
                 } else if (preview.upgradeRegionId() != null) {
-                    if (preview.task() != null) {
-                        preview.task().cancel();
-                    }
-                    activePreviews.remove(player.getUniqueId());
+                    clearPreview(player.getUniqueId());
                     ProtectedRegion hitRegion = protectedRegions.get(preview.upgradeRegionId());
                     if (hitRegion != null) {
                         sendUpgradeBuildingAction(player, hitRegion, preview.anchor());
@@ -596,10 +605,7 @@ public final class GeminiVillageWandPlugin extends JavaPlugin implements Listene
                         sendSimpleAction(player, "upgrade_nearest", selectedBp);
                     }
                 } else {
-                    if (preview.task() != null) {
-                        preview.task().cancel();
-                    }
-                    activePreviews.remove(player.getUniqueId());
+                    clearPreview(player.getUniqueId());
                     sendBuildOrUpgradeAction(player, chosenBp, preview.anchor(), preview.lookDir(), preview.doorFacing());
                 }
             }
@@ -641,15 +647,40 @@ public final class GeminiVillageWandPlugin extends JavaPlugin implements Listene
         }
     }
 
-    private void startPreview(Player player, BlueprintSummary bp, Location anchor, String lookDir, String doorFacing) {
-        PreviewState prev = activePreviews.remove(player.getUniqueId());
-        if (prev != null && prev.task != null) {
-            prev.task.cancel();
+    private void clearPreview(UUID playerId) {
+        PreviewState prev = activePreviews.remove(playerId);
+        if (prev != null) {
+            clearPreviewState(prev);
         }
+    }
+
+    private void clearPreviewState(PreviewState state) {
+        if (state == null) {
+            return;
+        }
+        if (state.task() != null) {
+            try {
+                state.task().cancel();
+            } catch (Exception ignored) {
+            }
+        }
+        if (state.holograms() != null) {
+            for (BlockDisplay display : state.holograms()) {
+                if (display != null && display.isValid()) {
+                    display.remove();
+                }
+            }
+            state.holograms().clear();
+        }
+    }
+
+    private void startPreview(Player player, BlueprintSummary bp, Location anchor, String lookDir, String doorFacing) {
+        clearPreview(player.getUniqueId());
 
         int[] box = computeBoundingBox(anchor, bp, lookDir, doorFacing);
         int surfaceY = anchor.getBlockY();
         Location entrance = computeEntrance(anchor, lookDir);
+        List<BlockDisplay> holograms = new ArrayList<>();
 
         BukkitRunnable runnable = new BukkitRunnable() {
             int ticks = 0;
@@ -657,7 +688,7 @@ public final class GeminiVillageWandPlugin extends JavaPlugin implements Listene
             @Override
             public void run() {
                 if (!player.isOnline() || ticks >= PREVIEW_MAX_TICKS) {
-                    activePreviews.remove(player.getUniqueId());
+                    clearPreview(player.getUniqueId());
                     cancel();
                     return;
                 }
@@ -667,13 +698,128 @@ public final class GeminiVillageWandPlugin extends JavaPlugin implements Listene
         };
         runnable.runTaskTimer(this, 0L, 10L);
 
-        activePreviews.put(player.getUniqueId(), new PreviewState(bp.id, null, anchor, lookDir, doorFacing, System.currentTimeMillis(), runnable));
+        PreviewState state = new PreviewState(bp.id, null, anchor, lookDir, doorFacing, System.currentTimeMillis(), runnable, holograms);
+        activePreviews.put(player.getUniqueId(), state);
+        String query = "blueprintId=" + URLEncoder.encode(bp.id, StandardCharsets.UTF_8)
+                + "&facing=" + URLEncoder.encode(doorFacing, StandardCharsets.UTF_8)
+                + "&level=0&maxBlocks=" + MAX_HOLOGRAM_BLOCKS;
+        fetchAndSpawnHologram(player, state, anchor.getWorld(), box[0], box[2], box[4], query, BUILD_HOLOGRAM_GLOW);
+
         player.playSound(player.getLocation(), Sound.BLOCK_NOTE_BLOCK_CHIME, 0.8f, 1.2f);
         String basementNote = bp.groundLevel < -1 ? " · 含地下室" : "";
-        player.sendActionBar("§e✦ 预览 [" + bp.name + "] (" + bp.width + "x" + bp.height + "x" + bp.depth + ", 门朝向 " + doorFacing + " (面向你)" + basementNote + ") — 8秒内再右键确认开工");
-        player.sendMessage("§6[营造权杖] §e预览蓝图 §f" + bp.name + " §7(西北角锚点 " + box[0] + "," + box[2] + "," + box[4]
+        player.sendActionBar("§e✦ 全息预览 [" + bp.name + "] (" + bp.width + "x" + bp.height + "x" + bp.depth + ", 门朝向 " + doorFacing + " (面向你)" + basementNote + ") — 12秒内再右键确认开工");
+        player.sendMessage("§6[营造权杖] §e全息预览蓝图 §f" + bp.name + " §7(西北角锚点 " + box[0] + "," + box[2] + "," + box[4]
                 + ", 占用 X:" + box[0] + "~" + box[1] + " Y:" + box[2] + "~" + box[3] + " Z:" + box[4] + "~" + box[5]
-                + ", 门朝向 " + doorFacing + " (面向你)" + basementNote + ")。§a8秒内再次右键地面确认开工/升级，§7或潜行右键打开菜单。");
+                + ", 门朝向 " + doorFacing + " (面向你)" + basementNote + ")。§a12秒内再次右键地面确认开工，§7或潜行右键打开菜单。");
+    }
+
+    private void fetchAndSpawnHologram(
+            Player player,
+            PreviewState expectedState,
+            World world,
+            int originX,
+            int originY,
+            int originZ,
+            String queryString,
+            Color glowColor
+    ) {
+        if (world == null) {
+            return;
+        }
+        HttpRequest req = HttpRequest.newBuilder()
+                .uri(URI.create(BOT_BASE_URL + "/wand/preview?" + queryString))
+                .timeout(Duration.ofSeconds(3))
+                .GET()
+                .build();
+        httpClient.sendAsync(req, HttpResponse.BodyHandlers.ofString(StandardCharsets.UTF_8))
+                .whenComplete((resp, err) -> {
+                    if (err != null || resp == null || resp.statusCode() < 200 || resp.statusCode() >= 300) {
+                        return;
+                    }
+                    List<HologramBlockSpec> specs = parseHologramBlocks(resp.body());
+                    if (specs.isEmpty()) {
+                        return;
+                    }
+                    Bukkit.getScheduler().runTask(this, () -> {
+                        if (!player.isOnline() || activePreviews.get(player.getUniqueId()) != expectedState) {
+                            return;
+                        }
+                        for (HologramBlockSpec spec : specs) {
+                            BlockData data = resolveHologramBlockData(spec.state());
+                            if (data == null || data.getMaterial().isAir()) {
+                                continue;
+                            }
+                            Location loc = new Location(world, originX + spec.dx(), originY + spec.dy(), originZ + spec.dz());
+                            try {
+                                BlockDisplay display = world.spawn(loc, BlockDisplay.class, entity -> {
+                                    entity.setBlock(data);
+                                    entity.setTransformation(HOLOGRAM_TRANSFORM);
+                                    entity.setPersistent(false);
+                                    entity.setVisibleByDefault(false);
+                                    entity.setGlowing(true);
+                                    entity.setGlowColorOverride(glowColor);
+                                    entity.setBrightness(new Display.Brightness(15, 15));
+                                    entity.setShadowRadius(0.0f);
+                                    entity.setShadowStrength(0.0f);
+                                    entity.setViewRange(1.5f);
+                                });
+                                player.showEntity(this, display);
+                                expectedState.holograms().add(display);
+                            } catch (Exception ignored) {
+                            }
+                        }
+                    });
+                });
+    }
+
+    private List<HologramBlockSpec> parseHologramBlocks(String body) {
+        List<HologramBlockSpec> out = new ArrayList<>();
+        try {
+            JsonElement el = JsonParser.parseString(body);
+            if (!el.isJsonObject()) {
+                return out;
+            }
+            JsonObject obj = el.getAsJsonObject();
+            if (!obj.has("ok") || !obj.get("ok").getAsBoolean() || !obj.has("blocks") || !obj.get("blocks").isJsonArray()) {
+                return out;
+            }
+            JsonArray arr = obj.getAsJsonArray("blocks");
+            for (JsonElement itemEl : arr) {
+                if (!itemEl.isJsonObject()) {
+                    continue;
+                }
+                JsonObject b = itemEl.getAsJsonObject();
+                if (!b.has("dx") || !b.has("dy") || !b.has("dz") || !b.has("state")) {
+                    continue;
+                }
+                out.add(new HologramBlockSpec(
+                        b.get("dx").getAsInt(),
+                        b.get("dy").getAsInt(),
+                        b.get("dz").getAsInt(),
+                        b.get("state").getAsString()
+                ));
+            }
+        } catch (Exception ignored) {
+        }
+        return out;
+    }
+
+    private BlockData resolveHologramBlockData(String rawState) {
+        if (rawState == null || rawState.isBlank()) {
+            return null;
+        }
+        try {
+            return Bukkit.createBlockData(rawState);
+        } catch (IllegalArgumentException ignored) {
+            int bracket = rawState.indexOf('[');
+            if (bracket > 0) {
+                try {
+                    return Bukkit.createBlockData(rawState.substring(0, bracket));
+                } catch (IllegalArgumentException ignored2) {
+                }
+            }
+            return Material.LIGHT_BLUE_STAINED_GLASS.createBlockData();
+        }
     }
 
     private ProtectedRegion findExistingBuildingAt(Block clicked) {
@@ -698,10 +844,7 @@ public final class GeminiVillageWandPlugin extends JavaPlugin implements Listene
     }
 
     private void startUpgradePreview(Player player, ProtectedRegion region, Location clickedLoc) {
-        PreviewState prev = activePreviews.remove(player.getUniqueId());
-        if (prev != null && prev.task() != null) {
-            prev.task().cancel();
-        }
+        clearPreview(player.getUniqueId());
 
         Location centerHint = new Location(
                 clickedLoc.getWorld(),
@@ -709,6 +852,7 @@ public final class GeminiVillageWandPlugin extends JavaPlugin implements Listene
                 region.minY(),
                 (region.minZ() + region.maxZ()) / 2.0
         );
+        List<BlockDisplay> holograms = new ArrayList<>();
 
         BukkitRunnable runnable = new BukkitRunnable() {
             int ticks = 0;
@@ -716,7 +860,7 @@ public final class GeminiVillageWandPlugin extends JavaPlugin implements Listene
             @Override
             public void run() {
                 if (!player.isOnline() || ticks >= PREVIEW_MAX_TICKS) {
-                    activePreviews.remove(player.getUniqueId());
+                    clearPreview(player.getUniqueId());
                     cancel();
                     return;
                 }
@@ -726,12 +870,17 @@ public final class GeminiVillageWandPlugin extends JavaPlugin implements Listene
         };
         runnable.runTaskTimer(this, 0L, 10L);
 
-        activePreviews.put(player.getUniqueId(), new PreviewState("", region.id(), clickedLoc, "north", "south", System.currentTimeMillis(), runnable));
+        PreviewState state = new PreviewState("", region.id(), clickedLoc, "north", "south", System.currentTimeMillis(), runnable, holograms);
+        activePreviews.put(player.getUniqueId(), state);
+        String query = "buildingId=" + URLEncoder.encode(region.id(), StandardCharsets.UTF_8)
+                + "&maxBlocks=" + MAX_HOLOGRAM_BLOCKS;
+        fetchAndSpawnHologram(player, state, clickedLoc.getWorld(), region.minX(), region.minY(), region.minZ(), query, UPGRADE_HOLOGRAM_GLOW);
+
         player.playSound(player.getLocation(), Sound.BLOCK_NOTE_BLOCK_CHIME, 0.8f, 1.45f);
-        player.sendActionBar("§d✦ 检测到已建建筑 [" + region.name() + "] — 8秒内再次右键该建筑确认升级 (Lv+1)");
+        player.sendActionBar("§d✦ 全息预览升级 [" + region.name() + "] — 12秒内再次右键该建筑确认升级 (Lv+1)");
         player.sendMessage("§6[营造权杖] §d检测到已建建筑 §f" + region.name()
                 + " §7(X:" + region.minX() + "~" + region.maxX() + " Y:" + region.minY() + "~" + region.maxY() + " Z:" + region.minZ() + "~" + region.maxZ()
-                + ")。§a8秒内再次右键该建筑确认升级 (Lv+1)，§7如需新建请右键建筑外空地。");
+                + ")。§a12秒内再次右键该建筑确认升级 (Lv+1)，§7如需新建请右键建筑外空地。");
     }
 
     private void sendUpgradeBuildingAction(Player player, ProtectedRegion region, Location clickedLoc) {
@@ -1147,7 +1296,7 @@ public final class GeminiVillageWandPlugin extends JavaPlugin implements Listene
         if (!leftover.isEmpty()) {
             player.getWorld().dropItemNaturally(player.getLocation(), wand);
         }
-        player.sendMessage("§6[营造权杖] §a已发放 §6✦ 千年村庄·营造权杖 ✦§a！右键地面预览，8秒内再右键确认开工；潜行右键打开蓝图菜单。");
+        player.sendMessage("§6[营造权杖] §a已发放 §6✦ 千年村庄·营造权杖 ✦§a！右键地面全息预览，12秒内再右键确认开工；潜行右键打开蓝图菜单。");
     }
 
     private ItemStack createWandItem(String selectedBlueprintId) {
@@ -1170,7 +1319,7 @@ public final class GeminiVillageWandPlugin extends JavaPlugin implements Listene
         meta.addItemFlags(ItemFlag.HIDE_ENCHANTS);
         meta.setLore(List.of(
                 "§7当前蓝图: §e" + bp.name + " §8(" + bp.id + ")",
-                "§a• 右键地面: §f预览粒子边界，8秒内再右键确认开工",
+                "§a• 右键地面: §f3D 全息预览建筑，12秒内再右键确认开工",
                 "§b• 潜行+右键 / 对空右键: §f打开蓝图与施工总览菜单",
                 "§d• 右键已建成建筑: §f触发建筑升级 (Lv+1)"
         ));
@@ -1310,7 +1459,10 @@ public final class GeminiVillageWandPlugin extends JavaPlugin implements Listene
         }
     }
 
-    private record PreviewState(String blueprintId, String upgradeRegionId, Location anchor, String lookDir, String doorFacing, long timestampMs, BukkitRunnable task) {
+    private record PreviewState(String blueprintId, String upgradeRegionId, Location anchor, String lookDir, String doorFacing, long timestampMs, BukkitRunnable task, List<BlockDisplay> holograms) {
+    }
+
+    private record HologramBlockSpec(int dx, int dy, int dz, String state) {
     }
 
     private record BlueprintSummary(
@@ -2747,7 +2899,7 @@ public final class GeminiVillageWandPlugin extends JavaPlugin implements Listene
                     "§6屠龙里程碑唯一信物 · 诺曼终极奇观",
                     "§7建筑尺寸: §f48 × 53 × 112 (双钟楼正门朝向玩家)",
                     "§a• 右键开阔平地: §f预览圣母院轮廓 (10秒)",
-                    "§e• 8秒内再右键确认: §f立即开工建造",
+                    "§e• 12秒内再右键确认: §f立即开工建造",
                     "§c⚠ 单次使用 · 用完即刻消散 · 永久无法再次获得"
             ));
             PersistentDataContainer pdc = meta.getPersistentDataContainer();
@@ -2849,7 +3001,7 @@ public final class GeminiVillageWandPlugin extends JavaPlugin implements Listene
         }
 
         if (player.isSneaking() || action == Action.RIGHT_CLICK_AIR || event.getClickedBlock() == null) {
-            player.sendMessage("§d[奇观权杖] §f请面向开阔平地§a右键地面§f预览「诺曼奇观·巴黎圣母院」(48×53×112，双钟楼正门面向你)，§e8秒内再右键同一位置§f即可奠基开工（单次使用后即刻消散）。");
+            player.sendMessage("§d[奇观权杖] §f请面向开阔平地§a右键地面§f预览「诺曼奇观·巴黎圣母院」(48×53×112，双钟楼正门面向你)，§e12秒内再右键同一位置§f即可奠基开工（单次使用后即刻消散）。");
             return;
         }
 
@@ -2872,10 +3024,7 @@ public final class GeminiVillageWandPlugin extends JavaPlugin implements Listene
                 && existing.anchor().getWorld().equals(anchor.getWorld())
                 && existing.anchor().distanceSquared(anchor) <= 9.0) {
             notreDameConfirmPending = true;
-            if (existing.task() != null) {
-                existing.task().cancel();
-            }
-            activePreviews.remove(player.getUniqueId());
+            clearPreview(player.getUniqueId());
             player.sendActionBar("§d✦ 正在激活巴黎圣母院奇观权杖，通知猫猫开工...");
             sendBuildMarvelAction(player, existing.anchor(), existing.lookDir(), existing.doorFacing());
             return;
@@ -2885,14 +3034,12 @@ public final class GeminiVillageWandPlugin extends JavaPlugin implements Listene
     }
 
     private void startMarvelPreview(Player player, Location anchor, String lookDir, String doorFacing) {
-        PreviewState prev = activePreviews.remove(player.getUniqueId());
-        if (prev != null && prev.task() != null) {
-            prev.task().cancel();
-        }
+        clearPreview(player.getUniqueId());
 
         int[] box = computeBoundingBox(anchor, NOTRE_DAME_SUMMARY, lookDir, doorFacing);
         int surfaceY = anchor.getBlockY();
         Location entrance = computeEntrance(anchor, lookDir);
+        List<BlockDisplay> holograms = new ArrayList<>();
 
         BukkitRunnable runnable = new BukkitRunnable() {
             int ticks = 0;
@@ -2900,7 +3047,7 @@ public final class GeminiVillageWandPlugin extends JavaPlugin implements Listene
             @Override
             public void run() {
                 if (!player.isOnline() || ticks >= PREVIEW_MAX_TICKS) {
-                    activePreviews.remove(player.getUniqueId());
+                    clearPreview(player.getUniqueId());
                     cancel();
                     return;
                 }
@@ -2910,12 +3057,18 @@ public final class GeminiVillageWandPlugin extends JavaPlugin implements Listene
         };
         runnable.runTaskTimer(this, 0L, 10L);
 
-        activePreviews.put(player.getUniqueId(), new PreviewState(NOTRE_DAME_ID, null, anchor, lookDir, doorFacing, System.currentTimeMillis(), runnable));
+        PreviewState state = new PreviewState(NOTRE_DAME_ID, null, anchor, lookDir, doorFacing, System.currentTimeMillis(), runnable, holograms);
+        activePreviews.put(player.getUniqueId(), state);
+        String query = "blueprintId=" + URLEncoder.encode(NOTRE_DAME_ID, StandardCharsets.UTF_8)
+                + "&facing=" + URLEncoder.encode(doorFacing, StandardCharsets.UTF_8)
+                + "&level=0&maxBlocks=" + MAX_MARVEL_HOLOGRAM_BLOCKS;
+        fetchAndSpawnHologram(player, state, anchor.getWorld(), box[0], box[2], box[4], query, MARVEL_HOLOGRAM_GLOW);
+
         player.playSound(player.getLocation(), Sound.BLOCK_BELL_USE, 0.9f, 1.15f);
-        player.sendActionBar("§d✦ 预览 [诺曼奇观·巴黎圣母院] (48x53x112, 正门朝向 " + doorFacing + ") — 8秒内再右键确认将永久消耗权杖");
-        player.sendMessage("§d[奇观权杖] §e已预览「诺曼奇观·巴黎圣母院」§7(锚点 " + box[0] + "," + box[2] + "," + box[4]
+        player.sendActionBar("§d✦ 全息预览 [诺曼奇观·巴黎圣母院] (48x53x112, 正门朝向 " + doorFacing + ") — 12秒内再右键确认将永久消耗权杖");
+        player.sendMessage("§d[奇观权杖] §e已开启全息预览「诺曼奇观·巴黎圣母院」§7(锚点 " + box[0] + "," + box[2] + "," + box[4]
                 + ", 占用 X:" + box[0] + "~" + box[1] + " Y:" + box[2] + "~" + box[3] + " Z:" + box[4] + "~" + box[5]
-                + ", 双钟楼正门朝向 " + doorFacing + ")。§c⚠ 8秒内再次右键地面确认开工，权杖将永久消散！");
+                + ", 双钟楼正门朝向 " + doorFacing + ")。§c⚠ 12秒内再次右键地面确认开工，权杖将永久消散！");
     }
 
     private void renderMarvelBoundingParticles(Player player, int minX, int maxX, int minY, int maxY, int minZ, int maxZ, int surfaceY, Location entrance) {
