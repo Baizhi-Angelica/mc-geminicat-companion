@@ -35,6 +35,7 @@ import {
   NON_ENGAGEABLE_HOSTILES,
   normalizeItemEnchants,
   patchBotDigTimeFor121,
+  selectBestToolForBlock,
 } from '../src/macros.js';
 import { giftMillenaireFood } from '../src/millenaireFoods.js';
 import * as choresMod from '../src/chores.js';
@@ -1544,6 +1545,49 @@ async function checkLiveMiMoRoundTrip() {
   };
 }
 
+function checkCoreSkillOptimizations() {
+  // 1. 工具优选：挖矿石优先时运镐，且避开濒临损坏的附魔神镐
+  const plainDiamond = { name: 'diamond_pickaxe', enchants: [], maxDurability: 1561, durabilityUsed: 100 };
+  const fortuneDiamond = { name: 'diamond_pickaxe', enchants: [{ name: 'fortune', lvl: 3 }], maxDurability: 1561, durabilityUsed: 200 };
+  const dyingNetherite = { name: 'netherite_pickaxe', enchants: [{ name: 'efficiency', lvl: 5 }, { name: 'fortune', lvl: 3 }], maxDurability: 2031, durabilityUsed: 2025 };
+  const healthyIron = { name: 'iron_pickaxe', enchants: [], maxDurability: 250, durabilityUsed: 10 };
+
+  const pickedOreTool = selectBestToolForBlock([plainDiamond, fortuneDiamond], 'diamond_ore');
+  assert.equal(pickedOreTool, fortuneDiamond, 'Expected Fortune pickaxe for diamond_ore');
+
+  const pickedSafeTool = selectBestToolForBlock([dyingNetherite, healthyIron], 'diamond_ore');
+  assert.equal(pickedSafeTool, healthyIron, 'Expected healthy iron pickaxe over nearly-broken netherite pickaxe');
+
+  // 2. 钓竿优选：海之眷顾 + 饵钓优先，且避开濒临损坏钓竿
+  const plainRod = { name: 'fishing_rod', enchants: [], maxDurability: 64, durabilityUsed: 5 };
+  const luckyRod = { name: 'fishing_rod', enchants: [{ name: 'luck_of_the_sea', lvl: 3 }, { name: 'lure', lvl: 2 }], maxDurability: 64, durabilityUsed: 10 };
+  const dyingRod = { name: 'fishing_rod', enchants: [{ name: 'luck_of_the_sea', lvl: 3 }], maxDurability: 64, durabilityUsed: 62 };
+
+  assert.equal(choresMod.selectBestFishingRod([plainRod, luckyRod]), luckyRod, 'Expected enchanted fishing rod');
+  assert.equal(choresMod.selectBestFishingRod([dyingRod, plainRod]), plainRod, 'Expected healthy rod over dying rod');
+
+  // 3. 宝藏开阔水域评分：5x5 深水中心应显著高于 1x1 浅水坑
+  const openWaterBot = {
+    blockAt: (p) => {
+      if (p.y === 64) return { name: 'air' };
+      if (p.y === 63 || p.y === 62) return { name: 'water' };
+      return { name: 'dirt' };
+    },
+  };
+  const shallowPuddleBot = {
+    blockAt: (p) => {
+      if (p.y === 64) return { name: 'air' };
+      if (p.y === 63 && p.x === 0 && p.z === 0) return { name: 'water' };
+      return { name: 'dirt' };
+    },
+  };
+  const openScore = choresMod.scoreOpenWaterSpot(openWaterBot, new Vec3(0, 63, 0));
+  const shallowScore = choresMod.scoreOpenWaterSpot(shallowPuddleBot, new Vec3(0, 63, 0));
+  assert.ok(openScore > shallowScore + 50, `Expected open water (${openScore}) >> shallow puddle (${shallowScore})`);
+
+  return { ok: true, openScore, shallowScore };
+}
+
 async function main() {
   const report = { ok: true, checks: {} };
   try {
@@ -1558,6 +1602,7 @@ async function main() {
     report.checks.digTime121Patch = check121DigTimePatch();
     report.checks.choresNullSafety = await checkChoresNullSafety();
     report.checks.mineAndFishEndToEnd = await checkMineAndFishEndToEnd();
+    report.checks.coreSkillOptimizations = checkCoreSkillOptimizations();
     report.checks.giftTeleportAndBack = await checkGiftTeleportAndBack();
     report.checks.pluggableTts = await checkPluggableTtsProvider();
     report.checks.backupApiProviders = await checkBackupApiProviders();

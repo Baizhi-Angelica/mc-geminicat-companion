@@ -143,16 +143,77 @@ function findNewRareCatches(bot, beforeMap) {
   return rares;
 }
 
-async function moveNear(bot, pos, range = 2, signal) {
+async function moveNear(bot, pos, range = 2, signal, { allowParkour = true } = {}) {
   await gotoWithAbort(bot, new GoalNear(pos.x, pos.y, pos.z, range), {
     allowClearFoliage: false,
     canOpenDoors: true,
+    allowParkour,
     timeoutMs: 8000,
     thinkTimeout: 1500,
     searchRadius: 36,
     stuckTimeoutMs: 2600,
     signal,
   });
+}
+
+/** 优选背包中附魔最佳的钓竿（海之眷顾 > 饵钓 > 经验修补 > 耐久，兼顾低耐久保护） */
+export function selectBestFishingRod(items) {
+  if (!Array.isArray(items) || !items.length) return null;
+  let best = null;
+  let bestScore = -Infinity;
+  for (const item of items) {
+    if (!item || item.name !== 'fishing_rod') continue;
+    let score = 100;
+    const enchants = extractItemEnchants(item);
+    for (const e of enchants) {
+      const eName = String(e.name || '').toLowerCase();
+      const lvl = Number(e.lvl || 1);
+      if (eName.includes('luck_of_the_sea')) score += lvl * 35;
+      else if (eName.includes('lure')) score += lvl * 22;
+      else if (eName.includes('mending')) score += 15;
+      else if (eName.includes('unbreaking')) score += lvl * 6;
+    }
+    const maxDur = Number(item.maxDurability || 0);
+    const usedDur = Number(item.durabilityUsed);
+    if (maxDur > 0 && Number.isFinite(usedDur) && maxDur - usedDur < 5) {
+      score -= 500;
+    }
+    if (score > bestScore) {
+      bestScore = score;
+      best = item;
+    }
+  }
+  return best;
+}
+
+/** 评估水域是否符合 1.16+ 宝藏开阔水域条件（周围 5x5 水面开阔且水深 >= 2） */
+export function scoreOpenWaterSpot(bot, pos) {
+  if (!bot || !pos) return 0;
+  let waterNeighbors3x3 = 0;
+  let waterNeighbors5x5 = 0;
+  let airAbove3x3 = 0;
+  let deepCenter = 0;
+
+  for (let dx = -2; dx <= 2; dx++) {
+    for (let dz = -2; dz <= 2; dz++) {
+      const b = bot.blockAt(pos.offset(dx, 0, dz));
+      const isWater = Boolean(b && b.name === 'water');
+      if (isWater) waterNeighbors5x5 += 1;
+      if (Math.abs(dx) <= 1 && Math.abs(dz) <= 1) {
+        if (isWater) waterNeighbors3x3 += 1;
+        const above = bot.blockAt(pos.offset(dx, 1, dz));
+        if (above && (above.name === 'air' || above.name === 'cave_air')) {
+          airAbove3x3 += 1;
+        }
+      }
+    }
+  }
+  const below = bot.blockAt(pos.offset(0, -1, 0));
+  if (below && below.name === 'water') deepCenter = 1;
+
+  // 满分宝藏开阔水域大幅加权，避免 Bot 瞄准 1 格浅水岸边永远钓不到宝藏
+  const isTreasureGrade = waterNeighbors5x5 >= 21 && airAbove3x3 === 9 && deepCenter === 1;
+  return (isTreasureGrade ? 50 : 0) + waterNeighbors3x3 * 3 + waterNeighbors5x5 + deepCenter * 10;
 }
 
 async function equipBestToolFor(bot, block) {
@@ -180,18 +241,18 @@ async function equipBestToolFor(bot, block) {
  */
 export async function runFishingChore(bot, { maxCasts = 5, onRareLoot, signal } = {}) {
   checkAborted(signal);
-  const rod = bot.inventory.items().find((i) => i.name === 'fishing_rod');
+  const rod = selectBestFishingRod(bot.inventory.items());
   if (!rod) {
     console.log('[Chore:fish] 背包里没有钓竿，跳过钓鱼');
     return { ok: false, reason: 'no_fishing_rod', casts: 0, rares: [] };
   }
 
-  // 寻找上方为空气的露天水域，避免瞄准地下封闭水源（使用 numeric waterId 避免 Mineflayer findBlock 回调传入 position===null 方块）
+  // 寻找上方为空气的露天水域，优先挑选符合 1.16+ 宝藏开阔水域（5x4x5 深水中心）的点位
   const waterId = bot.registry?.blocksByName?.water?.id;
   const waterPositions = bot.findBlocks({
     matching: typeof waterId === 'number' ? waterId : (b) => Boolean(b && b.position && b.name === 'water'),
     maxDistance: 28,
-    count: 64,
+    count: 96,
   });
   const openWaterPositions = (waterPositions || []).filter((pos) => {
     if (!pos) return false;
@@ -200,7 +261,11 @@ export async function runFishingChore(bot, { maxCasts = 5, onRareLoot, signal } 
   });
   if (bot.entity?.position && openWaterPositions.length > 1) {
     const origin = bot.entity.position;
-    openWaterPositions.sort((a, b) => a.distanceTo(origin) - b.distanceTo(origin));
+    openWaterPositions.sort((a, b) => {
+      const scoreA = scoreOpenWaterSpot(bot, a) - a.distanceTo(origin) * 1.8;
+      const scoreB = scoreOpenWaterSpot(bot, b) - b.distanceTo(origin) * 1.8;
+      return scoreB - scoreA;
+    });
   }
   const waterBlock = openWaterPositions.length > 0 ? bot.blockAt(openWaterPositions[0]) : null;
 
@@ -225,7 +290,7 @@ export async function runFishingChore(bot, { maxCasts = 5, onRareLoot, signal } 
 
   for (let i = 0; i < maxCasts; i++) {
     checkAborted(signal);
-    const activeRod = bot.inventory.items().find((item) => item.name === 'fishing_rod');
+    const activeRod = selectBestFishingRod(bot.inventory.items());
     if (!activeRod) {
       console.log('[Chore:fish] 钓竿已耗尽，结束钓鱼');
       break;
@@ -245,8 +310,9 @@ export async function runFishingChore(bot, { maxCasts = 5, onRareLoot, signal } 
     signal?.addEventListener('abort', onAbort, { once: true });
 
     let castTimer = null;
+    let bobberCheckTimer = null;
     try {
-      // 单杆 38 秒超时保护，防止浮漂甩到岸边/荷叶上永久挂死
+      // 单杆 38 秒超时保护 + 2.8 秒浮漂落水校验（若卡在岸边/荷叶上立刻提前收杆避免干等）
       await Promise.race([
         bot.fish(),
         new Promise((_, reject) => {
@@ -254,15 +320,38 @@ export async function runFishingChore(bot, { maxCasts = 5, onRareLoot, signal } 
             onAbort();
             reject(new Error('Fishing cast timed out after 38s'));
           }, 38000);
+          bobberCheckTimer = setTimeout(() => {
+            const bobber = Object.values(bot.entities ?? {}).find(
+              (e) =>
+                e &&
+                e.position &&
+                (e.name === 'fishing_bobber' || e.displayName === 'Fishing Bobber') &&
+                e.position.distanceTo(bot.entity.position) <= 16
+            );
+            if (bobber) {
+              const bAt = bot.blockAt(bobber.position.floored());
+              const bBelow = bot.blockAt(bobber.position.floored().offset(0, -1, 0));
+              const inWater = bAt?.name === 'water' || bBelow?.name === 'water';
+              if (!inWater) {
+                onAbort();
+                reject(new Error('Bobber landed outside water; reeling in early'));
+              }
+            }
+          }, 2800);
         }),
       ]);
       completedCasts += 1;
     } catch (err) {
       if (signal?.aborted) break;
       console.log('[Chore:fish] 钓鱼中断:', err.message);
+      if (String(err.message || '').includes('Bobber landed outside water')) {
+        await sleep(300);
+        continue;
+      }
       break;
     } finally {
       if (castTimer) clearTimeout(castTimer);
+      if (bobberCheckTimer) clearTimeout(bobberCheckTimer);
       signal?.removeEventListener('abort', onAbort);
     }
 
@@ -320,40 +409,54 @@ export async function runFarmingChore(bot, { radius = 24, maxCrops = 16, signal 
     return { ok: false, reason: 'no_mature_crops', harvested: 0, replanted: 0 };
   }
 
-  // 按距离从近到远排序，减少来回折返
-  const origin = bot.entity.position;
-  maturePositions.sort((a, b) => a.distanceTo(origin) - b.distanceTo(origin));
+  // 动态最近邻遍历 + 禁跳防踩耕地 + 有种秒补种
+  const origin = bot.entity.position.clone();
+  const remaining = [...maturePositions];
 
   let harvested = 0;
   let replanted = 0;
 
-  for (const pos of maturePositions) {
+  while (remaining.length > 0) {
     checkAborted(signal);
+    const curPos = bot.entity.position;
+    let bestIdx = 0;
+    let bestDist = remaining[0].distanceTo(curPos);
+    for (let i = 1; i < remaining.length; i++) {
+      const d = remaining[i].distanceTo(curPos);
+      if (d < bestDist) {
+        bestDist = d;
+        bestIdx = i;
+      }
+    }
+    const pos = remaining.splice(bestIdx, 1)[0];
+
     const cropBlock = bot.blockAt(pos);
     if (!cropBlock) continue;
     const cfg = CROP_CONFIG[cropBlock.name];
     if (!cfg || getCropAge(cropBlock) < cfg.maxAge) continue;
 
     try {
-      if (bot.entity.position.distanceTo(pos) > 3.2) {
-        await moveNear(bot, pos, 2, signal);
+      if (bot.entity.position.distanceTo(pos) > 3.6) {
+        // 农田内禁用跑酷跳跃，避免落地踩坏耕地
+        await moveNear(bot, pos, 2, signal, { allowParkour: false });
       }
       await bot.dig(cropBlock);
       harvested += 1;
 
-      // 稍微等待掉落物吸入背包（确保拿到种子）
-      await sleep(350);
+      // 背包已有对应种子则直接秒补种，仅缺种时短等 280ms 吸附掉落物
+      let seedItem = bot.inventory.items().find((i) => i.name === cfg.seed);
+      if (!seedItem) {
+        await sleep(280);
+        seedItem = bot.inventory.items().find((i) => i.name === cfg.seed);
+      }
 
       // 检查下方耕地是否完好，补种
       const soil = bot.blockAt(pos.offset(0, -1, 0));
       const space = bot.blockAt(pos);
-      if (soil && soil.name === 'farmland' && space && (space.name === 'air' || space.name === 'cave_air')) {
-        const seedItem = bot.inventory.items().find((i) => i.name === cfg.seed);
-        if (seedItem) {
-          await bot.equip(seedItem, 'hand');
-          await bot.placeBlock(soil, new Vec3(0, 1, 0));
-          replanted += 1;
-        }
+      if (soil && soil.name === 'farmland' && space && (space.name === 'air' || space.name === 'cave_air') && seedItem) {
+        await bot.equip(seedItem, 'hand');
+        await bot.placeBlock(soil, new Vec3(0, 1, 0));
+        replanted += 1;
       }
     } catch (err) {
       if (err.name === 'AbortError') throw err;
@@ -400,10 +503,14 @@ export async function runFlattenChore(bot, { radius = 4, maxOps = 24, signal } =
   let dug = 0;
   let filled = 0;
 
-  // 第一阶段：自顶向下清理凸起自然方块 (groundY + 2 -> groundY)
+  // 第一阶段：自顶向下蛇形清理凸起自然方块 (groundY + 2 -> groundY)，减少整行折返跑
   for (let y = groundY + 2; y >= groundY; y--) {
+    let rowIdx = 0;
     for (let dx = -clampedRadius; dx <= clampedRadius; dx++) {
-      for (let dz = -clampedRadius; dz <= clampedRadius; dz++) {
+      const reverseZ = rowIdx % 2 === 1;
+      rowIdx += 1;
+      for (let stepZ = 0; stepZ <= clampedRadius * 2; stepZ++) {
+        const dz = reverseZ ? clampedRadius - stepZ : -clampedRadius + stepZ;
         checkAborted(signal);
         if (dug >= maxOps) break;
         if (dx === 0 && dz === 0 && y === groundY) continue; // 不挖脚下站位
@@ -414,7 +521,7 @@ export async function runFlattenChore(bot, { radius = 4, maxOps = 24, signal } =
         if (hasNearbyPlayerStructure(bot, pos)) continue;
 
         try {
-          if (bot.entity.position.distanceTo(pos) > 3.5) {
+          if (bot.entity.position.distanceTo(pos) > 4.2) {
             await moveNear(bot, pos, 2, signal);
           }
           await equipBestToolFor(bot, block);
@@ -430,43 +537,77 @@ export async function runFlattenChore(bot, { radius = 4, maxOps = 24, signal } =
     if (dug >= maxOps) break;
   }
 
-  // 第二阶段：填平半径内 1 格深的浅坑 (y = groundY - 1 为空气，且 y = groundY - 2 为实体方块)
+  // 顺手回收第一阶段挖出的泥土/石头掉落物，正好供给第二阶段填坑
+  if (dug > 0) {
+    await collectNearbyDrops(bot, anchor, signal, { radius: clampedRadius + 2, maxDrops: 12 });
+  }
+
+  // 第二阶段：蛇形填平半径内 1~3 格深的凹坑（自底向上回填，顶层铺泥土）
+  const maxFillOps = Math.floor(maxOps / 2);
   let outOfDirt = false;
+  let fillRowIdx = 0;
   for (let dx = -clampedRadius; dx <= clampedRadius; dx++) {
-    for (let dz = -clampedRadius; dz <= clampedRadius; dz++) {
+    const reverseZ = fillRowIdx % 2 === 1;
+    fillRowIdx += 1;
+    for (let stepZ = 0; stepZ <= clampedRadius * 2; stepZ++) {
+      const dz = reverseZ ? clampedRadius - stepZ : -clampedRadius + stepZ;
       checkAborted(signal);
-      if (filled >= Math.floor(maxOps / 2)) break;
+      if (filled >= maxFillOps) break;
 
-      const dirtItem = bot.inventory.items().find((i) => i.name === 'dirt');
-      if (!dirtItem) {
-        outOfDirt = true;
-        break;
+      const topHolePos = new Vec3(anchor.x + dx, groundY - 1, anchor.z + dz);
+      const topHoleBlock = bot.blockAt(topHolePos);
+      if (!topHoleBlock || (topHoleBlock.name !== 'air' && topHoleBlock.name !== 'cave_air')) continue;
+      if (hasNearbyPlayerStructure(bot, topHolePos)) continue;
+
+      // 向下最多探测 3 格寻找实体支撑底面
+      let holeDepth = 0;
+      let solidBase = null;
+      for (let depth = 1; depth <= 3; depth++) {
+        const probe = bot.blockAt(new Vec3(anchor.x + dx, groundY - 1 - depth, anchor.z + dz));
+        if (!probe) break;
+        if (probe.boundingBox === 'block') {
+          holeDepth = depth;
+          solidBase = probe;
+          break;
+        }
+        if (probe.name !== 'air' && probe.name !== 'cave_air') break;
       }
-
-      const holePos = new Vec3(anchor.x + dx, groundY - 1, anchor.z + dz);
-      const holeBlock = bot.blockAt(holePos);
-      const baseBlock = bot.blockAt(holePos.offset(0, -1, 0));
-      if (!holeBlock || (holeBlock.name !== 'air' && holeBlock.name !== 'cave_air')) continue;
-      if (!baseBlock || baseBlock.boundingBox !== 'block') continue;
-      if (hasNearbyPlayerStructure(bot, holePos)) continue;
+      if (!solidBase || holeDepth <= 0) continue;
 
       // 确保 Bot 自己没有站在坑里挡住放置
       const botFeet = bot.entity.position.floored();
-      if (botFeet.x === holePos.x && botFeet.z === holePos.z) continue;
+      if (botFeet.x === topHolePos.x && botFeet.z === topHolePos.z) continue;
 
-      try {
-        if (bot.entity.position.distanceTo(holePos) > 3.5) {
-          await moveNear(bot, holePos, 2, signal);
+      for (let d = holeDepth; d >= 1 && filled < maxFillOps; d--) {
+        const fillPos = new Vec3(anchor.x + dx, groundY - d, anchor.z + dz);
+        const supportBlock = bot.blockAt(fillPos.offset(0, -1, 0));
+        if (!supportBlock || supportBlock.boundingBox !== 'block') break;
+
+        const fillItem =
+          d === 1
+            ? bot.inventory.items().find((i) => i.name === 'dirt')
+            : bot.inventory.items().find((i) => i.name === 'dirt' || i.name === 'cobblestone');
+        if (!fillItem) {
+          outOfDirt = true;
+          break;
         }
-        await bot.equip(dirtItem, 'hand');
-        await bot.placeBlock(baseBlock, new Vec3(0, 1, 0));
-        filled += 1;
-      } catch (err) {
-        if (err.name === 'AbortError') throw err;
-        console.log(`[Chore:flatten] 跳过填坑 (${holePos.x},${holePos.y},${holePos.z}):`, err.message);
+
+        try {
+          if (bot.entity.position.distanceTo(fillPos) > 4.2) {
+            await moveNear(bot, fillPos, 2, signal);
+          }
+          await bot.equip(fillItem, 'hand');
+          await bot.placeBlock(supportBlock, new Vec3(0, 1, 0));
+          filled += 1;
+        } catch (err) {
+          if (err.name === 'AbortError') throw err;
+          console.log(`[Chore:flatten] 跳过填坑 (${fillPos.x},${fillPos.y},${fillPos.z}):`, err.message);
+          break;
+        }
       }
+      if (outOfDirt || filled >= maxFillOps) break;
     }
-    if (outOfDirt || filled >= Math.floor(maxOps / 2)) break;
+    if (outOfDirt || filled >= maxFillOps) break;
   }
 
   console.log(`[Chore:flatten] 完成：清理 ${dug} 格，填平 ${filled} 处小坑`);

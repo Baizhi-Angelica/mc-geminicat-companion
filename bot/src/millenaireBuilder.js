@@ -717,10 +717,17 @@ export function buildTransformedPlan(bp, { anchor, facing, targetLevel, isUpgrad
     else pass1.push(b);
   }
 
-  // Stage B (Pass 1): 按 dy 从低到高 + (dx, dz) 蛇形顺序排列（升级挖空优先同层前置）
+  // Stage B (Pass 1): 严格按 dy 自底向上 + 同层 4x4 局部区块蛇形 + 区块内按材质聚类（减少折返跑与切手频率）
   pass1.sort((a, b) => {
     if (a.dy !== b.dy) return a.dy - b.dy;
     if (Boolean(a.isAirCarve) !== Boolean(b.isAirCarve)) return a.isAirCarve ? -1 : 1;
+    const czA = Math.floor(a.dz / 4);
+    const czB = Math.floor(b.dz / 4);
+    if (czA !== czB) return czA - czB;
+    const cxA = Math.floor(a.dx / 4);
+    const cxB = Math.floor(b.dx / 4);
+    if (cxA !== cxB) return czA % 2 === 0 ? cxA - cxB : cxB - cxA;
+    if (a.name !== b.name) return a.name < b.name ? -1 : 1;
     if (a.dz !== b.dz) return a.dz - b.dz;
     return a.dz % 2 === 0 ? a.dx - b.dx : b.dx - a.dx;
   });
@@ -1646,12 +1653,20 @@ export function createMillenaireBuilder({
         return da - db;
       });
 
-      const chosen = perimeterSpots.find((sp) => {
+      const existingScaffolds = Array.isArray(store.activeJob?.scaffolds) ? store.activeJob.scaffolds : [];
+      const existingPlankCols = new Set(
+        existingScaffolds.filter((s) => s.kind === 'plank').map((s) => `${s.x},${s.z}`)
+      );
+      const isValidScaffoldSpot = (sp) => {
         if (isTempChestPos({ x: sp.x, y: anchor.y, z: sp.z })) return false;
         if (isTempChestPos({ x: sp.x + sp.ladderDx, y: anchor.y, z: sp.z + sp.ladderDz })) return false;
         if (isInsideExistingBuilding(sp.x, anchor.y, sp.z, 0)) return false;
         return Math.hypot(sp.x - worldPos.x, sp.z - worldPos.z) <= 5.5;
-      });
+      };
+      // 优先复用/加高外围已有脚手架柱，避免在建筑周围重复立柱
+      const chosen =
+        perimeterSpots.find((sp) => existingPlankCols.has(`${sp.x},${sp.z}`) && isValidScaffoldSpot(sp)) ||
+        perimeterSpots.find(isValidScaffoldSpot);
 
       if (chosen) {
         const targetTopY = Math.max(anchor.y + 1, worldPos.y - 2);
