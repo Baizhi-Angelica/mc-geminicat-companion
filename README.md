@@ -44,7 +44,7 @@
 
 ### 1. 🏰 千年村庄营造权杖（`/wand`）
 - 结合服务端插件 `GeminiVillageWand.jar` 与 Bot 端 `millenaireBuilder.js`，内置 **41 套多文化多级蓝图**（覆盖诺曼 / 和风 / 拜占庭 / 玛雅 / 因纽特 / 印度 / 塞尔柱 / 猫猫共享仓库等文化，包含诺曼大房子、庄园与全文化住宅），配备 **54 格分页选择菜单**，并支持读取 `data/blueprints/*.{nbt,schem,json}` 自定义蓝图。
-- 在游戏内输入 `/wand` 领取「营造权杖」（进服未携带时自动补发），右键空地可自动让**大门朝向玩家**预览开建，支持**地下室**向下清场与施工；右键已建成建筑底座可直接原址升至下一等级（Lv.0 → Lv.3）。
+- 在游戏内输入 `/wand` 领取「营造权杖」（进服未携带时自动补发），右键空地可自动让**大门朝向玩家**并展示 **3D 全息幽灵建筑预览**（12 秒内再右键确认开工），支持**地下室**向下清场与施工；右键已建成建筑可直接进入该建筑的**升级预览**（Lv.0 → Lv.3），菜单右下角还内置**「💣 拆除已建建筑模式」**（右键二次确认清空并还原为草地）。
 - 施工分清场修基、主体蛇形逐格放置、门/床/火把/容器收尾三阶段，自动把新增箱子注册进共享仓库；**诺曼商铺/工坊屋内箱子每小时自动补货**（`/millshop`），支持断点续建、暂停与取消清理临时建材。
 - **🏆 屠龙里程碑唯一单次「巴黎圣母院」奇观权杖（48×53×112）**：全服首次击杀末影龙后自动发放唯一单次「巴黎圣母院」奇观权杖（48×53×112），施工一次后消耗归档（`/millmarvel` 查看状态）。
 - **🛡️ 出生点/建筑防爆、驱离苦力怕与贴心体验**：`/millprotect` 自动保护出生点与已建建筑免受爆炸破坏，并在 `GeminiCat` 周围自动消除苦力怕引信并驱离；猫猫赠送美食（`/millfood`）或原生建筑方块（`/millblock`）时自动 `/tpa` 传到你身边、5 秒后自动 `/back` 返回原位；有人类玩家在线且未睡觉时严防 Bot 误跳夜；**本机私服进服自动授予 OP 与 `/tpauto on`** 并自动初始化 `players_sleeping_percentage 1`（可用 `/millprotect autoop <on|off>` 开关）。
@@ -159,7 +159,8 @@ cd mc-geminicat-companion
 > 💡 搭配本地 Paper 1.21.11 私服说明：
 > - 安装了仓库内置的 **`GeminiVillageWand.jar`**（`paper_plugin_wand/build_plugin.ps1` 编译）后，插件会在开服时**自动设置 `gamerule minecraft:players_sleeping_percentage 1`**（且人类玩家在线醒着时不会误跳夜），并在本机回环私服进服时**自动授予 OP 与执行 `/tpauto on`**（`autoOpLocalPlayers=true`，可用 `/millprotect autoop <on|off>` 调整）；
 > - 服务端配置 `EssentialsX`（设置 `use-bukkit-permissions: false` 与 `register-back-in-listener: true`），即可享受 `tpwo` 与猫猫送礼自动 TP→5 秒→`/back` 的零确认秒传体验；
-> - `assets/skins/gemini_mc_skin_slim.png` 为内置紫发猫娘 Slim 皮肤原图，可通过 `SkinsRestorer` 挂载。
+> - `assets/skins/gemini_mc_skin_slim.png` 为内置紫发猫娘 Slim 皮肤原图，可通过 `SkinsRestorer` 挂载；
+> - **千年村庄自定义方块与美食贴图**：`setup.ps1` 会自动从 `millenaire.org` 官方源生成 `开玩点这里/.minecraft/resourcepacks/Millenaire_Heritage_1.21.11.zip`（含全部 35 种自定义古建方块与 20 种特色菜肴贴图，也可随时手动执行 `python bot/scripts/build_millenaire_resourcepack.py --download`）；进入 Minecraft 1.21.11 后在 **选项 → 资源包** 中启用该资源包，即可完整显示木筋墙、茅草、和风纸格墙、拜占庭马赛克等方块材质（未启用时客户端会显示为原版音符盒）。
 
 ---
 
