@@ -890,10 +890,11 @@ export async function equipBestArmor(bot, { preserveElytra = false, requireGoldI
   const countWornGoldPieces = () =>
     [5, 6, 7, 8].filter((idx) => String(bot.inventory?.slots?.[idx]?.name || '').startsWith('golden_')).length;
 
+  const keepElytra = Boolean(preserveElytra || bot?.entity?.elytraFlying);
   let equippedAny = false;
   for (const s of slots) {
-    const worn = bot.inventory.slots[s.slotIdx];
-    if (preserveElytra && s.dest === 'torso' && worn?.name === 'elytra') {
+    const worn = bot.inventory?.slots?.[s.slotIdx];
+    if (keepElytra && s.dest === 'torso' && worn?.name === 'elytra') {
       continue;
     }
     // 下界保护：如果该槽位是身上唯一一件金质防具，禁止被铁/钻甲顶掉以免激怒猪灵
@@ -934,7 +935,7 @@ export async function equipBestArmor(bot, { preserveElytra = false, requireGoldI
   }
 
   // 副手盾牌
-  const offhand = bot.inventory.slots[45];
+  const offhand = bot.inventory?.slots?.[45];
   if (!offhand || offhand.name !== 'shield') {
     const shield = items.find((i) => i.name === 'shield');
     if (shield) {

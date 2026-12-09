@@ -51,6 +51,10 @@ import {
   preflightElytraAudit,
   createElytraFlightController,
 } from '../src/elytraFlight.js';
+import {
+  createRestCycleManager,
+  DEFAULT_REST_REMINDER_MESSAGE,
+} from '../src/restScheduler.js';
 import { giftMillenaireFood } from '../src/millenaireFoods.js';
 import * as choresMod from '../src/chores.js';
 import {
@@ -1736,6 +1740,55 @@ async function checkNetherAndElytraSystems() {
   };
 }
 
+function checkRestCycleAndStability() {
+  let fakeNow = 1_700_000_000_000;
+  const rc = createRestCycleManager({
+    workDurationMs: 60 * 60000,
+    restDurationMs: 10 * 60000,
+    isEnabled: () => true,
+    nowFn: () => fakeNow,
+  });
+
+  rc.markSessionOnline();
+  assert.equal(rc.isResting(), false);
+  assert.equal(rc.shouldTriggerRest({ isFollowing: false }), false);
+
+  // 工作 59 分钟未满 1 小时 -> 不触发
+  fakeNow += 59 * 60000;
+  assert.equal(rc.shouldTriggerRest({ isFollowing: false }), false);
+
+  // 满 60 分钟，但正在跟随主人 -> 延后不触发
+  fakeNow += 1 * 60000;
+  assert.equal(rc.shouldTriggerRest({ isFollowing: true }), false);
+  assert.equal(rc.shouldTriggerRest({ isGuardMode: true }), false);
+  assert.equal(rc.shouldTriggerRest({ isFlying: true }), false);
+
+  // 跟随结束后 -> 立即触发
+  assert.equal(rc.shouldTriggerRest({ isFollowing: false }), true);
+  assert.equal(rc.beginRestTransition(), true);
+  assert.equal(rc.beginRestTransition(), false, 'Transition lock must prevent duplicate triggers');
+
+  const restInfo = rc.enterRest();
+  assert.equal(rc.isResting(), true);
+  assert.equal(restInfo.restDurationMs, 10 * 60000);
+  assert.equal(rc.getRemainingRestMs(), 10 * 60000);
+
+  // 休息 5 分钟时仍在离线休息态
+  fakeNow += 5 * 60000;
+  assert.equal(rc.isResting(), true);
+  assert.equal(rc.getRemainingRestMs(), 5 * 60000);
+
+  // 满 10 分钟后休息结束，重新上线并重置工作计时
+  fakeNow += 5 * 60000;
+  assert.equal(rc.isResting(), false);
+  rc.finishRest();
+  assert.equal(rc.getWorkedMs(), 0);
+  assert.equal(rc.getStatus().completedRestCount, 1);
+  assert.ok(DEFAULT_REST_REMINDER_MESSAGE.includes('喝点水'));
+
+  return { ok: true, completedRestCount: rc.getStatus().completedRestCount };
+}
+
 async function main() {
   const report = { ok: true, checks: {} };
   try {
@@ -1752,6 +1805,7 @@ async function main() {
     report.checks.mineAndFishEndToEnd = await checkMineAndFishEndToEnd();
     report.checks.coreSkillOptimizations = checkCoreSkillOptimizations();
     report.checks.netherAndElytraSystems = await checkNetherAndElytraSystems();
+    report.checks.restCycleAndStability = checkRestCycleAndStability();
     report.checks.giftTeleportAndBack = await checkGiftTeleportAndBack();
     report.checks.pluggableTts = await checkPluggableTtsProvider();
     report.checks.backupApiProviders = await checkBackupApiProviders();
