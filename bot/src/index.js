@@ -309,8 +309,30 @@ function startBotSession() {
   let miningPartner = null;
   let voiceChatClient = null;
   let kitSyncTimerId = null;
+  let sessionEnded = false;
+  let resolveDeathRecovery = null;
+  const sessionTimeouts = new Set();
+
+  function scheduleSessionTimeout(fn, delayMs) {
+    const id = setTimeout(() => {
+      sessionTimeouts.delete(id);
+      if (sessionEnded || shuttingDown) return;
+      return fn();
+    }, delayMs);
+    sessionTimeouts.add(id);
+    return id;
+  }
 
   function cleanupSessionModules() {
+    sessionEnded = true;
+    for (const id of sessionTimeouts) {
+      clearTimeout(id);
+    }
+    sessionTimeouts.clear();
+    if (resolveDeathRecovery) {
+      resolveDeathRecovery();
+      resolveDeathRecovery = null;
+    }
     if (kitSyncTimerId) {
       clearTimeout(kitSyncTimerId);
       kitSyncTimerId = null;
@@ -645,6 +667,7 @@ function startBotSession() {
         const res = await smeltMacro(bot, {
           item: args.item || args.name,
           count: Number(args.count) || 4,
+          baseState,
           signal,
         });
         if (res && !res.ok && triggerEvent?.type === 'chat') {
@@ -677,7 +700,7 @@ function startBotSession() {
         });
 
       case 'torch': {
-        const res = await placeTorchMacro(bot, { signal });
+        const res = await placeTorchMacro(bot, { baseState, signal });
         if (res && !res.ok && triggerEvent?.type === 'chat') {
           safeChat('我背包里没有火把，也没有煤和木棍现搓呢~');
           bodyLanguage?.trigger('shake');
@@ -1091,7 +1114,7 @@ function startBotSession() {
         bodyLanguage?.trigger('shake');
       }
     } else if (intent === 'place_torch') {
-      const res = await runExclusiveTask('torch', (signal) => placeTorchMacro(bot, { signal }));
+      const res = await runExclusiveTask('torch', (signal) => placeTorchMacro(bot, { baseState, signal }));
       if (res?.ok) {
         safeChat('插好火把啦，亮堂多了~');
         bodyLanguage?.trigger('nod');
@@ -1300,7 +1323,7 @@ function startBotSession() {
       if (isOwnerOnline()) {
         safeChat(`天亮啦喵！继续回去施工「${pausedJob.name}」~`);
       }
-      setTimeout(() => {
+      scheduleSessionTimeout(() => {
         if (shuttingDown || !bot.entity || pausedAtHome || isSleepableNight(bot)) return;
         runExclusiveTask('resume_night_build', (signal) =>
           millenaireBuilder.resumeBuild({ signal })
@@ -1621,7 +1644,7 @@ function startBotSession() {
     };
   }
 
-  activeSessionApi = {
+  const sessionApi = {
     getState: buildPanelState,
     getCatalog: () => (millenaireBuilder ? millenaireBuilder.getCatalogSummaries() : []),
     handleWandAction: async (payload = {}) => {
@@ -2057,6 +2080,7 @@ function startBotSession() {
       return buildPanelState();
     },
   };
+  activeSessionApi = sessionApi;
 
   bot.once('spawn', async () => {
     hasSpawned = true;
@@ -2437,7 +2461,7 @@ function startBotSession() {
     }
 
     console.log(`[Presence] 检测到主人 ${ownerName} 上线，2.5 秒后自动传送汇合...`);
-    setTimeout(async () => {
+    scheduleSessionTimeout(async () => {
       if (!isOwnerOnline()) return;
       await exitNightHomeStandby('主人上线汇合');
       cancelActiveTask();
@@ -2476,7 +2500,7 @@ function startBotSession() {
     console.log(`[Presence] 主人 ${player.username} 暂时下线，猫猫切换为看家留守杂活模式（上限 ${runtimeConfig.offlineChoreMaxMinutes} 分钟）`);
 
     if (!activePlan && baseState.getHome() && !nightHomeStandby) {
-      setTimeout(() => {
+      scheduleSessionTimeout(() => {
         if (!isOwnerOnline() && !activePlan && !nightHomeStandby) {
           goHomeMacro(bot, { baseState }).catch(() => {});
         }
@@ -2487,7 +2511,7 @@ function startBotSession() {
   // 拾取玩家丢来的装备/工具时自动穿戴护甲与盾牌
   bot.on('playerCollect', async (collector) => {
     if (collector !== bot.entity) return;
-    setTimeout(async () => {
+    scheduleSessionTimeout(async () => {
       try {
         const equipped = await equipBestArmor(bot);
         if (equipped && Date.now() - lastGiftThankAt > 15000 && isOwnerOnline()) {
@@ -2518,7 +2542,8 @@ function startBotSession() {
     ctx.pushOutcome(`[死亡] 在 ${posText} 阵亡`);
 
     deathRecoveryPromise = new Promise((resolve) => {
-      setTimeout(async () => {
+      resolveDeathRecovery = resolve;
+      scheduleSessionTimeout(async () => {
         try {
           if (isDay && !lastDeathCauseWasLava && featureFlags.autoBackOnDayDeath) {
             if (isOwnerOnline()) {
@@ -2537,6 +2562,9 @@ function startBotSession() {
           // ignore recovery error
         } finally {
           lastDeathCauseWasLava = false;
+          if (resolveDeathRecovery === resolve) {
+            resolveDeathRecovery = null;
+          }
           resolve();
         }
       }, 3500);
@@ -2675,7 +2703,7 @@ function startBotSession() {
     schedulePersonalKitSync(2500);
 
     // 同步已建成/施工中村庄建筑到 Paper 插件防爆保护表，并在死亡恢复完成后再检查断点续建
-    setTimeout(async () => {
+    scheduleSessionTimeout(async () => {
       if (deathRecoveryPromise) {
         try {
           await deathRecoveryPromise;
@@ -2725,6 +2753,8 @@ function startBotSession() {
       scaleFixTimerId = null;
     }
     cleanupSessionModules();
+    if (activeSessionApi === sessionApi) activeSessionApi = null;
+    if (currentBot === bot) currentBot = null;
     cancelActiveTask();
     console.log('[MC] 连接断开:', reason);
     if (!shuttingDown) {

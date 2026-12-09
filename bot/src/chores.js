@@ -431,13 +431,17 @@ export async function runFlattenChore(bot, { radius = 4, maxOps = 24, signal } =
   }
 
   // 第二阶段：填平半径内 1 格深的浅坑 (y = groundY - 1 为空气，且 y = groundY - 2 为实体方块)
+  let outOfDirt = false;
   for (let dx = -clampedRadius; dx <= clampedRadius; dx++) {
     for (let dz = -clampedRadius; dz <= clampedRadius; dz++) {
       checkAborted(signal);
       if (filled >= Math.floor(maxOps / 2)) break;
 
       const dirtItem = bot.inventory.items().find((i) => i.name === 'dirt');
-      if (!dirtItem) break;
+      if (!dirtItem) {
+        outOfDirt = true;
+        break;
+      }
 
       const holePos = new Vec3(anchor.x + dx, groundY - 1, anchor.z + dz);
       const holeBlock = bot.blockAt(holePos);
@@ -462,6 +466,7 @@ export async function runFlattenChore(bot, { radius = 4, maxOps = 24, signal } =
         console.log(`[Chore:flatten] 跳过填坑 (${holePos.x},${holePos.y},${holePos.z}):`, err.message);
       }
     }
+    if (outOfDirt || filled >= Math.floor(maxOps / 2)) break;
   }
 
   console.log(`[Chore:flatten] 完成：清理 ${dug} 格，填平 ${filled} 处小坑`);
