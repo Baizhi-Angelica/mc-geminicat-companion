@@ -656,7 +656,7 @@ const server = http.createServer(async (req, res) => {
 
     if (body.action === 'test_provider' && body.provider) {
       loadFreshEnv();
-      const result = await testProviderConnection(body.provider);
+      const result = await testProviderConnection(body.provider, body.overrides || {});
       res.writeHead(200);
       res.end(JSON.stringify(result));
       return;

@@ -446,36 +446,85 @@ async function callPiCli(prompt, { provider, model, timeoutMs }) {
   return { parsed: parsePlannerOutput(stdout), model: `${provider}/${model}` };
 }
 
-/** 通用 OpenAI 兼容备用 API 调用（支持 DeepSeek、智谱 GLM、硅基流动、Ollama 等） */
-async function callOpenAICompatApi(prompt, { apiKey, baseUrl, model, timeoutMs }) {
+/** 规范化 OpenAI 兼容端点：兼容仅填根地址、/v1 或已带 /chat/completions 的地址 */
+export function resolveOpenAIChatEndpoint(baseUrl) {
+  const clean = String(baseUrl || '').trim().replace(/\/+$/, '');
+  if (!clean) return '';
+  if (/\/chat\/completions$/i.test(clean)) return clean;
+  return `${clean}/chat/completions`;
+}
+
+function isGlmOpenAICompat(baseUrl, model, providerId = '') {
+  return (
+    providerId === 'glm' ||
+    /bigmodel\.cn|z\.ai/i.test(String(baseUrl || '')) ||
+    /^glm-/i.test(String(model || '').trim())
+  );
+}
+
+function extractOpenAIMessageText(data) {
+  const msg = data?.choices?.[0]?.message;
+  if (!msg) return '';
+  let content = msg.content;
+  if (Array.isArray(content)) {
+    content = content
+      .map((part) => (typeof part === 'string' ? part : part?.text || ''))
+      .join('');
+  }
+  const primary = String(content || '').trim();
+  if (primary) return primary;
+  return String(msg.reasoning_content || msg.reasoning || '').trim();
+}
+
+/** 通用 OpenAI 兼容备用 API 调用（支持 DeepSeek、智谱 GLM 5.3/5.4、硅基流动、Ollama 等） */
+async function callOpenAICompatApi(prompt, { apiKey, baseUrl, model, timeoutMs, providerId = '' }) {
   if (!baseUrl || !model) throw new Error('Missing baseUrl or model');
-  const endpoint = `${baseUrl.replace(/\/+$/, '')}/chat/completions`;
+  const endpoint = resolveOpenAIChatEndpoint(baseUrl);
   const controller = new AbortController();
   const timer = setTimeout(() => controller.abort(), timeoutMs);
-  try {
+  const useGlmNoThinking = isGlmOpenAICompat(baseUrl, model, providerId);
+
+  const sendOnce = async (disableThinking) => {
     const headers = { 'Content-Type': 'application/json' };
     if (apiKey) headers.Authorization = `Bearer ${apiKey}`;
 
-    const res = await fetch(endpoint, {
+    const body = {
+      model,
+      temperature: 0.4,
+      max_tokens: 600,
+      messages: [
+        { role: 'system', content: 'You are GeminiCat in Minecraft 1.21.11. Output ONLY one valid single-line JSON object.' },
+        { role: 'user', content: prompt },
+      ],
+    };
+    if (disableThinking) {
+      body.thinking = { type: 'disabled' };
+    }
+
+    return fetch(endpoint, {
       method: 'POST',
       headers,
       signal: controller.signal,
-      body: JSON.stringify({
-        model,
-        temperature: 0.4,
-        max_tokens: 400,
-        messages: [
-          { role: 'system', content: 'You are GeminiCat in Minecraft 1.21.11. Output ONLY one valid single-line JSON object.' },
-          { role: 'user', content: prompt },
-        ],
-      }),
+      body: JSON.stringify(body),
     });
+  };
+
+  try {
+    let res = await sendOnce(useGlmNoThinking);
+    if (!res.ok && useGlmNoThinking && res.status === 400) {
+      const firstErr = await res.text().catch(() => '');
+      if (/thinking|unknown|unrecognized|extra|invalid/i.test(firstErr)) {
+        res = await sendOnce(false);
+      } else {
+        throw new Error(`HTTP ${res.status}: ${firstErr.slice(0, 200)}`);
+      }
+    }
     if (!res.ok) {
       const errText = await res.text().catch(() => '');
       throw new Error(`HTTP ${res.status}: ${errText.slice(0, 200)}`);
     }
     const data = await res.json();
-    const content = data?.choices?.[0]?.message?.content || '';
+    const content = extractOpenAIMessageText(data);
     const parsed = parsePlannerOutput(content);
     if (!parsed) throw new Error('Empty JSON output from OpenAI-compat API');
     return { parsed, model };
@@ -484,33 +533,57 @@ async function callOpenAICompatApi(prompt, { apiKey, baseUrl, model, timeoutMs }
   }
 }
 
-/** Google Gemini 官方 REST API 备用调用 */
-async function callGeminiRestApi(prompt, { apiKey, model, timeoutMs }) {
+/** Google Gemini 官方 REST API 备用调用（默认 gemini-4-hydrogen） */
+async function callGeminiRestApi(prompt, { apiKey, baseUrl, model, timeoutMs }) {
   if (!apiKey) throw new Error('Missing GEMINI_API_KEY');
-  const m = model || 'gemini-2.5-flash';
-  const url = `https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(m)}:generateContent?key=${encodeURIComponent(apiKey)}`;
+  const m = String(model || 'gemini-4-hydrogen').trim() || 'gemini-4-hydrogen';
+  const root = String(baseUrl || 'https://generativelanguage.googleapis.com/v1beta').trim().replace(/\/+$/, '');
+  const url = `${root}/models/${encodeURIComponent(m)}:generateContent`;
   const controller = new AbortController();
   const timer = setTimeout(() => controller.abort(), timeoutMs);
-  try {
-    const res = await fetch(url, {
+  const useThinkingLevel = /^gemini-4/i.test(m);
+
+  const sendOnce = async (withThinkingLevel) => {
+    const generationConfig = {
+      temperature: 0.4,
+      maxOutputTokens: 1024,
+      responseMimeType: 'application/json',
+    };
+    if (withThinkingLevel) {
+      generationConfig.thinkingConfig = { thinkingLevel: 'low' };
+    }
+    return fetch(url, {
       method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
+      headers: {
+        'Content-Type': 'application/json',
+        'x-goog-api-key': apiKey,
+      },
       signal: controller.signal,
       body: JSON.stringify({
         contents: [{ role: 'user', parts: [{ text: prompt }] }],
-        generationConfig: {
-          temperature: 0.4,
-          maxOutputTokens: 400,
-          responseMimeType: 'application/json',
-        },
+        generationConfig,
       }),
     });
+  };
+
+  try {
+    let res = await sendOnce(useThinkingLevel);
+    if (!res.ok && useThinkingLevel && res.status === 400) {
+      const firstErr = await res.text().catch(() => '');
+      if (/thinking|unknown|invalid/i.test(firstErr)) {
+        res = await sendOnce(false);
+      } else {
+        throw new Error(`Gemini HTTP ${res.status}: ${firstErr.slice(0, 200)}`);
+      }
+    }
     if (!res.ok) {
       const errText = await res.text().catch(() => '');
       throw new Error(`Gemini HTTP ${res.status}: ${errText.slice(0, 200)}`);
     }
     const data = await res.json();
-    const content = data?.candidates?.[0]?.content?.parts?.map((p) => p.text || '').join('') || '';
+    const parts = data?.candidates?.[0]?.content?.parts || [];
+    const answerParts = parts.filter((p) => !p?.thought && typeof p?.text === 'string');
+    const content = (answerParts.length ? answerParts : parts).map((p) => p?.text || '').join('');
     const parsed = parsePlannerOutput(content);
     if (!parsed) throw new Error('Empty JSON output from Gemini API');
     return { parsed, model: m };
@@ -565,7 +638,7 @@ export function getConfiguredBackupProviders(env = process.env) {
       configured: Boolean((env.GLM_API_KEY || '').trim()),
       apiKey: (env.GLM_API_KEY || '').trim(),
       baseUrl: (env.GLM_BASE_URL || 'https://open.bigmodel.cn/api/paas/v4').trim(),
-      model: (env.GLM_MODEL || 'glm-4.5-air').trim(),
+      model: (env.GLM_MODEL || 'glm-5.3-flash').trim(),
       kind: 'openai',
     },
     gemini: {
@@ -573,8 +646,8 @@ export function getConfiguredBackupProviders(env = process.env) {
       label: 'Gemini 官方 API',
       configured: Boolean((env.GEMINI_API_KEY || '').trim()),
       apiKey: (env.GEMINI_API_KEY || '').trim(),
-      baseUrl: 'https://generativelanguage.googleapis.com/v1beta',
-      model: (env.GEMINI_MODEL || 'gemini-2.5-flash').trim(),
+      baseUrl: (env.GEMINI_BASE_URL || 'https://generativelanguage.googleapis.com/v1beta').trim(),
+      model: (env.GEMINI_MODEL || 'gemini-4-hydrogen').trim(),
       kind: 'gemini',
     },
     mimo: {
@@ -604,44 +677,91 @@ export function getConfiguredBackupProviders(env = process.env) {
   return order.map((id) => defs[id]).filter(Boolean);
 }
 
-/** 供控制面板「测试连通性」按钮单独探测任意主/备用后端 */
-export async function testProviderConnection(providerId) {
+/** 供控制面板「测试连通性」按钮单独探测任意主/备用后端（支持直接传入未保存的表单覆盖值） */
+export async function testProviderConnection(providerId, overrides = {}) {
   const testPrompt = 'Return ONLY one valid JSON line: {"action":"chat","args":{},"say":"ok","memory":""}';
   const timeoutMs = 20000;
   const t0 = Date.now();
+  const ov = overrides && typeof overrides === 'object' ? overrides : {};
+  const pickStr = (overrideVal, savedVal) => {
+    const s = typeof overrideVal === 'string' ? overrideVal.trim() : '';
+    return s || String(savedVal || '').trim();
+  };
+
   try {
     if (providerId === 'agy') {
       const r = await callAgyCli(testPrompt, {
-        model: process.env.PLANNER_MODEL || 'gemini-4-hydrogen-low',
-        effort: process.env.PLANNER_EFFORT || 'low',
+        model: pickStr(ov.model, process.env.PLANNER_MODEL || 'gemini-4-hydrogen-low'),
+        effort: pickStr(ov.effort, process.env.PLANNER_EFFORT || 'low'),
         timeoutMs,
       });
       return { ok: Boolean(r.parsed), provider: 'agy', model: r.model, latencyMs: Date.now() - t0 };
     }
     if (providerId === 'pi') {
       const r = await callPiCli(testPrompt, {
-        provider: process.env.PLANNER_MODEL_PROVIDER || 'antigravity-acp',
-        model: process.env.PLANNER_MODEL || 'gemini-4-hydrogen-low',
+        provider: pickStr(ov.provider, process.env.PLANNER_MODEL_PROVIDER || 'antigravity-acp'),
+        model: pickStr(ov.model, process.env.PLANNER_MODEL || 'gemini-4-hydrogen-low'),
         timeoutMs,
       });
       return { ok: Boolean(r.parsed), provider: 'pi', model: r.model, latencyMs: Date.now() - t0 };
     }
-    const backup = getConfiguredBackupProviders().find((b) => b.id === providerId);
-    if (!backup || !backup.configured) {
-      return { ok: false, provider: providerId, error: '未配置 API Key 或模型地址' };
+    const allProviders = getConfiguredBackupProviders({
+      ...process.env,
+      BACKUP_API_ORDER: 'deepseek,glm,gemini,mimo,custom',
+    });
+    const backup = allProviders.find((b) => b.id === providerId);
+    if (!backup) {
+      return { ok: false, provider: providerId, error: `未知后端：${providerId}` };
     }
+
+    const effectiveApiKey = pickStr(ov.apiKey, backup.apiKey);
+    const effectiveBaseUrl = pickStr(ov.baseUrl, backup.baseUrl);
+    const effectiveModel = pickStr(ov.model, backup.model);
+    const usedUnsaved = Boolean(
+      (typeof ov.apiKey === 'string' && ov.apiKey.trim()) ||
+      (typeof ov.baseUrl === 'string' && ov.baseUrl.trim() && ov.baseUrl.trim() !== backup.baseUrl) ||
+      (typeof ov.model === 'string' && ov.model.trim() && ov.model.trim() !== backup.model)
+    );
+
+    const hasRequired =
+      backup.id === 'custom'
+        ? Boolean(effectiveBaseUrl && effectiveModel)
+        : backup.kind === 'mimo'
+          ? Boolean(effectiveApiKey)
+          : Boolean(effectiveApiKey && effectiveModel);
+
+    if (!hasRequired) {
+      return {
+        ok: false,
+        provider: providerId,
+        error: backup.id === 'custom' ? '请填写 Base URL 和模型名' : '未配置 API Key 或模型名',
+      };
+    }
+
     const r =
       backup.kind === 'gemini'
-        ? await callGeminiRestApi(testPrompt, { apiKey: backup.apiKey, model: backup.model, timeoutMs })
+        ? await callGeminiRestApi(testPrompt, {
+            apiKey: effectiveApiKey,
+            baseUrl: effectiveBaseUrl,
+            model: effectiveModel,
+            timeoutMs,
+          })
         : backup.kind === 'mimo'
-          ? await callMiMoPlannerApi(testPrompt, { model: backup.model, timeoutMs })
+          ? await callMiMoPlannerApi(testPrompt, { model: effectiveModel, timeoutMs })
           : await callOpenAICompatApi(testPrompt, {
-              apiKey: backup.apiKey,
-              baseUrl: backup.baseUrl,
-              model: backup.model,
+              apiKey: effectiveApiKey,
+              baseUrl: effectiveBaseUrl,
+              model: effectiveModel,
               timeoutMs,
+              providerId: backup.id,
             });
-    return { ok: Boolean(r.parsed), provider: providerId, model: r.model, latencyMs: Date.now() - t0 };
+    return {
+      ok: Boolean(r.parsed),
+      provider: providerId,
+      model: r.model,
+      latencyMs: Date.now() - t0,
+      usedUnsaved,
+    };
   } catch (err) {
     return { ok: false, provider: providerId, error: err.message, latencyMs: Date.now() - t0 };
   }
@@ -709,7 +829,12 @@ export async function requestSlowPlan(prompt, triggerEvent, snapshot = {}) {
     try {
       const res =
         b.kind === 'gemini'
-          ? await callGeminiRestApi(prompt, { apiKey: b.apiKey, model: b.model, timeoutMs: Math.min(timeoutMs, 30000) })
+          ? await callGeminiRestApi(prompt, {
+              apiKey: b.apiKey,
+              baseUrl: b.baseUrl,
+              model: b.model,
+              timeoutMs: Math.min(timeoutMs, 30000),
+            })
           : b.kind === 'mimo'
             ? await callMiMoPlannerApi(prompt, { model: b.model, timeoutMs: Math.min(timeoutMs, 30000) })
             : await callOpenAICompatApi(prompt, {
@@ -717,6 +842,7 @@ export async function requestSlowPlan(prompt, triggerEvent, snapshot = {}) {
                 baseUrl: b.baseUrl,
                 model: b.model,
                 timeoutMs: Math.min(timeoutMs, 30000),
+                providerId: b.id,
               });
       if (res?.parsed) {
         if (sawPrimaryFailure) plannerTelemetry.fallbackCalls += 1;

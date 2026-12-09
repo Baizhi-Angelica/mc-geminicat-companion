@@ -43,6 +43,11 @@ import {
   isLikelyEchoTranscript,
 } from '../src/voiceChatClient.js';
 import {
+  getConfiguredBackupProviders,
+  resolveOpenAIChatEndpoint,
+  testProviderConnection,
+} from '../src/plannerBridge.js';
+import {
   isProtectedPersonalGear,
   computeWarehouseIronCount,
 } from '../src/opKitManager.js';
@@ -1328,6 +1333,153 @@ async function checkPluggableTtsProvider() {
   }
 }
 
+async function checkBackupApiProviders() {
+  assert.equal(
+    resolveOpenAIChatEndpoint('https://api.deepseek.com'),
+    'https://api.deepseek.com/chat/completions'
+  );
+  assert.equal(
+    resolveOpenAIChatEndpoint('https://api.deepseek.com/v1/'),
+    'https://api.deepseek.com/v1/chat/completions'
+  );
+  assert.equal(
+    resolveOpenAIChatEndpoint('https://open.bigmodel.cn/api/paas/v4/chat/completions'),
+    'https://open.bigmodel.cn/api/paas/v4/chat/completions'
+  );
+
+  const defaultDefs = getConfiguredBackupProviders({});
+  const glmDef = defaultDefs.find((d) => d.id === 'glm');
+  const geminiDef = defaultDefs.find((d) => d.id === 'gemini');
+  assert.equal(glmDef?.model, 'glm-5.3-flash');
+  assert.equal(geminiDef?.model, 'gemini-4-hydrogen');
+
+  let glmReceivedThinkingDisabled = false;
+  let glmRetryWithoutThinking = false;
+  let geminiReceivedHeaderKey = false;
+  let geminiReceivedHydrogen = false;
+
+  const server = http.createServer((req, res) => {
+    let raw = '';
+    req.on('data', (chunk) => { raw += chunk.toString('utf8'); });
+    req.on('end', () => {
+      let body = {};
+      try { body = JSON.parse(raw || '{}'); } catch {}
+
+      if (req.url === '/glm-ok/chat/completions' && req.method === 'POST') {
+        glmReceivedThinkingDisabled = body?.thinking?.type === 'disabled';
+        res.writeHead(200, { 'Content-Type': 'application/json' });
+        res.end(
+          JSON.stringify({
+            choices: [{ message: { content: '{"action":"chat","args":{},"say":"ok","memory":""}' } }],
+          })
+        );
+        return;
+      }
+
+      if (req.url === '/glm-fallback/chat/completions' && req.method === 'POST') {
+        if (body?.thinking) {
+          res.writeHead(400, { 'Content-Type': 'application/json' });
+          res.end(JSON.stringify({ error: { message: 'Unknown parameter: thinking' } }));
+          return;
+        }
+        glmRetryWithoutThinking = true;
+        res.writeHead(200, { 'Content-Type': 'application/json' });
+        res.end(
+          JSON.stringify({
+            choices: [{ message: { content: '', reasoning_content: '{"action":"chat","args":{},"say":"ok","memory":""}' } }],
+          })
+        );
+        return;
+      }
+
+      if (req.url === '/custom-direct/chat/completions' && req.method === 'POST') {
+        res.writeHead(200, { 'Content-Type': 'application/json' });
+        res.end(
+          JSON.stringify({
+            choices: [{ message: { content: '{"action":"chat","args":{},"say":"ok","memory":""}' } }],
+          })
+        );
+        return;
+      }
+
+      if (req.url === '/models/gemini-4-hydrogen:generateContent' && req.method === 'POST') {
+        geminiReceivedHeaderKey = req.headers['x-goog-api-key'] === 'mock-gemini-key';
+        geminiReceivedHydrogen = body?.generationConfig?.thinkingConfig?.thinkingLevel === 'low';
+        res.writeHead(200, { 'Content-Type': 'application/json' });
+        res.end(
+          JSON.stringify({
+            candidates: [
+              {
+                content: {
+                  parts: [
+                    { thought: true, text: 'internal thought' },
+                    { text: '{"action":"chat","args":{},"say":"ok","memory":""}' },
+                  ],
+                },
+              },
+            ],
+          })
+        );
+        return;
+      }
+
+      res.writeHead(404);
+      res.end('Not found');
+    });
+  });
+
+  await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve));
+  try {
+    const addr = server.address();
+    const port = typeof addr === 'object' && addr ? addr.port : 0;
+    assert.ok(port > 0, 'Mock backup API server failed to bind port');
+
+    const glmOk = await testProviderConnection('glm', {
+      apiKey: 'mock-glm-key',
+      baseUrl: `http://127.0.0.1:${port}/glm-ok`,
+      model: 'glm-5.3-flash',
+    });
+    assert.equal(glmOk.ok, true);
+    assert.equal(glmOk.usedUnsaved, true);
+    assert.equal(glmReceivedThinkingDisabled, true);
+
+    const glmFallback = await testProviderConnection('glm', {
+      apiKey: 'mock-glm-key',
+      baseUrl: `http://127.0.0.1:${port}/glm-fallback`,
+      model: 'glm-5.4',
+    });
+    assert.equal(glmFallback.ok, true);
+    assert.equal(glmRetryWithoutThinking, true);
+
+    const customFullUrl = await testProviderConnection('custom', {
+      apiKey: 'mock-custom-key',
+      baseUrl: `http://127.0.0.1:${port}/custom-direct/chat/completions`,
+      model: 'deepseek-flash',
+    });
+    assert.equal(customFullUrl.ok, true);
+
+    const geminiRes = await testProviderConnection('gemini', {
+      apiKey: 'mock-gemini-key',
+      baseUrl: `http://127.0.0.1:${port}`,
+      model: 'gemini-4-hydrogen',
+    });
+    assert.equal(geminiRes.ok, true);
+    assert.equal(geminiReceivedHeaderKey, true);
+    assert.equal(geminiReceivedHydrogen, true);
+
+    return {
+      glmDefaultModel: glmDef.model,
+      geminiDefaultModel: geminiDef.model,
+      glmThinkingDisabledVerified: glmReceivedThinkingDisabled,
+      glmRetryAndReasoningFallbackVerified: glmRetryWithoutThinking,
+      customFullEndpointVerified: customFullUrl.ok,
+      geminiHydrogenVerified: geminiReceivedHeaderKey && geminiReceivedHydrogen,
+    };
+  } finally {
+    await new Promise((resolve) => server.close(resolve));
+  }
+}
+
 async function checkLiveMiMoRoundTrip() {
   let OpusScriptCtor;
   try {
@@ -1408,6 +1560,7 @@ async function main() {
     report.checks.mineAndFishEndToEnd = await checkMineAndFishEndToEnd();
     report.checks.giftTeleportAndBack = await checkGiftTeleportAndBack();
     report.checks.pluggableTts = await checkPluggableTtsProvider();
+    report.checks.backupApiProviders = await checkBackupApiProviders();
     if (runLiveMimo) {
       report.checks.liveMiMo = await checkLiveMiMoRoundTrip();
     } else {

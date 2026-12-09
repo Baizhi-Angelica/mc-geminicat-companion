@@ -693,8 +693,10 @@
           </div>
           <div class="form-grid">
             <div class="field"><label>API Key（留空保持不变）</label><input type="password" id="key-deepseek" placeholder="sk-..." /></div>
-            <div class="field"><label>模型名 / Base URL</label><input id="model-deepseek" value="deepseek-chat" /></div>
+            <div class="field"><label>Base URL（默认 https://api.deepseek.com/v1）</label><input id="url-deepseek" value="https://api.deepseek.com/v1" placeholder="https://api.deepseek.com/v1" /></div>
+            <div class="field"><label>模型名（如 deepseek-chat / deepseek-flash）</label><input id="model-deepseek" value="deepseek-chat" placeholder="deepseek-chat / deepseek-flash" /></div>
           </div>
+          <div id="test-res-deepseek" style="margin-top:6px;font-size:11.5px;color:var(--muted)"></div>
         </div>
 
         <div class="backup-card">
@@ -704,8 +706,10 @@
           </div>
           <div class="form-grid">
             <div class="field"><label>API Key（留空保持不变）</label><input type="password" id="key-glm" placeholder="智谱 API Key" /></div>
-            <div class="field"><label>模型名（推荐 glm-4.5-air / glm-4-flash）</label><input id="model-glm" value="glm-4.5-air" /></div>
+            <div class="field"><label>Base URL（默认 https://open.bigmodel.cn/api/paas/v4）</label><input id="url-glm" value="https://open.bigmodel.cn/api/paas/v4" placeholder="https://open.bigmodel.cn/api/paas/v4" /></div>
+            <div class="field"><label>模型名（推荐 glm-5.3-flash / glm-5.4）</label><input id="model-glm" value="glm-5.3-flash" placeholder="glm-5.3-flash / glm-5.4" /></div>
           </div>
+          <div id="test-res-glm" style="margin-top:6px;font-size:11.5px;color:var(--muted)"></div>
         </div>
 
         <div class="backup-card">
@@ -715,8 +719,9 @@
           </div>
           <div class="form-grid">
             <div class="field"><label>API Key（留空保持不变）</label><input type="password" id="key-gemini" placeholder="AIza..." /></div>
-            <div class="field"><label>模型名</label><input id="model-gemini" value="gemini-2.5-flash" /></div>
+            <div class="field"><label>模型名（推荐 gemini-4-hydrogen）</label><input id="model-gemini" value="gemini-4-hydrogen" placeholder="gemini-4-hydrogen" /></div>
           </div>
+          <div id="test-res-gemini" style="margin-top:6px;font-size:11.5px;color:var(--muted)"></div>
         </div>
 
         <div class="backup-card">
@@ -727,6 +732,7 @@
           <div style="font-size:11.5px;color:var(--muted);line-height:1.45">
             用于游戏内 3D 语音（Mia TTS + ASR）、按需第一人称视觉理解，并可在回退链中作为备用规划引擎。API Key 由环境变量或本机安全凭据读取，面板不写入明文密钥。
           </div>
+          <div id="test-res-mimo" style="margin-top:6px;font-size:11.5px;color:var(--muted)"></div>
         </div>
 
         <div class="backup-card">
@@ -735,10 +741,11 @@
             <div><span class="badge" id="st-custom">未配置</span> <button class="btn sm" onclick="testProvider('custom')">测试连通</button></div>
           </div>
           <div class="form-grid">
-            <div class="field"><label>Base URL（如 http://127.0.0.1:11434/v1）</label><input id="url-custom" placeholder="https://.../v1" /></div>
+            <div class="field"><label>Base URL（如 https://api.deepseek.com 或 http://127.0.0.1:11434/v1）</label><input id="url-custom" placeholder="https://.../v1" /></div>
             <div class="field"><label>模型名</label><input id="model-custom" placeholder="qwen3:8b / ..." /></div>
             <div class="field"><label>API Key（本地 Ollama 可留空）</label><input type="password" id="key-custom" placeholder="可选" /></div>
           </div>
+          <div id="test-res-custom" style="margin-top:6px;font-size:11.5px;color:var(--muted)"></div>
         </div>
 
         <button class="btn primary" onclick="saveEngineSettings()">💾 保存引擎与备用 API 配置（热生效，无需重启）</button>
@@ -859,12 +866,12 @@ let formHydrated = false;
 let lastVisionStamp = null;
 let rotX = -10, rotY = -26, dragging = false, lastX = 0, lastY = 0;
 
-function showToast(msg) {
+function showToast(msg, durationMs = 3200) {
   const el = document.getElementById('toast');
   el.textContent = msg;
   el.classList.add('show');
   clearTimeout(el._t);
-  el._t = setTimeout(() => el.classList.remove('show'), 2800);
+  el._t = setTimeout(() => el.classList.remove('show'), durationMs);
 }
 
 function switchTab(id, btn) {
@@ -1188,9 +1195,15 @@ function renderDashboard(data) {
     document.getElementById('cfg-effort').value = config.plannerEffort || 'low';
     document.getElementById('cfg-backup-order').value = config.backupOrder || 'deepseek,glm,gemini,custom';
     for (const bk of (config.backups || [])) {
-      if (bk.id === 'deepseek') document.getElementById('model-deepseek').value = bk.model;
-      if (bk.id === 'glm') document.getElementById('model-glm').value = bk.model;
-      if (bk.id === 'gemini') document.getElementById('model-gemini').value = bk.model;
+      if (bk.id === 'deepseek') {
+        document.getElementById('url-deepseek').value = bk.baseUrl || 'https://api.deepseek.com/v1';
+        document.getElementById('model-deepseek').value = bk.model || 'deepseek-chat';
+      }
+      if (bk.id === 'glm') {
+        document.getElementById('url-glm').value = bk.baseUrl || 'https://open.bigmodel.cn/api/paas/v4';
+        document.getElementById('model-glm').value = bk.model || 'glm-5.3-flash';
+      }
+      if (bk.id === 'gemini') document.getElementById('model-gemini').value = bk.model || 'gemini-4-hydrogen';
       if (bk.id === 'custom') {
         document.getElementById('url-custom').value = bk.baseUrl || '';
         document.getElementById('model-custom').value = bk.model || '';
@@ -1482,8 +1495,10 @@ async function saveEngineSettings() {
     plannerEffort: document.getElementById('cfg-effort').value,
     backupOrder: document.getElementById('cfg-backup-order').value,
     deepseekApiKey: document.getElementById('key-deepseek').value,
+    deepseekBaseUrl: document.getElementById('url-deepseek').value,
     deepseekModel: document.getElementById('model-deepseek').value,
     glmApiKey: document.getElementById('key-glm').value,
+    glmBaseUrl: document.getElementById('url-glm').value,
     glmModel: document.getElementById('model-glm').value,
     geminiApiKey: document.getElementById('key-gemini').value,
     geminiModel: document.getElementById('model-gemini').value,
@@ -1531,18 +1546,72 @@ async function saveParams() {
   refresh();
 }
 
+function collectProviderOverrides(provider) {
+  if (provider === 'agy' || provider === 'pi') {
+    return {
+      model: document.getElementById('cfg-model')?.value?.trim() || '',
+      effort: document.getElementById('cfg-effort')?.value?.trim() || '',
+    };
+  }
+  if (provider === 'deepseek') {
+    return {
+      apiKey: document.getElementById('key-deepseek')?.value?.trim() || '',
+      baseUrl: document.getElementById('url-deepseek')?.value?.trim() || '',
+      model: document.getElementById('model-deepseek')?.value?.trim() || '',
+    };
+  }
+  if (provider === 'glm') {
+    return {
+      apiKey: document.getElementById('key-glm')?.value?.trim() || '',
+      baseUrl: document.getElementById('url-glm')?.value?.trim() || '',
+      model: document.getElementById('model-glm')?.value?.trim() || '',
+    };
+  }
+  if (provider === 'gemini') {
+    return {
+      apiKey: document.getElementById('key-gemini')?.value?.trim() || '',
+      model: document.getElementById('model-gemini')?.value?.trim() || '',
+    };
+  }
+  if (provider === 'custom') {
+    return {
+      apiKey: document.getElementById('key-custom')?.value?.trim() || '',
+      baseUrl: document.getElementById('url-custom')?.value?.trim() || '',
+      model: document.getElementById('model-custom')?.value?.trim() || '',
+    };
+  }
+  return {};
+}
+
 async function testProvider(provider) {
+  const resEl = document.getElementById('test-res-' + provider);
+  if (resEl) {
+    resEl.style.color = 'var(--muted)';
+    resEl.textContent = '⏳ 正在测试当前配置连通性...';
+  }
   showToast(`⏳ 正在测试 ${provider} 连通性...`);
+  const overrides = collectProviderOverrides(provider);
   const res = await fetch('/api/control', {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({ action: 'test_provider', provider }),
+    body: JSON.stringify({ action: 'test_provider', provider, overrides }),
   });
   const d = await res.json();
   if (d.ok) {
-    showToast(`✅ ${provider} 连通成功！（${d.model || ''}，${d.latencyMs}ms）`);
+    const unsavedHint = d.usedUnsaved ? ' · 当前为未保存预览值，记得点底部保存' : '';
+    const msg = `✅ ${provider} 连通成功！（${d.model || ''}，${d.latencyMs}ms${unsavedHint}）`;
+    if (resEl) {
+      resEl.style.color = 'var(--ok)';
+      resEl.textContent = msg;
+    }
+    showToast(msg, 4500);
   } else {
-    showToast(`❌ ${provider} 测试失败：${d.error || '未知错误'}`);
+    const msg = `❌ ${provider} 测试失败：${d.error || '未知错误'}`;
+    if (resEl) {
+      resEl.style.color = 'var(--danger)';
+      resEl.textContent = msg;
+    }
+    showToast(msg, 5000);
   }
 }
 
