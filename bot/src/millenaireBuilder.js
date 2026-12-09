@@ -223,7 +223,7 @@ export function oppositeFacing(facing) {
 
 export function computeGroundYOffset(groundLevel = -1) {
   const gl = Number.isFinite(Number(groundLevel)) ? Number(groundLevel) : -1;
-  return Math.min(0, gl + 1);
+  return Math.min(0, gl);
 }
 
 /** 计算从蓝图默认朝向 (0..3) 顺时针旋转到目标朝向的 90° 步数 (0..3) */
@@ -1838,9 +1838,10 @@ export function createMillenaireBuilder({
 
   async function runStageClearingAndFoundation(bp, plan, anchor, completedSet, signal, { tempChest = null, consumedMap = null, stats = null } = {}) {
     const stepDelayMs = resolveStepDelay(bp);
+    const surfaceY = anchor.y - (plan.groundYOffset || 0);
 
-    // 先走到建造区外围边缘
-    const perimeterPos = new Vec3(anchor.x, anchor.y, Math.max(anchor.z - 2, anchor.z));
+    // 先走到建造区外围边缘（使用地表高度 surfaceY，避免含地下室建筑寻路到地下）
+    const perimeterPos = new Vec3(anchor.x, surfaceY, Math.max(anchor.z - 2, anchor.z));
     if (bot.entity?.position && bot.entity.position.distanceTo(perimeterPos) > 6) {
       try {
         await gotoWithAbort(bot, new GoalNear(perimeterPos.x, perimeterPos.y, perimeterPos.z, 3), {
@@ -1853,7 +1854,8 @@ export function createMillenaireBuilder({
       }
     }
 
-    // Stage A.1: 自顶向下清理建筑范围内（dy >= 0）不匹配的障碍方块（严格跳过保护方块）
+    // Stage A.1: 自顶向下清理建筑范围内（dy >= 0）不匹配的障碍方块（严格跳过保护方块；
+    // 对埋入地表/与地表平齐的底座与地下室层 wy < surfaceY，仅清理蓝图明确占用的实心或挖空位置，保留外围自然草地与未开挖土层）
     store.activeJob.phase = 'clearing';
     saveStore();
 
@@ -1869,6 +1871,9 @@ export function createMillenaireBuilder({
           if (isProtectedClearingBlock(blk.name) || isMillenaireCustomNoteBlock(blk)) continue;
 
           const target = plan.allGrid.get(`${dx},${dy},${dz}`);
+          if (wy < surfaceY && !target) {
+            continue;
+          }
           if (target && isBlockMatchingTarget(bot, blk.position, target.name, target.props)) {
             continue;
           }
@@ -1940,7 +1945,6 @@ export function createMillenaireBuilder({
     }
 
     // Stage A.3: 外围 1~2 格自然地形渐变削平/填坡，防止高低差时切出突兀垂直断层
-    const surfaceY = anchor.y - (plan.groundYOffset || 0);
     for (let dz = -2; dz <= plan.rotDepth + 1; dz++) {
       for (let dx = -2; dx <= plan.rotWidth + 1; dx++) {
         checkAborted(signal);
