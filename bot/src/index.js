@@ -27,6 +27,8 @@ import {
   ensureCommandFeedbackDisabled,
 } from './opKitManager.js';
 import { attachMiningPartner } from './miningPartner.js';
+import { attachNetherSurvival } from './netherSurvival.js';
+import { createElytraFlightController } from './elytraFlight.js';
 import { attachVoiceChatClient } from './voiceChatClient.js';
 import { getTtsConfig, getPublicTtsStatus, isTtsEnabled, synthesizeTtsPcm48k } from './ttsProvider.js';
 import { StructuredMemoryManager } from './structuredMemory.js';
@@ -167,6 +169,8 @@ const featureFlags = {
   opSelfKit: isEnvFlagEnabled('OP_SELF_KIT', true),
   miningPartner: isEnvFlagEnabled('MINING_PARTNER', true),
   millenaireFoodGift: isEnvFlagEnabled('MILLENAIRE_FOOD_GIFT', true),
+  netherSurvival: isEnvFlagEnabled('NETHER_SURVIVAL', true),
+  elytraFlight: isEnvFlagEnabled('ELYTRA_FLIGHT', true),
 };
 
 function getLiveTtsConfig() {
@@ -308,6 +312,8 @@ function startBotSession() {
   let foodGifter = null;
   let miningPartner = null;
   let voiceChatClient = null;
+  let netherSurvival = null;
+  let elytraFlight = null;
   let kitSyncTimerId = null;
   let sessionEnded = false;
   let resolveDeathRecovery = null;
@@ -345,6 +351,10 @@ function startBotSession() {
     miningPartner = null;
     voiceChatClient?.stop();
     voiceChatClient = null;
+    netherSurvival?.stop();
+    netherSurvival = null;
+    elytraFlight?.stop().catch(() => {});
+    elytraFlight = null;
     if (millenaireBuilder?.getStatus?.()?.building) {
       millenaireBuilder.pauseBuild({ reason: 'disconnect' });
     }
@@ -711,10 +721,65 @@ function startBotSession() {
       case 'sleep': {
         const res = await sleepMacro(bot, { radius: Number(args.radius) || 20, signal });
         if (res && !res.ok && triggerEvent?.type === 'chat') {
-          safeChat('附近没找到空床，或者现在还不能睡觉呢~');
+          if (res.reason === 'unsafe_dimension_bed_explosion') {
+            safeChat('这里不是主世界喵！在下界或末地躺床会直接炸床的，猫猫绝对不睡~');
+          } else {
+            safeChat('附近没找到空床，或者现在还不能睡觉呢~');
+          }
           bodyLanguage?.trigger('shake');
         }
         return res;
+      }
+
+      case 'nether_prepare': {
+        if (!netherSurvival) return { ok: false, reason: 'nether_survival_not_ready' };
+        const goldRes = await netherSurvival.ensureGoldArmor();
+        const fireRes = await netherSurvival.ensureFireResistance({ force: Boolean(args.drinkNow), reason: 'manual_prepare' });
+        if (triggerEvent?.type === 'chat') {
+          safeChat('下界安全装备检查完成喵！金靴和抗火保障都就位啦~');
+        }
+        return { ok: Boolean(goldRes?.ok || fireRes?.ok), goldRes, fireRes };
+      }
+
+      case 'fly_to': {
+        if (!elytraFlight) return { ok: false, reason: 'elytra_not_ready' };
+        let tx = Number(args.x);
+        let ty = Number(args.y);
+        let tz = Number(args.z);
+        if ((!Number.isFinite(tx) || !Number.isFinite(tz)) && args.landmark) {
+          const lm = (structuredMemory.getLandmarks?.() || []).find((l) =>
+            String(l.name || '').toLowerCase().includes(String(args.landmark).toLowerCase())
+          );
+          if (lm) {
+            tx = Number(lm.x);
+            ty = Number(lm.y);
+            tz = Number(lm.z);
+          }
+        }
+        if ((!Number.isFinite(tx) || !Number.isFinite(tz)) && args.player) {
+          const pEnt = bot.players?.[args.player]?.entity;
+          if (pEnt?.position) {
+            tx = pEnt.position.x;
+            ty = pEnt.position.y;
+            tz = pEnt.position.z;
+          }
+        }
+        const res = await elytraFlight.flyTo({
+          x: tx,
+          y: ty,
+          z: tz,
+          cruiseAltitude: args.cruiseAltitude != null ? Number(args.cruiseAltitude) : undefined,
+          signal,
+        });
+        if (res && !res.ok && triggerEvent?.type === 'chat') {
+          safeChat('当前鞘翅或烟花条件不太够，先暂时不起飞啦喵~');
+        }
+        return res;
+      }
+
+      case 'fly_stop': {
+        if (!elytraFlight) return { ok: false, reason: 'elytra_not_ready' };
+        return await elytraFlight.stop();
       }
 
       case 'defend':
@@ -2327,6 +2392,21 @@ function startBotSession() {
         await handleIncomingPlayerMessage(ownerName, text, { source: 'voice', dist });
       },
       onStateChange: () => {},
+    });
+
+    netherSurvival?.stop();
+    netherSurvival = attachNetherSurvival(bot, {
+      structuredMemory,
+      say: safeChat,
+      isOpKitEnabled: () => featureFlags.opSelfKit && isOpSelfKitEnabled(),
+      isEnabled: () => featureFlags.netherSurvival,
+      isBusy: () => isBusy || Boolean(elytraFlight?.getStatus?.()?.isFlying),
+    });
+
+    elytraFlight?.stop().catch(() => {});
+    elytraFlight = createElytraFlightController(bot, {
+      say: safeChat,
+      isOpKitEnabled: () => featureFlags.opSelfKit && isOpSelfKitEnabled(),
     });
 
     schedulePersonalKitSync(2500);

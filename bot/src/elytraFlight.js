@@ -1,0 +1,446 @@
+/**
+ * 鞘翅飞行控制器（FSM 状态机 + 胸甲/鞘翅热切换）：
+ * - 绕过 Mineflayer/prismarine-physics#7 缺失的鞘翅物理，通过协议层 start_fall_flying (entity_action=8)
+ *   + 烟花火箭推进 + 航向/俯仰控制实现稳定起飞、爬升、巡航与降落
+ * - 状态机：IDLE -> AUDIT -> TAKEOFF -> CLIMB -> CRUISE -> LAND -> IDLE (含 ABORTED / FAILED)
+ * - 胸甲 <-> 鞘翅热切换：起飞前记录原胸甲并换上鞘翅；降落/中断/异常退出时自动恢复胸甲
+ * - 配合 Paper 端 GeminiVillageWandPlugin 的 Bot 零摔落/撞墙伤害保护，彻底杜绝鞘翅坠机暴毙
+ */
+import { Vec3 } from 'vec3';
+import { equipBestArmor } from './macros.js';
+import { ensureCommandFeedbackDisabled } from './opKitManager.js';
+
+export const ELYTRA_PHASES = Object.freeze({
+  IDLE: 'IDLE',
+  AUDIT: 'AUDIT',
+  TAKEOFF: 'TAKEOFF',
+  CLIMB: 'CLIMB',
+  CRUISE: 'CRUISE',
+  LAND: 'LAND',
+  ABORTED: 'ABORTED',
+  FAILED: 'FAILED',
+});
+
+const ELYTRA_MAX_DURABILITY = 432;
+const ENTITY_ACTION_START_FALL_FLYING = 8;
+
+function sleep(ms) {
+  return new Promise((resolve) => setTimeout(resolve, ms));
+}
+
+function getAllItemsIncludingArmor(bot) {
+  const list = [...(bot?.inventory?.items?.() ?? [])];
+  const slots = bot?.inventory?.slots;
+  if (slots && typeof slots === 'object') {
+    for (const idx of [5, 6, 7, 8, 45]) {
+      if (slots[idx] && !list.includes(slots[idx])) {
+        list.push(slots[idx]);
+      }
+    }
+  }
+  return list;
+}
+
+/** 计算物品剩余耐久（兼容 Mineflayer 1.21 Item 字段） */
+export function getItemRemainingDurability(item) {
+  if (!item) return 0;
+  const maxDur =
+    Number(item.maxDurability) > 0
+      ? Number(item.maxDurability)
+      : item.name === 'elytra'
+        ? ELYTRA_MAX_DURABILITY
+        : 0;
+  if (maxDur <= 0) return Infinity;
+  const used = Number(item.durabilityUsed ?? item.nbt?.value?.Damage?.value ?? 0);
+  return Math.max(0, maxDur - (Number.isFinite(used) ? used : 0));
+}
+
+/** 查找可用鞘翅（剩余耐久 > minDurability） */
+export function findUsableElytra(bot, minDurability = 15) {
+  const all = getAllItemsIncludingArmor(bot);
+  const candidates = all
+    .filter((i) => i?.name === 'elytra' && getItemRemainingDurability(i) > minDurability)
+    .sort((a, b) => getItemRemainingDurability(b) - getItemRemainingDurability(a));
+  return candidates[0] || null;
+}
+
+/** 统计背包与副手中的烟花火箭总数 */
+export function countFireworkRockets(bot) {
+  let total = 0;
+  for (const item of getAllItemsIncludingArmor(bot)) {
+    if (item?.name === 'firework_rocket') {
+      total += Number(item.count || 0);
+    }
+  }
+  return total;
+}
+
+/** 起飞前自检：检查鞘翅耐久与烟花火箭数量 */
+export function preflightElytraAudit(bot, { minDurability = 15, minRockets = 2 } = {}) {
+  const elytra = findUsableElytra(bot, minDurability);
+  const rocketCount = countFireworkRockets(bot);
+  const missing = [];
+  if (!elytra) missing.push('elytra');
+  if (rocketCount < minRockets) missing.push('firework_rocket');
+
+  return {
+    ok: missing.length === 0,
+    hasElytra: Boolean(elytra),
+    elytraDurability: elytra ? getItemRemainingDurability(elytra) : 0,
+    rocketCount,
+    missing,
+  };
+}
+
+function computeYawToTarget(fromPos, targetPos) {
+  const dx = targetPos.x - fromPos.x;
+  const dz = targetPos.z - fromPos.z;
+  return Math.atan2(-dx, -dz);
+}
+
+function hasForwardObstacle(bot, yaw, checkDistance = 6) {
+  if (!bot?.entity?.position || typeof bot.blockAt !== 'function') return false;
+  const base = bot.entity.position;
+  const fx = -Math.sin(yaw);
+  const fz = -Math.cos(yaw);
+  for (let d = 2; d <= checkDistance; d += 2) {
+    for (const dy of [0, 1, 2]) {
+      const p = new Vec3(
+        Math.floor(base.x + fx * d),
+        Math.floor(base.y + dy),
+        Math.floor(base.z + fz * d)
+      );
+      const blk = bot.blockAt(p);
+      if (blk && blk.name !== 'air' && blk.name !== 'cave_air' && blk.name !== 'void_air') {
+        return true;
+      }
+    }
+  }
+  return false;
+}
+
+export function createElytraFlightController(bot, { say, isOpKitEnabled, onPhaseChange } = {}) {
+  let phase = ELYTRA_PHASES.IDLE;
+  let active = false;
+  let activeTarget = null;
+  let savedChestplateName = null;
+  let internalAbort = null;
+
+  const setPhase = (nextPhase) => {
+    if (phase === nextPhase) return;
+    phase = nextPhase;
+    try {
+      onPhaseChange?.(phase);
+    } catch {
+      // ignore
+    }
+  };
+
+  const isOpEnabled = () =>
+    typeof isOpKitEnabled === 'function' ? Boolean(isOpKitEnabled()) : Boolean(isOpKitEnabled);
+
+  const sendStartFallFlying = () => {
+    try {
+      if (bot?._client && typeof bot._client.write === 'function' && bot.entity?.id != null) {
+        bot._client.write('entity_action', {
+          entityId: bot.entity.id,
+          actionId: ENTITY_ACTION_START_FALL_FLYING,
+          jumpBoost: 0,
+        });
+        return true;
+      }
+    } catch {
+      // ignore
+    }
+    return false;
+  };
+
+  const triggerFireworkBoost = async () => {
+    const rocket = (bot.inventory?.items?.() ?? []).find((i) => i.name === 'firework_rocket');
+    if (!rocket) return false;
+    try {
+      await bot.equip(rocket, 'hand');
+      bot.activateItem?.();
+      await sleep(80);
+      bot.deactivateItem?.();
+      return true;
+    } catch {
+      return false;
+    }
+  };
+
+  const ensureFlightKitIfOp = async () => {
+    if (!isOpEnabled() || !bot?.username || typeof bot.chat !== 'function') return false;
+    let changed = false;
+    ensureCommandFeedbackDisabled(bot);
+
+    if (!findUsableElytra(bot, 15)) {
+      bot.chat(
+        `/minecraft:give ${bot.username} minecraft:elytra[minecraft:enchantments={"minecraft:unbreaking":3,"minecraft:mending":1,"minecraft:vanishing_curse":1},minecraft:custom_data={geminicat_personal:1b}] 1`
+      );
+      changed = true;
+    }
+    if (countFireworkRockets(bot) < 4) {
+      bot.chat(
+        `/minecraft:give ${bot.username} minecraft:firework_rocket[minecraft:custom_data={geminicat_personal:1b}] 16`
+      );
+      changed = true;
+    }
+    if (changed) {
+      await sleep(500);
+    }
+    return changed;
+  };
+
+  /** 起飞前胸甲 -> 鞘翅热切换 */
+  const equipElytraForFlight = async () => {
+    const worn = bot.inventory?.slots?.[6] || null;
+    if (worn?.name === 'elytra' && getItemRemainingDurability(worn) > 15) {
+      return { ok: true, alreadyEquipped: true, savedChestplateName };
+    }
+    if (worn?.name && worn.name.endsWith('_chestplate')) {
+      savedChestplateName = worn.name;
+    }
+    const elytra = findUsableElytra(bot, 15);
+    if (!elytra) {
+      return { ok: false, reason: 'no_usable_elytra' };
+    }
+    try {
+      await bot.equip(elytra, 'torso');
+      console.log(`[Elytra] 胸甲热切换为鞘翅 (原胸甲=${savedChestplateName || '无'})`);
+      return { ok: true, swapped: true, savedChestplateName };
+    } catch (err) {
+      return { ok: false, reason: err?.message || 'equip_elytra_failed' };
+    }
+  };
+
+  /** 降落/取消后鞘翅 -> 胸甲热切回 */
+  const restoreChestplateAfterLanding = async () => {
+    try {
+      const items = bot.inventory?.items?.() ?? [];
+      if (savedChestplateName) {
+        const exact = items.find((i) => i.name === savedChestplateName);
+        if (exact) {
+          await bot.equip(exact, 'torso');
+          console.log(`[Elytra] 降落恢复原胸甲: ${exact.name}`);
+          savedChestplateName = null;
+          return { ok: true, restored: exact.name };
+        }
+      }
+      await equipBestArmor(bot, { preserveElytra: false });
+      savedChestplateName = null;
+      return { ok: true, restored: 'best_armor' };
+    } catch (err) {
+      return { ok: false, reason: err?.message || 'restore_chestplate_failed' };
+    }
+  };
+
+  const clearFlightControls = () => {
+    try {
+      bot.setControlState?.('jump', false);
+      bot.setControlState?.('forward', false);
+      bot.setControlState?.('sprint', false);
+    } catch {
+      // ignore
+    }
+  };
+
+  const stop = async () => {
+    if (internalAbort) {
+      try {
+        internalAbort.abort();
+      } catch {
+        // ignore
+      }
+      internalAbort = null;
+    }
+    clearFlightControls();
+    active = false;
+    activeTarget = null;
+    if (phase !== ELYTRA_PHASES.IDLE) {
+      setPhase(ELYTRA_PHASES.ABORTED);
+    }
+    await restoreChestplateAfterLanding();
+    setPhase(ELYTRA_PHASES.IDLE);
+    return { ok: true };
+  };
+
+  /**
+   * 鞘翅飞往指定坐标
+   */
+  const flyTo = async ({
+    x,
+    y,
+    z,
+    cruiseAltitude,
+    arrivalRadius = 8,
+    timeoutMs = 45000,
+    signal,
+  } = {}) => {
+    if (!bot?.entity?.position) {
+      return { ok: false, reason: 'bot_not_ready' };
+    }
+    if (!Number.isFinite(Number(x)) || !Number.isFinite(Number(z))) {
+      return { ok: false, reason: 'invalid_target' };
+    }
+    if (active) {
+      await stop();
+    }
+
+    const targetPos = new Vec3(
+      Number(x),
+      Number.isFinite(Number(y)) ? Number(y) : bot.entity.position.y,
+      Number(z)
+    );
+    const startPos = bot.entity.position.clone();
+    const targetCruiseY = Number.isFinite(Number(cruiseAltitude))
+      ? Number(cruiseAltitude)
+      : Math.max(startPos.y + 22, targetPos.y + 18, 96);
+
+    internalAbort = new AbortController();
+    const isAborted = () => Boolean(signal?.aborted || internalAbort?.signal?.aborted);
+
+    active = true;
+    activeTarget = { x: targetPos.x, y: targetPos.y, z: targetPos.z };
+    const startedAt = Date.now();
+
+    try {
+      // 1. AUDIT
+      setPhase(ELYTRA_PHASES.AUDIT);
+      let audit = preflightElytraAudit(bot, { minDurability: 15, minRockets: 2 });
+      if (!audit.ok && isOpEnabled()) {
+        await ensureFlightKitIfOp();
+        audit = preflightElytraAudit(bot, { minDurability: 15, minRockets: 2 });
+      }
+      if (!audit.ok) {
+        setPhase(ELYTRA_PHASES.FAILED);
+        return { ok: false, reason: 'preflight_failed', audit };
+      }
+
+      const swapRes = await equipElytraForFlight();
+      if (!swapRes.ok) {
+        setPhase(ELYTRA_PHASES.FAILED);
+        return { ok: false, reason: swapRes.reason };
+      }
+
+      // 2. TAKEOFF
+      setPhase(ELYTRA_PHASES.TAKEOFF);
+      const initialYaw = computeYawToTarget(bot.entity.position, targetPos);
+      await bot.look?.(initialYaw, -0.55, true);
+      bot.setControlState?.('jump', true);
+      await sleep(160);
+      bot.setControlState?.('jump', false);
+      await sleep(120);
+      sendStartFallFlying();
+      await triggerFireworkBoost();
+
+      // 3. CLIMB -> CRUISE -> LAND
+      setPhase(ELYTRA_PHASES.CLIMB);
+      let lastBoostAt = Date.now();
+      let boostsUsed = 1;
+
+      while (!isAborted()) {
+        if (Date.now() - startedAt > timeoutMs) {
+          return { ok: false, reason: 'flight_timeout', boostsUsed };
+        }
+        const cur = bot.entity?.position;
+        if (!cur) return { ok: false, reason: 'entity_lost' };
+
+        const horizDist = Math.hypot(targetPos.x - cur.x, targetPos.z - cur.z);
+        const yaw = computeYawToTarget(cur, targetPos);
+
+        if (horizDist <= arrivalRadius) {
+          setPhase(ELYTRA_PHASES.LAND);
+          await bot.look?.(yaw, 0.35, true);
+          if (bot.entity.onGround || Math.abs(cur.y - targetPos.y) <= 3.5) {
+            return { ok: true, arrived: true, boostsUsed, pos: { x: cur.x, y: cur.y, z: cur.z } };
+          }
+        } else if (horizDist <= 28) {
+          setPhase(ELYTRA_PHASES.LAND);
+          // 柔和减速俯冲降落（Paper 服务端已取消 Bot 摔伤与撞墙伤害）
+          const pitch = cur.y > targetPos.y + 8 ? 0.32 : 0.12;
+          await bot.look?.(yaw, pitch, true);
+          sendStartFallFlying();
+        } else if (phase === ELYTRA_PHASES.CLIMB) {
+          await bot.look?.(yaw, -0.45, true);
+          sendStartFallFlying();
+          if (Date.now() - lastBoostAt >= 1800) {
+            if (await triggerFireworkBoost()) {
+              lastBoostAt = Date.now();
+              boostsUsed += 1;
+            }
+          }
+          if (cur.y >= targetCruiseY - 4) {
+            setPhase(ELYTRA_PHASES.CRUISE);
+          }
+        } else {
+          // CRUISE
+          const obstacleAhead = hasForwardObstacle(bot, yaw, 6);
+          const needLift = obstacleAhead || cur.y < targetCruiseY - 6;
+          const pitch = needLift ? -0.35 : -0.04;
+          await bot.look?.(yaw, pitch, true);
+          sendStartFallFlying();
+
+          const vel = bot.entity.velocity;
+          const speed = vel ? Math.hypot(vel.x, vel.z) : 0;
+          if ((needLift || speed < 0.45) && Date.now() - lastBoostAt >= 2000) {
+            if (await triggerFireworkBoost()) {
+              lastBoostAt = Date.now();
+              boostsUsed += 1;
+            }
+          }
+        }
+
+        await sleep(150);
+      }
+
+      setPhase(ELYTRA_PHASES.ABORTED);
+      return { ok: false, reason: 'aborted', boostsUsed };
+    } finally {
+      clearFlightControls();
+      active = false;
+      activeTarget = null;
+      internalAbort = null;
+      await restoreChestplateAfterLanding();
+      setPhase(ELYTRA_PHASES.IDLE);
+    }
+  };
+
+  /** 当主人距离过远时，直接用鞘翅起飞追随主人 */
+  const flyFollowPlayer = async (username, { minDistance = 35, signal } = {}) => {
+    const target = bot.players?.[username]?.entity;
+    if (!target?.position || !bot.entity?.position) {
+      return { ok: false, reason: 'player_not_visible' };
+    }
+    const dist = bot.entity.position.distanceTo(target.position);
+    if (dist < minDistance) {
+      return { ok: false, reason: 'too_close_for_elytra', dist };
+    }
+    say?.(`主人离得好远（${Math.round(dist)} 格），猫猫展开鞘翅飞过来找你啦喵~`);
+    return await flyTo({
+      x: target.position.x,
+      y: target.position.y,
+      z: target.position.z,
+      arrivalRadius: 6,
+      signal,
+    });
+  };
+
+  return {
+    preflightAudit: (opts) => preflightElytraAudit(bot, opts),
+    equipElytraForFlight,
+    restoreChestplateAfterLanding,
+    flyTo,
+    flyFollowPlayer,
+    stop,
+    getStatus() {
+      return {
+        phase,
+        active,
+        isFlying: active,
+        target: activeTarget,
+        savedChestplateName,
+      };
+    },
+  };
+}
