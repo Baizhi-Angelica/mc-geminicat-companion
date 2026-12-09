@@ -2763,6 +2763,78 @@ export function createMillenaireBuilder({
     };
   }
 
+  async function removeBuilding({ buildingId, targetPos } = {}) {
+    await initialCustomReady;
+    if (!store.buildings.length) {
+      return { ok: false, reason: 'no_built_buildings' };
+    }
+
+    let idx = buildingId
+      ? store.buildings.findIndex((b) => b.id === buildingId)
+      : -1;
+
+    if (idx < 0 && targetPos && Number.isFinite(Number(targetPos.x)) && Number.isFinite(Number(targetPos.z))) {
+      const rx = Number(targetPos.x);
+      const ry = Number(targetPos.y ?? 64);
+      const rz = Number(targetPos.z);
+      idx = store.buildings.findIndex((b) => {
+        const a = b.anchor || { x: 0, y: 0, z: 0 };
+        const w = Math.max(1, Number(b.width || 10));
+        const h = Math.max(1, Number(b.height || 8));
+        const d = Math.max(1, Number(b.depth || 10));
+        return (
+          rx >= a.x - 1 &&
+          rx <= a.x + w &&
+          rz >= a.z - 1 &&
+          rz <= a.z + d &&
+          ry >= a.y - 2 &&
+          ry <= a.y + h + 2
+        );
+      });
+    }
+
+    if (idx < 0) {
+      return { ok: false, reason: 'building_not_found' };
+    }
+
+    const removed = store.buildings.splice(idx, 1)[0];
+
+    // 若当前正在施工/升级的恰好是这座建筑，顺带中止并清理脚手架和临时施工箱
+    if (
+      store.activeJob &&
+      store.activeJob.anchor &&
+      removed.anchor &&
+      store.activeJob.anchor.x === removed.anchor.x &&
+      store.activeJob.anchor.y === removed.anchor.y &&
+      store.activeJob.anchor.z === removed.anchor.z
+    ) {
+      await cancelBuild();
+    } else {
+      saveStore();
+    }
+
+    const bp = findBlueprint(removed.blueprintId);
+    const groundLevel = Number.isFinite(Number(removed.ground_level))
+      ? Number(removed.ground_level)
+      : (Number.isFinite(Number(bp?.ground_level)) ? Number(bp.ground_level) : -1);
+    const yOffset = computeGroundYOffset(groundLevel);
+    const surfaceAirY = removed.anchor.y - yOffset;
+    const grassY = surfaceAirY - 1;
+
+    const bounds = {
+      minX: removed.anchor.x,
+      minY: removed.anchor.y,
+      minZ: removed.anchor.z,
+      maxX: removed.anchor.x + Math.max(1, Number(removed.width || 8)) - 1,
+      maxY: removed.anchor.y + Math.max(1, Number(removed.height || 8)) - 1,
+      maxZ: removed.anchor.z + Math.max(1, Number(removed.depth || 8)) - 1,
+      grassY,
+    };
+
+    console.log(`[MillenaireBuilder] 已从村庄名册移除建筑「${removed.name}」(${removed.id})，还原地表高度 grassY=${grassY}`);
+    return { ok: true, building: removed, bounds };
+  }
+
   return {
     loadAllBlueprints,
     getCatalogSummaries,
@@ -2773,6 +2845,7 @@ export function createMillenaireBuilder({
     isTempChestPos,
     startBuild,
     upgradeBuilding,
+    removeBuilding,
     pauseBuild,
     resumeBuild,
     cancelBuild,
