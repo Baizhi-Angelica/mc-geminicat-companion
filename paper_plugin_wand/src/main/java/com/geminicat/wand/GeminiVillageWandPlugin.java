@@ -476,6 +476,28 @@ public final class GeminiVillageWandPlugin extends JavaPlugin implements Listene
         }
 
         Block clicked = event.getClickedBlock();
+        PreviewState existing = activePreviews.get(player.getUniqueId());
+        long now = System.currentTimeMillis();
+
+        // 优先检测是否右键点击了已建成建筑本体：直接进入升级确认流程，避免弹出所选其他蓝图的新建预览
+        ProtectedRegion hitRegion = findExistingBuildingAt(clicked);
+        if (hitRegion != null) {
+            if (existing != null
+                    && hitRegion.id().equals(existing.upgradeRegionId())
+                    && (now - existing.timestampMs()) <= CONFIRM_WINDOW_MS) {
+                if (existing.task() != null) {
+                    existing.task().cancel();
+                }
+                activePreviews.remove(player.getUniqueId());
+                player.playSound(player.getLocation(), Sound.ENTITY_PLAYER_LEVELUP, 0.7f, 1.3f);
+                player.sendActionBar("§a✔ 已确认升级「" + hitRegion.name() + "」，正在通知猫猫建筑师...");
+                sendUpgradeBuildingAction(player, hitRegion, clicked.getLocation());
+                return;
+            }
+            startUpgradePreview(player, hitRegion, clicked.getLocation());
+            return;
+        }
+
         Location anchor = new Location(clicked.getWorld(), clicked.getX(), clicked.getY() + 1.0, clicked.getZ());
         String lookDir = yawToCardinal(player.getLocation().getYaw());
         String doorFacing = oppositeCardinal(lookDir);
@@ -486,21 +508,20 @@ public final class GeminiVillageWandPlugin extends JavaPlugin implements Listene
             return;
         }
 
-        PreviewState existing = activePreviews.get(player.getUniqueId());
-        long now = System.currentTimeMillis();
         if (existing != null
+                && existing.upgradeRegionId() == null
                 && !NOTRE_DAME_ID.equals(existing.blueprintId())
-                && (now - existing.timestampMs) <= CONFIRM_WINDOW_MS
-                && existing.anchor.getWorld() != null
-                && existing.anchor.getWorld().equals(anchor.getWorld())
-                && existing.anchor.distanceSquared(anchor) <= 9.0) {
-            if (existing.task != null) {
-                existing.task.cancel();
+                && (now - existing.timestampMs()) <= CONFIRM_WINDOW_MS
+                && existing.anchor().getWorld() != null
+                && existing.anchor().getWorld().equals(anchor.getWorld())
+                && existing.anchor().distanceSquared(anchor) <= 9.0) {
+            if (existing.task() != null) {
+                existing.task().cancel();
             }
             activePreviews.remove(player.getUniqueId());
             player.playSound(player.getLocation(), Sound.ENTITY_PLAYER_LEVELUP, 0.7f, 1.3f);
             player.sendActionBar("§a✔ 已确认开工/升级指令，正在通知猫猫建筑师...");
-            sendBuildOrUpgradeAction(player, bp, existing.anchor, existing.lookDir, existing.doorFacing);
+            sendBuildOrUpgradeAction(player, bp, existing.anchor(), existing.lookDir(), existing.doorFacing());
             return;
         }
 
@@ -563,12 +584,23 @@ public final class GeminiVillageWandPlugin extends JavaPlugin implements Listene
                     String lookDir = yawToCardinal(player.getLocation().getYaw());
                     String doorFacing = oppositeCardinal(lookDir);
                     sendBuildOrUpgradeAction(player, chosenBp, loc, lookDir, doorFacing);
-                } else {
-                    if (preview.task != null) {
-                        preview.task.cancel();
+                } else if (preview.upgradeRegionId() != null) {
+                    if (preview.task() != null) {
+                        preview.task().cancel();
                     }
                     activePreviews.remove(player.getUniqueId());
-                    sendBuildOrUpgradeAction(player, chosenBp, preview.anchor, preview.lookDir, preview.doorFacing);
+                    ProtectedRegion hitRegion = protectedRegions.get(preview.upgradeRegionId());
+                    if (hitRegion != null) {
+                        sendUpgradeBuildingAction(player, hitRegion, preview.anchor());
+                    } else {
+                        sendSimpleAction(player, "upgrade_nearest", selectedBp);
+                    }
+                } else {
+                    if (preview.task() != null) {
+                        preview.task().cancel();
+                    }
+                    activePreviews.remove(player.getUniqueId());
+                    sendBuildOrUpgradeAction(player, chosenBp, preview.anchor(), preview.lookDir(), preview.doorFacing());
                 }
             }
             case 47 -> {
@@ -635,13 +667,93 @@ public final class GeminiVillageWandPlugin extends JavaPlugin implements Listene
         };
         runnable.runTaskTimer(this, 0L, 10L);
 
-        activePreviews.put(player.getUniqueId(), new PreviewState(bp.id, anchor, lookDir, doorFacing, System.currentTimeMillis(), runnable));
+        activePreviews.put(player.getUniqueId(), new PreviewState(bp.id, null, anchor, lookDir, doorFacing, System.currentTimeMillis(), runnable));
         player.playSound(player.getLocation(), Sound.BLOCK_NOTE_BLOCK_CHIME, 0.8f, 1.2f);
         String basementNote = bp.groundLevel < -1 ? " · 含地下室" : "";
         player.sendActionBar("§e✦ 预览 [" + bp.name + "] (" + bp.width + "x" + bp.height + "x" + bp.depth + ", 门朝向 " + doorFacing + " (面向你)" + basementNote + ") — 8秒内再右键确认开工");
         player.sendMessage("§6[营造权杖] §e预览蓝图 §f" + bp.name + " §7(西北角锚点 " + box[0] + "," + box[2] + "," + box[4]
                 + ", 占用 X:" + box[0] + "~" + box[1] + " Y:" + box[2] + "~" + box[3] + " Z:" + box[4] + "~" + box[5]
                 + ", 门朝向 " + doorFacing + " (面向你)" + basementNote + ")。§a8秒内再次右键地面确认开工/升级，§7或潜行右键打开菜单。");
+    }
+
+    private ProtectedRegion findExistingBuildingAt(Block clicked) {
+        if (clicked == null || clicked.getWorld() == null) {
+            return null;
+        }
+        ProtectedRegion best = null;
+        long bestVolume = Long.MAX_VALUE;
+        for (ProtectedRegion region : protectedRegions.values()) {
+            if (!region.containsStrict(clicked)) {
+                continue;
+            }
+            long vol = (long) Math.max(1, region.maxX() - region.minX() + 1)
+                    * Math.max(1, region.maxY() - region.minY() + 1)
+                    * Math.max(1, region.maxZ() - region.minZ() + 1);
+            if (vol < bestVolume) {
+                bestVolume = vol;
+                best = region;
+            }
+        }
+        return best;
+    }
+
+    private void startUpgradePreview(Player player, ProtectedRegion region, Location clickedLoc) {
+        PreviewState prev = activePreviews.remove(player.getUniqueId());
+        if (prev != null && prev.task() != null) {
+            prev.task().cancel();
+        }
+
+        Location centerHint = new Location(
+                clickedLoc.getWorld(),
+                (region.minX() + region.maxX()) / 2.0,
+                region.minY(),
+                (region.minZ() + region.maxZ()) / 2.0
+        );
+
+        BukkitRunnable runnable = new BukkitRunnable() {
+            int ticks = 0;
+
+            @Override
+            public void run() {
+                if (!player.isOnline() || ticks >= PREVIEW_MAX_TICKS) {
+                    activePreviews.remove(player.getUniqueId());
+                    cancel();
+                    return;
+                }
+                renderBoundingParticles(player, region.minX(), region.maxX(), region.minY(), region.maxY(), region.minZ(), region.maxZ(), region.minY(), centerHint);
+                ticks += 10;
+            }
+        };
+        runnable.runTaskTimer(this, 0L, 10L);
+
+        activePreviews.put(player.getUniqueId(), new PreviewState("", region.id(), clickedLoc, "north", "south", System.currentTimeMillis(), runnable));
+        player.playSound(player.getLocation(), Sound.BLOCK_NOTE_BLOCK_CHIME, 0.8f, 1.45f);
+        player.sendActionBar("§d✦ 检测到已建建筑 [" + region.name() + "] — 8秒内再次右键该建筑确认升级 (Lv+1)");
+        player.sendMessage("§6[营造权杖] §d检测到已建建筑 §f" + region.name()
+                + " §7(X:" + region.minX() + "~" + region.maxX() + " Y:" + region.minY() + "~" + region.maxY() + " Z:" + region.minZ() + "~" + region.maxZ()
+                + ")。§a8秒内再次右键该建筑确认升级 (Lv+1)，§7如需新建请右键建筑外空地。");
+    }
+
+    private void sendUpgradeBuildingAction(Player player, ProtectedRegion region, Location clickedLoc) {
+        String worldName = clickedLoc != null && clickedLoc.getWorld() != null ? clickedLoc.getWorld().getName() : region.world();
+        JsonObject payload = new JsonObject();
+        payload.addProperty("action", "upgrade_building");
+        payload.addProperty("player", player.getName());
+        payload.addProperty("buildingId", region.id());
+        payload.addProperty("world", worldName);
+        JsonObject anchorObj = new JsonObject();
+        anchorObj.addProperty("x", region.minX());
+        anchorObj.addProperty("y", region.minY());
+        anchorObj.addProperty("z", region.minZ());
+        payload.add("anchor", anchorObj);
+        if (clickedLoc != null) {
+            JsonObject clickedObj = new JsonObject();
+            clickedObj.addProperty("x", clickedLoc.getBlockX());
+            clickedObj.addProperty("y", clickedLoc.getBlockY());
+            clickedObj.addProperty("z", clickedLoc.getBlockZ());
+            payload.add("clickedPos", clickedObj);
+        }
+        postWandAction(player, payload, region);
     }
 
     private void renderBoundingParticles(Player player, int minX, int maxX, int minY, int maxY, int minZ, int maxZ, int surfaceY, Location entrance) {
@@ -1198,7 +1310,7 @@ public final class GeminiVillageWandPlugin extends JavaPlugin implements Listene
         }
     }
 
-    private record PreviewState(String blueprintId, Location anchor, String lookDir, String doorFacing, long timestampMs, BukkitRunnable task) {
+    private record PreviewState(String blueprintId, String upgradeRegionId, Location anchor, String lookDir, String doorFacing, long timestampMs, BukkitRunnable task) {
     }
 
     private record BlueprintSummary(
@@ -1246,6 +1358,21 @@ public final class GeminiVillageWandPlugin extends JavaPlugin implements Listene
             int buffer,
             String createdAt
     ) {
+        boolean containsStrict(Block b) {
+            if (b == null || b.getWorld() == null) {
+                return false;
+            }
+            if (!world.equalsIgnoreCase(b.getWorld().getName())) {
+                return false;
+            }
+            int x = b.getX();
+            int y = b.getY();
+            int z = b.getZ();
+            return x >= minX && x <= maxX
+                    && z >= minZ && z <= maxZ
+                    && y >= minY && y <= maxY;
+        }
+
         boolean containsWithBuffer(Block b) {
             if (b == null || b.getWorld() == null) {
                 return false;
@@ -2783,7 +2910,7 @@ public final class GeminiVillageWandPlugin extends JavaPlugin implements Listene
         };
         runnable.runTaskTimer(this, 0L, 10L);
 
-        activePreviews.put(player.getUniqueId(), new PreviewState(NOTRE_DAME_ID, anchor, lookDir, doorFacing, System.currentTimeMillis(), runnable));
+        activePreviews.put(player.getUniqueId(), new PreviewState(NOTRE_DAME_ID, null, anchor, lookDir, doorFacing, System.currentTimeMillis(), runnable));
         player.playSound(player.getLocation(), Sound.BLOCK_BELL_USE, 0.9f, 1.15f);
         player.sendActionBar("§d✦ 预览 [诺曼奇观·巴黎圣母院] (48x53x112, 正门朝向 " + doorFacing + ") — 8秒内再右键确认将永久消耗权杖");
         player.sendMessage("§d[奇观权杖] §e已预览「诺曼奇观·巴黎圣母院」§7(锚点 " + box[0] + "," + box[2] + "," + box[4]

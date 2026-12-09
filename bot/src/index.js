@@ -1704,6 +1704,98 @@ function startBotSession() {
         return { ok: true, cancelled: r.cancelled, message: r.cancelled ? '已停止建造并清理临时施工箱、脚手架与余料。' : '当前没有施工任务。' };
       }
 
+      const findBuildingAtPos = (buildings, pos, padXZ = 1, padY = 2) => {
+        if (!pos || !Array.isArray(buildings) || !buildings.length) return null;
+        const ax = Number(pos.x);
+        const ay = Number(pos.y ?? 64);
+        const az = Number(pos.z);
+        if (!Number.isFinite(ax) || !Number.isFinite(az)) return null;
+        let best = null;
+        let bestDist = Infinity;
+        for (const b of buildings) {
+          const ba = b.anchor || { x: 0, y: 0, z: 0 };
+          const w = Math.max(1, Number(b.width || 10));
+          const h = Math.max(1, Number(b.height || 8));
+          const d = Math.max(1, Number(b.depth || 10));
+          const inFootprint =
+            ax >= ba.x - padXZ &&
+            ax <= ba.x + w - 1 + padXZ &&
+            az >= ba.z - padXZ &&
+            az <= ba.z + d - 1 + padXZ &&
+            ay >= ba.y - padY &&
+            ay <= ba.y + h - 1 + padY + 1;
+          if (!inFootprint) continue;
+          const cx = ba.x + w / 2;
+          const cy = ba.y + h / 2;
+          const cz = ba.z + d / 2;
+          const dist = Math.hypot(ax - cx, ay - cy, az - cz);
+          if (dist < bestDist) {
+            bestDist = dist;
+            best = b;
+          }
+        }
+        return best;
+      };
+
+      const startMatchedBuildingUpgrade = (targetBuilding, catalogAll, worldName) => {
+        const bpMeta = catalogAll.find((c) => c.id === targetBuilding.blueprintId);
+        const maxLevel = Number(bpMeta?.maxLevel ?? targetBuilding.maxLevel ?? 0);
+        const currentLevel = Number(targetBuilding.level || 0);
+        if (currentLevel >= maxLevel) {
+          return {
+            ok: false,
+            reason: 'already_max_level',
+            message: `「${targetBuilding.name}」已达到最高等级 Lv.${currentLevel}，无需继续升级（如需新建请远离已有建筑再右键空地）。`,
+          };
+        }
+        const protectedRegion = {
+          id: targetBuilding.id || `${targetBuilding.blueprintId}@${targetBuilding.anchor.x},${targetBuilding.anchor.y},${targetBuilding.anchor.z}`,
+          name: targetBuilding.name,
+          world: worldName,
+          minX: targetBuilding.anchor.x,
+          minY: targetBuilding.anchor.y,
+          minZ: targetBuilding.anchor.z,
+          maxX: targetBuilding.anchor.x + Math.max(1, Number(targetBuilding.width || 8)) - 1,
+          maxY: targetBuilding.anchor.y + Math.max(1, Number(targetBuilding.height || 8)) - 1,
+          maxZ: targetBuilding.anchor.z + Math.max(1, Number(targetBuilding.depth || 8)) - 1,
+          buffer: targetBuilding.marvel ? 12 : 8,
+        };
+        registerProtectedRegionInPaper(protectedRegion, worldName);
+        runExclusiveTask('wand_upgrade', (signal) =>
+          millenaireBuilder.upgradeBuilding({
+            player,
+            buildingId: targetBuilding.id,
+            targetPos: targetBuilding.anchor,
+            signal,
+          })
+        ).catch(() => {});
+        return {
+          ok: true,
+          mode: 'upgrade',
+          protectedRegion,
+          message: `检测到已建「${targetBuilding.name}」，已启动升至 Lv.${currentLevel + 1}！`,
+        };
+      };
+
+      if (action === 'upgrade_building') {
+        const st = millenaireBuilder.getStatus();
+        const catalogAll = millenaireBuilder.getCatalogSummaries({ includeHidden: true });
+        const worldName = String(payload.world || 'world');
+        const checkPos = payload.clickedPos || anchor;
+        const targetBuilding =
+          (payload.buildingId && st.buildings.find((b) => b.id === payload.buildingId)) ||
+          findBuildingAtPos(st.buildings, checkPos, 1, 2) ||
+          findBuildingAtPos(st.buildings, checkPos, 3, 4);
+        if (!targetBuilding) {
+          return {
+            ok: false,
+            reason: 'no_building_nearby',
+            message: '未找到对应的已建成建筑（若该建筑仍在施工中，请先等待完工后再升级）。',
+          };
+        }
+        return startMatchedBuildingUpgrade(targetBuilding, catalogAll, worldName);
+      }
+
       if (action === 'upgrade_nearest') {
         const st = millenaireBuilder.getStatus();
         if (!st.buildings.length) {
@@ -1778,51 +1870,25 @@ function startBotSession() {
           };
         }
         const catalog = millenaireBuilder.getCatalogSummaries();
+        const catalogAll = millenaireBuilder.getCatalogSummaries({ includeHidden: true });
         const st = millenaireBuilder.getStatus();
         const worldName = String(payload.world || 'world');
         const checkPos = payload.clickedPos || anchor;
 
         if (action === 'build_or_upgrade' && checkPos && st.buildings.length) {
-          const ax = Number(checkPos.x);
-          const ay = Number(checkPos.y ?? 64);
-          const az = Number(checkPos.z);
-          const nearbyBuilding = st.buildings.find((b) => {
-            const ba = b.anchor || { x: 0, y: 0, z: 0 };
-            const inFootprint =
-              ax >= ba.x - 3 &&
-              ax <= ba.x + (b.width || 10) + 3 &&
-              az >= ba.z - 3 &&
-              az <= ba.z + (b.depth || 10) + 3 &&
-              ay >= ba.y - 3 &&
-              ay <= ba.y + (b.height || 8) + 4;
-            if (!inFootprint) return false;
-            const bpMeta = catalog.find((c) => c.id === b.blueprintId);
-            return bpMeta && Number(b.level || 0) < Number(bpMeta.maxLevel || 0);
-          });
-
-          if (nearbyBuilding) {
-            const protectedRegion = {
-              id: nearbyBuilding.id || `${nearbyBuilding.blueprintId}@${nearbyBuilding.anchor.x},${nearbyBuilding.anchor.y},${nearbyBuilding.anchor.z}`,
-              name: nearbyBuilding.name,
-              world: worldName,
-              minX: nearbyBuilding.anchor.x,
-              minY: nearbyBuilding.anchor.y,
-              minZ: nearbyBuilding.anchor.z,
-              maxX: nearbyBuilding.anchor.x + Math.max(1, Number(nearbyBuilding.width || 8)) - 1,
-              maxY: nearbyBuilding.anchor.y + Math.max(1, Number(nearbyBuilding.height || 8)) - 1,
-              maxZ: nearbyBuilding.anchor.z + Math.max(1, Number(nearbyBuilding.depth || 8)) - 1,
-              buffer: 8,
-            };
-            registerProtectedRegionInPaper(protectedRegion, worldName);
-            runExclusiveTask('wand_upgrade', (signal) =>
-              millenaireBuilder.upgradeBuilding({ player, targetPos: nearbyBuilding.anchor, signal })
-            ).catch(() => {});
-            return {
-              ok: true,
-              mode: 'upgrade',
-              protectedRegion,
-              message: `检测到已建「${nearbyBuilding.name}」，已启动升至 Lv.${Number(nearbyBuilding.level || 0) + 1}！`,
-            };
+          // 1) 优先检测是否直接点击了已有建筑本体：可升级则精准升级，已满级则直接拦截防止覆盖新建
+          const directHit = findBuildingAtPos(st.buildings, checkPos, 1, 2);
+          if (directHit) {
+            return startMatchedBuildingUpgrade(directHit, catalogAll, worldName);
+          }
+          // 2) 若在建筑周边 3 格容错范围内且该建筑仍可升级，则自动转为升级
+          const nearbyHit = findBuildingAtPos(st.buildings, checkPos, 3, 4);
+          if (nearbyHit) {
+            const bpMeta = catalogAll.find((c) => c.id === nearbyHit.blueprintId);
+            const maxLevel = Number(bpMeta?.maxLevel ?? nearbyHit.maxLevel ?? 0);
+            if (Number(nearbyHit.level || 0) < maxLevel) {
+              return startMatchedBuildingUpgrade(nearbyHit, catalogAll, worldName);
+            }
           }
         }
 
