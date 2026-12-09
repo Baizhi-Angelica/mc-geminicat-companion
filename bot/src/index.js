@@ -1647,6 +1647,7 @@ function startBotSession() {
   const sessionApi = {
     getState: buildPanelState,
     getCatalog: () => (millenaireBuilder ? millenaireBuilder.getCatalogSummaries() : []),
+    getPreviewBlocks: async (opts) => (millenaireBuilder ? await millenaireBuilder.getPreviewBlocks(opts) : null),
     handleWandAction: async (payload = {}) => {
       const action = String(payload.action || '').trim().toLowerCase();
       const player = payload.player || getOnlineOwnerName() || OWNER_USERNAME;
@@ -2879,6 +2880,30 @@ function startBotControlServer() {
         }
         res.writeHead(200);
         res.end(JSON.stringify({ ok: true, blueprints }));
+      } catch (err) {
+        res.writeHead(500);
+        res.end(JSON.stringify({ ok: false, error: err.message }));
+      }
+      return;
+    }
+
+    if (req.method === 'GET' && urlPath === '/wand/preview') {
+      try {
+        const parsedUrl = new URL(req.url || '/wand/preview', 'http://127.0.0.1');
+        const opts = {
+          blueprintId: parsedUrl.searchParams.get('blueprintId') || '',
+          buildingId: parsedUrl.searchParams.get('buildingId') || '',
+          facing: parsedUrl.searchParams.get('facing') || 'north',
+          level: Number(parsedUrl.searchParams.get('level') || 0),
+          maxBlocks: Number(parsedUrl.searchParams.get('maxBlocks') || 650),
+        };
+        let preview = activeSessionApi ? await activeSessionApi.getPreviewBlocks(opts) : null;
+        if (!preview) {
+          const fallbackBuilder = createMillenaireBuilder({ baseState, structuredMemory });
+          preview = await fallbackBuilder.getPreviewBlocks(opts);
+        }
+        res.writeHead(preview?.ok ? 200 : 400);
+        res.end(JSON.stringify(preview || { ok: false, error: 'preview_unavailable' }));
       } catch (err) {
         res.writeHead(500);
         res.end(JSON.stringify({ ok: false, error: err.message }));
