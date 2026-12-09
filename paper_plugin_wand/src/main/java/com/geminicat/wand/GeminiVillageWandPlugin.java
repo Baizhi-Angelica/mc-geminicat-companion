@@ -44,6 +44,7 @@ import org.bukkit.event.block.BlockPhysicsEvent;
 import org.bukkit.event.block.BlockPlaceEvent;
 import org.bukkit.event.block.NotePlayEvent;
 import org.bukkit.event.entity.EntityChangeBlockEvent;
+import org.bukkit.event.entity.EntityDamageEvent;
 import org.bukkit.event.entity.EntityDeathEvent;
 import org.bukkit.event.entity.EntityExplodeEvent;
 import org.bukkit.event.entity.EntityTargetLivingEntityEvent;
@@ -450,6 +451,19 @@ public final class GeminiVillageWandPlugin extends JavaPlugin implements Listene
         }
         if (anyHumanOnline && !anyHumanSleeping) {
             event.setCancelled(true);
+        }
+    }
+
+    @EventHandler(priority = EventPriority.HIGHEST, ignoreCancelled = true)
+    public void onEntityDamage(EntityDamageEvent event) {
+        if (!isGeminiCatBot(event.getEntity())) {
+            return;
+        }
+        EntityDamageEvent.DamageCause cause = event.getCause();
+        if (cause == EntityDamageEvent.DamageCause.FALL
+                || cause == EntityDamageEvent.DamageCause.FLY_INTO_WALL) {
+            event.setCancelled(true);
+            event.getEntity().setFallDistance(0f);
         }
     }
 

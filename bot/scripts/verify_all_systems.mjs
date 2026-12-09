@@ -35,8 +35,22 @@ import {
   NON_ENGAGEABLE_HOSTILES,
   normalizeItemEnchants,
   patchBotDigTimeFor121,
+  equipBestArmor,
   selectBestToolForBlock,
+  sleepMacro,
 } from '../src/macros.js';
+import {
+  getBotDimension,
+  hasGoldArmorEquipped,
+  isFireResistancePotionItem,
+  ensureFireResistance,
+  ensureNetherGoldArmor,
+} from '../src/netherSurvival.js';
+import {
+  ELYTRA_PHASES,
+  preflightElytraAudit,
+  createElytraFlightController,
+} from '../src/elytraFlight.js';
 import { giftMillenaireFood } from '../src/millenaireFoods.js';
 import * as choresMod from '../src/chores.js';
 import {
@@ -1588,6 +1602,140 @@ function checkCoreSkillOptimizations() {
   return { ok: true, openScore, shallowScore };
 }
 
+async function checkNetherAndElytraSystems() {
+  // 1. 维度识别与防炸床熔断
+  assert.equal(getBotDimension({ game: { dimension: 'minecraft:the_nether' } }), 'the_nether');
+  assert.equal(getBotDimension({ game: { dimension: 'minecraft:the_end' } }), 'the_end');
+  assert.equal(getBotDimension({ game: { dimension: 'minecraft:overworld' } }), 'overworld');
+
+  const netherSleepRes = await sleepMacro({
+    game: { dimension: 'minecraft:the_nether' },
+    findBlock() {
+      throw new Error('sleepMacro must abort before searching beds in the_nether');
+    },
+  });
+  assert.equal(netherSleepRes.ok, false);
+  assert.equal(netherSleepRes.reason, 'unsafe_dimension_bed_explosion');
+
+  // 2. 下界保留防猪灵金靴 + 飞行时保留胸甲槽鞘翅
+  const equippedLog = [];
+  const netherArmorBot = {
+    game: { dimension: 'the_nether' },
+    inventory: {
+      slots: {
+        5: null,
+        6: { name: 'elytra', maxDurability: 432, durabilityUsed: 20 },
+        7: null,
+        8: { name: 'golden_boots' },
+        45: null,
+      },
+      items: () => [
+        { name: 'diamond_chestplate' },
+        { name: 'diamond_boots' },
+        { name: 'diamond_helmet' },
+      ],
+    },
+    async equip(item, dest) {
+      equippedLog.push({ name: item.name, dest });
+      const map = { head: 5, torso: 6, legs: 7, feet: 8, 'off-hand': 45 };
+      this.inventory.slots[map[dest]] = item;
+    },
+  };
+  await equipBestArmor(netherArmorBot, { preserveElytra: true, requireGoldInNether: true });
+  assert.equal(netherArmorBot.inventory.slots[5]?.name, 'diamond_helmet', 'Should equip helmet');
+  assert.equal(netherArmorBot.inventory.slots[6]?.name, 'elytra', 'Must preserve elytra during flight');
+  assert.equal(netherArmorBot.inventory.slots[8]?.name, 'golden_boots', 'Must preserve golden_boots in Nether');
+  assert.equal(hasGoldArmorEquipped(netherArmorBot), true);
+
+  // 3. 掉岩浆 OP 抗火药水急救
+  const chatCmds = [];
+  let drankPotion = false;
+  const firePotionItem = {
+    name: 'potion',
+    componentMap: new Map([['potion_contents', { potion: 'minecraft:long_fire_resistance' }]]),
+  };
+  assert.equal(isFireResistancePotionItem(firePotionItem), true);
+  const lavaBot = {
+    username: 'GeminiCat',
+    entity: { position: new Vec3(0, 40, 0), effects: {}, isInLava: true },
+    inventory: {
+      slots: [],
+      items: () => [firePotionItem],
+    },
+    chat(msg) {
+      chatCmds.push(msg);
+    },
+    async equip() {},
+    async consume() {
+      drankPotion = true;
+    },
+  };
+  const fireRes = await ensureFireResistance(lavaBot, { isOpKitEnabled: () => true });
+  assert.equal(fireRes.ok, true);
+  assert.equal(fireRes.method, 'drank_potion');
+  assert.equal(drankPotion, true);
+  assert.ok(chatCmds.some((c) => c.includes('/minecraft:effect give GeminiCat minecraft:fire_resistance')));
+
+  // 4. 下界自动穿金靴（背包已有金靴）
+  const goldBot = {
+    username: 'GeminiCat',
+    inventory: {
+      slots: [null, null, null, null, null, null, null, null, null],
+      items: () => [{ name: 'golden_boots' }],
+    },
+    async equip(item, dest) {
+      if (dest === 'feet') this.inventory.slots[8] = item;
+    },
+  };
+  const goldRes = await ensureNetherGoldArmor(goldBot, { isOpKitEnabled: false });
+  assert.equal(goldRes.ok, true);
+  assert.equal(goldBot.inventory.slots[8]?.name, 'golden_boots');
+
+  // 5. 鞘翅起飞自检与胸甲 <-> 鞘翅热切换
+  const elytraBot = {
+    username: 'GeminiCat',
+    game: { dimension: 'overworld' },
+    inventory: {
+      slots: {
+        5: null,
+        6: { name: 'diamond_chestplate' },
+        7: null,
+        8: null,
+        45: null,
+      },
+      items: () => [
+        { name: 'elytra', maxDurability: 432, durabilityUsed: 50 },
+        { name: 'firework_rocket', count: 12 },
+        { name: 'diamond_chestplate' },
+      ],
+    },
+    async equip(item, dest) {
+      if (dest === 'torso') this.inventory.slots[6] = item;
+    },
+  };
+  const audit = preflightElytraAudit(elytraBot);
+  assert.equal(audit.ok, true);
+  assert.equal(audit.rocketCount, 12);
+  assert.equal(audit.elytraDurability, 382);
+
+  const ctrl = createElytraFlightController(elytraBot, { isOpKitEnabled: false });
+  assert.equal(ctrl.getStatus().phase, ELYTRA_PHASES.IDLE);
+  const swapIn = await ctrl.equipElytraForFlight();
+  assert.equal(swapIn.ok, true);
+  assert.equal(elytraBot.inventory.slots[6]?.name, 'elytra');
+  const swapBack = await ctrl.restoreChestplateAfterLanding();
+  assert.equal(swapBack.ok, true);
+  assert.equal(elytraBot.inventory.slots[6]?.name, 'diamond_chestplate');
+
+  return {
+    ok: true,
+    netherSleepBlocked: true,
+    goldAndElytraPreserved: true,
+    fireResDrank: drankPotion,
+    elytraHotSwapVerified: true,
+  };
+}
+
 async function main() {
   const report = { ok: true, checks: {} };
   try {
@@ -1603,6 +1751,7 @@ async function main() {
     report.checks.choresNullSafety = await checkChoresNullSafety();
     report.checks.mineAndFishEndToEnd = await checkMineAndFishEndToEnd();
     report.checks.coreSkillOptimizations = checkCoreSkillOptimizations();
+    report.checks.netherAndElytraSystems = await checkNetherAndElytraSystems();
     report.checks.giftTeleportAndBack = await checkGiftTeleportAndBack();
     report.checks.pluggableTts = await checkPluggableTtsProvider();
     report.checks.backupApiProviders = await checkBackupApiProviders();

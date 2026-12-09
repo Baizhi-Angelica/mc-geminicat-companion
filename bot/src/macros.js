@@ -625,23 +625,53 @@ const HAZARD_AVOID_BLOCKS = [
   'soul_fire',
 ];
 
-function createSafeMovements(bot, { allowClearFoliage = false, canOpenDoors = true, allowParkour = true } = {}) {
+const NETHER_FIREPROOF_SCAFFOLD_BLOCKS = [
+  'cobblestone',
+  'netherrack',
+  'blackstone',
+  'cobbled_deepslate',
+];
+
+function getBotDimensionNormalized(bot) {
+  const raw = String(bot?.game?.dimension || 'overworld').toLowerCase().replace(/^minecraft:/, '');
+  if (raw === 'the_nether' || raw === 'nether' || raw.includes('nether')) return 'the_nether';
+  if (raw === 'the_end' || raw === 'end' || raw.includes('the_end')) return 'the_end';
+  return 'overworld';
+}
+
+function createSafeMovements(
+  bot,
+  { allowClearFoliage = false, canOpenDoors = true, allowParkour = true, netherMode = false } = {}
+) {
   const movements = new Movements(bot);
   movements.allow1by1towers = false;
   movements.scafoldingBlocks = [];
   movements.allowParkour = Boolean(allowParkour);
   movements.allowSprinting = true;
   movements.canOpenDoors = canOpenDoors;
-  movements.liquidCost = 8;
+  movements.liquidCost = netherMode ? 16 : 8;
+  if (netherMode) {
+    movements.maxDropDown = 2;
+  }
 
   const blocksByName = bot?.registry?.blocksByName;
   if (blocksByName && movements.blocksToAvoid && typeof movements.blocksToAvoid.add === 'function') {
-    for (const name of HAZARD_AVOID_BLOCKS) {
+    const avoidList = netherMode ? [...HAZARD_AVOID_BLOCKS, 'lava', 'flowing_lava'] : HAZARD_AVOID_BLOCKS;
+    for (const name of avoidList) {
       const def = blocksByName[name];
       if (def && typeof def.id === 'number') {
         movements.blocksToAvoid.add(def.id);
       }
     }
+  }
+
+  if (netherMode && blocksByName) {
+    const fireproofIds = [];
+    for (const name of NETHER_FIREPROOF_SCAFFOLD_BLOCKS) {
+      const def = blocksByName[name];
+      if (def && typeof def.id === 'number') fireproofIds.push(def.id);
+    }
+    movements.scafoldingBlocks = fireproofIds;
   }
 
   if (!allowClearFoliage) {
@@ -679,15 +709,24 @@ function createSafeMovements(bot, { allowClearFoliage = false, canOpenDoors = tr
  * - 默认允许开门 (canOpenDoors=true)，防止在室内箱子/床/熔炉门前罚站
  * - allowClearFoliage=true 时仅允许清理挡路树叶/杂草/雪，保护玩家建筑
  */
-export function buildSafeMovements(bot, { allowClearFoliage = false, canOpenDoors = true, allowParkour = true } = {}) {
+export function buildSafeMovements(
+  bot,
+  { allowClearFoliage = false, canOpenDoors = true, allowParkour = true, netherMode } = {}
+) {
   const clear = Boolean(allowClearFoliage);
   const doors = Boolean(canOpenDoors);
   const parkour = Boolean(allowParkour);
-  const variantKey = `${clear ? 'clearFoliage' : 'safeNoDig'}:${doors ? 'doors' : 'nodoors'}:${parkour ? 'parkour' : 'noparkour'}`;
+  const isNether = netherMode !== undefined ? Boolean(netherMode) : getBotDimensionNormalized(bot) === 'the_nether';
+  const variantKey = `${clear ? 'clearFoliage' : 'safeNoDig'}:${doors ? 'doors' : 'nodoors'}:${parkour ? 'parkour' : 'noparkour'}:${isNether ? 'nether' : 'normal'}`;
   const registryReady = Boolean(bot?.registry?.blocksArray?.length);
 
   if (!bot || !registryReady) {
-    return createSafeMovements(bot, { allowClearFoliage: clear, canOpenDoors: doors, allowParkour: parkour });
+    return createSafeMovements(bot, {
+      allowClearFoliage: clear,
+      canOpenDoors: doors,
+      allowParkour: parkour,
+      netherMode: isNether,
+    });
   }
 
   let cache = movementsCache.get(bot);
@@ -698,7 +737,12 @@ export function buildSafeMovements(bot, { allowClearFoliage = false, canOpenDoor
   if (!cache.variants.has(variantKey)) {
     cache.variants.set(
       variantKey,
-      createSafeMovements(bot, { allowClearFoliage: clear, canOpenDoors: doors, allowParkour: parkour })
+      createSafeMovements(bot, {
+        allowClearFoliage: clear,
+        canOpenDoors: doors,
+        allowParkour: parkour,
+        netherMode: isNether,
+      })
     );
   }
   return cache.variants.get(variantKey);
@@ -825,8 +869,8 @@ export async function gotoWithAbort(
   }
 }
 
-/** 自动穿戴背包里最高等级的防具与副手盾牌 */
-export async function equipBestArmor(bot) {
+/** 自动穿戴背包里最高等级的防具与副手盾牌（支持飞行期保留鞘翅 & 下界保留防猪灵金甲） */
+export async function equipBestArmor(bot, { preserveElytra = false, requireGoldInNether = true } = {}) {
   const items = bot.inventory?.items() ?? [];
   const slots = [
     { suffix: '_helmet', dest: 'head', slotIdx: 5 },
@@ -842,19 +886,47 @@ export async function equipBestArmor(bot) {
     return idx === -1 ? 99 : idx;
   };
 
+  const inNether = requireGoldInNether && getBotDimensionNormalized(bot) === 'the_nether';
+  const countWornGoldPieces = () =>
+    [5, 6, 7, 8].filter((idx) => String(bot.inventory?.slots?.[idx]?.name || '').startsWith('golden_')).length;
+
   let equippedAny = false;
   for (const s of slots) {
     const worn = bot.inventory.slots[s.slotIdx];
+    if (preserveElytra && s.dest === 'torso' && worn?.name === 'elytra') {
+      continue;
+    }
+    // 下界保护：如果该槽位是身上唯一一件金质防具，禁止被铁/钻甲顶掉以免激怒猪灵
+    if (inNether && String(worn?.name || '').startsWith('golden_') && countWornGoldPieces() <= 1) {
+      continue;
+    }
+
     const currentRank = tierRank(worn?.name);
     const candidates = items
       .filter((i) => i.name.endsWith(s.suffix) || (s.dest === 'head' && i.name === 'turtle_helmet'))
       .sort((a, b) => tierRank(a.name) - tierRank(b.name));
 
-    if (candidates.length && tierRank(candidates[0].name) < currentRank) {
+    // 下界中如果当前全身没有任何金甲且脚部有金靴，优先穿金靴保命
+    let chosen = candidates[0] || null;
+    if (inNether && s.dest === 'feet' && countWornGoldPieces() === 0) {
+      const goldBoots = candidates.find((i) => i.name === 'golden_boots');
+      if (goldBoots) {
+        try {
+          await bot.equip(goldBoots, s.dest);
+          equippedAny = true;
+          console.log(`[Equip] 下界防猪灵优先穿戴: ${goldBoots.name} -> ${s.dest}`);
+        } catch {
+          // ignore equip race
+        }
+        continue;
+      }
+    }
+
+    if (chosen && tierRank(chosen.name) < currentRank) {
       try {
-        await bot.equip(candidates[0], s.dest);
+        await bot.equip(chosen, s.dest);
         equippedAny = true;
-        console.log(`[Equip] 自动穿戴防具: ${candidates[0].name} -> ${s.dest}`);
+        console.log(`[Equip] 自动穿戴防具: ${chosen.name} -> ${s.dest}`);
       } catch {
         // ignore equip race
       }
@@ -2006,9 +2078,14 @@ export async function placeTorchMacro(bot, { baseState, signal } = {}) {
   return { ok: true };
 }
 
-/** 找附近空床睡觉宏 */
+/** 找附近空床睡觉宏（严格禁止在下界/末地躺床，防止炸床暴毙） */
 export async function sleepMacro(bot, { radius = 20, signal } = {}) {
   checkAborted(signal);
+  const dim = getBotDimensionNormalized(bot);
+  if (dim !== 'overworld') {
+    console.warn(`[Macro:sleep] 当前处于非主世界维度 (${dim})，已拦截睡觉防止炸床！`);
+    return { ok: false, reason: 'unsafe_dimension_bed_explosion', dimension: dim };
+  }
   const bedBlock = bot.findBlock({
     matching: (b) => b.name.endsWith('_bed'),
     maxDistance: radius,
