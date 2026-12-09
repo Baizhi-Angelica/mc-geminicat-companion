@@ -31,6 +31,7 @@ import org.bukkit.entity.Creeper;
 import org.bukkit.entity.Display;
 import org.bukkit.entity.EnderDragon;
 import org.bukkit.entity.Entity;
+import org.bukkit.entity.Item;
 import org.bukkit.entity.Player;
 import org.bukkit.entity.Wither;
 import org.bukkit.event.Event;
@@ -172,6 +173,7 @@ public final class GeminiVillageWandPlugin extends JavaPlugin implements Listene
     private final List<MillFoodDef> millFoods = new ArrayList<>();
 
     private final Map<UUID, PreviewState> activePreviews = new ConcurrentHashMap<>();
+    private final Set<UUID> demolishModePlayers = ConcurrentHashMap.newKeySet();
     private final Map<UUID, List<BlueprintSummary>> playerGuiLayouts = new ConcurrentHashMap<>();
     private final Map<UUID, Integer> playerGuiPages = new ConcurrentHashMap<>();
     private final Map<String, ProtectedRegion> protectedRegions = new ConcurrentHashMap<>();
@@ -250,6 +252,7 @@ public final class GeminiVillageWandPlugin extends JavaPlugin implements Listene
             clearPreviewState(state);
         }
         activePreviews.clear();
+        demolishModePlayers.clear();
         playerGuiLayouts.clear();
         playerGuiPages.clear();
         saveProtectedRegions();
@@ -426,6 +429,7 @@ public final class GeminiVillageWandPlugin extends JavaPlugin implements Listene
     @EventHandler
     public void onPlayerQuit(PlayerQuitEvent event) {
         clearPreview(event.getPlayer().getUniqueId());
+        demolishModePlayers.remove(event.getPlayer().getUniqueId());
         Bukkit.getScheduler().runTaskLater(this, this::syncBotSleepingIgnored, 5L);
     }
 
@@ -497,6 +501,27 @@ public final class GeminiVillageWandPlugin extends JavaPlugin implements Listene
         PreviewState existing = activePreviews.get(player.getUniqueId());
         long now = System.currentTimeMillis();
 
+        // 若处于【拆除建筑模式】，右键已建成建筑二次确认即清空并恢复为草地；右键空地不触发新建
+        if (demolishModePlayers.contains(player.getUniqueId())) {
+            ProtectedRegion demolishRegion = findExistingBuildingAt(clicked);
+            if (demolishRegion == null) {
+                player.sendActionBar("§c[拆除模式] 请直接右键已建成的建筑本体（右键空气打开菜单可关闭）");
+                return;
+            }
+            if (existing != null
+                    && demolishRegion.id().equals(existing.demolishRegionId())
+                    && (now - existing.timestampMs()) <= CONFIRM_WINDOW_MS) {
+                clearPreview(player.getUniqueId());
+                demolishModePlayers.remove(player.getUniqueId());
+                player.playSound(player.getLocation(), Sound.ENTITY_PLAYER_LEVELUP, 0.7f, 0.9f);
+                player.sendActionBar("§c✔ 正在拆除「" + demolishRegion.name() + "」并还原为草地...");
+                sendDemolishBuildingAction(player, demolishRegion, clicked.getLocation());
+                return;
+            }
+            startDemolishPreview(player, demolishRegion, clicked.getLocation());
+            return;
+        }
+
         // 优先检测是否右键点击了已建成建筑本体：直接进入升级确认流程，避免弹出所选其他蓝图的新建预览
         ProtectedRegion hitRegion = findExistingBuildingAt(clicked);
         if (hitRegion != null) {
@@ -525,6 +550,7 @@ public final class GeminiVillageWandPlugin extends JavaPlugin implements Listene
 
         if (existing != null
                 && existing.upgradeRegionId() == null
+                && existing.demolishRegionId() == null
                 && !NOTRE_DAME_ID.equals(existing.blueprintId())
                 && (now - existing.timestampMs()) <= CONFIRM_WINDOW_MS
                 && existing.anchor().getWorld() != null
@@ -565,6 +591,7 @@ public final class GeminiVillageWandPlugin extends JavaPlugin implements Listene
             int idx = page * GUI_PAGE_SIZE + slot;
             if (idx >= 0 && idx < items.size()) {
                 BlueprintSummary chosen = items.get(idx);
+                demolishModePlayers.remove(player.getUniqueId());
                 updateHeldWandBlueprint(player, chosen);
                 player.playSound(player.getLocation(), Sound.UI_BUTTON_CLICK, 1.0f, 1.1f);
                 player.sendMessage("§6[营造权杖] §f已选择蓝图: §e" + chosen.name + " §7(" + chosen.id + ", " + chosen.width + "x" + chosen.height + "x" + chosen.depth + ")");
@@ -619,7 +646,11 @@ public final class GeminiVillageWandPlugin extends JavaPlugin implements Listene
             }
             case 49 -> {
                 player.closeInventory();
-                sendSimpleAction(player, "toggle_pause", selectedBp);
+                if (event.isRightClick()) {
+                    sendSimpleAction(player, "stop", selectedBp);
+                } else {
+                    sendSimpleAction(player, "toggle_pause", selectedBp);
+                }
             }
             case 50 -> {
                 player.closeInventory();
@@ -631,7 +662,15 @@ public final class GeminiVillageWandPlugin extends JavaPlugin implements Listene
             }
             case 52 -> {
                 player.closeInventory();
-                sendSimpleAction(player, "stop", selectedBp);
+                clearPreview(player.getUniqueId());
+                if (demolishModePlayers.remove(player.getUniqueId())) {
+                    player.sendActionBar("§a已关闭【拆除建筑模式】，恢复正常建造/升级");
+                    player.sendMessage("§6[营造权杖] §a已关闭【拆除建筑模式】，恢复正常建造与升级模式。");
+                } else {
+                    demolishModePlayers.add(player.getUniqueId());
+                    player.sendActionBar("§c💣 已开启【拆除建筑模式】— 对着已建成建筑右键两次即可拆除并还原草地");
+                    player.sendMessage("§6[营造权杖] §c已开启【拆除建筑模式】！§f对着已建成的建筑§e右键两次§f即可清空该建筑并恢复为草地；§7拆完自动关闭，也可随时右键空气打开菜单手动关闭。");
+                }
             }
             case 53 -> {
                 if ((page + 1) * GUI_PAGE_SIZE < items.size()) {
@@ -698,7 +737,7 @@ public final class GeminiVillageWandPlugin extends JavaPlugin implements Listene
         };
         runnable.runTaskTimer(this, 0L, 10L);
 
-        PreviewState state = new PreviewState(bp.id, null, anchor, lookDir, doorFacing, System.currentTimeMillis(), runnable, holograms);
+        PreviewState state = new PreviewState(bp.id, null, null, anchor, lookDir, doorFacing, System.currentTimeMillis(), runnable, holograms);
         activePreviews.put(player.getUniqueId(), state);
         String query = "blueprintId=" + URLEncoder.encode(bp.id, StandardCharsets.UTF_8)
                 + "&facing=" + URLEncoder.encode(doorFacing, StandardCharsets.UTF_8)
@@ -870,7 +909,7 @@ public final class GeminiVillageWandPlugin extends JavaPlugin implements Listene
         };
         runnable.runTaskTimer(this, 0L, 10L);
 
-        PreviewState state = new PreviewState("", region.id(), clickedLoc, "north", "south", System.currentTimeMillis(), runnable, holograms);
+        PreviewState state = new PreviewState("", region.id(), null, clickedLoc, "north", "south", System.currentTimeMillis(), runnable, holograms);
         activePreviews.put(player.getUniqueId(), state);
         String query = "buildingId=" + URLEncoder.encode(region.id(), StandardCharsets.UTF_8)
                 + "&maxBlocks=" + MAX_HOLOGRAM_BLOCKS;
@@ -903,6 +942,193 @@ public final class GeminiVillageWandPlugin extends JavaPlugin implements Listene
             payload.add("clickedPos", clickedObj);
         }
         postWandAction(player, payload, region);
+    }
+
+    private void startDemolishPreview(Player player, ProtectedRegion region, Location clickedLoc) {
+        clearPreview(player.getUniqueId());
+        List<BlockDisplay> holograms = new ArrayList<>();
+
+        BukkitRunnable runnable = new BukkitRunnable() {
+            int ticks = 0;
+
+            @Override
+            public void run() {
+                if (!player.isOnline() || ticks >= PREVIEW_MAX_TICKS) {
+                    clearPreview(player.getUniqueId());
+                    cancel();
+                    return;
+                }
+                renderDemolishParticles(player, region.minX(), region.maxX(), region.minY(), region.maxY(), region.minZ(), region.maxZ());
+                ticks += 10;
+            }
+        };
+        runnable.runTaskTimer(this, 0L, 10L);
+
+        PreviewState state = new PreviewState("", null, region.id(), clickedLoc, "north", "south", System.currentTimeMillis(), runnable, holograms);
+        activePreviews.put(player.getUniqueId(), state);
+        player.playSound(player.getLocation(), Sound.BLOCK_NOTE_BLOCK_CHIME, 0.9f, 0.7f);
+        player.sendActionBar("§c⚠ 即将拆除 [" + region.name() + "] 并恢复草地 — 12秒内再次右键该建筑确认拆除！");
+        player.sendMessage("§6[营造权杖] §c⚠ 准备拆除已建建筑 §f" + region.name()
+                + " §7(X:" + region.minX() + "~" + region.maxX() + " Y:" + region.minY() + "~" + region.maxY() + " Z:" + region.minZ() + "~" + region.maxZ()
+                + ")。§c12秒内再次右键该建筑将清空并恢复为草地！§7（右键空气打开菜单可取消拆除模式）");
+    }
+
+    private void renderDemolishParticles(Player player, int minX, int maxX, int minY, int maxY, int minZ, int maxZ) {
+        World world = player.getWorld();
+        double yBottom = minY + 0.15;
+        double yTop = maxY + 0.15;
+        for (int x = minX; x <= maxX; x++) {
+            player.spawnParticle(Particle.FLAME, new Location(world, x + 0.5, yBottom, minZ + 0.5), 1, 0, 0, 0, 0);
+            player.spawnParticle(Particle.FLAME, new Location(world, x + 0.5, yBottom, maxZ + 0.5), 1, 0, 0, 0, 0);
+            player.spawnParticle(Particle.FLAME, new Location(world, x + 0.5, yTop, minZ + 0.5), 1, 0, 0, 0, 0);
+            player.spawnParticle(Particle.FLAME, new Location(world, x + 0.5, yTop, maxZ + 0.5), 1, 0, 0, 0, 0);
+        }
+        for (int z = minZ; z <= maxZ; z++) {
+            player.spawnParticle(Particle.FLAME, new Location(world, minX + 0.5, yBottom, z + 0.5), 1, 0, 0, 0, 0);
+            player.spawnParticle(Particle.FLAME, new Location(world, maxX + 0.5, yBottom, z + 0.5), 1, 0, 0, 0, 0);
+            player.spawnParticle(Particle.FLAME, new Location(world, minX + 0.5, yTop, z + 0.5), 1, 0, 0, 0, 0);
+            player.spawnParticle(Particle.FLAME, new Location(world, maxX + 0.5, yTop, z + 0.5), 1, 0, 0, 0, 0);
+        }
+        int[][] corners = {{minX, minZ}, {maxX, minZ}, {minX, maxZ}, {maxX, maxZ}};
+        for (int[] c : corners) {
+            for (int y = minY; y <= maxY; y += 2) {
+                player.spawnParticle(Particle.FLAME, new Location(world, c[0] + 0.5, y + 0.2, c[1] + 0.5), 1, 0, 0, 0, 0);
+            }
+        }
+    }
+
+    private void sendDemolishBuildingAction(Player player, ProtectedRegion region, Location clickedLoc) {
+        World targetWorld = clickedLoc != null && clickedLoc.getWorld() != null
+                ? clickedLoc.getWorld()
+                : Bukkit.getWorld(region.world());
+        String worldName = targetWorld != null ? targetWorld.getName() : region.world();
+
+        JsonObject payload = new JsonObject();
+        payload.addProperty("action", "demolish_building");
+        payload.addProperty("player", player.getName());
+        payload.addProperty("buildingId", region.id());
+        payload.addProperty("world", worldName);
+        JsonObject anchorObj = new JsonObject();
+        anchorObj.addProperty("x", region.minX());
+        anchorObj.addProperty("y", region.minY());
+        anchorObj.addProperty("z", region.minZ());
+        payload.add("anchor", anchorObj);
+        if (clickedLoc != null) {
+            JsonObject clickedObj = new JsonObject();
+            clickedObj.addProperty("x", clickedLoc.getBlockX());
+            clickedObj.addProperty("y", clickedLoc.getBlockY());
+            clickedObj.addProperty("z", clickedLoc.getBlockZ());
+            payload.add("clickedPos", clickedObj);
+        }
+
+        HttpRequest req = HttpRequest.newBuilder()
+                .uri(URI.create(BOT_BASE_URL + "/wand/action"))
+                .timeout(Duration.ofSeconds(5))
+                .header("Content-Type", "application/json; charset=utf-8")
+                .POST(HttpRequest.BodyPublishers.ofString(gson.toJson(payload), StandardCharsets.UTF_8))
+                .build();
+
+        httpClient.sendAsync(req, HttpResponse.BodyHandlers.ofString(StandardCharsets.UTF_8))
+                .whenComplete((resp, err) -> Bukkit.getScheduler().runTask(this, () -> {
+                    int minX = region.minX();
+                    int minY = region.minY();
+                    int minZ = region.minZ();
+                    int maxX = region.maxX();
+                    int maxY = region.maxY();
+                    int maxZ = region.maxZ();
+                    int grassY = region.minY() - 1;
+
+                    if (err == null && resp != null && resp.statusCode() >= 200 && resp.statusCode() < 300) {
+                        try {
+                            JsonElement el = JsonParser.parseString(resp.body());
+                            if (el.isJsonObject()) {
+                                JsonObject obj = el.getAsJsonObject();
+                                if (obj.has("bounds") && obj.get("bounds").isJsonObject()) {
+                                    JsonObject b = obj.getAsJsonObject("bounds");
+                                    minX = b.get("minX").getAsInt();
+                                    minY = b.get("minY").getAsInt();
+                                    minZ = b.get("minZ").getAsInt();
+                                    maxX = b.get("maxX").getAsInt();
+                                    maxY = b.get("maxY").getAsInt();
+                                    maxZ = b.get("maxZ").getAsInt();
+                                    if (b.has("grassY")) {
+                                        grassY = b.get("grassY").getAsInt();
+                                    }
+                                }
+                            }
+                        } catch (Exception ignored) {
+                        }
+                    }
+
+                    protectedRegions.remove(region.id());
+                    saveProtectedRegions();
+                    if (shopBuildings.remove(region.id()) != null) {
+                        saveShopBuildings();
+                    }
+
+                    if (targetWorld != null) {
+                        demolishAreaToGrass(targetWorld, minX, minY, minZ, maxX, maxY, maxZ, grassY);
+                    }
+
+                    if (player.isOnline()) {
+                        player.playSound(player.getLocation(), Sound.BLOCK_BELL_USE, 0.8f, 0.85f);
+                        player.sendMessage("§6[营造权杖] §a已彻底拆除「" + region.name() + "」并将该区域恢复为草地（已自动关闭拆除模式，保护区已解除）。");
+                    }
+                }));
+    }
+
+    private void demolishAreaToGrass(World world, int minX, int minY, int minZ, int maxX, int maxY, int maxZ, int grassY) {
+        int clearTopY = Math.min(world.getMaxHeight() - 1, Math.max(maxY, grassY) + 2);
+        int fillBottomY = Math.max(world.getMinHeight(), Math.min(minY, grassY));
+
+        // 1) 从上到下清空建筑本体与上方残留（先清空容器避免掉落满地物品）
+        for (int y = clearTopY; y >= grassY + 1; y--) {
+            for (int x = minX; x <= maxX; x++) {
+                for (int z = minZ; z <= maxZ; z++) {
+                    Block block = world.getBlockAt(x, y, z);
+                    if (block.getType().isAir()) {
+                        continue;
+                    }
+                    BlockState state = block.getState();
+                    if (state instanceof Container container) {
+                        container.getInventory().clear();
+                    }
+                    block.setType(Material.AIR, false);
+                }
+            }
+        }
+
+        // 2) 回填地下室/地基为泥土，并将地表层恢复为草方块
+        for (int x = minX; x <= maxX; x++) {
+            for (int z = minZ; z <= maxZ; z++) {
+                for (int y = fillBottomY; y < grassY; y++) {
+                    Block block = world.getBlockAt(x, y, z);
+                    BlockState state = block.getState();
+                    if (state instanceof Container container) {
+                        container.getInventory().clear();
+                    }
+                    block.setType(Material.DIRT, false);
+                }
+                if (grassY >= world.getMinHeight() && grassY < world.getMaxHeight()) {
+                    Block surface = world.getBlockAt(x, grassY, z);
+                    BlockState state = surface.getState();
+                    if (state instanceof Container container) {
+                        container.getInventory().clear();
+                    }
+                    surface.setType(Material.GRASS_BLOCK, false);
+                }
+            }
+        }
+
+        // 3) 清理区域内因拆除产生的零散掉落物
+        for (Item dropped : world.getEntitiesByClass(Item.class)) {
+            Location loc = dropped.getLocation();
+            if (loc.getX() >= minX - 2 && loc.getX() <= maxX + 3
+                    && loc.getZ() >= minZ - 2 && loc.getZ() <= maxZ + 3
+                    && loc.getY() >= fillBottomY - 2 && loc.getY() <= clearTopY + 3) {
+                dropped.remove();
+            }
+        }
     }
 
     private void renderBoundingParticles(Player player, int minX, int maxX, int minY, int maxY, int minZ, int maxZ, int surfaceY, Location entrance) {
@@ -1105,10 +1331,26 @@ public final class GeminiVillageWandPlugin extends JavaPlugin implements Listene
         inv.setItem(46, makeToolbarItem(Material.EMERALD_BLOCK, "§a▶ 在当前预览锚点立即开工", List.of("§7发送开工指令给猫猫 Bot", "§7如未预览则使用当前脚下坐标")));
         inv.setItem(47, makeToolbarItem(Material.BRICKS, "§e🧱 领取千年村庄古建方块样品包", List.of("§7获得 5 种经典千年村庄原生建材 x16", "§7含诺曼木筋墙、茅草、拜占庭马赛克、和风纸格墙")));
         inv.setItem(48, makeToolbarItem(Material.NETHER_STAR, "§b▲ 升级最近/指向的村庄建筑 (Lv+1)", List.of("§7对附近已建成的村庄建筑执行下一级升级")));
-        inv.setItem(49, makeToolbarItem(Material.CLOCK, "§e⏸ 暂停 / 继续当前施工", List.of("§7切换建造任务暂停或继续")));
+        inv.setItem(49, makeToolbarItem(Material.CLOCK, "§e⏸ 暂停 / 继续 / 停止施工", List.of("§a• 左键: §7暂停或继续当前建造任务", "§c• 右键: §7彻底停止当前施工（保留已建方块）")));
         inv.setItem(50, makeToolbarItem(Material.BOOK, "§d📊 查看当前建造进度与村庄建筑名册", List.of("§7查询当前工程进度与村庄名册")));
         inv.setItem(51, makeToolbarItem(Material.COOKED_BEEF, "§6🍲 让猫猫送一份千年村庄特色美食", List.of("§7让猫猫挑选千年村庄名菜并亲手送到你身边")));
-        inv.setItem(52, makeToolbarItem(Material.BARRIER, "§c✖ 停止当前施工（保留已建方块）", List.of("§7中止当前建造任务并保留现场")));
+        boolean demolishOn = demolishModePlayers.contains(player.getUniqueId());
+        ItemStack demolishBtn = makeToolbarItem(
+                demolishOn ? Material.REDSTONE_BLOCK : Material.TNT,
+                demolishOn ? "§c💣 拆除建筑模式：已开启（点击关闭）" : "§c💣 拆除已建建筑模式（还原草地）",
+                demolishOn
+                        ? List.of("§c▶ 当前处于拆除模式！", "§7对着已建成建筑右键两次即可清空并还原草地", "§a点击此处关闭拆除模式")
+                        : List.of("§7开启后对着已建成建筑右键两次", "§7可直接清空该建筑并把地面还原为草地", "§8（同步移除保护区与建筑记录，拆完自动关闭）")
+        );
+        if (demolishOn) {
+            ItemMeta dMeta = demolishBtn.getItemMeta();
+            if (dMeta != null) {
+                dMeta.addEnchant(Enchantment.UNBREAKING, 1, true);
+                dMeta.addItemFlags(ItemFlag.HIDE_ENCHANTS);
+                demolishBtn.setItemMeta(dMeta);
+            }
+        }
+        inv.setItem(52, demolishBtn);
         if ((page + 1) * GUI_PAGE_SIZE < catalog.size()) {
             inv.setItem(53, makeToolbarItem(Material.ARROW, "§e下一页 ▶ (" + (page + 2) + "/" + totalPages + ")", List.of("§7点击查看更多村庄蓝图")));
         } else {
@@ -1459,7 +1701,7 @@ public final class GeminiVillageWandPlugin extends JavaPlugin implements Listene
         }
     }
 
-    private record PreviewState(String blueprintId, String upgradeRegionId, Location anchor, String lookDir, String doorFacing, long timestampMs, BukkitRunnable task, List<BlockDisplay> holograms) {
+    private record PreviewState(String blueprintId, String upgradeRegionId, String demolishRegionId, Location anchor, String lookDir, String doorFacing, long timestampMs, BukkitRunnable task, List<BlockDisplay> holograms) {
     }
 
     private record HologramBlockSpec(int dx, int dy, int dz, String state) {
@@ -3057,7 +3299,7 @@ public final class GeminiVillageWandPlugin extends JavaPlugin implements Listene
         };
         runnable.runTaskTimer(this, 0L, 10L);
 
-        PreviewState state = new PreviewState(NOTRE_DAME_ID, null, anchor, lookDir, doorFacing, System.currentTimeMillis(), runnable, holograms);
+        PreviewState state = new PreviewState(NOTRE_DAME_ID, null, null, anchor, lookDir, doorFacing, System.currentTimeMillis(), runnable, holograms);
         activePreviews.put(player.getUniqueId(), state);
         String query = "blueprintId=" + URLEncoder.encode(NOTRE_DAME_ID, StandardCharsets.UTF_8)
                 + "&facing=" + URLEncoder.encode(doorFacing, StandardCharsets.UTF_8)

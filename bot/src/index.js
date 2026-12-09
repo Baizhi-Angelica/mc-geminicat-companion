@@ -1797,6 +1797,29 @@ function startBotSession() {
         return startMatchedBuildingUpgrade(targetBuilding, catalogAll, worldName);
       }
 
+      if (action === 'demolish_building') {
+        const res = await millenaireBuilder.removeBuilding({
+          buildingId: payload.buildingId,
+          targetPos: payload.clickedPos || anchor,
+        });
+        if (!res?.ok) {
+          return {
+            ok: false,
+            reason: res?.reason || 'building_not_found',
+            message: '村庄名册里未找到该已建成建筑（若仅剩保护区，插件仍会协助清理地形）。',
+          };
+        }
+        safeChat(`已帮你拆除「${res.building.name}」并把地面恢复成草地啦喵~`);
+        return {
+          ok: true,
+          mode: 'demolish',
+          buildingId: res.building.id,
+          name: res.building.name,
+          bounds: res.bounds,
+          message: `已拆除「${res.building.name}」并还原为草地！`,
+        };
+      }
+
       if (action === 'upgrade_nearest') {
         const st = millenaireBuilder.getStatus();
         if (!st.buildings.length) {
