@@ -612,13 +612,37 @@ export function isEssentialBotItem(itemName) {
 
 const movementsCache = new WeakMap();
 
-function createSafeMovements(bot, { allowClearFoliage = false, canOpenDoors = true } = {}) {
+const HAZARD_AVOID_BLOCKS = [
+  'sweet_berry_bush',
+  'powder_snow',
+  'campfire',
+  'soul_campfire',
+  'cobweb',
+  'cactus',
+  'magma_block',
+  'wither_rose',
+  'fire',
+  'soul_fire',
+];
+
+function createSafeMovements(bot, { allowClearFoliage = false, canOpenDoors = true, allowParkour = true } = {}) {
   const movements = new Movements(bot);
   movements.allow1by1towers = false;
   movements.scafoldingBlocks = [];
-  movements.allowParkour = true;
+  movements.allowParkour = Boolean(allowParkour);
   movements.allowSprinting = true;
   movements.canOpenDoors = canOpenDoors;
+  movements.liquidCost = 8;
+
+  const blocksByName = bot?.registry?.blocksByName;
+  if (blocksByName && movements.blocksToAvoid && typeof movements.blocksToAvoid.add === 'function') {
+    for (const name of HAZARD_AVOID_BLOCKS) {
+      const def = blocksByName[name];
+      if (def && typeof def.id === 'number') {
+        movements.blocksToAvoid.add(def.id);
+      }
+    }
+  }
 
   if (!allowClearFoliage) {
     movements.canDig = false;
@@ -655,14 +679,15 @@ function createSafeMovements(bot, { allowClearFoliage = false, canOpenDoors = tr
  * - 默认允许开门 (canOpenDoors=true)，防止在室内箱子/床/熔炉门前罚站
  * - allowClearFoliage=true 时仅允许清理挡路树叶/杂草/雪，保护玩家建筑
  */
-export function buildSafeMovements(bot, { allowClearFoliage = false, canOpenDoors = true } = {}) {
+export function buildSafeMovements(bot, { allowClearFoliage = false, canOpenDoors = true, allowParkour = true } = {}) {
   const clear = Boolean(allowClearFoliage);
   const doors = Boolean(canOpenDoors);
-  const variantKey = `${clear ? 'clearFoliage' : 'safeNoDig'}:${doors ? 'doors' : 'nodoors'}`;
+  const parkour = Boolean(allowParkour);
+  const variantKey = `${clear ? 'clearFoliage' : 'safeNoDig'}:${doors ? 'doors' : 'nodoors'}:${parkour ? 'parkour' : 'noparkour'}`;
   const registryReady = Boolean(bot?.registry?.blocksArray?.length);
 
   if (!bot || !registryReady) {
-    return createSafeMovements(bot, { allowClearFoliage: clear, canOpenDoors: doors });
+    return createSafeMovements(bot, { allowClearFoliage: clear, canOpenDoors: doors, allowParkour: parkour });
   }
 
   let cache = movementsCache.get(bot);
@@ -673,7 +698,7 @@ export function buildSafeMovements(bot, { allowClearFoliage = false, canOpenDoor
   if (!cache.variants.has(variantKey)) {
     cache.variants.set(
       variantKey,
-      createSafeMovements(bot, { allowClearFoliage: clear, canOpenDoors: doors })
+      createSafeMovements(bot, { allowClearFoliage: clear, canOpenDoors: doors, allowParkour: parkour })
     );
   }
   return cache.variants.get(variantKey);
@@ -691,6 +716,7 @@ export async function gotoWithAbort(
   {
     allowClearFoliage = false,
     canOpenDoors = true,
+    allowParkour = true,
     timeoutMs = 10000,
     thinkTimeout = 1500,
     searchRadius = 48,
@@ -699,7 +725,7 @@ export async function gotoWithAbort(
   } = {}
 ) {
   checkAborted(signal);
-  const movements = buildSafeMovements(bot, { allowClearFoliage, canOpenDoors });
+  const movements = buildSafeMovements(bot, { allowClearFoliage, canOpenDoors, allowParkour });
   bot.pathfinder.thinkTimeout = thinkTimeout;
   bot.pathfinder.searchRadius = searchRadius;
   bot.pathfinder.setMovements(movements);
@@ -759,8 +785,22 @@ export async function gotoWithAbort(
     }
   }, 600);
 
+  // 服务器拉回（forcedMove）防抖检测：2.5s 内连续拉回 3 次立即放弃，避免在门框/栅栏处死等
+  const forcedMoveTimestamps = [];
+  const onForcedMove = () => {
+    const now = Date.now();
+    forcedMoveTimestamps.push(now);
+    while (forcedMoveTimestamps.length > 0 && now - forcedMoveTimestamps[0] > 2500) {
+      forcedMoveTimestamps.shift();
+    }
+    if (forcedMoveTimestamps.length >= 3) {
+      forceCancel('Pathfinding setback loop detected (forcedMove)');
+    }
+  };
+
   const onAbort = () => bot.pathfinder.setGoal(null);
   bot.on('path_update', onPathUpdate);
+  bot.on('forcedMove', onForcedMove);
   signal?.addEventListener('abort', onAbort, { once: true });
   try {
     await bot.pathfinder.goto(goal);
@@ -780,6 +820,7 @@ export async function gotoWithAbort(
     clearTimeout(timer);
     clearInterval(stuckTimer);
     bot.removeListener('path_update', onPathUpdate);
+    bot.removeListener('forcedMove', onForcedMove);
     signal?.removeEventListener('abort', onAbort);
   }
 }
@@ -856,28 +897,79 @@ export async function equipBestWeapon(bot) {
   return null;
 }
 
-async function equipBestToolForBlock(bot, block) {
-  const items = bot.inventory.items();
-  const tiers = ['netherite', 'diamond', 'iron', 'stone', 'golden', 'wooden'];
+const TOOL_TIER_SCORE = {
+  netherite: 600,
+  diamond: 500,
+  iron: 400,
+  stone: 300,
+  golden: 200,
+  wooden: 100,
+};
+
+/** 按材质等级 + 效率/时运附魔 + 耐久保护挑选最佳采集工具（导出供离线测试复用） */
+export function selectBestToolForBlock(items, blockName, registry = null) {
+  if (!Array.isArray(items) || !items.length || !blockName) return null;
+  const bName = String(blockName);
   let suffix = null;
-  if (block.name.includes('log') || block.name.includes('plank') || block.name.includes('wood')) {
+  if (bName.includes('log') || bName.includes('plank') || bName.includes('wood')) {
     suffix = '_axe';
-  } else if (block.name.includes('ore') || block.name.includes('stone') || block.name.includes('deepslate')) {
+  } else if (
+    bName.includes('ore') ||
+    bName.includes('stone') ||
+    bName.includes('deepslate') ||
+    bName.includes('andesite') ||
+    bName.includes('diorite') ||
+    bName.includes('granite')
+  ) {
     suffix = '_pickaxe';
-  } else if (block.name.includes('dirt') || block.name.includes('grass') || block.name.includes('sand') || block.name.includes('gravel')) {
+  } else if (bName.includes('dirt') || bName.includes('grass') || bName.includes('sand') || bName.includes('gravel')) {
     suffix = '_shovel';
   }
-  if (!suffix) return;
+  if (!suffix) return null;
 
-  for (const tier of tiers) {
-    const tool = items.find((i) => i.name === `${tier}${suffix}`);
-    if (tool) {
-      try {
-        await bot.equip(tool, 'hand');
-      } catch {
-        // ignore
-      }
-      return;
+  const isOre = bName.includes('ore');
+  let bestTool = null;
+  let bestScore = -Infinity;
+
+  for (const item of items) {
+    if (!item?.name || !item.name.endsWith(suffix)) continue;
+    const tier = item.name.slice(0, -suffix.length);
+    const baseScore = TOOL_TIER_SCORE[tier];
+    if (!baseScore) continue;
+
+    let score = baseScore;
+    const enchants = normalizeItemEnchants(item, registry);
+    for (const e of enchants) {
+      const eName = String(e.name || '').toLowerCase();
+      const lvl = Number(e.lvl || 1);
+      if (eName === 'efficiency') score += lvl * 18;
+      else if (eName === 'fortune' && isOre) score += lvl * 45;
+      else if (eName === 'unbreaking') score += lvl * 5;
+    }
+
+    // 低耐久保护：剩余耐久 < 10 时大幅降权，优先使用其他健康工具防爆附魔神镐
+    const maxDur = Number(item.maxDurability || 0);
+    const usedDur = Number(item.durabilityUsed);
+    if (maxDur > 0 && Number.isFinite(usedDur) && maxDur - usedDur < 10) {
+      score -= 1000;
+    }
+
+    if (score > bestScore) {
+      bestScore = score;
+      bestTool = item;
+    }
+  }
+  return bestTool;
+}
+
+async function equipBestToolForBlock(bot, block) {
+  const items = bot.inventory?.items?.() ?? [];
+  const tool = selectBestToolForBlock(items, block?.name, bot.registry);
+  if (tool) {
+    try {
+      await bot.equip(tool, 'hand');
+    } catch {
+      // ignore
     }
   }
 }
@@ -1274,6 +1366,50 @@ export async function mineMacro(bot, { target = 'log', count = 4, maxDistance, o
           }
           mined += 1;
           console.log(`[Macro:mine] 顺手砍树干 ${upBlock.name} (${mined}/${desired})`);
+        }
+      }
+
+      // 矿石 3x3x3 矿脉 BFS 连锁挖掘：一口气采完当前伸手可达的同矿簇再统一拾取掉落物
+      if (!isTreeTarget && minedLogName.includes('ore') && mined < desired) {
+        const veinVisited = new Set([key]);
+        const veinQueue = [pos];
+        while (veinQueue.length > 0 && mined < desired) {
+          checkAborted(signal);
+          const curNode = veinQueue.shift();
+          for (let ox = -1; ox <= 1 && mined < desired; ox++) {
+            for (let oy = -1; oy <= 1 && mined < desired; oy++) {
+              for (let oz = -1; oz <= 1 && mined < desired; oz++) {
+                if (ox === 0 && oy === 0 && oz === 0) continue;
+                const np = curNode.offset(ox, oy, oz);
+                const nk = `${np.x},${np.y},${np.z}`;
+                if (veinVisited.has(nk) || failedKeys.has(nk)) continue;
+                veinVisited.add(nk);
+
+                const curFeet = bot.entity.position.floored();
+                if (np.x === curFeet.x && np.z === curFeet.z && np.y === curFeet.y - 1) continue;
+                if (hasAdjacentHazard(bot, np)) continue;
+
+                const nb = bot.blockAt(np);
+                if (!nb || !targetNames.has(nb.name)) continue;
+                if (
+                  bot.entity.position.offset(0, 1.6, 0).distanceTo(np.offset(0.5, 0.5, 0.5)) > 4.5 ||
+                  !bot.canDigBlock(nb)
+                ) {
+                  continue;
+                }
+
+                await equipBestToolForBlock(bot, nb);
+                await bot.lookAt(np.offset(0.5, 0.5, 0.5), true);
+                await bot.dig(nb, true);
+                mined += 1;
+                veinQueue.push(np);
+                console.log(`[Macro:mine] 矿脉连锁挖掘 ${nb.name} (${mined}/${desired})`);
+                if (RARE_ORE_BLOCKS.has(nb.name) && typeof onRareMine === 'function') {
+                  Promise.resolve(onRareMine({ block: nb.name, pos: np })).catch(() => {});
+                }
+              }
+            }
+          }
         }
       }
 
@@ -1948,6 +2084,21 @@ export async function defendNearbyHostiles(bot, { maxRange = 10, protectPlayer, 
 
   signal?.addEventListener('abort', stopPvpFast, { once: true });
 
+  const RANGED_HOSTILES = new Set(['skeleton', 'stray', 'bogged', 'pillager', 'piglin']);
+  let shieldRaised = false;
+  const hasOffhandShield = () => bot.inventory?.slots?.[45]?.name === 'shield';
+  const setShield = (raise) => {
+    const want = Boolean(raise) && hasOffhandShield();
+    if (want === shieldRaised) return;
+    try {
+      if (want) bot.activateItem(true);
+      else bot.deactivateItem();
+      shieldRaised = want;
+    } catch {
+      shieldRaised = false;
+    }
+  };
+
   try {
     stopPvpFast();
     let currentTarget = target;
@@ -1962,6 +2113,7 @@ export async function defendNearbyHostiles(bot, { maxRange = 10, protectPlayer, 
       if (!liveTarget || !liveTarget.position || liveTarget.isValid === false) break;
 
       if ((bot.health ?? 20) < 8) {
+        setShield(false);
         stopPvpFast();
         fleeMacro(bot, 12);
         return { ok: false, reason: 'retreated_low_hp' };
@@ -1972,6 +2124,7 @@ export async function defendNearbyHostiles(bot, { maxRange = 10, protectPlayer, 
         (e) => e.name === 'creeper' && isEntityReachableForCombat(bot, e, 5.5)
       );
       if (closeCreeper) {
+        setShield(false);
         stopPvpFast();
         fleeMacro(bot, 14, { threatPos: closeCreeper.position });
         return { ok: false, reason: 'retreated_creeper' };
@@ -1979,12 +2132,20 @@ export async function defendNearbyHostiles(bot, { maxRange = 10, protectPlayer, 
 
       // 若进食中暂缓追击判断，避免 auto-eat 被误判为追不上
       if (bot.autoEat?.isEating) {
+        setShield(false);
         lastProgressAt = Date.now();
         await sleep(300);
         continue;
       }
 
       const curDist = liveTarget.position.distanceTo(bot.entity.position);
+      // 副手盾牌实战运用：面对远程射手拉近距离时自动举盾格挡箭矢，贴近至近战出刀距离后收盾挥砍
+      const isRangedThreat = RANGED_HOSTILES.has(liveTarget.name);
+      if (isRangedThreat && curDist > 3.2 && curDist <= 14) {
+        setShield(true);
+      } else {
+        setShield(false);
+      }
       if (curDist <= 3.8 || curDist < bestDist - 0.5) {
         bestDist = Math.min(bestDist, curDist);
         lastProgressAt = Date.now();
@@ -2017,6 +2178,7 @@ export async function defendNearbyHostiles(bot, { maxRange = 10, protectPlayer, 
     }
     return { ok: true, target: currentTarget.name };
   } finally {
+    setShield(false);
     signal?.removeEventListener('abort', stopPvpFast);
     stopPvpFast();
   }
