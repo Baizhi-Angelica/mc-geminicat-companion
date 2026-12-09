@@ -27,8 +27,12 @@ import {
   ensureCommandFeedbackDisabled,
 } from './opKitManager.js';
 import { attachMiningPartner } from './miningPartner.js';
-import { attachNetherSurvival } from './netherSurvival.js';
+import { attachNetherSurvival, isNonOverworldDimension } from './netherSurvival.js';
 import { createElytraFlightController } from './elytraFlight.js';
+import {
+  createRestCycleManager,
+  DEFAULT_REST_REMINDER_MESSAGE,
+} from './restScheduler.js';
 import { attachVoiceChatClient } from './voiceChatClient.js';
 import { getTtsConfig, getPublicTtsStatus, isTtsEnabled, synthesizeTtsPcm48k } from './ttsProvider.js';
 import { StructuredMemoryManager } from './structuredMemory.js';
@@ -171,6 +175,7 @@ const featureFlags = {
   millenaireFoodGift: isEnvFlagEnabled('MILLENAIRE_FOOD_GIFT', true),
   netherSurvival: isEnvFlagEnabled('NETHER_SURVIVAL', true),
   elytraFlight: isEnvFlagEnabled('ELYTRA_FLIGHT', true),
+  autoRestBreak: isEnvFlagEnabled('AUTO_REST_BREAK', true),
 };
 
 function getLiveTtsConfig() {
@@ -271,8 +276,48 @@ async function callGatekeeper(endpoint, payload) {
 
 let shuttingDown = false;
 let currentBot = null;
+let reconnectTimerId = null;
+
+const restCycle = createRestCycleManager({
+  isEnabled: () => featureFlags.autoRestBreak,
+});
+
+function scheduleReconnect(delayMs, reason = 'reconnect') {
+  if (shuttingDown) return;
+  if (reconnectTimerId) {
+    clearTimeout(reconnectTimerId);
+    reconnectTimerId = null;
+  }
+  const waitMs = Math.max(1000, Number(delayMs) || 5000);
+  reconnectTimerId = setTimeout(() => {
+    reconnectTimerId = null;
+    if (shuttingDown) return;
+    if (restCycle.isResting()) {
+      scheduleReconnect(restCycle.getRemainingRestMs() + 500, 'rest_wait');
+      return;
+    }
+    if (reason === 'rest_break_complete') {
+      restCycle.finishRest();
+      console.log('[RestCycle] 10 分钟休息结束，猫猫伸个懒腰重新上线继续工作啦喵~');
+    }
+    if (!currentBot) {
+      startBotSession();
+    }
+  }, waitMs);
+}
 
 function startBotSession() {
+  if (shuttingDown) return;
+  if (restCycle.isResting()) {
+    const remMs = restCycle.getRemainingRestMs();
+    console.log(`[RestCycle] 当前仍在离线休息中（剩余 ${Math.ceil(remMs / 1000)} 秒），暂不重连`);
+    scheduleReconnect(remMs + 500, 'rest_break_complete');
+    return;
+  }
+  if (currentBot) {
+    console.warn('[MC] 检测到已有活跃会话，跳过重复 startBotSession');
+    return;
+  }
   let hasSpawned = false;
   let lastPlannerWakeAt = 0;
   let lastPlayerChatAt = 0;
@@ -500,9 +545,14 @@ function startBotSession() {
   }
 
   function safeChat(message, opts = {}) {
+    if (restCycle.isResting() && !opts.allowDuringRest) return;
     const clean = String(message || '').replace(/[\r\n]+/g, ' ').trim();
     if (!clean) return;
-    bot.chat(clean.slice(0, 240));
+    try {
+      bot.chat(clean.slice(0, 240));
+    } catch {
+      return;
+    }
     if (
       featureFlags.voiceChat &&
       featureFlags.ttsOutput &&
@@ -1052,6 +1102,9 @@ function startBotSession() {
   }
 
   async function wakeSlowPlanner(triggerEvent) {
+    if (restCycle.isResting() || restCycle.isTransitioningToRest()) {
+      return;
+    }
     const now = Date.now();
     const isUrgent = triggerEvent.type === 'rare_fishing_loot';
 
@@ -1192,7 +1245,7 @@ function startBotSession() {
       guardOwner = actor;
       if (guardMode) {
         cancelActiveTask();
-        await equipBestArmor(bot);
+        await equipBestArmor(bot, { preserveElytra: Boolean(elytraFlight?.getStatus?.()?.isFlying) });
         followMacro(bot, guardOwner, 3, {
           smoothEnabled: featureFlags.smoothFollow,
           isSmoothEnabled: () => featureFlags.smoothFollow,
@@ -1397,8 +1450,68 @@ function startBotSession() {
     }
   }
 
+  async function triggerHumanlikeRestBreak() {
+    if (!restCycle.beginRestTransition()) return false;
+    try {
+      console.log('[RestCycle] 连续工作已满设定时长，准备提醒主人并回家自动下线休息');
+      guardMode = false;
+      stopFollowMacro(bot);
+      if (millenaireBuilder?.getStatus?.()?.building) {
+        millenaireBuilder.pauseBuild({ reason: 'rest_break' });
+      }
+      cancelActiveTask({ preserveBuild: true });
+
+      const restMins = Math.max(1, Math.round(restCycle.getStatus().restDurationMinutes));
+      const reminder =
+        restMins === 10
+          ? DEFAULT_REST_REMINDER_MESSAGE
+          : `连续忙活一小时啦喵~ 主人也记得喝点水、看看远处放松一下眼睛哦！猫猫先回家休息 ${restMins} 分钟，一会儿再回来陪你~`;
+      safeChat(reminder, { allowDuringRest: true });
+
+      if (baseState.getHome()) {
+        try {
+          await goHomeMacro(bot, { baseState });
+        } catch {
+          // ignore home teleport error before offline rest
+        }
+      }
+
+      // 留出 1.5s 让聊天消息与 /home 传送在服务端完成同步
+      await new Promise((resolve) => setTimeout(resolve, 1500));
+
+      const restInfo = restCycle.enterRest();
+      const mins = Math.round(restInfo.restDurationMs / 60000);
+      console.log(
+        `[RestCycle] 进入离线休息 ${mins} 分钟（预计 ${new Date(restInfo.restUntil).toLocaleTimeString()} 自动重新上线）`
+      );
+      cleanupSessionModules();
+      try {
+        if (typeof bot.quit === 'function') {
+          bot.quit('rest_break');
+        } else if (typeof bot.end === 'function') {
+          bot.end('rest_break');
+        }
+      } catch {
+        // ignore disconnect error
+      }
+      scheduleReconnect(restInfo.restDurationMs, 'rest_break_complete');
+      return true;
+    } catch (err) {
+      console.warn('[RestCycle] 触发自动休息异常:', err?.message || err);
+      restCycle.abortRestTransition();
+      return false;
+    }
+  }
+
   async function checkNightHomeState() {
     if (!hasSpawned || !bot.entity || (bot.health ?? 0) <= 0) return;
+    if (restCycle.isResting() || restCycle.isTransitioningToRest()) return;
+    if (isNonOverworldDimension(bot)) {
+      if (nightHomeStandby) {
+        await exitNightHomeStandby('已离开主世界');
+      }
+      return;
+    }
     if (nightHomeBusy) return;
 
     const ownerNowOnline = isOwnerOnline();
@@ -2268,6 +2381,7 @@ function startBotSession() {
 
   bot.once('spawn', async () => {
     hasSpawned = true;
+    restCycle.markSessionOnline();
     patchBotDigTimeFor121(bot);
     console.log(`[MC] Bot ${bot.username} 已上线（version=${bot.version}, auth=${process.env.MC_AUTH || 'offline'}）！`);
     try {
@@ -2281,7 +2395,7 @@ function startBotSession() {
       console.warn('[AutoEat] 初始化提示:', err.message);
     }
 
-    if (featureFlags.autoArmorEquip) await equipBestArmor(bot);
+    if (featureFlags.autoArmorEquip) await equipBestArmor(bot, { preserveElytra: Boolean(elytraFlight?.getStatus?.()?.isFlying) });
     // 初始化寻路快失败上限 & 给 mineflayer-pvp 注入安全寻路配置（防拆家/搭土塔）
     bot.pathfinder.thinkTimeout = 1500;
     bot.pathfinder.searchRadius = 48;
@@ -2412,7 +2526,7 @@ function startBotSession() {
     schedulePersonalKitSync(2500);
 
     // 同步已建成/施工中村庄建筑到 Paper 插件防爆保护表，并检查断点续建
-    setTimeout(() => {
+    scheduleSessionTimeout(() => {
       if (shuttingDown || !bot.entity || !millenaireBuilder) return;
       const specs = millenaireBuilder.getProtectedRegionSpecs?.() || [];
       for (const sp of specs) {
@@ -2459,6 +2573,17 @@ function startBotSession() {
       if (threatLoopBusy) return;
       threatLoopBusy = true;
       try {
+        if (restCycle.isResting() || restCycle.isTransitioningToRest()) return;
+        if (
+          restCycle.shouldTriggerRest({
+            isFollowing: isFollowActive(bot),
+            isGuardMode: guardMode,
+            isFlying: Boolean(elytraFlight?.getStatus?.()?.isFlying),
+          })
+        ) {
+          await triggerHumanlikeRestBreak();
+          return;
+        }
         await checkNightHomeState();
 
         if ((bot.health ?? 0) <= 0 || bot.isSleeping) return;
@@ -2712,7 +2837,7 @@ function startBotSession() {
     if (collector !== bot.entity) return;
     scheduleSessionTimeout(async () => {
       try {
-        const equipped = await equipBestArmor(bot);
+        const equipped = await equipBestArmor(bot, { preserveElytra: Boolean(elytraFlight?.getStatus?.()?.isFlying) });
         if (equipped && Date.now() - lastGiftThankAt > 15000 && isOwnerOnline()) {
           lastGiftThankAt = Date.now();
           safeChat('收到新装备啦，已经穿上咯喵~');
@@ -2772,6 +2897,7 @@ function startBotSession() {
 
   // 监听系统消息：自动 /tpaccept（3s 去抖）+ 玩家进度欢呼 + 玩家阵亡 /back 提醒 + 识别自身岩浆死因
   bot.on('messagestr', (message) => {
+    if (restCycle.isResting() || restCycle.isTransitioningToRest()) return;
     const text = message.trim();
     if (!text) return;
 
@@ -2839,6 +2965,7 @@ function startBotSession() {
   });
 
   async function handleIncomingPlayerMessage(username, message, { source = 'chat', dist = null } = {}) {
+    if (restCycle.isResting() || restCycle.isTransitioningToRest()) return;
     if (!username || username === bot.username) return;
     const cleanMsg = String(message || '').trim();
     if (!cleanMsg) return;
@@ -2894,7 +3021,11 @@ function startBotSession() {
   }
 
   bot.on('chat', async (username, message) => {
-    await handleIncomingPlayerMessage(username, message, { source: 'chat' });
+    try {
+      await handleIncomingPlayerMessage(username, message, { source: 'chat' });
+    } catch (err) {
+      console.warn('[Chat] 处理玩家消息异常:', err?.message || err);
+    }
   });
 
   bot.on('respawn', () => {
@@ -2957,10 +3088,14 @@ function startBotSession() {
     cancelActiveTask();
     console.log('[MC] 连接断开:', reason);
     if (!shuttingDown) {
-      console.log('[MC] 5 秒后尝试自动重连...');
-      setTimeout(() => {
-        if (!shuttingDown) startBotSession();
-      }, 5000);
+      if (restCycle.isResting()) {
+        const remMs = restCycle.getRemainingRestMs();
+        console.log(`[RestCycle] 已自动下线休息，将在 ${Math.ceil(remMs / 1000)} 秒后自动重新上线`);
+        scheduleReconnect(remMs, 'rest_break_complete');
+      } else {
+        console.log('[MC] 5 秒后尝试自动重连...');
+        scheduleReconnect(5000, 'disconnect_retry');
+      }
     }
   });
 }
@@ -2997,7 +3132,9 @@ function startBotControlServer() {
     }
 
     if (req.method === 'GET' && urlPath === '/state') {
-      const data = activeSessionApi ? activeSessionApi.getState() : { connected: false };
+      const data = activeSessionApi
+        ? { ...activeSessionApi.getState(), restCycle: restCycle.getStatus() }
+        : { connected: false, restCycle: restCycle.getStatus() };
       res.writeHead(200);
       res.end(JSON.stringify(data));
       return;
@@ -3169,9 +3306,21 @@ function startBotControlServer() {
 
 const controlServer = startBotControlServer();
 
+process.on('unhandledRejection', (reason) => {
+  console.error('[Process] 捕获未处理的 Promise 拒绝（已兜底防崩）:', reason?.stack || reason?.message || reason);
+});
+
+process.on('uncaughtException', (err) => {
+  console.error('[Process] 捕获未捕获异常（已兜底防崩）:', err?.stack || err?.message || err);
+});
+
 for (const sig of ['SIGINT', 'SIGTERM']) {
   process.on(sig, () => {
     shuttingDown = true;
+    if (reconnectTimerId) {
+      clearTimeout(reconnectTimerId);
+      reconnectTimerId = null;
+    }
     try {
       controlServer?.close();
       currentBot?.quit();
