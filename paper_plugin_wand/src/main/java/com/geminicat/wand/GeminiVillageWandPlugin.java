@@ -1036,7 +1036,16 @@ public final class GeminiVillageWandPlugin extends JavaPlugin implements Listene
                     int maxX = region.maxX();
                     int maxY = region.maxY();
                     int maxZ = region.maxZ();
-                    int grassY = region.minY() - 1;
+                    int fallbackOffset = -1;
+                    String regionId = region.id();
+                    int atIdx = regionId != null ? regionId.indexOf('@') : -1;
+                    if (atIdx > 0) {
+                        BlueprintSummary matchedBp = findBlueprint(regionId.substring(0, atIdx));
+                        if (matchedBp != null) {
+                            fallbackOffset = Math.min(0, matchedBp.groundLevel);
+                        }
+                    }
+                    int grassY = region.minY() - fallbackOffset - 1;
 
                     if (err == null && resp != null && resp.statusCode() >= 200 && resp.statusCode() < 300) {
                         try {
@@ -1221,7 +1230,7 @@ public final class GeminiVillageWandPlugin extends JavaPlugin implements Listene
                 maxZ = minZ + rotD - 1;
             }
         }
-        int yOffset = Math.min(0, bp.groundLevel + 1);
+        int yOffset = Math.min(0, bp.groundLevel);
         int minY = ay + yOffset;
         int maxY = minY + Math.max(1, bp.height) - 1;
         return new int[]{minX, maxX, minY, maxY, minZ, maxZ};

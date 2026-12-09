@@ -276,11 +276,32 @@ function checkBlueprintsAndRotation() {
     }
   }
 
-  // Basement ground_level & isAirCarve verification
+  // Standard base (ground_level=-1) & basement (ground_level<-1) Y-offset & isAirCarve verification
+  const surfaceY = 64;
+  for (const stdId of ['norman_lumberman', 'norman_small_house', 'geminicat_warehouse']) {
+    const stdBp = catalog.find((b) => b.id === stdId);
+    assert.ok(stdBp, `Missing standard blueprint ${stdId}`);
+    assert.equal(stdBp.ground_level, -1, `Expected ground_level=-1 for ${stdId}`);
+    assert.equal(computeGroundYOffset(stdBp.ground_level), -1, `Expected yOffset=-1 for ${stdId}`);
+    const stdPlan = buildTransformedPlan(stdBp, {
+      anchor: { x: 0, y: surfaceY + computeGroundYOffset(stdBp.ground_level), z: 0 },
+      facing: 'south',
+      targetLevel: 0,
+      isUpgrade: false,
+    });
+    assert.equal(stdPlan.groundYOffset, -1);
+    const stdLowerDoors = stdPlan.pass2.filter((t) => t.name.endsWith('_door') && t.props?.half === 'lower');
+    assert.ok(
+      stdLowerDoors.some((d) => d.wy === surfaceY),
+      `Expected ${stdId} ground-floor door to sit at surfaceY=${surfaceY}, got ${stdLowerDoors.map((d) => d.wy)}`
+    );
+  }
+
   const basementCases = [
-    { id: 'norman_large_house', expectedGroundLevel: -7, expectedOffset: -6, targetLevel: 0 },
-    { id: 'norman_estate', expectedGroundLevel: -11, expectedOffset: -10, targetLevel: 0 },
-    { id: 'norman_manor', expectedGroundLevel: -9, expectedOffset: -8, targetLevel: 1 },
+    { id: 'byzantine_villa', expectedGroundLevel: -2, expectedOffset: -2, targetLevel: 0, expectAirCarve: false },
+    { id: 'norman_large_house', expectedGroundLevel: -7, expectedOffset: -7, targetLevel: 0, expectAirCarve: true },
+    { id: 'norman_estate', expectedGroundLevel: -11, expectedOffset: -11, targetLevel: 0, expectAirCarve: true },
+    { id: 'norman_manor', expectedGroundLevel: -9, expectedOffset: -9, targetLevel: 1, expectAirCarve: true },
   ];
   let basementsVerified = 0;
   for (const bc of basementCases) {
@@ -289,18 +310,27 @@ function checkBlueprintsAndRotation() {
     assert.equal(bp.ground_level, bc.expectedGroundLevel, `Unexpected ground_level for ${bc.id}`);
     assert.equal(computeGroundYOffset(bp.ground_level), bc.expectedOffset);
     const plan = buildTransformedPlan(bp, {
-      anchor: { x: 0, y: 64 + bc.expectedOffset, z: 0 },
+      anchor: { x: 0, y: surfaceY + bc.expectedOffset, z: 0 },
       facing: 'south',
       targetLevel: bc.targetLevel,
       isUpgrade: false,
     });
     assert.equal(plan.groundYOffset, bc.expectedOffset);
     const airCarves = plan.pass1.filter((t) => t.isAirCarve === true);
-    assert.ok(airCarves.length > 0, `Expected basement isAirCarve tasks in pass1 for ${bc.id}`);
+    if (bc.expectAirCarve) {
+      assert.ok(airCarves.length > 0, `Expected basement isAirCarve tasks in pass1 for ${bc.id}`);
+    }
     assert.ok(
       airCarves.every((t) => t.dy < Math.abs(bc.expectedGroundLevel)),
       `Basement isAirCarve dy exceeded |ground_level| in ${bc.id}`
     );
+    const groundDoors = plan.pass2.filter((t) => t.name.endsWith('_door') && t.props?.half === 'lower');
+    if (groundDoors.length > 0) {
+      assert.ok(
+        groundDoors.some((d) => d.wy === surfaceY),
+        `Expected ${bc.id} ground-floor entrance door at surfaceY=${surfaceY}, got ${groundDoors.map((d) => d.wy)}`
+      );
+    }
     basementsVerified += 1;
   }
 

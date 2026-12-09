@@ -15,7 +15,7 @@ import { selectRelevant121Suggestions } from './guide121.js';
 import { runFishingChore, runFarmingChore, runFlattenChore, breedAnimalsMacro, extractItemEnchants } from './chores.js';
 import { attachBodyLanguage } from './bodyLanguage.js';
 import { attachEventChatter } from './eventChatter.js';
-import { createMillenaireBuilder } from './millenaireBuilder.js';
+import { createMillenaireBuilder, computeGroundYOffset } from './millenaireBuilder.js';
 import { attachFoodGifter, getFoodsCatalog, giftMillenaireFood, matchFoodByQuery } from './millenaireFoods.js';
 import {
   syncPersonalKit,
@@ -1831,6 +1831,33 @@ function startBotSession() {
         return { ok: true, message: '已收到升级指令，猫猫正在检查附近建筑并准备扩建！' };
       }
 
+      // 兼容尚未重编的旧版 Paper 插件（旧公式 groundLevel + 1 会把带底座/地下室的锚点抬高 1 格）
+      const normalizeWandAnchorAndBox = (rawAnchor, rawBox, clickedPos, groundLevel) => {
+        const gl = Number.isFinite(Number(groundLevel)) ? Number(groundLevel) : -1;
+        const nextAnchor = rawAnchor ? { ...rawAnchor } : null;
+        const nextBox = rawBox ? { ...rawBox } : null;
+        if (
+          nextAnchor &&
+          clickedPos &&
+          Number.isFinite(Number(clickedPos.y)) &&
+          Number.isFinite(Number(nextAnchor.y)) &&
+          gl < 0
+        ) {
+          const clickedY = Math.floor(Number(clickedPos.y));
+          const expectedY = clickedY + computeGroundYOffset(gl);
+          const legacyY = clickedY + Math.min(0, gl + 1);
+          if (Math.floor(Number(nextAnchor.y)) === legacyY && legacyY !== expectedY) {
+            const deltaY = expectedY - legacyY;
+            nextAnchor.y = expectedY;
+            if (nextBox) {
+              if (Number.isFinite(Number(nextBox.minY))) nextBox.minY = Number(nextBox.minY) + deltaY;
+              if (Number.isFinite(Number(nextBox.maxY))) nextBox.maxY = Number(nextBox.maxY) + deltaY;
+            }
+          }
+        }
+        return { anchor: nextAnchor, box: nextBox };
+      };
+
       if (action === 'build_marvel') {
         if (payload.marvelWandAuthorized !== true || blueprintId !== 'norman_notre_dame') {
           return {
@@ -1845,8 +1872,9 @@ function startBotSession() {
           return { ok: false, error: 'marvel_blueprint_missing', message: '找不到奇观蓝图 norman_notre_dame' };
         }
         const worldName = String(payload.world || 'world');
-        const resolvedAnchor = anchor || { x: 0, y: 64, z: 0 };
-        const box = payload.box;
+        const normalizedMarvel = normalizeWandAnchorAndBox(anchor, payload.box, payload.clickedPos, marvelBp.ground_level);
+        const resolvedAnchor = normalizedMarvel.anchor || { x: 0, y: 64, z: 0 };
+        const box = normalizedMarvel.box;
         const rotSwap = facing === 'east' || facing === 'west';
         const rotW = rotSwap ? marvelBp.depth : marvelBp.width;
         const rotD = rotSwap ? marvelBp.width : marvelBp.depth;
@@ -1866,7 +1894,7 @@ function startBotSession() {
         runExclusiveTask('wand_marvel_build', (signal) =>
           millenaireBuilder.startBuild({
             blueprintId: 'norman_notre_dame',
-            anchor,
+            anchor: normalizedMarvel.anchor || anchor,
             facing,
             level: 0,
             player,
@@ -1922,8 +1950,9 @@ function startBotSession() {
           return { ok: false, message: `找不到蓝图 ${blueprintId}` };
         }
         const level = Number(payload.level || 0);
-        const box = payload.box;
-        const resolvedAnchor = anchor || { x: 0, y: 64, z: 0 };
+        const normalizedBuild = normalizeWandAnchorAndBox(anchor, payload.box, payload.clickedPos, bpMeta.ground_level);
+        const box = normalizedBuild.box;
+        const resolvedAnchor = normalizedBuild.anchor || { x: 0, y: 64, z: 0 };
         const protectedRegion = box
           ? {
               id: `${bpMeta.id}@${resolvedAnchor.x},${resolvedAnchor.y},${resolvedAnchor.z}`,
@@ -1944,7 +1973,7 @@ function startBotSession() {
         runExclusiveTask('wand_build', (signal) =>
           millenaireBuilder.startBuild({
             blueprintId: bpMeta.id,
-            anchor,
+            anchor: normalizedBuild.anchor || anchor,
             facing,
             level,
             player,
