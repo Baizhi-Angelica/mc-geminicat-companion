@@ -2,7 +2,8 @@
 param(
     [string]$Proxy = "",
     [switch]$SkipModelDownload,
-    [switch]$SkipPiExtensions
+    [switch]$SkipPiExtensions,
+    [switch]$SkipResourcePack
 )
 
 $ErrorActionPreference = "Stop"
@@ -15,7 +16,7 @@ if ($Proxy) {
     Write-Host "[代理] 已启用代理: $Proxy" -ForegroundColor DarkGray
 }
 
-Write-Host "`n[1/6] 检查运行环境..." -ForegroundColor Yellow
+Write-Host "`n[1/7] 检查运行环境..." -ForegroundColor Yellow
 Write-Host "  Node.js: $(node -v) (建议 >= v22.19.0)"
 Write-Host "  Python : $(python --version) (建议 >= 3.10)"
 
@@ -24,12 +25,12 @@ if (-not (Test-Path ".env")) {
     Write-Host "  已生成 .env，请填写 OWNER_USERNAME / MC_HOST / MC_PORT" -ForegroundColor Green
 }
 
-Write-Host "`n[2/6] 安装 bot (Mineflayer) Node.js 依赖..." -ForegroundColor Yellow
+Write-Host "`n[2/7] 安装 bot (Mineflayer) Node.js 依赖..." -ForegroundColor Yellow
 Push-Location "bot"
 npm install
 Pop-Location
 
-Write-Host "`n[3/6] 配置 gatekeeper (Python MediaPipe Decision Maker) 虚拟环境..." -ForegroundColor Yellow
+Write-Host "`n[3/7] 配置 gatekeeper (Python MediaPipe Decision Maker) 虚拟环境..." -ForegroundColor Yellow
 Push-Location "gatekeeper"
 if (-not (Test-Path ".venv")) {
     python -m venv .venv
@@ -39,7 +40,7 @@ if (-not (Test-Path ".venv")) {
 Pop-Location
 
 if (-not $SkipModelDownload) {
-    Write-Host "`n[4/6] 下载 EmbeddingGemma 2 270M 模型 (~165 MB)..." -ForegroundColor Yellow
+    Write-Host "`n[4/7] 下载 EmbeddingGemma 2 270M 模型 (~165 MB)..." -ForegroundColor Yellow
     New-Item -ItemType Directory -Force -Path "models" | Out-Null
     $modelFile = "models/embeddinggemma-2-text-270m.litertlm"
     if (-not (Test-Path $modelFile)) {
@@ -59,7 +60,7 @@ print('Downloaded to:', r'$modelFile')
 }
 
 if (-not $SkipPiExtensions) {
-    Write-Host "`n[5/6] 检查 agy CLI 与 pi 扩展..." -ForegroundColor Yellow
+    Write-Host "`n[5/7] 检查 agy CLI 与 pi 扩展..." -ForegroundColor Yellow
     if (-not (Get-Command agy -ErrorAction SilentlyContinue)) {
         Write-Host "  未检测到 agy CLI，可执行以下命令安装:" -ForegroundColor Magenta
         Write-Host "    irm https://antigravity.google/cli/install.ps1 | iex"
@@ -76,7 +77,26 @@ if (-not $SkipPiExtensions) {
     }
 }
 
-Write-Host "`n[6/6] 生成/刷新「开玩点这里」快捷启动脚本..." -ForegroundColor Yellow
+if (-not $SkipResourcePack) {
+    Write-Host "`n[6/7] 生成千年村庄 1.21.11 自定义方块与美食资源包 (Millenaire_Heritage_1.21.11.zip)..." -ForegroundColor Yellow
+    $RpScript = Join-Path $PSScriptRoot "bot\scriptsuild_millenaire_resourcepack.py"
+    $RpTarget = Join-Path $PSScriptRoot "开玩点这里\.minecraftesourcepacks\Millenaire_Heritage_1.21.11.zip"
+    if (Test-Path $RpTarget) {
+        Write-Host "  资源包已存在: $RpTarget" -ForegroundColor Green
+    } elseif (Test-Path $RpScript) {
+        $PyExe = if (Test-Path ".\gatekeeper\.venv\Scripts\python.exe") { ".\gatekeeper\.venv\Scripts\python.exe" } else { "python" }
+        $RpArgs = @($RpScript, "--download", "--no-update-registry", "--out", $RpTarget)
+        if ($Proxy) { $RpArgs += @("--proxy", $Proxy) }
+        try {
+            & $PyExe @RpArgs
+            Write-Host "  资源包已生成: $RpTarget (进游戏后请在 选项 -> 资源包 中启用)" -ForegroundColor Green
+        } catch {
+            Write-Host "  [提示] 资源包自动下载失败（可稍后手动运行 python bot\scripts\build_millenaire_resourcepack.py --download）: $($_.Exception.Message)" -ForegroundColor Yellow
+        }
+    }
+}
+
+Write-Host "`n[7/7] 生成/刷新「开玩点这里」快捷启动脚本..." -ForegroundColor Yellow
 $PlayDir = Join-Path $PSScriptRoot "开玩点这里"
 New-Item -ItemType Directory -Force -Path $PlayDir | Out-Null
 $Utf8NoBom = [System.Text.UTF8Encoding]::new($false)
