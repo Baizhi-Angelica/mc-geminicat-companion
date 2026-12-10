@@ -9,7 +9,15 @@
 [![MediaPipe](https://img.shields.io/badge/MediaPipe-1.3.0%20CPU-4285F4)](https://ai.google.dev/edge/mediapipe/solutions/guide)
 [![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](LICENSE)
 
-<img src="assets/skins/gemini_mc_skin_preview.png" width="240" alt="GeminiCat 紫发猫娘 3D 预览" />
+<p>
+  <img src="assets/cpm/gemini_cat_starry_dress_preview.png" width="760" alt="GeminiCat 3D 设定星空裙猫娘四视角预览" />
+</p>
+<p>
+  <img src="assets/cpm/gemini_cat_cpm_preview.png" width="760" alt="GeminiCat 3D 星空和服猫娘四视角预览" />
+</p>
+<p>
+  <sub>✨ 控制面板支持 <b>3D 设定星空裙</b> / <b>3D 星空和服</b> / <b>原版 2D Slim 皮肤</b> 一键三态切换 · 3D 骨骼拓扑与手绘质感参考自开源资源包 <a href="https://www.bilibili.com/video/BV1ax1XzNEHV">车万女仆·狐梦伴岁 (BV1ax1XzNEHV)</a></sub>
+</p>
 
 </div>
 
@@ -32,7 +40,7 @@
   - **1.21.11 回归老玩家贴心向导 + 现场合成送礼**：按发育阶段科普收纳袋（Bundle）、盾牌、营火、烟熏炉/高炉、避雷针、考古刷 & 狼铠、望远镜、自动合成器（Crafter）、试炼密室、苍白花园、快乐恶魂等，材料够时直接帮你合好递到你手里！
   - **自卫护卫与钓鱼出货报喜**：接入 `mineflayer-pvp` 自动穿戴防具举盾、血量健康反击近战怪、遇苦力怕立刻撤退；钓鱼兼容 1.21.11 Data Components，钓到附魔书或附魔工具立刻公屏报喜并写入长期记忆。
 - **🖥️ 独立桌面版「GeminiCat 控制面板」**：
-  - 零外部前端依赖，内置 **像素风 3D 互动 Slim 皮肤模型**（支持 360° 拖动查看、呼吸与干活摆臂动画）；
+  - 零外部前端依赖，内置 **双 3D 立体猫娘皮肤（星空和服 / 设定星空裙）+ 原版 2D 互动 Slim 皮肤** 一键三态切换与 `.cpmproject` 独立下载（支持 360° 拖动查看、呼吸与干活摆臂动画）；
   - 实时查看血量/饱食度、36 格背包与装备栏、共享箱库存、正在执行的计划时间轴；
   - 新增 **「🏰 村庄·语音·记忆」** 专页：一键发放营造权杖与选定建筑/升级施工、实时查看 3D 语音连接与 ASR 转写并试听 Mia 语音、追踪 64 铁装备晋级进度、浏览永久地标与拍摄第一人称体素视角；
   - 可视化配置主引擎与备用 API（含 DeepSeek / 智谱 GLM / Gemini / 小米 MiMo / 自定义端点，带一键测速连通）、开关陪伴功能、热调整巡检间隔、听觉距离与施工延迟；
@@ -70,6 +78,21 @@
   - **共同经历（Episodes）**：保留最近 40 条高价值冒险事件；
   - **当前情绪（Emotion）**：实时联动 `Mia` TTS 语气，并在 15 分钟后温柔自然回落。
 - **按需第一人称体素视觉**：平时零待机开销；当你在游戏里说「看看这个」或在控制面板点击拍照时，纯 JS 3D DDA 光线投射实时渲染 640×360 PNG 到 `data/last_vision.png`，并由 `mimo-v2.6-flash` 生成自然猫娘场景点评。
+
+### 7. 🎀 双 3D 立体猫娘皮肤（CPM）+ 12 套互动表情与动作
+- **双 3D 立体模型 + 原版 2D 一键三态切换**：基于开源资源包 [车万女仆 · 狐梦伴岁（BV1ax1XzNEHV）](https://www.bilibili.com/video/BV1ax1XzNEHV) 的专业 Blockbench 拓扑与手绘像素质感深度定制，完整保留蓝紫→粉紫渐变长发、右玫红/左琥珀金真异色瞳、4 套立体 3D 嘴型、发光四芒星发饰与纤细 5 节渐变猫尾：
+  - **方案 A · 3D 星空和服**（`assets/cpm/gemini_cat_model.cpmproject`，604 节点 + 13 组动画）：深靛蓝星空和服、纯白百褶围裙与紫色束腰蝴蝶结；
+  - **方案 B · 3D 设定星空裙**（`assets/cpm/gemini_cat_starry_dress.cpmproject`，415 节点 + 13 组动画）：严格还原角色原案——双侧小团子发髻、露脐星空短上衣、紫色交叉腰带、露肩分体宽袖、纯白百褶短裙 + 不对称金边罩裙、后侧双星空燕尾飘带（末端挂发光四芒星坠）、右腿星扣腿环、白色堆堆袜与幻彩厚底玛丽珍鞋；
+  - **原版 2D 皮肤回退**：在控制面板可随时一键切回原先的 2D Slim 猫娘皮肤（Bot 在线时自动发送 `/cpm setskin -r` 立即还原）。
+- **12 套服务端表情/动作联动**：Paper 端 `/geminicat_emote` 与 CPM 动画 1-to-1 对齐（`happy`、`starry`、`shy`、`sing`、`question`、`beg`、`offer`、`clean_ears`、`cry`、`angry`、`illness`、`sleepy`），随情绪和互动自动触发粒子、头顶气泡与 3D 表情动作。
+
+### 8. 🔥 下界安全探索 & 🪽 鞘翅飞行控制器（`netherSurvival.js` + `elytraFlight.js`）
+- **下界生存守护**：进入下界自动检测并穿戴黄金装备防止猪灵仇恨；一旦落入岩浆或着火，私服 OP 自动发放抗火药水并立刻饮用保命；内置下界传送门坐标记忆与安全避险。
+- **鞘翅飞行与零摔落保护**：支持鞘翅自动穿戴、起飞滑翔、烟花火箭加速与安全着陆；飞行期间自动为私服 Bot 开启 0 摔落伤害保护，长距离跨图探索更稳妥。
+
+### 9. 🍵 拟人化劳逸结合（`restScheduler.js`）
+- 连续工作 1 小时后（若当前没有跟随主人的任务），猫猫会温馨提醒「该喝点水看看远处啦，我也要休息一下」，随后自动 `/home` 回到基地进入 **10 分钟真·离线休息**。
+- 休息期间自动断开离线（不启动主脑、不接 ASR 语音、不回复任何消息），10 分钟后自动重新上线恢复陪伴。
 
 ---
 
@@ -190,10 +213,12 @@ cd mc-geminicat-companion
 mc-geminicat-companion/
 ├── AGENTS.md                 # AI Agent 全自动一键部署与实机验收手册
 ├── 0_GeminiCat控制面板.bat    # 开箱即用的桌面控制面板快捷启动入口
-├── assets/skins/             # 紫发猫娘 64x64 Slim 皮肤与 3D 预览图
+├── assets/cpm/               # 双 3D 立体猫娘 CPM 工程（星空和服 & 设定星空裙）、256x256 贴图与四视角预览图
+├── assets/skins/             # 紫发猫娘原版 64x64 Slim 皮肤与预览图
 ├── bot/src/
 │   ├── index.js              # 主循环、在/离线生命周期、自动 TP、共享箱/设家巡检、本地控制桥
 │   ├── bodyLanguage.js       # 0ms 本地肢体语言（眼神追踪/闲置张望/蹲起礼仪/点头摇头/出货蹦跳）
+│   ├── elytraFlight.js       # 鞘翅起飞/滑翔/烟花加速控制与飞行期零摔落保护
 │   ├── eventChatter.js       # 本地事件驱动轻度搭话（掉血/阵亡/雷雨/日落天亮，冷却+概率+限流）
 │   ├── plannerBridge.js      # agy / pi-agy-acp 主引擎 + DeepSeek/GLM/Gemini/MiMo/Custom 回退链
 │   ├── macros.js             # 砍树挖矿、烧矿、存取箱、平滑跟随与护卫宏
@@ -207,12 +232,17 @@ mc-geminicat-companion/
 │   ├── mimoSpeech.js         # 小米 MiMo ASR 语音识别与多模态/Mia TTS 底层模块
 │   ├── ttsProvider.js        # 可替换 TTS 语音合成抽象层（默认 disabled 关闭小米 TTS，支持 OpenAI/HTTP/MiMo 热切）
 │   ├── miningPartner.js      # 下矿搭档（低光插火把、岩浆深坑预警、动物繁殖）
+│   ├── netherSurvival.js     # 下界安全探索（金装防猪灵、掉岩浆 OP 自动抗火喝药、安全回程）
 │   ├── opKitManager.js       # OP 随身装备保护与满 64 铁自动晋级全套铁装备
 │   ├── recursiveCraft.js     # 通用配方树递归合成与工作台协同
+│   ├── restScheduler.js      # 拟人化 1 小时工作 -> 10 分钟回家离线休息调度器
 │   ├── structuredMemory.js   # 三分仓记忆（永久地标 / 40条共同经历 / 情绪语气衰减）
 │   ├── visionVlm.js          # 按需纯 JS 3D DDA 第一人称渲染 + mimo-v2.6-flash 视觉点评
 │   └── voiceChatClient.js    # Simple Voice Chat 2.6.27 UDP AES-128-GCM 音频收发、3D 距离门限、回声防护与打断
 ├── bot/scripts/
+│   ├── build_cpm_catgirl_assets.py      # 生成 3D 星空和服 CPM 模型与四视角光栅化预览图
+│   ├── build_cpm_starry_dress.py        # 生成 3D 设定星空裙 CPM 模型与四视角光栅化预览图
+│   ├── setup_cpm.py                     # 自动拉取/校验客户端与服务端 CPM 模组
 │   ├── build_millenaire_resourcepack.py # 自动从 millenaire.org 生成 1.21.11 千年方块与美食资源包
 │   ├── setup_shaders.py                 # 一键从 Modrinth 拉取 Iris/Sodium + Complementary Unbound/BSL 并写入流畅预设
 │   └── verify_all_systems.mjs           # 端到端与离线全量校验套件
@@ -239,6 +269,7 @@ mc-geminicat-companion/
 
 ---
 
-## 📄 开源协议
+## 📄 开源协议与致谢
 
-本项目基于 [MIT License](LICENSE) 开源，欢迎自由定制属于你的 Minecraft AI 伙伴！
+- 本项目基于 [MIT License](LICENSE) 开源，欢迎自由定制属于你的 Minecraft AI 伙伴！
+- **3D 猫娘模型开源致谢**：项目内置的两套 3D CPM 猫娘模型（星空和服 & 设定星空裙）的骨骼拓扑与手绘像素质感参考改编自车万女仆开源资源包《狐梦伴岁》——[B站原视频 BV1ax1XzNEHV](https://www.bilibili.com/video/BV1ax1XzNEHV)，特此感谢原作者的开源分享。
