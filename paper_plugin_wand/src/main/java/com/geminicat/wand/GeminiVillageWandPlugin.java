@@ -418,9 +418,18 @@ public final class GeminiVillageWandPlugin extends JavaPlugin implements Listene
             );
         }
 
-        // 方案二自动双联动：若服务端已安装 CustomPlayerModels 插件，同步触发 CPM 3D 骨骼与表情动画
-        if (Bukkit.getPluginManager().getPlugin("CustomPlayerModels") != null
-                || Bukkit.getPluginManager().getPlugin("CPM") != null) {
+        // 方案二自动双联动：兼容大小写检测服务端 CustomPlayerModels/CPM 插件或 /cpm 指令，同步触发 CPM 3D 骨骼与表情动画
+        boolean hasCpm = Bukkit.getPluginCommand("cpm") != null;
+        if (!hasCpm) {
+            for (org.bukkit.plugin.Plugin p : Bukkit.getPluginManager().getPlugins()) {
+                String pn = p.getName().toLowerCase(Locale.ROOT);
+                if (pn.contains("customplayermodels") || pn.equals("cpm")) {
+                    hasCpm = true;
+                    break;
+                }
+            }
+        }
+        if (hasCpm) {
             try {
                 Bukkit.dispatchCommand(Bukkit.getConsoleSender(), "cpm animate " + target.getName() + " " + emoteId);
             } catch (Exception ignored) {

@@ -647,21 +647,23 @@ def build_cpm_project_from_geo(geo: dict):
     }
 
     # 12 套与 /geminicat_emote & /cpm animate 精准对齐的 3D 表情/动作
+    # 同步驱动：3D 立体嘴型 + 眼睑开合(眯眼/眨眼/星星眼) + 眉毛情绪 + 头部歪头/点头 + 手臂动作 + 猫耳 + 纤细猫尾！
     emote_defs = {
-        "happy":      ("xiao",    2000, (4, 0, 10),   24),
-        "starry":     ("xiao",    2200, (10, 0, 16),  32),
-        "shy":        ("weixiao", 2400, (-12, 0, -16),10),
-        "sing":       ("xiao",    3000, (8, 0, 12),   26),
-        "question":   ("jingya",  2600, (10, 0, -10),  8),
-        "beg":        ("xiao",    2000, (8, 0, 14),   34),
-        "offer":      ("weixiao", 2000, (6, 0, 10),   18),
-        "clean_ears": ("weixiao", 2500, (-22, 0, -18),14),
-        "cry":        ("kongju",  3200, (-22, 0, -28), 4),
-        "angry":      ("kongju",  2200, (-16, 0, -22),28),
-        "illness":    ("kongju",  3000, (-26, 0, -32), 3),
-        "sleepy":     ("weixiao", 3500, (-14, 0, -18), 5),
+        # name: (mouth, dur, ear_rot, tail_swing, eye_scale_y, brow_z, head_rot1, head_rot2, larm_rot, rarm_rot)
+        "happy":      ("xiao",    2200, (6, 0, 12),    26, 0.28,  6,  (-6, 0, 5),   (4, 0, -5),   (-18, 0, -8),  (-18, 0, 8)),
+        "starry":     ("xiao",    2400, (12, 0, 18),   34, 1.15, 10,  (-8, 0, 4),   (-4, 0, -4),  (-58, 0, -16), (-58, 0, 16)),
+        "shy":        ("weixiao", 2600, (-14, 0, -18), 10, 0.42, -6,  (14, 8, 8),   (16, -8, -8), (-28, 12, 10), (-28, -12, -10)),
+        "sing":       ("xiao",    3000, (8, 0, 14),    28, 0.22,  5,  (-4, 10, 10), (-4, -10,-10),(-24, 0, -10), (-24, 0, 10)),
+        "question":   ("jingya",  2600, (12, 0, -12),   8, 1.12, 12,  (-4, 0, 18),  (-2, 0, 16),  (-12, 0, -4),  (-32, 0, 10)),
+        "beg":        ("xiao",    2400, (10, 0, 16),   34, 1.15,  8,  (-10, 0, 6),  (-10, 0, -6), (-62, 14, 12), (-62, -14, -12)),
+        "offer":      ("weixiao", 2400, (6, 0, 10),    18, 0.85,  4,  (4, 0, 0),    (2, 0, 0),    (-10, 0, 0),   (-72, -10, 4)),
+        "clean_ears": ("weixiao", 2600, (-22, 0, -20), 14, 0.34,  0,  (6, -10, -14),(8, -12, -16),(-8, 0, 0),    (-108, -14, 18)),
+        "cry":        ("kongju",  3200, (-24, 0, -30),  4, 0.20,-16,  (18, 4, 4),   (20, -4, -4), (-44, 16, 12), (-44, -16, -12)),
+        "angry":      ("kongju",  2400, (-18, 0, -24), 30, 0.72,-20,  (6, 8, 0),    (6, -8, 0),   (-16, 0, -22), (-16, 0, 22)),
+        "illness":    ("kongju",  3000, (-26, 0, -32),  3, 0.32,-14,  (14, 10, 10), (16, -10,-10),(-14, 0, 0),   (-14, 0, 0)),
+        "sleepy":     ("weixiao", 3500, (-16, 0, -20),  5, 0.14, -8,  (22, 0, 4),   (12, 0, -4),  (-6, 0, 0),    (-6, 0, 0)),
     }
-    for ename, (mouth_bone, dur, ear_rot, tswing) in emote_defs.items():
+    for ename, (mouth_bone, dur, ear_rot, tswing, eye_sy, brow_z, hrot1, hrot2, larm, rarm) in emote_defs.items():
         ex, ey, ez = ear_rot
         mouth_toggles = [
             comp("weixiao", show=(mouth_bone == "weixiao")),
@@ -669,16 +671,28 @@ def build_cpm_project_from_geo(geo: dict):
             comp("jingya",  show=(mouth_bone == "jingya")),
             comp("kongju",  show=(mouth_bone == "kongju")),
         ]
-        f1 = mouth_toggles + [
+        face_expr = [
+            comp("LeftEyelid",  scale=(1.0, eye_sy, 1.0)),
+            comp("RightEyelid", scale=(1.0, eye_sy, 1.0)),
+            comp("LeftEyebrow",  rot=(0, 0, brow_z)),
+            comp("RightEyebrow", rot=(0, 0, -brow_z)),
+        ]
+        f1 = mouth_toggles + face_expr + [
+            comp("Head", rot=hrot1),
+            comp("LeftArm", rot=larm),
+            comp("RightArm", rot=rarm),
             comp("Left_ear", rot=(ex, ey, ez)),
             comp("Right_ear", rot=(ex, -ey, -ez)),
             comp("CatTail1", rot=(4, tswing * 0.5, 0)),
             comp("CatTail2", rot=(4, tswing * 0.7, 0)),
             comp("CatTail3", rot=(6, tswing, 0)),
         ]
-        f2 = mouth_toggles + [
-            comp("Left_ear", rot=(ex * 0.6, ey, ez * 0.6)),
-            comp("Right_ear", rot=(ex * 0.6, -ey, -ez * 0.6)),
+        f2 = mouth_toggles + face_expr + [
+            comp("Head", rot=hrot2),
+            comp("LeftArm", rot=(larm[0] * 0.85, larm[1], larm[2])),
+            comp("RightArm", rot=(rarm[0] * 0.85, rarm[1], rarm[2])),
+            comp("Left_ear", rot=(ex * 0.65, ey, ez * 0.65)),
+            comp("Right_ear", rot=(ex * 0.65, -ey, -ez * 0.65)),
             comp("CatTail1", rot=(2, -tswing * 0.5, 0)),
             comp("CatTail2", rot=(2, -tswing * 0.7, 0)),
             comp("CatTail3", rot=(4, -tswing, 0)),

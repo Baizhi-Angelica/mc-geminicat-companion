@@ -2869,6 +2869,7 @@ function startBotSession() {
         const equipped = await equipBestArmor(bot, { preserveElytra: Boolean(elytraFlight?.getStatus?.()?.isFlying) });
         if (equipped && Date.now() - lastGiftThankAt > 15000 && isOwnerOnline()) {
           lastGiftThankAt = Date.now();
+          bodyLanguage?.trigger('happy');
           safeChat('收到新装备啦，已经穿上咯喵~');
         }
       } catch {
@@ -2879,9 +2880,13 @@ function startBotSession() {
 
   bot.on('entityHurt', (entity) => {
     if (entity === bot.entity) {
-      lastHurtAt = Date.now();
-      if ((bot.health ?? 20) <= 10) {
+      const nowHurt = Date.now();
+      const prevHurt = lastHurtAt;
+      lastHurtAt = nowHurt;
+      if ((bot.health ?? 20) <= 8) {
         bodyLanguage?.trigger('illness');
+      } else if (nowHurt - prevHurt >= 4000) {
+        bodyLanguage?.trigger('angry');
       }
     }
   });
@@ -2892,6 +2897,7 @@ function startBotSession() {
     const posText = pos ? `(${Math.round(pos.x)},${Math.round(pos.y)},${Math.round(pos.z)})` : '';
     const isDay = Boolean(bot.time?.isDay);
     console.log(`[MC] Bot 死亡于 ${posText} (isDay=${isDay}, lava=${lastDeathCauseWasLava})`);
+    scheduleSessionTimeout(() => bodyLanguage?.trigger('cry'), 4500);
     nightHomeBusy = false;
     guardMode = false;
     cancelActiveTask();
@@ -2966,6 +2972,7 @@ function startBotSession() {
       text.startsWith(ownerName) &&
       /(was slain|was shot|fell from|drowned|burned|blew up|hit the ground|tried to swim in lava|died)/i.test(text)
     ) {
+      bodyLanguage?.trigger('cry');
       const spokeViaChatter = eventChatter?.notifyOwnerDeath?.() || false;
       if (spokeViaChatter) {
         lastOwnerDeathTipAt = Date.now();
@@ -3022,6 +3029,17 @@ function startBotSession() {
         source,
       });
       return;
+    }
+
+    // 0.5 自然对话情绪自动联动 3D 表情（无需车万女仆 Mod，0ms 本地匹配、不阻塞对话）
+    if (isOwner(username)) {
+      if (/(可爱|漂亮|好看|好萌|真萌|乖乖|摸摸头|贴贴|喜欢你)/.test(cleanMsg)) {
+        bodyLanguage?.trigger('shy');
+      } else if (/(谢谢|感谢|真棒|辛苦|干得好|太强|最棒|爱你|厉害|牛逼|好耶)/.test(cleanMsg)) {
+        bodyLanguage?.trigger('happy');
+      } else if (/[？?]$|(吗|呢)[？?]?$/.test(cleanMsg) && cleanMsg.length <= 36) {
+        bodyLanguage?.trigger('question');
+      }
     }
 
     // 1. 毫秒级唤醒门控（Boolean）
