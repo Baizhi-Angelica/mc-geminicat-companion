@@ -380,6 +380,20 @@
       <div class="stage-hint" id="stage-hint">鼠标拖动可 360° 旋转查看猫猫</div>
     </div>
 
+    <div class="stat-box" style="margin-top:10px;display:flex;flex-direction:column;gap:6px;">
+      <div style="display:flex;align-items:center;justify-content:space-between;gap:8px;">
+        <div>
+          <b style="font-size:13px;">✨ 3D 立体猫娘皮肤 (CPM)</b>
+          <div id="skin-mode-desc" style="font-size:11px;opacity:.78;">当前：原先 2D Slim 皮肤</div>
+        </div>
+        <button class="btn sm" id="btn-toggle-3d-skin" onclick="toggle3DSkinMode()">开启 3D 皮肤</button>
+      </div>
+      <div style="font-size:11px;opacity:.7;display:flex;align-items:center;justify-content:space-between;gap:6px;flex-wrap:wrap;">
+        <span>灵感参考开源包：<a href="https://www.bilibili.com/video/BV1ax1XzNEHV" target="_blank" rel="noopener" style="color:#a78bfa;text-decoration:underline;">车万女仆·狐梦伴岁 (BV1ax1XzNEHV)</a></span>
+        <a href="/api/cpm_model.cpmproject" download style="color:#7dd3fc;text-decoration:underline;">下载 .cpmproject</a>
+      </div>
+    </div>
+
     <div class="vitals">
       <div class="stat-box">
         <div class="stat-label"><span>❤ 生命值</span><b id="val-hp">20/20</b></div>
@@ -889,11 +903,60 @@ function setInvTab(which) {
   document.getElementById('btn-inv-chest').classList.toggle('primary', which === 'chest');
 }
 
+let cpm3dSkinEnabled = false;
+
+function syncSkinModeUi(enabled, autoSwitchPreview = false) {
+  cpm3dSkinEnabled = Boolean(enabled);
+  const btn = document.getElementById('btn-toggle-3d-skin');
+  const desc = document.getElementById('skin-mode-desc');
+  const prevImg = document.getElementById('skin-preview-img');
+  if (btn) {
+    btn.textContent = cpm3dSkinEnabled ? '切回原先 2D 皮肤' : '开启 3D 皮肤';
+    btn.classList.toggle('primary', cpm3dSkinEnabled);
+  }
+  if (desc) {
+    desc.textContent = cpm3dSkinEnabled
+      ? '当前：精致 3D 立体猫娘模型（可随时恢复原皮肤）'
+      : '当前：原先 2D Slim 皮肤（关闭 3D 模型）';
+  }
+  if (prevImg) {
+    const targetSrc = cpm3dSkinEnabled ? '/api/cpm_preview.png' : '/api/skin_preview.png';
+    if (!prevImg.src.endsWith(targetSrc)) {
+      prevImg.src = targetSrc;
+    }
+  }
+  if (autoSwitchPreview) {
+    showPreviewPhoto = cpm3dSkinEnabled;
+    document.getElementById('mc-scene').style.display = showPreviewPhoto ? 'none' : 'flex';
+    document.getElementById('skin-preview-img').style.display = showPreviewPhoto ? 'block' : 'none';
+    document.getElementById('btn-skin-view').textContent = showPreviewPhoto ? '切换 2D 互动模型' : '切换预览图';
+    document.getElementById('stage-hint').style.display = showPreviewPhoto ? 'none' : 'block';
+  }
+}
+
+async function toggle3DSkinMode() {
+  const next = !cpm3dSkinEnabled;
+  try {
+    const res = await fetch('/api/skin_mode', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ enabled: next }),
+    });
+    const data = await res.json();
+    if (data && data.ok) {
+      syncSkinModeUi(data.cpm3dSkinEnabled, true);
+      if (typeof showToast === 'function') showToast(data.message || '皮肤模式已切换');
+    }
+  } catch (err) {
+    if (typeof showToast === 'function') showToast('切换 3D 皮肤失败: ' + err.message, true);
+  }
+}
+
 function toggleSkinView() {
   showPreviewPhoto = !showPreviewPhoto;
   document.getElementById('mc-scene').style.display = showPreviewPhoto ? 'none' : 'flex';
   document.getElementById('skin-preview-img').style.display = showPreviewPhoto ? 'block' : 'none';
-  document.getElementById('btn-skin-view').textContent = showPreviewPhoto ? '切换 3D 互动模型' : '切换 3D 预览图';
+  document.getElementById('btn-skin-view').textContent = showPreviewPhoto ? '切换 2D 互动模型' : '切换预览图';
   document.getElementById('stage-hint').style.display = showPreviewPhoto ? 'none' : 'block';
 }
 
@@ -1070,7 +1133,8 @@ function renderDashboard(data) {
   document.getElementById('meta-time').textContent = `${timeIcon} · ${distStr}`;
   document.getElementById('meta-home').textContent = b.base?.home ? `(${b.base.home.x}, ${b.base.home.y}, ${b.base.home.z})` : '尚未设家';
   document.getElementById('meta-chests').textContent = `${(b.base?.sharedChests || []).length} 处`;
-  document.getElementById('meta-engine').textContent = `${b.planner?.lastBackend || config.plannerBackend} (${b.planner?.lastModel || config.plannerModel})`;
+  if (cfg && typeof cfg.cpm3dSkinEnabled === 'boolean') syncSkinModeUi(cfg.cpm3dSkinEnabled, false);
+    document.getElementById('meta-engine').textContent = `${b.planner?.lastBackend || config.plannerBackend} (${b.planner?.lastModel || config.plannerModel})`;
 
   // Plan timeline
   const planBadge = document.getElementById('plan-status-badge');

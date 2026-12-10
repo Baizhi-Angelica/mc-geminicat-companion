@@ -1,11 +1,15 @@
 #!/usr/bin/env python3
 """
-生成 GeminiCat 全立体精雕二次元猫娘 CPM 模型资产（官方 CPM v1 完整兼容规范）：
-- assets/cpm/gemini_cat_cpm_texture.png (128x128 精绘异色瞳基底 + 8套透明面部表情层)
-- assets/cpm/gemini_cat_model.cpmproject (官方 CPM v1 规范 ZIP：含立体多层猫耳、三层刘海与呆毛、
-  5束渐变波浪长后发、双丸子头+发光四芒星发饰、立体喇叭魔法袖、6片外扩百褶裙+星纹外裙、
-  双条星辰燕尾飘带、白色堆堆袜+幻彩厚底短靴、纤细5节S型渐变猫尾、待机呼吸摆尾动画+12套情绪动作)
-- assets/cpm/gemini_cat_cpm_preview.png (基于真实 3D 模型骨骼树的多角度光影渲染预览图 + 8表情特写)
+生成 GeminiCat 精致纤细版全立体二次元猫娘 CPM 模型资产（官方 CPM v1 完整兼容规范）：
+- 体型比例与多层发丝/表情美学参考开源资源包《狐梦伴岁》（车万女仆）：
+  https://www.bilibili.com/video/BV1ax1XzNEHV
+- 产出文件：
+  1. assets/cpm/gemini_cat_cpm_texture.png (256x256：16x16 高清像素异色瞳面部 + 8 套 16x16 高清表情层)
+  2. assets/cpm/gemini_cat_model.cpmproject (官方 CPM v1 规范 ZIP：隐藏原版粗壮四肢躯干，
+     以纤细二次元比例重塑立体猫耳、5缕轻薄刘海、呆毛、3段尖梢鬓发、7束柔顺渐变波浪长后发、
+     双丸子头+发光四芒星发饰、收腰星空上衣、流线型A字百褶裙、微喇魔法袖、贴合白色堆堆袜、
+     幻彩厚底短靴、纤细5节S型渐变猫尾，含待机呼吸摆尾动画与12组情绪表情动作)
+  3. assets/cpm/gemini_cat_cpm_preview.png (基于真实 3D 骨骼树的深色影棚多角度光影渲染预览图 + 8套16x16高清表情)
 
 用法:
   python3 bot/scripts/build_cpm_catgirl_assets.py
@@ -18,42 +22,46 @@ import numpy as np
 from PIL import Image, ImageDraw
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
-BASE_SKIN_PATH = REPO_ROOT / "assets" / "skins" / "gemini_mc_skin_slim.png"
 CPM_DIR = REPO_ROOT / "assets" / "cpm"
 TEXTURE_OUT = CPM_DIR / "gemini_cat_cpm_texture.png"
 PROJECT_OUT = CPM_DIR / "gemini_cat_model.cpmproject"
 PREVIEW_OUT = CPM_DIR / "gemini_cat_cpm_preview.png"
 
+# 开源灵感参考出处（车万女仆《狐梦伴岁》）
+CREDIT_SOURCE_URL = "https://www.bilibili.com/video/BV1ax1XzNEHV"
+
 # =============================================================================
-# 1. 调色板（取自紫发异色瞳猫娘原案，针对 3D 光影层次优化）
+# 1. 精致柔和二次元调色板（取自紫发异色瞳猫娘原案）
 # =============================================================================
 PAL = {
-    "hair_top": "7C96F8",       # 顶部蓝紫
-    "hair_mid": "9B8BF8",       # 中段薰衣草紫
-    "hair_low": "C88CF9",       # 下段浅紫粉
-    "hair_tip": "F0A8FF",       # 发梢梦幻粉紫
-    "hair_hi":  "AABDFD",       # 发丝高光
-    "hair_sh":  "5E70CC",       # 发丝阴影
-    "ear_out":  "7D95F5",       # 猫耳外侧蓝紫
-    "ear_tip":  "697EE0",       # 猫耳尖深蓝紫
-    "ear_in":   "F9C4DF",       # 猫耳粉白内耳
-    "ear_fluff":"FFF2F8",       # 耳内白绒毛
-    "star_gold":"F7D87C",       # 四芒星金边
-    "star_core":"C6B2FF",       # 四芒星紫晶核
-    "star_cyan":"94E2FF",       # 四芒星冰蓝高光
-    "navy":     "282757",       # 星空深靛蓝服饰
-    "navy_hi":  "3B3A78",       # 靛蓝亮部
-    "purple":   "9666F2",       # 紫色束腰/飘带渐变
-    "white":    "F9F8FF",       # 纯白裙摆/堆堆袜/荷叶袖口
-    "white_sh": "E2DFF4",       # 白色褶皱阴影
-    "skin":     "FFE5D9",       # 柔和白皙肤色
-    "sole":     "9ED6FF",       # 幻彩厚底鞋底
-    "sole_hi":  "E3B0FF",       # 幻彩鞋底紫粉边
-    "tail_1":   "7B95F2",       # 猫尾第1节 蓝紫
-    "tail_2":   "968CF5",       # 猫尾第2节 紫蓝
-    "tail_3":   "B68BF8",       # 猫尾第3节 薰衣草粉
-    "tail_4":   "D894FB",       # 猫尾第4节 梦幻浅粉
-    "tail_5":   "F4B2FF",       # 猫尾尖 樱花粉紫
+    "hair_top":  "7E96F7",   # 顶发柔蓝紫
+    "hair_hi":   "AABCFD",   # 发丝高光蓝紫
+    "hair_mid":  "9F8CF8",   # 中段薰衣草紫
+    "hair_low":  "CB8EF9",   # 下段浅紫粉
+    "hair_tip":  "F2AEFF",   # 发梢梦幻樱花粉紫
+    "hair_dark": "5867BD",   # 发底暗影
+    "ear_out":   "8096F5",   # 猫耳外侧蓝紫
+    "ear_tip":   "4B468C",   # 猫耳尖深紫（精致显轮廓）
+    "ear_in":    "FBCBE3",   # 猫耳暖粉内耳
+    "ear_fluff": "FFF5FA",   # 耳内柔白绒毛
+    "star_gold": "F8DC82",   # 四芒星淡金边
+    "star_core": "C9B5FF",   # 四芒星紫晶核
+    "star_cyan": "9BE6FF",   # 四芒星冰蓝高光
+    "navy":      "272654",   # 星空深靛蓝服饰
+    "navy_hi":   "3A3976",   # 靛蓝亮部
+    "purple":    "9668F2",   # 紫色束腰丝带
+    "purple_hi": "BA96FF",   # 丝带亮部
+    "white":     "FAF9FF",   # 纯白裙摆/堆堆袜/荷叶袖口
+    "white_sh":  "E5E2F5",   # 白色百褶阴影
+    "skin":      "FFE6DA",   # 清透白皙肤色
+    "skin_sh":   "F4CBB9",   # 颈部柔和阴影
+    "sole":      "9EE0FF",   # 幻彩厚底鞋底
+    "sole_hi":   "E8B6FF",   # 幻彩紫粉鞋边
+    "tail_1":    "7D96F3",   # 猫尾第1节 蓝紫
+    "tail_2":    "988DF6",   # 猫尾第2节 紫蓝
+    "tail_3":    "B98CF8",   # 猫尾第3节 薰衣草粉
+    "tail_4":    "DB96FB",   # 猫尾第4节 梦幻浅粉
+    "tail_5":    "F6B8FF",   # 猫尾尖 樱花粉紫
 }
 
 
@@ -67,147 +75,216 @@ def vec3(x=0.0, y=0.0, z=0.0):
 
 
 # =============================================================================
-# 2. 生成 128x128 CPM 扩展贴图（优化基底 + 8 套面部表情覆层）
+# 2. 生成 256x256 高清像素贴图（16x16 精致二次元异色瞳面部 + 8 套 16x16 高清表情）
 # =============================================================================
 def build_cpm_texture() -> Image.Image:
-    canvas = Image.new("RGBA", (128, 128), (0, 0, 0, 0))
-    if BASE_SKIN_PATH.exists():
-        base = Image.open(BASE_SKIN_PATH).convert("RGBA")
-        canvas.paste(base, (0, 0))
-
+    """
+    256x256 高清 CPM 贴图：
+    - (0, 0) ~ (63, 63): 16x16 头部标准盒 UV（CPM textureSize=2 对应 8x8 头部的 2 倍像素密度！）
+      其中正面脸位于 (16, 16) ~ (31, 31)（完整 16x16 高清动漫脸！）
+    - (0, 80) ~ (159, 95): 8 套 16x16 透明高清面部表情叠加层（每套占 20px 宽，y=80..95）
+    """
+    canvas = Image.new("RGBA", (256, 256), (0, 0, 0, 0))
     px = canvas.load()
-    skin_tone = hex_rgba("#FFE5D9")
-    blush_soft = hex_rgba("#FF8EB3", 175)
-    blush_deep = hex_rgba("#FF6294", 225)
-    eye_line = hex_rgba("#463266")
-    eye_pink = hex_rgba("#EC4899")
-    eye_gold = hex_rgba("#F5B731")
-    star_hi = hex_rgba("#FFF59D")
-    mouth_pink = hex_rgba("#E86A8C")
-    mouth_open = hex_rgba("#FF9CB6")
-    tear_blue = hex_rgba("#7CE2FF")
+
+    def fill(x0, y0, w, h, col):
+        for y in range(y0, y0 + h):
+            for x in range(x0, x0 + w):
+                if 0 <= x < 256 and 0 <= y < 256:
+                    px[x, y] = col
+
+    skin = hex_rgba("#FFE6DA")
+    skin_hi = hex_rgba("#FFF0E8")
+    skin_sh = hex_rgba("#F4CCBA")
+    hair_top = hex_rgba("#7E96F7")
+    hair_mid = hex_rgba("#9F8CF8")
+    brow_col = hex_rgba("#5A4A88")
+    lash_col = hex_rgba("#38265C")
+    white = hex_rgba("#FFFFFF")
+
+    # 异色瞳调色（右眼玫瑰粉渐变，左眼琥珀金渐变）
+    pink_dark = hex_rgba("#B51B67")
+    pink_mid  = hex_rgba("#EC4899")
+    pink_hi   = hex_rgba("#FFA4D4")
+    gold_dark = hex_rgba("#C46D0E")
+    gold_mid  = hex_rgba("#F5B731")
+    gold_hi   = hex_rgba("#FFF29C")
+
+    blush_1 = hex_rgba("#FF9BB8", 130)
+    blush_2 = hex_rgba("#FF7BA4", 190)
+    blush_deep = hex_rgba("#FF5E92", 225)
+    mouth_line = hex_rgba("#D66284")
+    mouth_in = hex_rgba("#FF9EB8")
+    tear_1 = hex_rgba("#8BE8FF")
+    tear_2 = hex_rgba("#D6F8FF")
     angry_red = hex_rgba("#FF4D6D")
 
-    # 精修正面脸颊微红与高光（保持原案异色瞳：右眼玫瑰粉、左眼琥珀金）
-    # 脸部区域在 (8, 8) ~ (15, 15)
-    def set_face(dx, dy, col):
-        px[8 + dx, 8 + dy] = col
+    # 填充头部六面基础色（textureSize=2 时：顶/底/左/前/右/后为 16x16 块）
+    fill(0, 0, 64, 32, hair_top)       # 默认头发色包裹头顶/侧面/后脑
+    fill(16, 16, 16, 16, skin)         # 正面脸部底色 (16..31, 16..31)
+    fill(32, 0, 16, 16, skin_sh)       # 下巴底面肤色
 
-    # 确保清透肌肤底色与清澈异色瞳
-    for y in range(2, 8):
-        for x in range(0, 8):
-            set_face(x, y, skin_tone)
-    # 额头刘海过渡
-    for x in range(8):
-        set_face(x, 0, hex_rgba("#7C96F8"))
-        set_face(x, 1, hex_rgba("#8A9DF9"))
-    set_face(0, 2, hex_rgba("#8A9DF9"))
-    set_face(3, 2, hex_rgba("#8A9DF9"))
-    set_face(7, 2, hex_rgba("#8A9DF9"))
-    # 右眼 (dx=1..2, dy=4..5) 玫瑰粉异色瞳 + 白色星光高光
-    set_face(1, 3, eye_line)
-    set_face(2, 3, eye_line)
-    set_face(1, 4, hex_rgba("#FFFFFF"))
-    set_face(2, 4, eye_pink)
-    set_face(1, 5, eye_pink)
-    set_face(2, 5, hex_rgba("#FF8EC6"))
-    # 左眼 (dx=5..6, dy=4..5) 琥珀金异色瞳 + 白色星光高光
-    set_face(5, 3, eye_line)
-    set_face(6, 3, eye_line)
-    set_face(5, 4, eye_gold)
-    set_face(6, 4, hex_rgba("#FFFFFF"))
-    set_face(5, 5, hex_rgba("#FFE07A"))
-    set_face(6, 5, eye_gold)
-    # 浅浅腮红与可爱小嘴
-    set_face(0, 6, hex_rgba("#FFC6D6"))
-    set_face(7, 6, hex_rgba("#FFC6D6"))
-    set_face(3, 6, mouth_pink)
-    set_face(4, 6, mouth_pink)
+    def set_face(x, y, col):
+        px[16 + x, 16 + y] = col
 
-    # 8 套 8x8 透明面部表情叠加层（放在 y=64 行，每套占 10px 宽，uv 映射清晰）
-    def draw_expr(slot_idx: int, pixels: dict):
-        ox = slot_idx * 10
-        oy = 64
-        for (dx, dy), col in pixels.items():
-            px[ox + dx, oy + dy] = col
+    # 额头轻盈刘海投影与发际线 (y=0..4)
+    for x in range(16):
+        set_face(x, 0, hair_top)
+        set_face(x, 1, hair_top)
+        set_face(x, 2, hair_mid if x in (1, 2, 6, 7, 8, 9, 13, 14) else skin_sh)
+    for x in (0, 1, 7, 8, 14, 15):
+        set_face(x, 3, hair_mid)
+    for x in range(2, 14):
+        if px[16 + x, 16 + 3] == skin:
+            set_face(x, 3, skin_sh)
 
-    # 0: happy (温柔眯眼笑 ^ ^ + 浅红晕)
-    draw_expr(0, {
-        (1, 3): skin_tone, (2, 3): skin_tone, (5, 3): skin_tone, (6, 3): skin_tone,
-        (1, 4): skin_tone, (2, 4): eye_line,  (5, 4): eye_line,  (6, 4): skin_tone,
-        (1, 5): eye_line,  (2, 5): skin_tone, (5, 5): skin_tone, (6, 5): eye_line,
-        (0, 6): blush_soft, (1, 6): blush_soft, (6, 6): blush_soft, (7, 6): blush_soft,
-        (3, 6): mouth_pink, (4, 6): mouth_pink, (3, 7): mouth_open, (4, 7): mouth_open,
-    })
+    # 精致眉毛 (y=5)
+    for x in (2, 3, 4):
+        set_face(x, 5, brow_col)
+    for x in (11, 12, 13):
+        set_face(x, 5, brow_col)
 
-    # 1: shy (大片红晕害羞 + 微微撇嘴)
-    draw_expr(1, {
-        (0, 6): blush_deep, (1, 6): blush_deep, (2, 6): blush_soft,
-        (5, 6): blush_soft, (6, 6): blush_deep, (7, 6): blush_deep,
-        (3, 6): skin_tone, (4, 6): skin_tone,
-        (3, 7): mouth_pink, (4, 7): mouth_pink,
-    })
+    # 右眼 (x=2..5, y=7..10)：大而清澈的玫瑰粉异色瞳 + 弧形睫毛 + 双白色高光
+    for x in (1, 2, 3, 4, 5):
+        set_face(x, 7, lash_col)
+    set_face(2, 8, white);     set_face(3, 8, pink_dark); set_face(4, 8, pink_dark); set_face(5, 8, white)
+    set_face(2, 9, pink_mid);  set_face(3, 9, pink_mid);  set_face(4, 9, pink_dark); set_face(5, 9, pink_mid)
+    set_face(2, 10, pink_hi);  set_face(3, 10, pink_hi);  set_face(4, 10, pink_mid); set_face(5, 10, white)
+    set_face(2, 8, white)  # 主高光
 
-    # 2: starry (发光星星眼 + 开心大笑)
-    draw_expr(2, {
-        (1, 4): eye_pink, (2, 4): star_hi, (1, 5): star_hi, (2, 5): eye_pink,
-        (5, 4): star_hi, (6, 4): eye_gold, (5, 5): eye_gold, (6, 5): star_hi,
-        (0, 6): blush_soft, (1, 6): blush_soft, (6, 6): blush_soft, (7, 6): blush_soft,
-        (3, 6): mouth_pink, (4, 6): mouth_pink, (3, 7): mouth_open, (4, 7): mouth_open,
-    })
+    # 左眼 (x=10..13, y=7..10)：暖琥珀金异色瞳 + 弧形睫毛 + 双白色高光
+    for x in (10, 11, 12, 13, 14):
+        set_face(x, 7, lash_col)
+    set_face(10, 8, white);    set_face(11, 8, gold_dark); set_face(12, 8, gold_dark); set_face(13, 8, white)
+    set_face(10, 9, gold_mid); set_face(11, 9, gold_dark); set_face(12, 9, gold_mid);  set_face(13, 9, gold_mid)
+    set_face(10, 10, white);   set_face(11, 10, gold_mid); set_face(12, 10, gold_hi);  set_face(13, 10, gold_hi)
 
-    # 3: question (呆萌惊讶 + 小 O 嘴)
-    draw_expr(3, {
-        (1, 4): hex_rgba("#FFFFFF"), (2, 4): eye_pink, (1, 5): eye_pink, (2, 5): hex_rgba("#FFFFFF"),
-        (5, 4): eye_gold, (6, 4): hex_rgba("#FFFFFF"), (5, 5): hex_rgba("#FFFFFF"), (6, 5): eye_gold,
-        (3, 6): mouth_pink, (4, 6): mouth_pink, (3, 7): mouth_pink,
-    })
+    # 眼下淡淡柔粉腮红 (y=11..12)
+    for x in (1, 2, 3, 12, 13, 14):
+        set_face(x, 11, hex_rgba("#FFD0DE"))
+    set_face(2, 12, hex_rgba("#FFD9E4"))
+    set_face(13, 12, hex_rgba("#FFD9E4"))
 
-    # 4: sing (开心眯眼唱歌)
-    draw_expr(4, {
-        (1, 3): skin_tone, (2, 3): skin_tone, (5, 3): skin_tone, (6, 3): skin_tone,
-        (1, 4): skin_tone, (2, 4): eye_line,  (5, 4): eye_line,  (6, 4): skin_tone,
-        (1, 5): eye_line,  (2, 5): skin_tone, (5, 5): skin_tone, (6, 5): eye_line,
-        (0, 6): blush_soft, (7, 6): blush_soft,
-        (3, 6): mouth_pink, (4, 6): mouth_pink, (3, 7): mouth_open, (4, 7): mouth_open,
-    })
+    # 鼻尖微高光 & 可爱小猫微笑嘴 (y=13..14)
+    set_face(7, 11, skin_hi); set_face(8, 11, skin_hi)
+    set_face(6, 13, mouth_line); set_face(7, 14, mouth_line); set_face(8, 14, mouth_line); set_face(9, 13, mouth_line)
 
-    # 5: cry (委屈眼泪汪汪)
-    draw_expr(5, {
-        (1, 3): eye_line, (2, 3): skin_tone, (5, 3): skin_tone, (6, 3): eye_line,
-        (1, 5): tear_blue, (1, 6): tear_blue,
-        (6, 5): tear_blue, (6, 6): tear_blue,
-        (3, 6): skin_tone, (4, 6): skin_tone,
-        (3, 7): eye_line, (4, 7): eye_line,
-    })
+    # ---------- 8 套 16x16 高清透明表情叠加层（y=80..95，每套步进 20px） ----------
+    def draw_expr(slot_idx: int, fn):
+        ox = slot_idx * 20
+        oy = 80
+        def p(x, y, col):
+            px[ox + x, oy + y] = col
+        def clear_eyes():
+            for yy in range(6, 11):
+                for xx in range(1, 6):
+                    p(xx, yy, skin)
+                for xx in range(10, 15):
+                    p(xx, yy, skin)
+        def clear_mouth():
+            for yy in range(12, 16):
+                for xx in range(5, 11):
+                    p(xx, yy, skin)
+        fn(p, clear_eyes, clear_mouth)
 
-    # 6: angry (气鼓鼓倒八字眉)
-    draw_expr(6, {
-        (1, 3): eye_line, (2, 4): eye_line,
-        (5, 4): eye_line, (6, 3): eye_line,
-        (0, 6): blush_soft, (7, 6): blush_soft,
-        (3, 6): angry_red, (4, 6): angry_red,
-    })
+    # 0: happy (温柔弯弯笑眼 ^ ^ + 开心张嘴 + 腮红)
+    def e_happy(p, ce, cm):
+        ce(); cm()
+        # 弯弯笑眼弧线
+        for x, y in [(1, 9), (2, 8), (3, 8), (4, 8), (5, 9), (10, 9), (11, 8), (12, 8), (13, 8), (14, 9)]:
+            p(x, y, lash_col)
+        for x in (1, 2, 3, 12, 13, 14):
+            p(x, 11, blush_2)
+        for x in (6, 7, 8, 9):
+            p(x, 13, mouth_line)
+        p(7, 14, mouth_in); p(8, 14, mouth_in)
 
-    # 7: sleepy (困倦闭眼打盹)
-    draw_expr(7, {
-        (1, 3): skin_tone, (2, 3): skin_tone, (5, 3): skin_tone, (6, 3): skin_tone,
-        (1, 4): skin_tone, (2, 4): skin_tone, (5, 4): skin_tone, (6, 4): skin_tone,
-        (1, 5): eye_line,  (2, 5): eye_line,  (5, 5): eye_line,  (6, 5): eye_line,
-        (3, 6): skin_tone, (4, 6): skin_tone,
-        (3, 7): mouth_pink,
-    })
+    # 1: shy (大片羞涩红晕 + 微微抿嘴)
+    def e_shy(p, ce, cm):
+        cm()
+        for x in range(1, 6):
+            p(x, 11, blush_deep); p(x, 12, blush_1)
+        for x in range(10, 15):
+            p(x, 11, blush_deep); p(x, 12, blush_1)
+        p(7, 13, mouth_line); p(8, 13, mouth_line)
+
+    # 2: starry (闪亮星星眼 + 惊喜大笑)
+    def e_starry(p, ce, cm):
+        cm()
+        star_y = hex_rgba("#FFF799")
+        # 右眼中央四芒星
+        for x, y in [(3, 8), (2, 9), (3, 9), (4, 9), (3, 10)]:
+            p(x, y, star_y)
+        p(3, 9, white)
+        # 左眼中央四芒星
+        for x, y in [(12, 8), (11, 9), (12, 9), (13, 9), (12, 10)]:
+            p(x, y, star_y)
+        p(12, 9, white)
+        for x in (1, 2, 3, 12, 13, 14):
+            p(x, 11, blush_2)
+        for x in (6, 7, 8, 9):
+            p(x, 12, mouth_line)
+        for x in (6, 7, 8, 9):
+            p(x, 13, mouth_in)
+        p(7, 14, mouth_in); p(8, 14, mouth_in)
+
+    # 3: question (呆萌睁大异色瞳 + 小 O 嘴)
+    def e_question(p, ce, cm):
+        cm()
+        p(3, 8, white); p(12, 8, white)
+        p(7, 13, mouth_line); p(8, 13, mouth_line)
+        p(7, 14, mouth_in);   p(8, 14, mouth_line)
+
+    # 4: sing (开心眯眼哼歌，大圆笑口)
+    def e_sing(p, ce, cm):
+        ce(); cm()
+        for x, y in [(1, 8), (2, 9), (3, 9), (4, 8), (11, 8), (12, 9), (13, 9), (14, 8)]:
+            p(x, y, lash_col)
+        for x in (1, 2, 13, 14):
+            p(x, 11, blush_2)
+        for x in (6, 7, 8, 9):
+            p(x, 12, mouth_line); p(x, 13, mouth_in)
+        p(7, 14, mouth_in); p(8, 14, mouth_in)
+
+    # 5: cry (委屈八字眉 + 亮晶晶泪滴)
+    def e_cry(p, ce, cm):
+        cm()
+        for x, y in [(1, 6), (2, 5), (3, 5), (12, 5), (13, 5), (14, 6)]:
+            p(x, y, brow_col)
+        for y in (10, 11, 12):
+            p(2, y, tear_1); p(3, y, tear_2 if y == 10 else tear_1)
+            p(13, y, tear_1); p(12, y, tear_2 if y == 10 else tear_1)
+        p(6, 14, lash_col); p(7, 13, lash_col); p(8, 13, lash_col); p(9, 14, lash_col)
+
+    # 6: angry (气鼓鼓倒八字眉 + 鼓腮小嘴)
+    def e_angry(p, ce, cm):
+        cm()
+        for x, y in [(2, 5), (3, 6), (4, 6), (5, 7), (10, 7), (11, 6), (12, 6), (13, 5)]:
+            p(x, y, lash_col)
+        for x in (1, 2, 13, 14):
+            p(x, 11, blush_deep)
+        p(6, 13, angry_red); p(7, 13, angry_red); p(8, 13, angry_red); p(9, 13, angry_red)
+
+    # 7: sleepy (安详闭眼 + 软萌小嘴)
+    def e_sleepy(p, ce, cm):
+        ce(); cm()
+        for x in (1, 2, 3, 4, 5, 10, 11, 12, 13, 14):
+            p(x, 9, lash_col)
+        p(7, 13, mouth_line); p(8, 13, mouth_line)
+
+    for idx, fn in enumerate([e_happy, e_shy, e_starry, e_question, e_sing, e_cry, e_angry, e_sleepy]):
+        draw_expr(idx, fn)
 
     return canvas
 
 
 # =============================================================================
-# 3. CPM 官方 v1 骨骼构建工具
+# 3. CPM 官方 v1 骨骼构建器
 # =============================================================================
 class CpmBuilder:
     def __init__(self):
         self._next_id = 1001
-        self.ids = {}  # name -> storeID
+        self.ids = {}
 
     def alloc_id(self, name: str) -> int:
         sid = self._next_id
@@ -263,7 +340,7 @@ class CpmBuilder:
             node["children"] = children
         return node
 
-    def root(self, part_id: str, children, show=True):
+    def root(self, part_id: str, children, show=False):
         return {
             "id": part_id,
             "show": show,
@@ -279,137 +356,116 @@ class CpmBuilder:
         }
 
 
-def build_sculpted_catgirl_config():
+def build_delicate_catgirl_config():
     """
-    构建全立体二次元猫娘 CPM v1 config.json：
-    - 头部：多层尖猫耳 + 呆毛 + 3层刘海 + 2条弯曲鬓发 + 双丸子头 + 发光四芒星发饰 + 5束3段渐变波浪长后发 + 8套表情层
-    - 身体：星空立领 + 发光胸口四芒星 + 紫色束腰丝带 + 6片外扩百褶白裙 + 靛蓝金边星纹外裙 + 双条燕尾星辰飘带 + 纤细5节渐变猫尾
-    - 双臂：立体靛蓝金边宽喇叭魔法袖 + 白色荷叶袖口
-    - 双腿：右腿腿环 + 立体蓬松白色堆堆袜 + 幻彩厚底星光短靴
+    参考《狐梦伴岁》精致二次元人体比例重塑的全立体猫娘 CPM v1 模型：
+    - 隐藏全部粗壮原版方块身体/四肢/头（root show=False），改用纤细优雅二次元比例：
+      * 精致头身比：7.2x7.0x7.0 头部（16x16 高清动漫脸）+ 1.8x1.4x1.8 纤细脖颈
+      * 收腰上身：5.0x4.3x2.8 星空上衣 + 4.2x2.0x2.4 纤细小蛮腰 + 紫色束腰蝴蝶结
+      * 流线 A 字裙：两层贴合式白色百褶短裙 + 轻薄 0.32px 靛蓝金边星纹外裙片 + 纤细燕尾飘带
+      * 轻盈双臂：1.75px 纤细手臂 + 温柔微喇 2.45px 魔法荷叶袖口 + 精致小手
+      * 修长双腿：2.15px 纤细大腿（右腿细腿环）+ 贴合白色堆堆袜 + 精致幻彩厚底短靴
+      * 轻薄发丝与猫耳：0.38~0.6px 轻薄刘海、3段尖梢鬓发、7束柔顺渐变波浪长后发、尖翘深紫耳尖猫耳、纤细5节猫尾
     """
     b = CpmBuilder()
 
-    # ---------- 立体尖猫耳（每只由外耳基座+中段+尖梢+粉白内耳+绒毛组成） ----------
-    def make_ear(side: str):
-        s = 1 if side == "Left" else -1
-        return b.cube(
-            f"{side}_ear",
-            size=(2.6, 2.2, 1.3),
-            offset=(-1.3, -2.1, -0.65),
-            pos=(s * 2.9, -7.7, -0.4),
-            rot=(8.0, -s * 14.0, s * 20.0),
-            color=PAL["ear_out"],
-            children=[
-                b.cube(
-                    f"{side}_ear_mid",
-                    size=(1.9, 1.6, 1.05),
-                    offset=(-0.95, -1.5, -0.52),
-                    pos=(0.0, -2.0, 0.05),
-                    rot=(4.0, 0.0, -s * 4.0),
-                    color=PAL["ear_out"],
-                    children=[
-                        b.cube(
-                            f"{side}_ear_tip",
-                            size=(1.1, 1.1, 0.75),
-                            offset=(-0.55, -1.0, -0.37),
-                            pos=(0.0, -1.45, 0.05),
-                            rot=(5.0, 0.0, -s * 4.0),
-                            color=PAL["ear_tip"],
-                        ),
-                    ],
-                ),
-                b.cube(
-                    f"{side}_ear_inner",
-                    size=(1.65, 2.1, 0.28),
-                    offset=(-0.82, -2.1, -0.76),
-                    pos=(0.0, -0.2, 0.0),
-                    color=PAL["ear_in"],
-                ),
-                b.cube(
-                    f"{side}_ear_inner_tip",
-                    size=(0.95, 1.1, 0.24),
-                    offset=(-0.47, -1.05, -0.64),
-                    pos=(0.0, -2.2, 0.05),
-                    color=PAL["ear_in"],
-                ),
-                b.cube(
-                    f"{side}_ear_fluff",
-                    size=(1.2, 0.55, 0.45),
-                    offset=(-0.6, -0.5, -0.82),
-                    pos=(0.0, -0.1, 0.0),
-                    color=PAL["ear_fluff"],
-                ),
-            ],
-        )
-
-    # ---------- 发光四芒星发饰 ----------
-    def make_star_ornament(name: str, pos, scale=1.0, rot=(0, 0, 0)):
+    # ---------- 精致发光四芒星饰品（轻薄 0.28px） ----------
+    def make_star(name: str, pos, scale=1.0, rot=(0, 0, 0)):
         return b.cube(
             name,
-            size=(2.2 * scale, 0.55 * scale, 0.45 * scale),
-            offset=(-1.1 * scale, -0.275 * scale, -0.225 * scale),
+            size=(1.7 * scale, 0.38 * scale, 0.28 * scale),
+            offset=(-0.85 * scale, -0.19 * scale, -0.14 * scale),
             pos=pos,
             rot=rot,
             color=PAL["star_gold"],
             glow=True,
             children=[
-                b.cube(
-                    f"{name}_v",
-                    size=(0.55 * scale, 2.2 * scale, 0.45 * scale),
-                    offset=(-0.275 * scale, -1.1 * scale, -0.225 * scale),
-                    color=PAL["star_gold"],
-                    glow=True,
-                ),
-                b.cube(
-                    f"{name}_core",
-                    size=(1.15 * scale, 1.15 * scale, 0.55 * scale),
-                    offset=(-0.575 * scale, -0.575 * scale, -0.275 * scale),
-                    rot=(0, 0, 45),
-                    color=PAL["star_core"],
-                    glow=True,
-                ),
-                b.cube(
-                    f"{name}_hi",
-                    size=(0.6 * scale, 0.6 * scale, 0.62 * scale),
-                    offset=(-0.3 * scale, -0.3 * scale, -0.31 * scale),
-                    color=PAL["star_cyan"],
-                    glow=True,
-                ),
+                b.cube(f"{name}_v", size=(0.38 * scale, 1.7 * scale, 0.28 * scale),
+                       offset=(-0.19 * scale, -0.85 * scale, -0.14 * scale), color=PAL["star_gold"], glow=True),
+                b.cube(f"{name}_c", size=(0.82 * scale, 0.82 * scale, 0.34 * scale),
+                       offset=(-0.41 * scale, -0.41 * scale, -0.17 * scale), rot=(0, 0, 45), color=PAL["star_core"], glow=True),
+                b.cube(f"{name}_h", size=(0.42 * scale, 0.42 * scale, 0.38 * scale),
+                       offset=(-0.21 * scale, -0.21 * scale, -0.19 * scale), color=PAL["star_cyan"], glow=True),
             ],
         )
 
-    # ---------- 5 束层次渐变波浪长后发（蓝紫 -> 薰衣草紫 -> 梦幻粉紫卷梢） ----------
-    def make_back_hair_lock(name: str, x_pos: float, width: float, flare_z: float, length_scale: float = 1.0):
+    # ---------- 精致尖翘多层猫耳（轻薄 0.65px，深紫耳尖 + 暖粉内耳 + 白绒毛） ----------
+    def make_ear(side: str):
+        s = 1 if side == "Left" else -1
         return b.cube(
-            f"{name}_top",
-            size=(width, 5.2 * length_scale, 1.45),
-            offset=(-width / 2, 0.0, -0.35),
-            pos=(x_pos, -7.4, 3.85),
-            rot=(6.0, 0.0, flare_z),
+            f"{side}_ear",
+            size=(2.1, 1.35, 0.68),
+            offset=(-1.05, -1.25, -0.34),
+            pos=(s * 2.45, -7.25, -0.2),
+            rot=(6.0, -s * 14.0, s * 22.0),
+            color=PAL["ear_out"],
+            children=[
+                b.cube(
+                    f"{side}_ear_mid",
+                    size=(1.55, 1.2, 0.58),
+                    offset=(-0.775, -1.15, -0.29),
+                    pos=(0.0, -1.2, 0.02),
+                    rot=(4.0, 0.0, -s * 3.0),
+                    color=PAL["ear_out"],
+                    children=[
+                        b.cube(
+                            f"{side}_ear_upper",
+                            size=(1.05, 0.95, 0.48),
+                            offset=(-0.525, -0.9, -0.24),
+                            pos=(0.0, -1.1, 0.02),
+                            rot=(4.0, 0.0, -s * 3.0),
+                            color=PAL["ear_tip"],
+                            children=[
+                                b.cube(
+                                    f"{side}_ear_tip",
+                                    size=(0.55, 0.72, 0.38),
+                                    offset=(-0.275, -0.68, -0.19),
+                                    pos=(0.0, -0.85, 0.02),
+                                    color=PAL["ear_tip"],
+                                ),
+                            ],
+                        ),
+                    ],
+                ),
+                # 暖粉内耳与白绒毛（微微内凹感）
+                b.cube(f"{side}_ear_in1", size=(1.35, 1.4, 0.22), offset=(-0.675, -1.45, -0.44), color=PAL["ear_in"]),
+                b.cube(f"{side}_ear_in2", size=(0.82, 0.95, 0.2), offset=(-0.41, -2.25, -0.38), color=PAL["ear_in"]),
+                b.cube(f"{side}_ear_fluff", size=(0.95, 0.42, 0.32), offset=(-0.475, -0.42, -0.48), color=PAL["ear_fluff"]),
+            ],
+        )
+
+    # ---------- 7 束柔顺轻薄波浪长后发（0.58px 轻薄发片，蓝紫 -> 薰衣草 -> 粉紫尖梢） ----------
+    def make_hair_strand(name: str, x_pos: float, width: float, flare_z: float, length_scale: float = 1.0):
+        return b.cube(
+            f"{name}_1",
+            size=(width, 4.4 * length_scale, 0.62),
+            offset=(-width / 2, 0.0, -0.2),
+            pos=(x_pos, -6.9, 3.65),
+            rot=(5.0, 0.0, flare_z),
             color=PAL["hair_top"],
             children=[
                 b.cube(
-                    f"{name}_mid",
-                    size=(width * 1.06, 5.5 * length_scale, 1.3),
-                    offset=(-width * 1.06 / 2, 0.0, -0.3),
-                    pos=(0.0, 4.9 * length_scale, 0.0),
-                    rot=(4.0, 0.0, flare_z * 0.55),
+                    f"{name}_2",
+                    size=(width * 0.98, 4.5 * length_scale, 0.56),
+                    offset=(-width * 0.98 / 2, 0.0, -0.2),
+                    pos=(0.0, 4.25 * length_scale, 0.0),
+                    rot=(4.0, 0.0, flare_z * 0.6),
                     color=PAL["hair_mid"],
                     children=[
                         b.cube(
-                            f"{name}_low",
-                            size=(width * 1.12, 4.7 * length_scale, 1.15),
-                            offset=(-width * 1.12 / 2, 0.0, -0.25),
-                            pos=(0.0, 5.2 * length_scale, 0.0),
-                            rot=(3.0, 0.0, flare_z * 0.45),
+                            f"{name}_3",
+                            size=(width * 0.9, 4.2 * length_scale, 0.50),
+                            offset=(-width * 0.9 / 2, 0.0, -0.18),
+                            pos=(0.0, 4.35 * length_scale, 0.0),
+                            rot=(3.0, 0.0, flare_z * 0.5),
                             color=PAL["hair_low"],
                             children=[
                                 b.cube(
-                                    f"{name}_tip",
-                                    size=(width * 0.92, 3.2 * length_scale, 1.0),
-                                    offset=(-width * 0.92 / 2, 0.0, -0.2),
-                                    pos=(0.0, 4.4 * length_scale, 0.0),
-                                    rot=(-16.0, 0.0, flare_z * 0.6),
+                                    f"{name}_4",
+                                    size=(width * 0.65, 2.8 * length_scale, 0.44),
+                                    offset=(-width * 0.65 / 2, 0.0, -0.16),
+                                    pos=(0.0, 4.0 * length_scale, 0.0),
+                                    rot=(-12.0, 0.0, flare_z * 0.5),
                                     color=PAL["hair_tip"],
                                 ),
                             ],
@@ -419,110 +475,116 @@ def build_sculpted_catgirl_config():
             ],
         )
 
-    # ---------- 头部所有立体部件 ----------
+    # ---------- 头部（7.2 x 7.0 x 7.0 精致动漫头 + 16x16 高清脸 + 纤细发丝） ----------
     head_children = [
-        # 立体头顶发冠 + 两侧/后脑全包发层（彻底包裹头部侧面与后脑，发量丰盈立体）
-        b.cube("Hair_crown",    size=(8.7, 1.8, 8.7), offset=(-4.35, -8.55, -4.35), color=PAL["hair_top"]),
-        b.cube("Hair_crown_hi", size=(6.8, 0.55, 2.2), offset=(-3.4, -8.75, -2.5), color=PAL["hair_hi"]),
-        b.cube("Hair_side_L",   size=(0.8, 7.6, 7.2), offset=(3.85, -7.8, -3.1), color=PAL["hair_top"]),
-        b.cube("Hair_side_R",   size=(0.8, 7.6, 7.2), offset=(-4.65, -7.8, -3.1), color=PAL["hair_top"]),
-        b.cube("Hair_back_cap", size=(8.6, 8.0, 1.0), offset=(-4.3, -7.9, 3.4), color=PAL["hair_top"]),
+        # 精致头模（textureSize=2 -> 16x16 高清像素脸！）
+        b.cube(
+            "Head_base",
+            size=(7.2, 7.0, 7.0),
+            offset=(-3.6, -7.2, -3.5),
+            texture=True,
+            u=0,
+            v=0,
+            texture_size=2,
+            color="ffffff",
+        ),
+        # 柔和发冠与侧面/后脑贴合发壳（仅比头部大 0.25px，绝不臃肿！）
+        b.cube("Hair_crown",    size=(7.6, 0.95, 7.5), offset=(-3.8, -7.65, -3.75), color=PAL["hair_top"]),
+        b.cube("Hair_crown_hi", size=(5.6, 0.35, 1.5), offset=(-2.8, -7.8,  -2.0),  color=PAL["hair_hi"]),
+        b.cube("Hair_side_L",   size=(0.45, 6.6, 6.85), offset=(3.45, -7.1,  -3.15), color=PAL["hair_top"]),
+        b.cube("Hair_side_R",   size=(0.45, 6.6, 6.85), offset=(-3.9, -7.1,  -3.15), color=PAL["hair_top"]),
+        b.cube("Hair_back_cap", size=(7.5, 6.8, 0.55), offset=(-3.75, -7.1,  3.25), color=PAL["hair_top"]),
 
-        # 立体呆毛 Ahoge
+        # 灵动细呆毛 Ahoge
         b.cube(
             "Ahoge_base",
-            size=(0.75, 2.1, 0.75),
-            offset=(-0.375, -2.0, -0.375),
-            pos=(0.2, -8.4, -0.8),
-            rot=(-14.0, 0.0, 16.0),
+            size=(0.45, 1.55, 0.42),
+            offset=(-0.225, -1.5, -0.21),
+            pos=(0.15, -7.55, -0.5),
+            rot=(-14.0, 0.0, 14.0),
             color=PAL["hair_hi"],
             children=[
-                b.cube(
-                    "Ahoge_tip",
-                    size=(0.55, 1.6, 0.55),
-                    offset=(-0.275, -1.5, -0.275),
-                    pos=(0.0, -1.85, 0.0),
-                    rot=(-22.0, 0.0, 26.0),
-                    color=PAL["hair_mid"],
-                ),
+                b.cube("Ahoge_tip", size=(0.32, 1.15, 0.32), offset=(-0.16, -1.1, -0.16),
+                       pos=(0.0, -1.4, 0.0), rot=(-22.0, 0.0, 24.0), color=PAL["hair_mid"]),
             ],
         ),
 
-        # 立体猫耳（左右）
+        # 多层尖翘猫耳
         make_ear("Left"),
         make_ear("Right"),
 
-        # 立体双侧丸子头 + 发光四芒星发饰
+        # 精致小巧双丸子头 + 发光四芒星发饰
         b.cube(
             "Left_bun",
-            size=(2.3, 2.3, 2.1),
-            offset=(-1.15, -1.15, -1.05),
-            pos=(4.65, -5.8, 0.8),
+            size=(1.55, 1.55, 1.25),
+            offset=(-0.775, -0.775, -0.625),
+            pos=(4.05, -5.4, 0.65),
             rot=(0, 0, -10),
             color=PAL["hair_top"],
             children=[
-                b.cube("Left_bun_ring", size=(1.7, 1.7, 2.4), offset=(-0.85, -0.85, -1.2), color=PAL["hair_hi"]),
-                make_star_ornament("Star_hairpin_L", pos=(0.4, -0.2, -1.25), scale=1.05, rot=(0, -18, 12)),
+                b.cube("Left_bun_hi", size=(1.1, 1.1, 1.4), offset=(-0.55, -0.55, -0.7), color=PAL["hair_hi"]),
+                make_star("Star_hairpin_L", pos=(0.2, -0.1, -0.82), scale=0.9, rot=(0, -20, 14)),
             ],
         ),
         b.cube(
             "Right_bun",
-            size=(2.3, 2.3, 2.1),
-            offset=(-1.15, -1.15, -1.05),
-            pos=(-4.65, -5.8, 0.8),
+            size=(1.55, 1.55, 1.25),
+            offset=(-0.775, -0.775, -0.625),
+            pos=(-4.05, -5.4, 0.65),
             rot=(0, 0, 10),
             color=PAL["hair_top"],
             children=[
-                b.cube("Right_bun_ring", size=(1.7, 1.7, 2.4), offset=(-0.85, -0.85, -1.2), color=PAL["hair_hi"]),
-                make_star_ornament("Star_hairpin_R", pos=(-0.3, -0.1, -1.2), scale=0.62, rot=(0, 18, -12)),
+                b.cube("Right_bun_hi", size=(1.1, 1.1, 1.4), offset=(-0.55, -0.55, -0.7), color=PAL["hair_hi"]),
+                make_star("Star_hairpin_R", pos=(-0.2, -0.05, -0.78), scale=0.55, rot=(0, 20, -14)),
             ],
         ),
 
-        # 立体三层刘海（不挡异色瞳，层次分明）
-        b.cube("Bang_center", size=(1.8, 2.7, 0.85), offset=(-0.9, 0.0, -0.45), pos=(0.0, -7.9, -4.15), rot=(-10, 0, 4), color=PAL["hair_hi"]),
-        b.cube("Bang_left",   size=(2.5, 2.4, 0.85), offset=(-1.25, 0.0, -0.45), pos=(2.4, -8.0, -4.12), rot=(-8, 10, -14), color=PAL["hair_top"]),
-        b.cube("Bang_right",  size=(2.5, 2.4, 0.85), offset=(-1.25, 0.0, -0.45), pos=(-2.4, -8.0, -4.12), rot=(-8, -10, 14), color=PAL["hair_top"]),
+        # 5 缕轻薄空气刘海（0.38px 极薄，微微内扣不挡大眼睛！）
+        b.cube("Bang_C",  size=(1.15, 2.25, 0.38), offset=(-0.575, 0.0, -0.2), pos=(0.0,  -7.25, -3.65), rot=(-7,  0,   3), color=PAL["hair_hi"]),
+        b.cube("Bang_L1", size=(1.25, 2.15, 0.38), offset=(-0.625, 0.0, -0.2), pos=(1.25, -7.25, -3.64), rot=(-6,  6,  -7), color=PAL["hair_top"]),
+        b.cube("Bang_R1", size=(1.25, 2.15, 0.38), offset=(-0.625, 0.0, -0.2), pos=(-1.25,-7.25, -3.64), rot=(-6, -6,   7), color=PAL["hair_top"]),
+        b.cube("Bang_L2", size=(1.15, 2.55, 0.38), offset=(-0.575, 0.0, -0.2), pos=(2.6,  -7.2,  -3.58), rot=(-4, 14, -10), color=PAL["hair_mid"]),
+        b.cube("Bang_R2", size=(1.15, 2.55, 0.38), offset=(-0.575, 0.0, -0.2), pos=(-2.6, -7.2,  -3.58), rot=(-4,-14,  10), color=PAL["hair_mid"]),
 
-        # 立体修饰脸颊弯曲鬓发（左右2段渐变）
+        # 3 段修饰脸颊纤细鬓发（逐渐收尖到粉紫发梢）
         b.cube(
-            "Sidelock_L1",
-            size=(1.35, 6.2, 1.35),
-            offset=(-0.675, 0.0, -0.675),
-            pos=(4.35, -7.2, -2.55),
-            rot=(-6, 0, -5),
-            color=PAL["hair_top"],
+            "Sidelock_L1", size=(0.72, 4.4, 0.65), offset=(-0.36, 0.0, -0.325), pos=(3.65, -6.5, -2.55), rot=(-4, 0, -3), color=PAL["hair_top"],
             children=[
-                b.cube("Sidelock_L2", size=(1.15, 4.6, 1.1), offset=(-0.575, 0.0, -0.55), pos=(0.0, 5.9, 0.0), rot=(-10, 0, 8), color=PAL["hair_tip"]),
+                b.cube("Sidelock_L2", size=(0.58, 3.2, 0.54), offset=(-0.29, 0.0, -0.27), pos=(0.0, 4.25, 0.0), rot=(-6, 0, 5), color=PAL["hair_mid"],
+                       children=[
+                           b.cube("Sidelock_L3", size=(0.42, 2.1, 0.42), offset=(-0.21, 0.0, -0.21), pos=(0.0, 3.05, 0.0), rot=(-8, 0, 6), color=PAL["hair_tip"]),
+                       ]),
             ],
         ),
         b.cube(
-            "Sidelock_R1",
-            size=(1.35, 6.2, 1.35),
-            offset=(-0.675, 0.0, -0.675),
-            pos=(-4.35, -7.2, -2.55),
-            rot=(-6, 0, 5),
-            color=PAL["hair_top"],
+            "Sidelock_R1", size=(0.72, 4.4, 0.65), offset=(-0.36, 0.0, -0.325), pos=(-3.65, -6.5, -2.55), rot=(-4, 0, 3), color=PAL["hair_top"],
             children=[
-                b.cube("Sidelock_R2", size=(1.15, 4.6, 1.1), offset=(-0.575, 0.0, -0.55), pos=(0.0, 5.9, 0.0), rot=(-10, 0, -8), color=PAL["hair_tip"]),
+                b.cube("Sidelock_R2", size=(0.58, 3.2, 0.54), offset=(-0.29, 0.0, -0.27), pos=(0.0, 4.25, 0.0), rot=(-6, 0, -5), color=PAL["hair_mid"],
+                       children=[
+                           b.cube("Sidelock_R3", size=(0.42, 2.1, 0.42), offset=(-0.21, 0.0, -0.21), pos=(0.0, 3.05, 0.0), rot=(-8, 0, -6), color=PAL["hair_tip"]),
+                       ]),
             ],
         ),
 
-        # 5 束层次渐变波浪长后发
-        make_back_hair_lock("BackHair_C",  0.0,  3.2,  0.0, 1.05),
-        make_back_hair_lock("BackHair_L1", 2.5,  2.5, -5.0, 1.00),
-        make_back_hair_lock("BackHair_R1",-2.5,  2.5,  5.0, 1.00),
-        make_back_hair_lock("BackHair_L2", 4.1,  2.0,-10.0, 0.90),
-        make_back_hair_lock("BackHair_R2",-4.1,  2.0, 10.0, 0.90),
+        # 7 束轻薄层次波浪长后发
+        make_hair_strand("BackHair_C",   0.0,  1.95,  0.0, 1.04),
+        make_hair_strand("BackHair_L1",  1.55, 1.65, -2.5, 1.01),
+        make_hair_strand("BackHair_R1", -1.55, 1.65,  2.5, 1.01),
+        make_hair_strand("BackHair_L2",  2.85, 1.45, -5.5, 0.94),
+        make_hair_strand("BackHair_R2", -2.85, 1.45,  5.5, 0.94),
+        make_hair_strand("BackHair_L3",  3.65, 1.15, -8.5, 0.84),
+        make_hair_strand("BackHair_R3", -3.65, 1.15,  8.5, 0.84),
 
-        # 8 套透明面部表情叠加层（与 12 套情绪动作精准联动；星星眼开启 glow 发光！）
+        # 8 套 16x16 高清透明面部表情叠加层（贴合在 Head_base 正面）
         *[
             b.cube(
                 f"Expr_{ename}",
-                size=(8.0, 8.0, 0.05),
-                offset=(-4.0, -8.0, -4.08),
+                size=(7.2, 7.0, 0.04),
+                offset=(-3.6, -7.2, -3.56),
                 texture=True,
-                u=idx * 10,
-                v=64,
+                u=idx * 20,
+                v=80,
+                texture_size=2,
                 single_tex=True,
                 glow=(ename == "starry"),
                 hidden=True,
@@ -534,224 +596,170 @@ def build_sculpted_catgirl_config():
         ],
     ]
 
-    # ---------- 身体立体星空服饰 + 6片百褶裙 + 燕尾飘带 + 纤细5节渐变猫尾 ----------
+    # ---------- 身体（纤细脖颈 + 收腰星空上衣 + 流线 A 字百褶裙 + 纤细 5 节猫尾） ----------
     body_children = [
-        # 立体星空上衣与金边领口
-        b.cube("Bodice_front", size=(8.4, 5.6, 4.5), offset=(-4.2, 0.2, -2.25), color=PAL["navy"]),
-        b.cube("Collar_trim",  size=(6.2, 0.8, 4.7), offset=(-3.1, 0.1, -2.35), color=PAL["star_gold"]),
-        b.cube("Collar_white", size=(4.4, 1.2, 0.4), offset=(-2.2, 0.8, -2.42), color=PAL["white"]),
-        # 胸口发光四芒星徽章
-        make_star_ornament("Chest_star", pos=(0.0, 2.9, -2.45), scale=0.72),
+        # 纤细脖颈（像狐梦伴岁一样立刻显出优雅二次元头身比！）
+        b.cube("Neck", size=(1.8, 1.6, 1.8), offset=(-0.9, -0.4, -0.9), color=PAL["skin_sh"]),
 
-        # 紫色星光束腰丝带
-        b.cube("Waist_sash",      size=(8.5, 2.0, 4.6), offset=(-4.25, 7.2, -2.3), color=PAL["purple"]),
-        b.cube("Waist_gold_trim", size=(8.6, 0.45, 4.7), offset=(-4.3, 7.1, -2.35), color=PAL["star_gold"]),
-        b.cube("Waist_bow_L",     size=(1.8, 1.2, 0.5), offset=(-0.9, -0.6, -0.25), pos=(1.1, 8.2, -2.45), rot=(0, -12, -16), color=PAL["purple"]),
-        b.cube("Waist_bow_R",     size=(1.8, 1.2, 0.5), offset=(-0.9, -0.6, -0.25), pos=(-1.1, 8.2, -2.45), rot=(0, 12, 16), color=PAL["purple"]),
+        # 纤细收腰星空上衣（仅 5.0 宽、2.8 厚，告别 8.4x4.5 方块砖感！）
+        b.cube("Upper_torso",  size=(5.0, 4.6, 2.75), offset=(-2.5, 1.0, -1.375), color=PAL["navy"]),
+        b.cube("Shoulder_L",   size=(1.1, 1.1, 2.65), offset=(2.1,  1.1, -1.325), color=PAL["white"]),
+        b.cube("Shoulder_R",   size=(1.1, 1.1, 2.65), offset=(-3.2, 1.1, -1.325), color=PAL["white"]),
+        b.cube("Collar_white", size=(3.4, 1.1, 2.9),  offset=(-1.7, 0.95,-1.45),  color=PAL["white"]),
+        b.cube("Collar_gold",  size=(3.6, 0.32,2.96), offset=(-1.8, 1.95,-1.48),  color=PAL["star_gold"]),
+        # 精致胸口发光四芒星徽章
+        make_star("Chest_star", pos=(0.0, 3.15, -1.52), scale=0.62),
 
-        # 6 片外扩立体白色百褶短裙（围绕髋部温柔撑开）
-        b.cube("Skirt_white_F", size=(8.8, 5.2, 1.0), offset=(-4.4, 0.0, -0.5), pos=(0.0, 9.2, -2.2), rot=(-22, 0, 0), color=PAL["white"]),
-        b.cube("Skirt_white_B", size=(8.8, 5.2, 1.0), offset=(-4.4, 0.0, -0.5), pos=(0.0, 9.2,  2.2), rot=(22, 0, 0),  color=PAL["white_sh"]),
-        b.cube("Skirt_white_L", size=(1.0, 5.2, 5.6), offset=(-0.5, 0.0, -2.8), pos=(4.2, 9.2,  0.0), rot=(0, 0, -24), color=PAL["white"]),
-        b.cube("Skirt_white_R", size=(1.0, 5.2, 5.6), offset=(-0.5, 0.0, -2.8), pos=(-4.2, 9.2, 0.0), rot=(0, 0, 24),  color=PAL["white"]),
+        # 纤细小蛮腰（原案微微露腰设计 + 紫色星光束腰丝带）
+        b.cube("Waist_midriff", size=(4.2, 2.2, 2.35), offset=(-2.1, 5.5, -1.175), color=PAL["skin"]),
+        b.cube("Waist_sash",    size=(4.6, 1.35, 2.65), offset=(-2.3, 7.2, -1.325), color=PAL["purple"]),
+        b.cube("Waist_gold",    size=(4.7, 0.3,  2.72), offset=(-2.35, 7.12, -1.36), color=PAL["star_gold"]),
+        b.cube("Waist_bow_L",   size=(1.35, 0.85, 0.35), offset=(-0.675, -0.425, -0.175), pos=(0.85, 7.9, -1.48), rot=(0, -10, -14), color=PAL["purple_hi"]),
+        b.cube("Waist_bow_R",   size=(1.35, 0.85, 0.35), offset=(-0.675, -0.425, -0.175), pos=(-0.85, 7.9, -1.48), rot=(0, 10, 14), color=PAL["purple_hi"]),
+        b.cube("Waist_knot",    size=(0.65, 0.65, 0.42), offset=(-0.325, -0.325, -0.21), pos=(0.0, 7.9, -1.52), color=PAL["star_gold"]),
 
-        # 外层靛蓝金边星纹裙片（叠在白色百褶裙外，还原原案分层感）
+        # 贴合流线型 A 字两层白色百褶短裙（温柔自然垂坠，毫无臃肿外凸感！）
+        b.cube("Skirt_tier1", size=(5.1, 2.3, 3.1), offset=(-2.55, 8.4, -1.55), color=PAL["white"]),
+        b.cube("Skirt_tier2", size=(6.1, 2.5, 3.85), offset=(-3.05, 10.4, -1.925), color=PAL["white"]),
+        b.cube("Skirt_hem",   size=(6.45, 0.55, 4.15), offset=(-3.225, 12.75, -2.075), color=PAL["white_sh"]),
+        # 百褶竖向轻柔暗影装饰（增加精致层次感）
+        b.cube("Skirt_pleat_L", size=(0.55, 2.75, 3.92), offset=(1.4,  10.42, -1.96), color=PAL["white_sh"]),
+        b.cube("Skirt_pleat_R", size=(0.55, 2.75, 3.92), offset=(-1.95, 10.42, -1.96), color=PAL["white_sh"]),
+        b.cube("Skirt_pleat_C", size=(0.55, 2.75, 3.92), offset=(-0.275,10.42, -1.96), color=PAL["white_sh"]),
+
+        # 轻薄贴合靛蓝金边星纹外裙片（0.32px 轻薄垂坠，微倾 11° 绝不翘成纸板！）
         b.cube(
-            "Skirt_over_FL",
-            size=(3.8, 4.3, 0.55),
-            offset=(-1.9, 0.0, -0.27),
-            pos=(2.3, 9.0, -2.45),
-            rot=(-26, 12, -10),
-            color=PAL["navy"],
+            "Skirt_flap_FL", size=(2.4, 4.1, 0.32), offset=(-1.2, 0.0, -0.16), pos=(1.45, 8.5, -1.78), rot=(-11, 8, -7), color=PAL["navy"],
             children=[
-                b.cube("Skirt_over_FL_gold", size=(3.9, 0.45, 0.62), offset=(-1.95, 3.9, -0.31), color=PAL["star_gold"]),
-                make_star_ornament("Skirt_star_L", pos=(1.2, 2.8, -0.32), scale=0.45),
+                b.cube("Skirt_flap_FL_g", size=(2.45, 0.32, 0.36), offset=(-1.225, 3.78, -0.18), color=PAL["star_gold"]),
+                make_star("Skirt_star_L", pos=(0.65, 2.5, -0.22), scale=0.38),
             ],
         ),
         b.cube(
-            "Skirt_over_FR",
-            size=(3.8, 4.3, 0.55),
-            offset=(-1.9, 0.0, -0.27),
-            pos=(-2.3, 9.0, -2.45),
-            rot=(-26, -12, 10),
-            color=PAL["navy"],
+            "Skirt_flap_FR", size=(2.4, 4.1, 0.32), offset=(-1.2, 0.0, -0.16), pos=(-1.45, 8.5, -1.78), rot=(-11, -8, 7), color=PAL["navy"],
             children=[
-                b.cube("Skirt_over_FR_gold", size=(3.9, 0.45, 0.62), offset=(-1.95, 3.9, -0.31), color=PAL["star_gold"]),
-                make_star_ornament("Skirt_star_R", pos=(-1.2, 2.8, -0.32), scale=0.45),
+                b.cube("Skirt_flap_FR_g", size=(2.45, 0.32, 0.36), offset=(-1.225, 3.78, -0.18), color=PAL["star_gold"]),
+                make_star("Skirt_star_R", pos=(-0.65, 2.5, -0.22), scale=0.38),
+            ],
+        ),
+        b.cube("Skirt_flap_B", size=(5.2, 3.8, 0.32), offset=(-2.6, 0.0, -0.16), pos=(0.0, 8.5, 1.78), rot=(12, 0, 0), color=PAL["navy"],
+               children=[b.cube("Skirt_flap_B_g", size=(5.25, 0.32, 0.36), offset=(-2.625, 3.48, -0.18), color=PAL["star_gold"])]),
+
+        # 轻盈双条燕尾星辰飘带（0.28px 轻薄飘逸 + 发光星辰挂坠）
+        b.cube(
+            "Ribbon_L1", size=(1.05, 5.2, 0.28), offset=(-0.525, 0.0, -0.14), pos=(2.45, 8.8, 1.75), rot=(16, -12, -11), color=PAL["navy_hi"],
+            children=[
+                b.cube("Ribbon_L2", size=(0.78, 4.0, 0.24), offset=(-0.39, 0.0, -0.12), pos=(0.0, 5.0, 0.0), rot=(10, 0, -7), color=PAL["purple"],
+                       children=[make_star("Ribbon_star_L", pos=(0.0, 4.0, 0.0), scale=0.4)]),
+            ],
+        ),
+        b.cube(
+            "Ribbon_R1", size=(1.05, 5.2, 0.28), offset=(-0.525, 0.0, -0.14), pos=(-2.45, 8.8, 1.75), rot=(16, 12, 11), color=PAL["navy_hi"],
+            children=[
+                b.cube("Ribbon_R2", size=(0.78, 4.0, 0.24), offset=(-0.39, 0.0, -0.12), pos=(0.0, 5.0, 0.0), rot=(10, 0, 7), color=PAL["purple"],
+                       children=[make_star("Ribbon_star_R", pos=(0.0, 4.0, 0.0), scale=0.4)]),
             ],
         ),
 
-        # 双条飘逸星尾燕尾飘带 + 尾端发光星辰挂坠
+        # 纤细优雅 5 节渐变猫尾（1.15 -> 1.0 -> 0.86 -> 0.72 -> 0.56，柔顺猫尾 S 曲线）
         b.cube(
-            "Ribbon_L1",
-            size=(1.7, 6.2, 0.45),
-            offset=(-0.85, 0.0, -0.22),
-            pos=(3.8, 9.4, 2.3),
-            rot=(22, -16, -16),
-            color=PAL["navy_hi"],
+            "Tail1", size=(1.15, 1.15, 2.8), offset=(-0.575, -0.575, 0.0), pos=(0.0, 9.6, 1.75), rot=(-44.0, 0.0, 0.0), color=PAL["tail_1"],
             children=[
-                b.cube(
-                    "Ribbon_L2",
-                    size=(1.25, 4.8, 0.4),
-                    offset=(-0.62, 0.0, -0.2),
-                    pos=(0.0, 5.9, 0.0),
-                    rot=(14, 0, -10),
-                    color=PAL["purple"],
-                    children=[
-                        make_star_ornament("Ribbon_star_L", pos=(0.0, 4.8, 0.0), scale=0.48),
-                    ],
-                ),
-            ],
-        ),
-        b.cube(
-            "Ribbon_R1",
-            size=(1.7, 6.2, 0.45),
-            offset=(-0.85, 0.0, -0.22),
-            pos=(-3.8, 9.4, 2.3),
-            rot=(22, 16, 16),
-            color=PAL["navy_hi"],
-            children=[
-                b.cube(
-                    "Ribbon_R2",
-                    size=(1.25, 4.8, 0.4),
-                    offset=(-0.62, 0.0, -0.2),
-                    pos=(0.0, 5.9, 0.0),
-                    rot=(14, 0, 10),
-                    color=PAL["purple"],
-                    children=[
-                        make_star_ornament("Ribbon_star_R", pos=(0.0, 4.8, 0.0), scale=0.48),
-                    ],
-                ),
-            ],
-        ),
-
-        # 纤细优雅 5 节渐变猫尾（严格贴合原案细长 S 型曲线，不做大狐狸尾！）
-        b.cube(
-            "Tail1",
-            size=(1.5, 1.5, 3.2),
-            offset=(-0.75, -0.75, 0.0),
-            pos=(0.0, 10.2, 2.2),
-            rot=(-46.0, 0.0, 0.0),
-            color=PAL["tail_1"],
-            children=[
-                b.cube(
-                    "Tail2",
-                    size=(1.35, 1.35, 3.0),
-                    offset=(-0.675, -0.675, 0.0),
-                    pos=(0.0, 0.0, 2.95),
-                    rot=(-14.0, 10.0, 0.0),
-                    color=PAL["tail_2"],
-                    children=[
-                        b.cube(
-                            "Tail3",
-                            size=(1.2, 1.2, 2.8),
-                            offset=(-0.6, -0.6, 0.0),
-                            pos=(0.0, 0.0, 2.75),
-                            rot=(20.0, 14.0, 0.0),
-                            color=PAL["tail_3"],
-                            children=[
-                                b.cube(
-                                    "Tail4",
-                                    size=(1.05, 1.05, 2.5),
-                                    offset=(-0.525, -0.525, 0.0),
-                                    pos=(0.0, 0.0, 2.55),
-                                    rot=(32.0, 10.0, 0.0),
-                                    color=PAL["tail_4"],
-                                    children=[
-                                        b.cube(
-                                            "Tail5",
-                                            size=(0.85, 0.85, 2.1),
-                                            offset=(-0.425, -0.425, 0.0),
-                                            pos=(0.0, 0.0, 2.25),
-                                            rot=(26.0, 6.0, 0.0),
-                                            color=PAL["tail_5"],
-                                        ),
-                                    ],
-                                ),
-                            ],
-                        ),
-                    ],
-                ),
+                b.cube("Tail2", size=(1.0, 1.0, 2.65), offset=(-0.5, -0.5, 0.0), pos=(0.0, 0.0, 2.6), rot=(-14.0, 10.0, 0.0), color=PAL["tail_2"],
+                       children=[
+                           b.cube("Tail3", size=(0.86, 0.86, 2.45), offset=(-0.43, -0.43, 0.0), pos=(0.0, 0.0, 2.45), rot=(22.0, 14.0, 0.0), color=PAL["tail_3"],
+                                  children=[
+                                      b.cube("Tail4", size=(0.72, 0.72, 2.2), offset=(-0.36, -0.36, 0.0), pos=(0.0, 0.0, 2.25), rot=(32.0, 10.0, 0.0), color=PAL["tail_4"],
+                                             children=[
+                                                 b.cube("Tail5", size=(0.56, 0.56, 1.85), offset=(-0.28, -0.28, 0.0), pos=(0.0, 0.0, 2.0), rot=(26.0, 6.0, 0.0), color=PAL["tail_5"]),
+                                             ]),
+                                  ]),
+                       ]),
             ],
         ),
     ]
 
-    # ---------- 双臂：宽大立体喇叭魔法袖（靛蓝金边 + 白色荷叶袖口） ----------
-    def make_sleeve(side: str):
+    # ---------- 纤细双臂 + 温柔微喇魔法袖（贴近窄肩，绝不粗壮！） ----------
+    def make_arm(side: str):
         s = 1 if side == "Left" else -1
-        # Slim arm box: Left is x=[-1..2], Right is x=[-2..1], y=[-2..10], z=[-2..2]
-        cx = 0.5 if side == "Left" else -0.5
+        # 原版 arm 枢轴在 x=±5.0；向内平移 ±1.45 贴合纤细肩膀（世界 x≈±3.55）
+        shift_x = -s * 1.45
         return [
             b.cube(
-                f"{side}_sleeve_upper",
-                size=(3.6, 4.4, 4.6),
-                offset=(cx - 1.8, 1.2, -2.3),
-                color=PAL["navy"],
-            ),
-            b.cube(
-                f"{side}_sleeve_gold",
-                size=(3.8, 0.5, 4.8),
-                offset=(cx - 1.9, 5.2, -2.4),
-                color=PAL["star_gold"],
-            ),
-            b.cube(
-                f"{side}_sleeve_flare",
-                size=(4.5, 3.4, 5.4),
-                offset=(-2.25, 0.0, -2.7),
-                pos=(cx + s * 0.25, 5.5, 0.0),
-                rot=(0.0, 0.0, -s * 8.0),
-                color=PAL["white"],
+                f"{side}_arm_root",
+                size=(1.7, 2.6, 1.7),
+                offset=(-0.85, -0.5, -0.85),
+                pos=(shift_x, 0.0, 0.0),
+                rot=(0.0, 0.0, -s * 7.0),
+                color=PAL["skin"],
                 children=[
-                    b.cube(
-                        f"{side}_sleeve_trim",
-                        size=(4.65, 0.45, 5.55),
-                        offset=(-2.325, 3.0, -2.775),
-                        color=PAL["purple"],
-                    ),
+                    # 上臂白色小袖圈
+                    b.cube(f"{side}_arm_band", size=(1.9, 0.55, 1.9), offset=(-0.95, 0.6, -0.95), color=PAL["white"]),
+                    # 纤细深靛蓝袖筒
+                    b.cube(f"{side}_sleeve_mid", size=(1.95, 3.2, 2.05), offset=(-0.975, 1.9, -1.025), color=PAL["navy"]),
+                    b.cube(f"{side}_sleeve_gold", size=(2.05, 0.35, 2.15), offset=(-1.025, 4.85, -1.075), color=PAL["star_gold"]),
+                    # 温柔微喇白色荷叶袖口（仅 2.45 宽，轻盈精致！）
+                    b.cube(f"{side}_sleeve_cuff", size=(2.45, 2.05, 2.55), offset=(-1.225, 5.15, -1.275), color=PAL["white"]),
+                    b.cube(f"{side}_sleeve_trim", size=(2.52, 0.3, 2.62), offset=(-1.26, 6.95, -1.31), color=PAL["purple_hi"]),
+                    # 精致纤细小手
+                    b.cube(f"{side}_hand", size=(1.55, 2.1, 1.55), offset=(-0.775, 6.8, -0.775), color=PAL["skin"]),
                 ],
             ),
         ]
 
-    # ---------- 双腿：右腿腿环 + 立体蓬松白色堆堆袜 + 幻彩厚底短靴 ----------
-    def make_leg_parts(side: str):
+    # ---------- 修长双腿 + 贴合白色堆堆袜 + 精致幻彩厚底短靴 ----------
+    def make_leg(side: str):
         s = 1 if side == "Left" else -1
-        parts = [
-            # 立体蓬松堆堆袜（上褶+下褶外扩）
-            b.cube(f"{side}_legwarmer_top", size=(4.6, 2.2, 4.6), offset=(-2.3, 5.0, -2.3), color=PAL["white"]),
-            b.cube(f"{side}_legwarmer_bot", size=(4.9, 2.4, 4.9), offset=(-2.45, 6.9, -2.45), color=PAL["white_sh"]),
-            b.cube(f"{side}_legwarmer_band", size=(4.75, 0.45, 4.75), offset=(-2.375, 4.9, -2.375), color=PAL["purple"]),
-            make_star_ornament(f"{side}_leg_star", pos=(s * 2.45, 6.0, 0.0), scale=0.38, rot=(0, 90, 0)),
-            # 立体深靛蓝短靴 + 幻彩发光厚底
-            b.cube(f"{side}_boot_upper", size=(4.5, 1.9, 4.8), offset=(-2.25, 9.1, -2.55), color=PAL["navy"]),
-            b.cube(f"{side}_boot_sole",  size=(4.7, 1.25, 5.1), offset=(-2.35, 10.85, -2.7), color=PAL["sole"], glow=True),
-            b.cube(f"{side}_boot_sole_rim", size=(4.8, 0.35, 5.2), offset=(-2.4, 10.75, -2.75), color=PAL["sole_hi"]),
+        # 原版 leg 枢轴在 x=±1.9；微调向内 0.45 贴合纤细骨盆（世界 x≈±1.45）
+        shift_x = -s * 0.45
+        leg_children = [
+            # 贴合柔白堆堆袜（上微收、下微蓬，精致显腿细！）
+            b.cube(f"{side}_sock_band", size=(2.48, 0.38, 2.48), offset=(-1.24, 5.1, -1.24), color=PAL["purple"]),
+            b.cube(f"{side}_sock_top",  size=(2.42, 2.3,  2.42), offset=(-1.21, 5.45,-1.21), color=PAL["white"]),
+            b.cube(f"{side}_sock_bot",  size=(2.62, 1.85, 2.62), offset=(-1.31, 7.5, -1.31), color=PAL["white_sh"]),
+            make_star(f"{side}_leg_star", pos=(s * 1.35, 6.1, 0.0), scale=0.32, rot=(0, 90, 0)),
+            # 精致深靛蓝短靴 + 轻薄幻彩厚底
+            b.cube(f"{side}_boot_up",   size=(2.55, 1.85, 2.95), offset=(-1.275, 9.25, -1.65), color=PAL["navy"]),
+            b.cube(f"{side}_boot_bow",  size=(1.1,  0.55, 0.35), offset=(-0.55,  9.55, -1.8),  color=PAL["purple_hi"]),
+            b.cube(f"{side}_boot_rim",  size=(2.65, 0.28, 3.08), offset=(-1.325, 11.0, -1.72), color=PAL["sole_hi"]),
+            b.cube(f"{side}_boot_sole", size=(2.62, 0.85, 3.05), offset=(-1.31,  11.2, -1.7),  color=PAL["sole"], glow=True),
         ]
         if side == "Right":
-            parts.append(b.cube("Right_thigh_strap", size=(4.35, 0.65, 4.35), offset=(-2.175, 1.6, -2.175), color=PAL["navy"]))
-            parts.append(b.cube("Right_thigh_gold",  size=(0.6, 0.6, 0.45), offset=(-0.3, 1.6, -2.35), color=PAL["star_gold"]))
-        return parts
+            leg_children.append(b.cube("Right_thigh_strap", size=(2.32, 0.42, 2.32), offset=(-1.16, 1.9, -1.16), color=PAL["navy"]))
+            leg_children.append(b.cube("Right_thigh_gold",  size=(0.42, 0.42, 0.32), offset=(-0.21, 1.9, -1.28), color=PAL["star_gold"]))
+
+        return [
+            b.cube(
+                f"{side}_thigh",
+                size=(2.18, 5.5, 2.18),
+                offset=(-1.09, 0.0, -1.09),
+                pos=(shift_x, 0.0, 0.0),
+                color=PAL["skin"],
+                children=leg_children,
+            )
+        ]
 
     config = {
         "version": 1,
         "skinType": "slim",
-        "skinSize": {"x": 128, "y": 128},
+        "skinSize": {"x": 256, "y": 256},
         "textures": {
             "skin": {
                 "customGridSize": False,
                 "anim": [],
             }
         },
-        "modelId": "geminicat_purple_catgirl_3d",
+        "modelId": "geminicat_delicate_catgirl_3d",
         "hideHeadIfSkull": True,
         "removeArmorOffset": True,
         "enableInvisGlow": False,
         "elements": [
-            b.root("head", head_children, show=True),
-            b.root("body", body_children, show=True),
-            b.root("left_arm", make_sleeve("Left"), show=True),
-            b.root("right_arm", make_sleeve("Right"), show=True),
-            b.root("left_leg", make_leg_parts("Left"), show=True),
-            b.root("right_leg", make_leg_parts("Right"), show=True),
+            b.root("head", head_children, show=False),
+            b.root("body", body_children, show=False),
+            b.root("left_arm", make_arm("Left"), show=False),
+            b.root("right_arm", make_arm("Right"), show=False),
+            b.root("left_leg", make_leg("Left"), show=False),
+            b.root("right_leg", make_leg("Right"), show=False),
         ],
     }
     return config, b.ids
@@ -793,7 +801,6 @@ def build_cpm_animations(ids: dict) -> dict:
 
     anims = {}
 
-    # 1) 待机自然循环动画：细长猫尾轻柔 S 型摇摆 + 猫耳微抖 + 呆毛轻晃 + 飘带微动
     anims["v_standing_idle.json"] = make_anim(
         "idle", 2800, True,
         [
@@ -822,20 +829,19 @@ def build_cpm_animations(ids: dict) -> dict:
         ],
     )
 
-    # 2) 12 套与 Paper /geminicat_emote & /cpm animate 100% 对齐的手势/表情动画
     emote_specs = {
-        "happy":      ("Expr_happy",    2000, (4, 0, 12),   24, 10),
-        "starry":     ("Expr_starry",   2200, (10, 0, 18),  32, 14),
-        "shy":        ("Expr_shy",      2400, (-14, 0, -18),10, -8),
-        "sing":       ("Expr_sing",     3000, (8, 0, 14),   26, 12),
-        "question":   ("Expr_question", 2600, (12, 0, -12),  8, 16),
-        "beg":        ("Expr_happy",    2000, (8, 0, 16),   34, 14),
+        "happy":      ("Expr_happy",    2000, (4, 0, 10),   24, 10),
+        "starry":     ("Expr_starry",   2200, (10, 0, 16),  32, 14),
+        "shy":        ("Expr_shy",      2400, (-12, 0, -16),10, -8),
+        "sing":       ("Expr_sing",     3000, (8, 0, 12),   26, 12),
+        "question":   ("Expr_question", 2600, (10, 0, -10),  8, 16),
+        "beg":        ("Expr_happy",    2000, (8, 0, 14),   34, 14),
         "offer":      ("Expr_happy",    2000, (6, 0, 10),   18,  8),
-        "clean_ears": ("Expr_happy",    2500, (-26, 0, -22),14, -10),
-        "cry":        ("Expr_cry",      3200, (-24, 0, -30), 4, -12),
-        "angry":      ("Expr_angry",    2200, (-18, 0, -24),28,  6),
-        "illness":    ("Expr_sleepy",   3000, (-28, 0, -34), 3, -10),
-        "sleepy":     ("Expr_sleepy",   3500, (-16, 0, -20), 5, -8),
+        "clean_ears": ("Expr_happy",    2500, (-24, 0, -20),14, -10),
+        "cry":        ("Expr_cry",      3200, (-22, 0, -28), 4, -12),
+        "angry":      ("Expr_angry",    2200, (-16, 0, -22),28,  6),
+        "illness":    ("Expr_sleepy",   3000, (-26, 0, -32), 3, -10),
+        "sleepy":     ("Expr_sleepy",   3500, (-14, 0, -18), 5, -8),
     }
 
     for ename, (expr_name, dur, ear_rot, tail_swing, ahoge_rot) in emote_specs.items():
@@ -872,7 +878,7 @@ def build_cpm_project_zip(config: dict, anims: dict):
 
 
 # =============================================================================
-# 5. 真实 3D 光影投影渲染器（直接读取 config.json 骨骼树渲染正面/侧面/背面 + 8表情）
+# 5. 深色 Blockbench 影棚级 3D 渲染预览图（直接读取 config.json 真实骨骼树）
 # =============================================================================
 def rot_matrix_xyz(rx_deg, ry_deg, rz_deg):
     rx, ry, rz = map(math.radians, (rx_deg, ry_deg, rz_deg))
@@ -886,15 +892,13 @@ def rot_matrix_xyz(rx_deg, ry_deg, rz_deg):
 
 
 def collect_world_boxes(config: dict):
-    """遍历 CPM config.json 骨骼树，计算每个 3D 立方体在世界坐标系中的 8 个顶点与材质。"""
-    # Minecraft 玩家原版各根部枢轴与基础盒体（Y 向下为正）
-    vanilla_roots = {
-        "head":      ((0.0,  0.0, 0.0), (-4.0, -8.0, -4.0), (8.0,  8.0, 8.0), PAL["skin"], True),
-        "body":      ((0.0,  0.0, 0.0), (-4.0,  0.0, -2.0), (8.0, 12.0, 4.0), PAL["skin"], False),
-        "left_arm":  ((5.0,  2.0, 0.0), (-1.0, -2.0, -2.0), (3.0, 12.0, 4.0), PAL["skin"], False),
-        "right_arm": ((-5.0, 2.0, 0.0), (-2.0, -2.0, -2.0), (3.0, 12.0, 4.0), PAL["skin"], False),
-        "left_leg":  ((1.9, 12.0, 0.0), (-2.0,  0.0, -2.0), (4.0, 12.0, 4.0), PAL["skin"], False),
-        "right_leg": ((-1.9,12.0, 0.0), (-2.0,  0.0, -2.0), (4.0, 12.0, 4.0), PAL["skin"], False),
+    root_origins = {
+        "head":      (0.0,  0.0, 0.0),
+        "body":      (0.0,  0.0, 0.0),
+        "left_arm":  (5.0,  2.0, 0.0),
+        "right_arm": (-5.0, 2.0, 0.0),
+        "left_leg":  (1.9, 12.0, 0.0),
+        "right_leg": (-1.9,12.0, 0.0),
     }
 
     boxes = []
@@ -925,104 +929,89 @@ def collect_world_boxes(config: dict):
             s = ch["size"]
             local_O = parent_O + parent_R @ np.array([p["x"], p["y"], p["z"]], dtype=float)
             local_R = parent_R @ rot_matrix_xyz(r["x"], r["y"], r["z"])
-            add_box(local_R, local_O, (o["x"], o["y"], o["z"]), (s["x"], s["y"], s["z"]), ch["color"], ch.get("glow", False))
+            is_head = (ch["name"] == "Head_base")
+            col = PAL["skin"] if is_head else ch["color"]
+            add_box(local_R, local_O, (o["x"], o["y"], o["z"]), (s["x"], s["y"], s["z"]), col, ch.get("glow", False), is_head)
             if "children" in ch:
                 walk(ch["children"], local_R, local_O)
 
     for root in config["elements"]:
         rid = root["id"]
-        if rid not in vanilla_roots:
+        if rid not in root_origins:
             continue
-        rpos, voff, vsize, vcol, is_head = vanilla_roots[rid]
-        R0 = np.eye(3)
-        O0 = np.array(rpos, dtype=float)
-        if root.get("show", True):
-            add_box(R0, O0, voff, vsize, vcol, glow=False, is_head_base=is_head)
-        walk(root.get("children", []), R0, O0)
+        walk(root.get("children", []), np.eye(3), np.array(root_origins[rid], dtype=float))
 
     return boxes
 
 
 def render_3d_view(boxes, tex: Image.Image, size_wh, yaw_deg, pitch_deg, scale, center_xy):
-    """使用画家算法 + 方向光 + 发光描边渲染真实 3D 模型视图。"""
     W, H = size_wh
     img = Image.new("RGBA", (W, H), (0, 0, 0, 0))
     draw = ImageDraw.Draw(img)
 
-    # 相机旋转矩阵（模型 Y 向下，-Z 朝前）
     R_cam = rot_matrix_xyz(pitch_deg, yaw_deg, 0.0)
-    light_dir = np.array([-0.42, -0.65, -0.63])
+    light_dir = np.array([-0.38, -0.62, -0.68])
     light_dir /= np.linalg.norm(light_dir)
 
-    # 6 个面的顶点索引（确保法线朝外）
     face_defs = [
-        ((0, 3, 2, 1), "front"),   # -Z (前面/脸)
-        ((4, 5, 6, 7), "back"),    # +Z
-        ((0, 1, 5, 4), "top"),     # -Y
-        ((3, 7, 6, 2), "bottom"),  # +Y
-        ((0, 4, 7, 3), "right"),   # -X
-        ((1, 2, 6, 5), "left"),    # +X
+        ((0, 3, 2, 1), "front"),
+        ((4, 5, 6, 7), "back"),
+        ((0, 1, 5, 4), "top"),
+        ((3, 7, 6, 2), "bottom"),
+        ((0, 4, 7, 3), "right"),
+        ((1, 2, 6, 5), "left"),
     ]
-
-    # 旋转后平移中心（让角色垂直居中在 y=7）
-    model_center = np.array([0.0, 6.5, 0.0])
+    model_center = np.array([0.0, 6.8, 0.0])
 
     quads = []
-    face_tex = tex.crop((8, 8, 16, 16))
+    face_tex = tex.crop((16, 16, 32, 32))
     face_px = face_tex.load()
 
     for corners, rgb, glow, is_head_base in boxes:
         pts_cam = ((corners - model_center) @ R_cam.T)
         for idxs, fname in face_defs:
             p = pts_cam[list(idxs)]
-            v1 = p[1] - p[0]
-            v2 = p[2] - p[0]
-            normal = np.cross(v1, v2)
+            normal = np.cross(p[1] - p[0], p[2] - p[0])
             nlen = np.linalg.norm(normal)
             if nlen < 1e-6:
                 continue
             normal /= nlen
-            # 相机沿 -Z 看向 +Z（所以法线 z < 0 才朝向镜头）
             if normal[2] >= 0.02:
                 continue
 
             depth = float(np.mean(p[:, 2]))
-            # 柔和二次元光影（高环境光 + 方向光 + 发光材质提亮）
             if glow:
                 shade = 1.15
             else:
                 ndotl = max(0.0, float(np.dot(normal, light_dir)))
-                shade = 0.68 + 0.36 * ndotl
+                shade = 0.70 + 0.34 * ndotl
 
             c2d = [(center_xy[0] + pt[0] * scale, center_xy[1] + pt[1] * scale) for pt in p]
 
             if is_head_base and fname == "front":
-                # 将 8x8 异色瞳脸部像素直接映射到 3D 脸部平面，清晰立体！
                 quads.append((depth, "face_grid", p, c2d, shade))
             else:
                 shaded = tuple(min(255, int(c * shade)) for c in rgb)
-                outline = tuple(max(0, int(c * 0.72)) for c in shaded) if not glow else (255, 248, 210)
+                outline = tuple(max(0, int(c * 0.78)) for c in shaded) if not glow else (255, 248, 210)
                 quads.append((depth, "solid", c2d, shaded, outline, glow))
 
-    # 画家算法：远到近绘制（相机在 -Z，所以 z 越大越远）
     quads.sort(key=lambda q: q[0], reverse=True)
 
     for q in quads:
         if q[1] == "solid":
             _, _, c2d, shaded, outline, glow = q
-            draw.polygon(c2d, fill=shaded + (255,), outline=outline + (180,))
+            draw.polygon(c2d, fill=shaded + (255,), outline=outline + (140,))
         else:
-            # 8x8 脸部双线性映射到 3D 脸部四边形
             _, _, p3d, _, shade = q
             # face_defs front=(0,3,2,1): p3d[0]=(-X,-Y) TL, p3d[1]=(-X,+Y) BL, p3d[2]=(+X,+Y) BR, p3d[3]=(+X,-Y) TR
             p00, p01, p11, p10 = p3d[0], p3d[1], p3d[2], p3d[3]
-            for py in range(8):
-                for px_i in range(8):
+            for py in range(16):
+                for px_i in range(16):
                     col = face_px[px_i, py]
                     if col[3] == 0:
                         continue
-                    u0, u1 = px_i / 8.0, (px_i + 1) / 8.0
-                    v0, v1 = py / 8.0, (py + 1) / 8.0
+                    u0, u1 = px_i / 16.0, (px_i + 1) / 16.0
+                    v0, v1 = py / 16.0, (py + 1) / 16.0
                     sub = []
                     for (uu, vv) in [(u0, v0), (u1, v0), (u1, v1), (u0, v1)]:
                         pt = (1 - uu) * (1 - vv) * p00 + uu * (1 - vv) * p10 + uu * vv * p11 + (1 - uu) * vv * p01
@@ -1034,38 +1023,40 @@ def render_3d_view(boxes, tex: Image.Image, size_wh, yaw_deg, pitch_deg, scale, 
 
 
 def render_preview_sheet(config: dict, tex: Image.Image):
-    """渲染高颜值 3D 多角度展示卡：正面 3/4 + 侧面纤细猫尾 + 背面 3/4 长发飘带 + 8 套表情特写"""
-    W, H = 1280, 680
-    img = Image.new("RGBA", (W, H), hex_rgba("#F3F4FB"))
+    """深色 Blockbench 影棚风格多角度展示图（正面 + 3/4 正面 + 侧面 + 3/4 背面 + 8 套 16x16 高清表情）"""
+    W, H = 1360, 700
+    img = Image.new("RGBA", (W, H), hex_rgba("#141524"))
     draw = ImageDraw.Draw(img)
 
-    # 顶部星空紫标题栏
-    draw.rectangle([0, 0, W, 56], fill=hex_rgba("#242152"))
-    draw.text((24, 18), "GeminiCat Sculpted 3D CPM Model  |  3D Hair + Star Dress + Flared Sleeves + Slim 5-Seg Cat Tail + 8 Expressions", fill=hex_rgba("#FFFFFF"))
+    # 顶部标题栏
+    draw.rectangle([0, 0, W, 56], fill=hex_rgba("#1D1E36"))
+    draw.text((24, 18), "GeminiCat Delicate 3D CPM Model  |  Slender Anime Proportions + 16x16 HD Face + Slim 5-Seg Cat Tail", fill=hex_rgba("#F2F4FF"))
+
+    # 左侧深色影棚卡片（参考 Blockbench 棋盘格暗夜展示风格）
+    draw.rounded_rectangle([20, 74, 920, 668], radius=16, fill=hex_rgba("#1A1C2E"), outline=hex_rgba("#323659"), width=2)
+    # 柔和背景网格线
+    for gx in range(40, 910, 36):
+        draw.line([(gx, 110), (gx, 620)], fill=hex_rgba("#22253C"), width=1)
+    for gy in range(110, 620, 36):
+        draw.line([(40, gy), (900, gy)], fill=hex_rgba("#22253C"), width=1)
+    draw.text((40, 88), "True 3D Studio Render (Direct from gemini_cat_model.cpmproject)  |  Ref: bilibili BV1ax1XzNEHV", fill=hex_rgba("#B9C0EA"))
 
     boxes = collect_world_boxes(config)
-    card_bg = hex_rgba("#FFFFFF")
-    border = hex_rgba("#D8DCF0")
-
-    # 左侧大卡：3D 三视图（正面 3/4、侧面、背面 3/4）
-    draw.rounded_rectangle([20, 74, 830, 656], radius=16, fill=card_bg, outline=border, width=2)
-    draw.text((40, 88), "True 3D Geometry Render (Directly from gemini_cat_model.cpmproject)", fill=hex_rgba("#35306B"))
-
     views = [
-        ("3/4 Front (3D Ears, Bangs, Star Hairpin, Skirt)", -22, 7,  12.4, (175, 368)),
-        ("Side (Layered Hair & Slim 5-Seg Cat Tail)",        -86, 5,  12.2, (430, 368)),
-        ("3/4 Back (5-Lock Hair, Star Ribbons, Tail)",      -154, 7,  12.4, (682, 368)),
+        ("Front",         0,  4,  13.2, (138, 378)),
+        ("3/4 Front",   -24,  7,  13.2, (356, 378)),
+        ("Side (Tail)", -86,  5,  13.0, (578, 378)),
+        ("3/4 Back",   -152,  7,  13.0, (796, 378)),
     ]
     for label, yaw, pitch, sc, center in views:
-        # 脚下柔和投影椭圆
-        draw.ellipse([center[0] - 58, 578, center[0] + 58, 600], fill=hex_rgba("#E4E6F6"))
+        draw.ellipse([center[0] - 46, 592, center[0] + 46, 610], fill=hex_rgba("#0E101D"))
         v_img = render_3d_view(boxes, tex, (W, H), yaw, pitch, sc, center)
         img.alpha_composite(v_img)
-        draw.text((center[0] - 108, 616), label, fill=hex_rgba("#4E4A7E"))
+        draw.text((center[0] - 28, 624), label, fill=hex_rgba("#C8CEF5"))
 
-    # 右侧卡：8 套面部表情特写（2 列 x 4 行）
-    draw.rounded_rectangle([850, 74, 1260, 656], radius=16, fill=card_bg, outline=border, width=2)
-    draw.text((870, 88), "8 Facial Expressions (Synced with Emotes)", fill=hex_rgba("#35306B"))
+    # 右侧卡：8 套 16x16 高清表情特写
+    draw.rounded_rectangle([940, 74, 1340, 668], radius=16, fill=hex_rgba("#1A1C2E"), outline=hex_rgba("#323659"), width=2)
+    draw.text((960, 88), "8 HD 16x16 Expressions (Synced)", fill=hex_rgba("#B9C0EA"))
 
     expr_names = [
         ("happy",    "Happy ^w^"),
@@ -1077,19 +1068,19 @@ def render_preview_sheet(config: dict, tex: Image.Image):
         ("angry",    "Angry"),
         ("sleepy",   "Sleepy Zzz"),
     ]
-    fscale = 11
+    fscale = 6  # 16 * 6 = 96px
     for idx, (key, label) in enumerate(expr_names):
         col = idx % 2
         row = idx // 2
-        fx = 886 + col * 184
-        fy = 122 + row * 130
-        face_tile = tex.crop((8, 8, 16, 16)).copy()
-        expr_tile = tex.crop((idx * 10, 64, idx * 10 + 8, 72)).copy()
+        fx = 974 + col * 176
+        fy = 122 + row * 134
+        face_tile = tex.crop((16, 16, 32, 32)).copy()
+        expr_tile = tex.crop((idx * 20, 80, idx * 20 + 16, 96)).copy()
         face_tile.alpha_composite(expr_tile)
-        face_big = face_tile.resize((8 * fscale, 8 * fscale), Image.NEAREST)
-        draw.rounded_rectangle([fx - 8, fy - 6, fx + 96, fy + 114], radius=10, fill=hex_rgba("#F6F7FD"), outline=border)
+        face_big = face_tile.resize((16 * fscale, 16 * fscale), Image.NEAREST)
+        draw.rounded_rectangle([fx - 8, fy - 6, fx + 104, fy + 118], radius=10, fill=hex_rgba("#242742"), outline=hex_rgba("#3B4068"))
         img.alpha_composite(face_big, (fx, fy))
-        draw.text((fx + 4, fy + 94), label, fill=hex_rgba("#35306B"))
+        draw.text((fx + 6, fy + 99), label, fill=hex_rgba("#E4E8FF"))
 
     img.save(PREVIEW_OUT)
 
@@ -1098,11 +1089,11 @@ def main():
     CPM_DIR.mkdir(parents=True, exist_ok=True)
     tex = build_cpm_texture()
     tex.save(TEXTURE_OUT)
-    config, ids = build_sculpted_catgirl_config()
+    config, ids = build_delicate_catgirl_config()
     anims = build_cpm_animations(ids)
     build_cpm_project_zip(config, anims)
     render_preview_sheet(config, tex)
-    print(f"Generated sculpted 3D CPM assets ({len(ids)} 3D cubes, {len(anims)} animations):")
+    print(f"Generated delicate 3D CPM assets ({len(ids)} 3D cubes, {len(anims)} animations):")
     print(f"  - {TEXTURE_OUT}")
     print(f"  - {PROJECT_OUT}")
     print(f"  - {PREVIEW_OUT}")
