@@ -300,7 +300,7 @@ function scheduleReconnect(delayMs, reason = 'reconnect') {
     reconnectTimerId = null;
     if (shuttingDown) return;
     if (restCycle.isResting()) {
-      scheduleReconnect(restCycle.getRemainingRestMs() + 500, 'rest_wait');
+      scheduleReconnect(restCycle.getRemainingRestMs() + 500, 'rest_break_complete');
       return;
     }
     if (reason === 'rest_break_complete') {
@@ -799,6 +799,7 @@ function startBotSession() {
       }
 
       case 'fly_to': {
+        if (!featureFlags.elytraFlight) return { ok: false, reason: 'elytra_disabled' };
         if (!elytraFlight) return { ok: false, reason: 'elytra_not_ready' };
         let tx = Number(args.x);
         let ty = Number(args.y);

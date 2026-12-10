@@ -284,7 +284,8 @@ function readBody(req) {
 }
 
 const server = http.createServer(async (req, res) => {
-  const urlPath = (req.url || '/').split('?')[0];
+  const urlObj = new URL(req.url || '/', `http://127.0.0.1:${PANEL_PORT}`);
+  const urlPath = urlObj.pathname;
 
   // Static UI & skin assets
   if (req.method === 'GET' && (urlPath === '/' || urlPath === '/index.html')) {
@@ -521,6 +522,9 @@ const server = http.createServer(async (req, res) => {
             opSelfKit: isEnvFlagEnabled(env.OP_SELF_KIT, true),
             miningPartner: isEnvFlagEnabled(env.MINING_PARTNER, true),
             millenaireFoodGift: isEnvFlagEnabled(env.MILLENAIRE_FOOD_GIFT, true),
+            netherSurvival: isEnvFlagEnabled(env.NETHER_SURVIVAL, true),
+            elytraFlight: isEnvFlagEnabled(env.ELYTRA_FLIGHT, true),
+            autoRestBreak: isEnvFlagEnabled(env.AUTO_REST_BREAK, true),
           },
         },
         logs: readRecentLogs(24),
@@ -597,6 +601,9 @@ const server = http.createServer(async (req, res) => {
         opSelfKit: 'OP_SELF_KIT',
         miningPartner: 'MINING_PARTNER',
         millenaireFoodGift: 'MILLENAIRE_FOOD_GIFT',
+        netherSurvival: 'NETHER_SURVIVAL',
+        elytraFlight: 'ELYTRA_FLIGHT',
+        autoRestBreak: 'AUTO_REST_BREAK',
       };
       for (const [featKey, envKey] of Object.entries(featureEnvMap)) {
         if (featKey in body.features) {

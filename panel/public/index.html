@@ -866,6 +866,9 @@ const FEATURE_META = [
   { key: 'opSelfKit', title: '⚔️ OP 随身工具 & 64 铁自动铁套', desc: '自带基础石质工具+弓箭+钓竿（带消失诅咒不爆给玩家）；共享仓库铁满 64 个后自动解锁全套铁装备。' },
   { key: 'miningPartner', title: '⛏️ 下矿搭档（自动插火把+危险预警）', desc: '跟随下矿光照不足 <7 自动补插火把，提前预警前方岩浆与深坑，并支持喂食繁殖动物。' },
   { key: 'millenaireFoodGift', title: '🍲 千年村庄特色美食投喂', desc: '主人低血量、黄昏雨天或新建筑完工时，猫猫会亲自端来诺曼炖牛肚、因纽特炖肉等 20 道村庄名菜投喂。' },
+  { key: 'netherSurvival', title: '🔥 下界安全守护（金靴+抗火急救）', desc: '进入下界自动穿防猪灵金靴，掉岩浆或着火自动抗火急救，并自动记录传送门/要塞/堡垒地标。' },
+  { key: 'elytraFlight', title: '🪽 鞘翅飞行控制（零摔落保护）', desc: '远距离移动时支持胸甲/鞘翅热切换、烟花巡航与降落恢复护甲，配合服务端零摔伤保护。' },
+  { key: 'autoRestBreak', title: '💤 劳逸结合自动休息（1h/10m）', desc: '连续工作满 1 小时且无跟随/护卫/飞行任务时，提醒主人喝水护眼并回家离线休息 10 分钟后自动上线。' },
 ];
 
 const MODE_LABELS = {
@@ -960,7 +963,7 @@ async function setSkinVariant(variant) {
       if (typeof showToast === 'function') showToast(data.message || '皮肤模式已切换');
     }
   } catch (err) {
-    if (typeof showToast === 'function') showToast('切换皮肤失败: ' + err.message, true);
+    if (typeof showToast === 'function') showToast('切换皮肤失败: ' + err.message, 5000);
   }
 }
 
@@ -1145,9 +1148,9 @@ function renderDashboard(data) {
   document.getElementById('meta-time').textContent = `${timeIcon} · ${distStr}`;
   document.getElementById('meta-home').textContent = b.base?.home ? `(${b.base.home.x}, ${b.base.home.y}, ${b.base.home.z})` : '尚未设家';
   document.getElementById('meta-chests').textContent = `${(b.base?.sharedChests || []).length} 处`;
-  if (cfg && cfg.cpmSkinVariant) syncSkinModeUi(cfg.cpmSkinVariant, false);
-  else if (cfg && typeof cfg.cpm3dSkinEnabled === 'boolean') syncSkinModeUi(cfg.cpm3dSkinEnabled ? 'kimono' : 'vanilla', false);
-    document.getElementById('meta-engine').textContent = `${b.planner?.lastBackend || config.plannerBackend} (${b.planner?.lastModel || config.plannerModel})`;
+  if (config && config.cpmSkinVariant) syncSkinModeUi(config.cpmSkinVariant, false);
+  else if (config && typeof config.cpm3dSkinEnabled === 'boolean') syncSkinModeUi(config.cpm3dSkinEnabled ? 'kimono' : 'vanilla', false);
+  document.getElementById('meta-engine').textContent = `${b.planner?.lastBackend || config.plannerBackend} (${b.planner?.lastModel || config.plannerModel})`;
 
   // Plan timeline
   const planBadge = document.getElementById('plan-status-badge');
