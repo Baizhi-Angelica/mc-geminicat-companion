@@ -153,6 +153,7 @@ $REPO_ROOT/
    - 仓库 `assets/cpm/` 已内置两套基于开源资源包 [车万女仆·狐梦伴岁 (BV1ax1XzNEHV)](https://www.bilibili.com/video/BV1ax1XzNEHV) 专业拓扑定制的 3D 模型（均含 13 组动画：待机 + 12 套带眼睑/眉毛/嘴型/手势/猫耳/细猫尾的互动表情，**无需安装车万女仆 Mod**）：
      - `assets/cpm/gemini_cat_model.cpmproject`：**3D 星空和服猫娘**（604 节点）
      - `assets/cpm/gemini_cat_starry_dress.cpmproject`：**3D 设定星空裙猫娘**（512 节点）
+   - **⚠️ 3D 预览图渲染规范（严禁手写简易 `.cpmproject` 渲染器）**：若后续调整两套 3D 皮肤的袖口、部件或贴图，**必须**同步更新 `bot/scripts/build_cpm_catgirl_assets.py` 中的 `refine_geo_forearm_sleeves(geo)`（或对应 Bedrock `geo` 修正函数），并直接调用脚本内置的**高精度逐像素 UV Z-buffer 光栅化器**（`render_uv_view` / `render_studio_preview` / `render_starry_dress_preview`）重新生成 `gemini_cat_cpm_preview.png` 与 `gemini_cat_starry_dress_preview.png`；切勿从 `.cpmproject` 自写简陋投影脚本重绘预览图，以免出现 `mirror`/UV/透明通道错乱穿帮。
    - 控制面板左侧卡片已支持 **🌸 3D 星空和服 / ✨ 3D 设定星空裙 / 🐱 原版 2D 皮肤** 一键三态切换（持久化到 `.env` 的 `CPM_SKIN_VARIANT`，切回原版时自动发 `/cpm setskin -r` 还原）及两套 `.cpmproject` 独立下载。
 9. **在 `开玩点这里/` 生成 3 个一键 `.bat` 脚本与 `开玩说明.txt`**：
    - 注意：`setup.ps1` 第 `[8/8]` 步现在会自动在 `开玩点这里/` 生成并刷新这 3 个 `.bat` 脚本（无 BOM UTF-8，双路径兼容 `..\` 与 `..\mc-gemini-companion\`），且仓库根目录本身已自带 `0_GeminiCat控制面板.bat`：
