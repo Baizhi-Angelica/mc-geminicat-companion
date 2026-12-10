@@ -2553,6 +2553,11 @@ function startBotSession() {
       isOpKitEnabled: () => featureFlags.opSelfKit && isOpSelfKitEnabled(),
     });
 
+    bot._opKitContext = {
+      baseState,
+      isEnabled: () => featureFlags.opSelfKit && isOpSelfKitEnabled(),
+    };
+
     schedulePersonalKitSync(2500);
 
     // 启动 2.5 秒后按 .env 的 CPM_SKIN_VARIANT 自动通过服务端插件下发 3D 立体猫娘皮肤（零延迟生效）
@@ -3100,6 +3105,11 @@ function startBotSession() {
 
   bot.on('respawn', () => {
     schedulePhysicsScaleFix('respawn');
+    bot._opKitContext = {
+      baseState,
+      isEnabled: () => featureFlags.opSelfKit && isOpSelfKitEnabled(),
+    };
+
     schedulePersonalKitSync(2500);
 
     // 启动 2.5 秒后按 .env 的 CPM_SKIN_VARIANT 自动通过服务端插件下发 3D 立体猫娘皮肤（零延迟生效）

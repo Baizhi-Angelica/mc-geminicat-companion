@@ -1756,7 +1756,7 @@ export function createMillenaireBuilder({
       try {
         await bot.lookAt(worldPos.offset(0.5, 0.5, 0.5), true);
         if (bot.canDigBlock(curBlk) && bot.entity.position.distanceTo(worldPos) <= 4.6) {
-          await equipBestToolForBlock(bot, curBlk);
+          await equipBestToolForBlock(bot, curBlk, { baseState });
           await bot.dig(curBlk, true);
         } else {
           bot.swingArm('right');
@@ -1898,7 +1898,7 @@ export function createMillenaireBuilder({
           try {
             await bot.lookAt(blk.position.offset(0.5, 0.5, 0.5), true);
             if (bot.canDigBlock(blk) && bot.entity.position.distanceTo(blk.position) <= 4.6) {
-              await equipBestToolForBlock(bot, blk);
+              await equipBestToolForBlock(bot, blk, { baseState });
               await bot.dig(blk, true);
             } else {
               bot.swingArm('right');
@@ -1990,7 +1990,7 @@ export function createMillenaireBuilder({
           try {
             await walkToReachable(bot, blk.position, signal);
             if (bot.canDigBlock(blk) && bot.entity.position.distanceTo(blk.position) <= 4.6) {
-              await equipBestToolForBlock(bot, blk);
+              await equipBestToolForBlock(bot, blk, { baseState });
               await bot.dig(blk, true);
             } else {
               bot.chat(`/minecraft:setblock ${wx} ${wy} ${wz} minecraft:air replace`);

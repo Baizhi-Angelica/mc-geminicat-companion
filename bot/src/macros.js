@@ -7,7 +7,12 @@
 import pathfinderPkg from 'mineflayer-pathfinder';
 import minecraftData from 'minecraft-data';
 import { Vec3 } from 'vec3';
-import { isProtectedPersonalGear, hasBuildTag, isPersonalOpTagged } from './opKitManager.js';
+import {
+  isProtectedPersonalGear,
+  hasBuildTag,
+  isPersonalOpTagged,
+  ensurePersonalToolForSuffix,
+} from './opKitManager.js';
 import { recursiveCraft } from './recursiveCraft.js';
 
 const { Movements, goals } = pathfinderPkg;
@@ -1201,12 +1206,52 @@ export function selectBestToolForBlock(items, blockName, registry = null) {
   return bestTool;
 }
 
-/** 统一挖掘切手助手（供 macros / chores / millenaireBuilder 复用，已手持目标工具时零开销跳过） */
-export async function equipBestToolForBlock(bot, block) {
+const DURABILITY_TOOL_SUFFIXES = ['_pickaxe', '_axe', '_shovel', '_hoe', '_sword'];
+
+function isMismatchedDurabilityTool(heldItem, requiredSuffix, exactName) {
+  const name = String(heldItem?.name || '').toLowerCase();
+  if (!name) return false;
+  if (exactName) {
+    if (name === exactName) return false;
+    return DURABILITY_TOOL_SUFFIXES.some((s) => name.endsWith(s)) || name === 'shears';
+  }
+  const heldSuffix = DURABILITY_TOOL_SUFFIXES.find((s) => name.endsWith(s));
+  if (!heldSuffix) return false;
+  return heldSuffix !== requiredSuffix;
+}
+
+/** 统一挖掘切手助手（供 macros / chores / millenaireBuilder 复用：自动按需补发耗尽的 OP 随身工具，且绝不用错工具如石镐敲土块） */
+export async function equipBestToolForBlock(bot, block, { baseState = null, allowAutoRefill = true } = {}) {
   if (!bot || !block) return null;
-  const items = bot.inventory?.items?.() ?? [];
-  const tool = selectBestToolForBlock(items, block?.name, bot.registry);
-  if (!tool) return null;
+  const bName = String(block?.name || '').toLowerCase().replace(/^minecraft:/, '');
+  const { suffix, exactName } = resolveToolRequirementForBlock(bName, bot.registry);
+
+  let items = bot.inventory?.items?.() ?? [];
+  let tool = selectBestToolForBlock(items, block?.name, bot.registry);
+
+  // 施工/挖矿期间工具耐久耗尽或缺失铲子/镐子/斧子时，按需即时补发个人工具并立刻切换
+  if (!tool && allowAutoRefill && suffix) {
+    try {
+      await ensurePersonalToolForSuffix(bot, suffix, { baseState });
+      items = bot.inventory?.items?.() ?? [];
+      tool = selectBestToolForBlock(items, block?.name, bot.registry);
+    } catch {
+      // ignore refill race
+    }
+  }
+
+  if (!tool) {
+    // 若当前手里拿着不匹配的耐久工具（例如用石镐敲土块/草方块），主动收起改用空手，避免白白消耗耐久
+    if (isMismatchedDurabilityTool(bot.heldItem, suffix, exactName) && typeof bot.unequip === 'function') {
+      try {
+        await bot.unequip('hand');
+      } catch {
+        // ignore unequip error
+      }
+    }
+    return null;
+  }
+
   if (bot.heldItem && bot.heldItem.slot === tool.slot && bot.heldItem.name === tool.name) {
     return tool;
   }

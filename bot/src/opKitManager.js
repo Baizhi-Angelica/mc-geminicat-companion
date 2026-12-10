@@ -164,6 +164,7 @@ const PRE_IRON_KIT_NAMES = new Set([
   'stone_sword',
   'stone_axe',
   'stone_pickaxe',
+  'stone_shovel',
   'bow',
   'fishing_rod',
   'arrow',
@@ -358,9 +359,71 @@ function logUnlockMemory(structuredMemory, text) {
   }
 }
 
+const ON_DEMAND_TOOL_SUFFIXES = new Set(['_pickaxe', '_axe', '_shovel']);
+const toolRefillCooldowns = new WeakMap();
+
+/**
+ * 施工/挖掘/平地期间（即便 isBusy=true）按需即时补发已损坏或缺失的随身采集工具（石/铁镐、斧、铲）
+ * - 遵守 OP_SELF_KIT 与控制面板热开关（bot._opKitContext.isEnabled）
+ * - 带每个工具后缀 1.5s 防抖冷却，避免重复刷 /minecraft:give
+ * - 补发后轮询等待物品落入背包（最多 480ms），确保调用方立刻能切手使用新工具
+ */
+export async function ensurePersonalToolForSuffix(
+  bot,
+  suffix,
+  { baseState = null, ironKitUnlocked = null, isEnabled = null, maxWaitMs = 480 } = {}
+) {
+  if (!bot?.username || typeof bot.chat !== 'function') return null;
+  if (!ON_DEMAND_TOOL_SUFFIXES.has(suffix)) return null;
+
+  const ctx = bot._opKitContext || null;
+  const enabled =
+    typeof isEnabled === 'function'
+      ? Boolean(isEnabled())
+      : typeof ctx?.isEnabled === 'function'
+        ? Boolean(ctx.isEnabled())
+        : isOpSelfKitEnabled();
+  if (!enabled) return null;
+
+  const now = Date.now();
+  let botCooldowns = toolRefillCooldowns.get(bot);
+  if (!botCooldowns) {
+    botCooldowns = new Map();
+    toolRefillCooldowns.set(bot, botCooldowns);
+  }
+  const lastAt = botCooldowns.get(suffix) || 0;
+  if (now - lastAt < 1500) {
+    return null;
+  }
+  botCooldowns.set(suffix, now);
+
+  const effectiveBaseState = baseState || ctx?.baseState || null;
+  const held = getAllBotHeldItems(bot);
+  const unlocked =
+    ironKitUnlocked !== null && ironKitUnlocked !== undefined
+      ? Boolean(ironKitUnlocked)
+      : Boolean(effectiveBaseState?.isIronKitUnlocked?.()) ||
+        held.some((i) => i?.name && (i.name.startsWith('iron_') || HIGHER_TIER_KIT_NAMES.has(i.name)));
+
+  const tier = unlocked ? 'iron' : 'stone';
+  const itemName = `${tier}${suffix}`;
+
+  ensureCommandFeedbackDisabled(bot);
+  givePersonalItem(bot, itemName, 1);
+
+  const deadline = Date.now() + Math.max(0, Number(maxWaitMs) || 0);
+  while (Date.now() <= deadline) {
+    const items = bot.inventory?.items?.() ?? [];
+    const found = items.find((i) => i?.name && i.name.endsWith(suffix));
+    if (found) return found;
+    await sleep(45);
+  }
+  return (bot.inventory?.items?.() ?? []).find((i) => i?.name && i.name.endsWith(suffix)) || null;
+}
+
 /**
  * 同步 Bot 的随身自给工具与装备：
- * - < 64 铁：stone_sword / stone_axe / stone_pickaxe + bow + fishing_rod + arrow(>=8补至32)
+ * - < 64 铁：stone_sword / stone_axe / stone_pickaxe / stone_shovel + bow + fishing_rod + arrow(>=8补至32)
  * - >= 64 铁：解锁 ironKitUnlocked，清理旧石质工具，补充铁四件套 + 盾牌 + 铁全套防具 + bow + fishing_rod + arrow 并自动穿戴
  */
 export async function syncPersonalKit(
@@ -404,6 +467,7 @@ export async function syncPersonalKit(
       { item: 'stone_sword', accept: ['stone_sword', 'iron_sword', 'diamond_sword', 'netherite_sword'] },
       { item: 'stone_axe', accept: ['stone_axe', 'iron_axe', 'diamond_axe', 'netherite_axe'] },
       { item: 'stone_pickaxe', accept: ['stone_pickaxe', 'iron_pickaxe', 'diamond_pickaxe', 'netherite_pickaxe'] },
+      { item: 'stone_shovel', accept: ['stone_shovel', 'iron_shovel', 'diamond_shovel', 'netherite_shovel'] },
       { item: 'bow', accept: ['bow'] },
       { item: 'fishing_rod', accept: ['fishing_rod'] },
     ];
@@ -416,7 +480,7 @@ export async function syncPersonalKit(
     }
   } else {
     // 清理过时的石质工具
-    for (const oldTool of ['stone_sword', 'stone_axe', 'stone_pickaxe']) {
+    for (const oldTool of ['stone_sword', 'stone_axe', 'stone_pickaxe', 'stone_shovel']) {
       if (hasAnyItem(held, [oldTool])) {
         bot.chat(`/minecraft:clear ${bot.username} minecraft:${oldTool}`);
         await sleep(100);

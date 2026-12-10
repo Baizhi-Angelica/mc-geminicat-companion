@@ -405,6 +405,61 @@ def build_recolored_texture_and_geo():
 # =============================================================================
 # 2. 精确转换为官方 CPM v1 .cpmproject 骨骼树 + 13 组动画
 # =============================================================================
+def refine_cpm_forearm_sleeves(config: dict) -> dict:
+    """收窄左右前臂和服/分体宽袖向内大幅弯曲的月牙形袖袋（c3/c6/c9/c10/c11 裁剪，c8/c12/c1/c2/c4/c5 收紧贴合手腕）。"""
+    def v3(x, y, z):
+        return {"x": round(float(x), 4), "y": round(float(y), 4), "z": round(float(z), 4)}
+
+    def patch_forearm(node: dict, side: str):
+        sgn = 1.0 if side == "left" else -1.0
+        prefix = "LeftForeArm" if side == "left" else "RightForeArm"
+        drop_names = {f"{prefix}_c3", f"{prefix}_c6", f"{prefix}_c9", f"{prefix}_c10", f"{prefix}_c11"}
+        new_children = []
+        for ch in node.get("children", []):
+            nm = ch.get("name", "")
+            if nm in drop_names:
+                continue
+            if nm == f"{prefix}_c8":
+                # 温和的 9° 内侧小袖摆（替代原先 20°/41.5°/65° 月牙状大弯钩）
+                ch["pos"] = v3(0.0, 2.45, 0.0)
+                ch["rotation"] = v3(0.0, 0.0, 9.0 * sgn)
+                ch["size"] = v3(0.95, 3.4, 2.592)
+                ch["offset"] = v3(-1.32 if side == "left" else 0.37, -2.15, -1.242)
+            elif nm == f"{prefix}_c12":
+                # 精致微喇袖口（宽 2.72 替代原先 3.888，贴合手腕不向躯干穿插）
+                ch["pos"] = v3(0.05 * sgn, 3.65, 0.05)
+                ch["rotation"] = v3(0.0, 0.0, -2.5 * sgn)
+                ch["size"] = v3(2.72, 1.26, 2.84)
+                ch["offset"] = v3(-1.36, -0.63, -1.38)
+            elif nm in (f"{prefix}_c1", f"{prefix}_c4"):
+                is_front = nm.endswith("_c1")
+                ch["pos"] = v3(0.56 * sgn, 2.65, -1.26 if is_front else 1.368)
+                ch["rotation"] = v3(0.0, 0.0, -3.0 * sgn)
+                ch["size"] = v3(1.18, 0.72, 1.12)
+                ch["offset"] = v3(-0.59, -0.36, -0.216 if is_front else -0.904)
+            elif nm in (f"{prefix}_c2", f"{prefix}_c5"):
+                is_front = nm.endswith("_c2")
+                ch["pos"] = v3(-0.56 * sgn, 2.70, -1.26 if is_front else 1.368)
+                ch["rotation"] = v3(0.0, 0.0, 1.5 * sgn)
+                ch["size"] = v3(1.18, 0.72, 1.12)
+                ch["offset"] = v3(-0.59, -0.36, -0.216 if is_front else -0.904)
+            new_children.append(ch)
+        node["children"] = new_children
+
+    def walk(node: dict):
+        nm = node.get("name", "")
+        if nm == "LeftForeArm":
+            patch_forearm(node, "left")
+        elif nm == "RightForeArm":
+            patch_forearm(node, "right")
+        for ch in node.get("children", []):
+            walk(ch)
+
+    for el in config.get("elements", []):
+        walk(el)
+    return config
+
+
 def build_cpm_project_from_geo(geo: dict):
     g = geo["minecraft:geometry"][0]
     bones = {b["name"]: b for b in g["bones"]}
@@ -699,6 +754,7 @@ def build_cpm_project_from_geo(geo: dict):
         ]
         anims[f"g_{ename}.json"] = make_anim(ename, dur, False, [f1, f2, f1])
 
+    refine_cpm_forearm_sleeves(config)
     return config, anims, len(name_to_id)
 
 

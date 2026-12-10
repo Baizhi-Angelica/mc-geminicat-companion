@@ -36,6 +36,7 @@ import {
   normalizeItemEnchants,
   patchBotDigTimeFor121,
   equipBestArmor,
+  equipBestToolForBlock,
   selectBestToolForBlock,
   sleepMacro,
 } from '../src/macros.js';
@@ -722,13 +723,21 @@ function checkRequiredJars() {
   return sizes;
 }
 
-function checkOpKitManager() {
+async function checkOpKitManager() {
   assert.equal(
     isProtectedPersonalGear({ name: 'stone_pickaxe' }, { ironKitUnlocked: false }),
     true
   );
   assert.equal(
+    isProtectedPersonalGear({ name: 'stone_shovel' }, { ironKitUnlocked: false }),
+    true
+  );
+  assert.equal(
     isProtectedPersonalGear({ name: 'stone_pickaxe' }, { ironKitUnlocked: true }),
+    false
+  );
+  assert.equal(
+    isProtectedPersonalGear({ name: 'stone_shovel' }, { ironKitUnlocked: true }),
     false
   );
   assert.equal(
@@ -774,7 +783,79 @@ function checkOpKitManager() {
   const withBotIron = computeWarehouseIronCount(mockBase, mockBot);
   assert.equal(withBotIron, 69);
 
-  return { baseIron, withBotIron };
+  // On-demand tool auto-refill & mismatched-tool unequip verification
+  const mc121 = minecraftData('1.21.11');
+  const invItems = [];
+  const chats = [];
+  const equipped = [];
+  let unequippedHand = 0;
+  const fakeBot = {
+    username: 'GeminiCat',
+    registry: mc121,
+    heldItem: null,
+    _opKitContext: {
+      baseState: { isIronKitUnlocked: () => false },
+      isEnabled: () => true,
+    },
+    inventory: {
+      items: () => invItems,
+      slots: [],
+    },
+    chat(msg) {
+      chats.push(msg);
+      const m = msg.match(/\/minecraft:give\s+\S+\s+minecraft:([a-z_]+)/);
+      if (m) {
+        const grantedName = m[1];
+        const def = mc121.itemsByName[grantedName];
+        invItems.push({ name: grantedName, type: def?.id ?? 1, slot: 36 + invItems.length, count: 1 });
+      }
+    },
+    async equip(item) {
+      this.heldItem = item;
+      equipped.push(item.name);
+    },
+    async unequip(dest) {
+      if (dest === 'hand') {
+        this.heldItem = null;
+        unequippedHand += 1;
+      }
+    },
+  };
+
+  // 1) Broken stone_pickaxe on stone -> auto-refills & equips stone_pickaxe immediately
+  const gotPick = await equipBestToolForBlock(fakeBot, { name: 'stone' });
+  assert.equal(gotPick?.name, 'stone_pickaxe');
+  assert.equal(fakeBot.heldItem?.name, 'stone_pickaxe');
+
+  // 2) Digging dirt while holding stone_pickaxe & missing shovel -> auto-refills & switches to stone_shovel
+  const gotShovel = await equipBestToolForBlock(fakeBot, { name: 'dirt' });
+  assert.equal(gotShovel?.name, 'stone_shovel');
+  assert.equal(fakeBot.heldItem?.name, 'stone_shovel');
+
+  // 3) If auto-refill is disabled and no shovel exists, holding stone_pickaxe on dirt must unequip hand
+  const pickOnly = invItems.find((i) => i.name === 'stone_pickaxe');
+  invItems.splice(0, invItems.length, pickOnly);
+  fakeBot.heldItem = pickOnly;
+  fakeBot._opKitContext.isEnabled = () => false;
+  const dirtNoRefill = await equipBestToolForBlock(fakeBot, { name: 'dirt' });
+  assert.equal(dirtNoRefill, null);
+  assert.equal(fakeBot.heldItem, null);
+  assert.equal(unequippedHand, 1);
+
+  // 4) When iron kit unlocked, missing pickaxe auto-refills iron_pickaxe
+  invItems.length = 0;
+  fakeBot.heldItem = null;
+  const fakeIronBot = {
+    ...fakeBot,
+    _opKitContext: {
+      baseState: { isIronKitUnlocked: () => true },
+      isEnabled: () => true,
+    },
+  };
+  const gotIronPick = await equipBestToolForBlock(fakeIronBot, { name: 'stone' });
+  assert.equal(gotIronPick?.name, 'iron_pickaxe');
+
+  return { baseIron, withBotIron, autoRefillVerified: true, wrongToolUnequipVerified: true };
 }
 
 function checkStructuredMemory() {
@@ -1958,7 +2039,7 @@ async function main() {
     report.checks.builderAuthorityAndPersistence = await checkBuilderAuthorityAndPersistence();
     report.checks.jars = checkRequiredJars();
     report.checks.clientAssetsAndShaders = checkClientAssetsAndShaders();
-    report.checks.opKitManager = checkOpKitManager();
+    report.checks.opKitManager = await checkOpKitManager();
     report.checks.structuredMemory = checkStructuredMemory();
     report.checks.voiceEchoFilter = checkVoiceEchoFilter();
     report.checks.digTime121Patch = check121DigTimePatch();
