@@ -247,6 +247,7 @@ function buildPublicConfig(env) {
     offlineChoreMaxMinutes: Number(env.OFFLINE_CHORE_MAX_MINUTES ?? 60),
     voiceHearDistance: Number(env.VOICE_HEAR_MAX_DISTANCE || 20),
     buildStepDelayMs: Number(env.BUILD_STEP_DELAY_MS || 140),
+    cpm3dSkinEnabled: isEnvFlagEnabled(env.CPM_3D_SKIN_ENABLED, false),
     backupOrder: env.BACKUP_API_ORDER || 'deepseek,glm,gemini,custom',
     backups,
     ttsConfig: buildPublicTtsConfig(env),
@@ -313,6 +314,34 @@ const server = http.createServer(async (req, res) => {
     }
     res.writeHead(404);
     res.end('preview not found');
+    return;
+  }
+
+  if (req.method === 'GET' && urlPath === '/api/cpm_preview.png') {
+    const cpmPrev = path.join(PROJECT_ROOT, 'assets', 'cpm', 'gemini_cat_cpm_preview.png');
+    if (fs.existsSync(cpmPrev)) {
+      res.writeHead(200, { 'Content-Type': 'image/png', 'Cache-Control': 'no-cache' });
+      fs.createReadStream(cpmPrev).pipe(res);
+      return;
+    }
+    res.writeHead(404);
+    res.end('cpm preview not found');
+    return;
+  }
+
+  if (req.method === 'GET' && urlPath === '/api/cpm_model.cpmproject') {
+    const cpmProj = path.join(PROJECT_ROOT, 'assets', 'cpm', 'gemini_cat_model.cpmproject');
+    if (fs.existsSync(cpmProj)) {
+      res.writeHead(200, {
+        'Content-Type': 'application/octet-stream',
+        'Content-Disposition': 'attachment; filename="gemini_cat_model.cpmproject"',
+        'Cache-Control': 'no-cache',
+      });
+      fs.createReadStream(cpmProj).pipe(res);
+      return;
+    }
+    res.writeHead(404);
+    res.end('cpm project not found');
     return;
   }
 
@@ -632,6 +661,25 @@ const server = http.createServer(async (req, res) => {
         ok: true,
         hotReloaded: Boolean(botRes?.ok),
         config: buildPublicConfig(loadFreshEnv()),
+      })
+    );
+    return;
+  }
+
+  if (req.method === 'POST' && urlPath === '/api/skin_mode') {
+    const body = await readBody(req);
+    const enabled = Boolean(body?.enabled);
+    updateEnvFile({ CPM_3D_SKIN_ENABLED: enabled ? 'true' : 'false' });
+    const fwd = await forwardBotPost('/skin/mode', { enabled }, 6000);
+    res.writeHead(200);
+    res.end(
+      JSON.stringify({
+        ok: true,
+        cpm3dSkinEnabled: enabled,
+        appliedLive: Boolean(fwd.reachable && fwd.data?.ok),
+        message: enabled
+          ? '已开启 3D 立体猫娘皮肤模式（需客户端安装 CPM 并在编辑器应用 gemini_cat_model.cpmproject）'
+          : '已关闭 3D 皮肤并切回原先的 2D Slim 猫娘皮肤',
       })
     );
     return;

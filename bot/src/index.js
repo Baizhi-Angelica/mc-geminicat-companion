@@ -3212,6 +3212,31 @@ function startBotControlServer() {
       return;
     }
 
+    if (req.method === 'POST' && urlPath === '/skin/mode') {
+      try {
+        const payload = await readJsonBody(req);
+        const enabled = Boolean(payload?.enabled);
+        process.env.CPM_3D_SKIN_ENABLED = enabled ? 'true' : 'false';
+        let liveCommand = null;
+        if (currentBot && currentBot.username) {
+          if (!enabled) {
+            // 关闭 3D 皮肤：立即通过 CPM 重置回原先的 2D Slim 皮肤
+            liveCommand = `/cpm setskin -r ${currentBot.username}`;
+            currentBot.chat(liveCommand);
+          } else {
+            liveCommand = `/geminicat_emote ${currentBot.username} happy 45`;
+            currentBot.chat(liveCommand);
+          }
+        }
+        res.writeHead(200);
+        res.end(JSON.stringify({ ok: true, cpm3dSkinEnabled: enabled, liveCommand }));
+      } catch (err) {
+        res.writeHead(500);
+        res.end(JSON.stringify({ ok: false, error: err.message }));
+      }
+      return;
+    }
+
     if (req.method === 'POST' && urlPath === '/wand/action') {
       try {
         const payload = await readJsonBody(req);
