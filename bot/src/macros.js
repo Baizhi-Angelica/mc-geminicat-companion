@@ -1263,6 +1263,86 @@ export async function equipBestToolForBlock(bot, block, { baseState = null, allo
   }
 }
 
+function isManMadeBuildingNeighbor(blockName) {
+  const n = String(blockName || '').toLowerCase().replace(/^minecraft:/, '');
+  if (!n || n === 'air' || n === 'cave_air' || n === 'void_air') return false;
+  if (
+    n.endsWith('_planks') ||
+    n.endsWith('_stairs') ||
+    n.endsWith('_slab') ||
+    n.endsWith('_door') ||
+    n.endsWith('_trapdoor') ||
+    n.endsWith('_fence') ||
+    n.endsWith('_fence_gate') ||
+    n.endsWith('_bed') ||
+    n.endsWith('_bricks') ||
+    n.endsWith('_wall') ||
+    n.endsWith('_carpet') ||
+    n.endsWith('_wool') ||
+    n.endsWith('_terracotta') ||
+    n.endsWith('_concrete') ||
+    n.includes('glass') ||
+    n.startsWith('stripped_') ||
+    n.includes('torch') ||
+    n.includes('lantern') ||
+    n.includes('chest') ||
+    n.includes('furnace') ||
+    n === 'barrel' ||
+    n === 'crafting_table' ||
+    n === 'note_block' ||
+    n === 'cobblestone' ||
+    n === 'ladder' ||
+    n === 'bookshelf' ||
+    n === 'anvil' ||
+    n === 'smoker' ||
+    n === 'cauldron'
+  ) {
+    return true;
+  }
+  return false;
+}
+
+/**
+ * 判断某根原木是否属于人类/千年村庄建筑结构柱（严禁当成野生树木砍掉）：
+ * 1. 落入已建成或施工中建筑保护区（bot._isProtectedBuildingBlock）
+ * 2. 原木横置（axis=x/z，属于房梁而非直立树干）
+ * 3. 同列原木上下及紧邻 1 格内存在木板/楼梯/火把/音符盒/石砖/围栏/箱子/门/玻璃等人造建材
+ */
+export function isLikelyBuildingStructureLog(bot, pos) {
+  if (!bot || !pos) return false;
+  if (typeof bot._isProtectedBuildingBlock === 'function' && bot._isProtectedBuildingBlock(pos.x, pos.y, pos.z)) {
+    return true;
+  }
+  const baseBlk = bot.blockAt?.(pos);
+  if (baseBlk && typeof baseBlk.getProperties === 'function') {
+    const axis = String(baseBlk.getProperties()?.axis || '').toLowerCase();
+    if (axis === 'x' || axis === 'z') return true;
+  }
+  const dirs = [
+    [1, 0, 0], [-1, 0, 0], [0, 0, 1], [0, 0, -1],
+    [0, 1, 0], [0, -1, 0],
+  ];
+  for (let dy = -1; dy <= 6; dy++) {
+    const colPos = pos.offset(0, dy, 0);
+    const colBlk = bot.blockAt?.(colPos);
+    if (dy !== 0 && (!colBlk || !String(colBlk.name || '').endsWith('_log'))) {
+      if (colBlk && isManMadeBuildingNeighbor(colBlk.name)) return true;
+      if (dy > 0) break;
+      continue;
+    }
+    if (typeof bot._isProtectedBuildingBlock === 'function' && bot._isProtectedBuildingBlock(colPos.x, colPos.y, colPos.z)) {
+      return true;
+    }
+    for (const [dx, ddy, dz] of dirs) {
+      const nb = bot.blockAt?.(colPos.offset(dx, ddy, dz));
+      if (nb && isManMadeBuildingNeighbor(nb.name)) {
+        return true;
+      }
+    }
+  }
+  return false;
+}
+
 function hasAdjacentHazard(bot, pos) {
   const dirs = [
     [1, 0, 0], [-1, 0, 0], [0, 1, 0], [0, -1, 0], [0, 0, 1], [0, 0, -1],
@@ -1444,14 +1524,19 @@ export async function mineMacro(bot, { target = 'log', count = 4, maxDistance, o
     if (failedKeys.has(`${p.x},${p.y},${p.z}`)) return false;
     if (isTreeTarget && failedColumns.has(`${p.x},${p.z}`)) return false;
     if (!isTreeTarget && failedOreClusters.some((fp) => fp.distanceTo(p) <= 3.8)) return false;
-    // 严禁直挖自己脚底下
+    // 严禁直挖自己脚底下，且严禁破坏任何已建成/施工中建筑保护区
     if (p.x === feet.x && p.z === feet.z && p.y === feet.y - 1) return false;
+    if (typeof bot._isProtectedBuildingBlock === 'function' && bot._isProtectedBuildingBlock(p.x, p.y, p.z)) {
+      return false;
+    }
     if (hasAdjacentHazard(bot, p)) return false;
     if (!isTreeTarget) {
       // 挖矿/采石必须至少有一面暴露在空气中且垂直落差合理，彻底杜绝穿墙锁地下死矿
       if (Math.abs(p.y - botPos.y) > 10) return false;
       if (!isExposedToAir(bot, p)) return false;
     } else {
+      // 砍树严格过滤建筑木柱/房梁（人造建材邻接、横置原木、建筑保护区），绝不拆房子
+      if (isLikelyBuildingStructureLog(bot, p)) return false;
       // 砍树近处过滤地下/高空悬空木块；远距离适当放宽山地地形高差
       const horizDist = Math.hypot(p.x - botPos.x, p.z - botPos.z);
       const minY = horizDist > 24 ? feet.y - 14 : feet.y - 4;
@@ -1606,8 +1691,15 @@ export async function mineMacro(bot, { target = 'log', count = 4, maxDistance, o
       await sleep(120);
 
       const fresh = bot.blockAt(pos);
-      if (!fresh || !targetNames.has(fresh.name) || hasAdjacentHazard(bot, pos)) {
+      if (
+        !fresh ||
+        !targetNames.has(fresh.name) ||
+        hasAdjacentHazard(bot, pos) ||
+        (typeof bot._isProtectedBuildingBlock === 'function' && bot._isProtectedBuildingBlock(pos.x, pos.y, pos.z)) ||
+        (isTreeTarget && isLikelyBuildingStructureLog(bot, pos))
+      ) {
         failedKeys.add(key);
+        if (isTreeTarget) failedColumns.add(colKey);
         continue;
       }
 
@@ -1638,6 +1730,13 @@ export async function mineMacro(bot, { target = 'log', count = 4, maxDistance, o
           const upPos = pos.offset(0, dy, 0);
           const curFeet = bot.entity.position.floored();
           if (upPos.x === curFeet.x && upPos.z === curFeet.z && upPos.y === curFeet.y - 1) continue;
+          if (
+            (typeof bot._isProtectedBuildingBlock === 'function' && bot._isProtectedBuildingBlock(upPos.x, upPos.y, upPos.z)) ||
+            isLikelyBuildingStructureLog(bot, upPos)
+          ) {
+            if (dy > 0) break;
+            continue;
+          }
           const upBlock = bot.blockAt(upPos);
           if (!upBlock || !targetNames.has(upBlock.name)) {
             if (dy > 0) break;
@@ -1676,6 +1775,7 @@ export async function mineMacro(bot, { target = 'log', count = 4, maxDistance, o
 
                 const curFeet = bot.entity.position.floored();
                 if (np.x === curFeet.x && np.z === curFeet.z && np.y === curFeet.y - 1) continue;
+                if (typeof bot._isProtectedBuildingBlock === 'function' && bot._isProtectedBuildingBlock(np.x, np.y, np.z)) continue;
                 if (hasAdjacentHazard(bot, np)) continue;
 
                 const nb = bot.blockAt(np);

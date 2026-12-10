@@ -708,6 +708,39 @@ export function buildTransformedPlan(bp, { anchor, facing, targetLevel, isUpgrad
     }
   }
 
+  // 自动补齐仅含床头(part=head)的床脚(part=foot)配对块（兼容 Millénaire/第三方蓝图）
+  const BED_FOOT_OFFSETS = {
+    north: [0, 1],
+    south: [0, -1],
+    east: [-1, 0],
+    west: [1, 0],
+  };
+  for (const b of [...grid.values()]) {
+    if (b.isAirCarve) continue;
+    const short = stripNamespace(b.name);
+    if (!short.endsWith('_bed') || b.props?.part !== 'head') continue;
+    const bedFacing = normalizeFacing(b.props?.facing || 'north');
+    const [offX, offZ] = BED_FOOT_OFFSETS[bedFacing] || [0, 1];
+    const fdx = b.dx + offX;
+    const fdy = b.dy;
+    const fdz = b.dz + offZ;
+    const footKey = `${fdx},${fdy},${fdz}`;
+    const existingFoot = grid.get(footKey);
+    if (!existingFoot || existingFoot.isAirCarve) {
+      grid.set(footKey, {
+        dx: fdx,
+        dy: fdy,
+        dz: fdz,
+        wx: anchor.x + fdx,
+        wy: anchor.y + fdy,
+        wz: anchor.z + fdz,
+        name: b.name,
+        props: { ...b.props, facing: bedFacing, part: 'foot' },
+        isAirCarve: false,
+      });
+    }
+  }
+
   const allBlocks = [...grid.values()];
   const pass1 = [];
   const pass2 = [];
@@ -1169,13 +1202,37 @@ export function createMillenaireBuilder({
     return Boolean(hitPrimary || hitSecondary);
   }
 
-  function isInsideExistingBuilding(wx, wy, wz, pad = 1) {
+  function isInsideExistingBuilding(wx, wy, wz, pad = 1, { includeActiveJob = false } = {}) {
     for (const b of store.buildings) {
       const a = b.anchor;
       if (!a) continue;
       const w = b.width || 8;
       const h = b.height || 8;
       const d = b.depth || 8;
+      if (
+        wx >= a.x - pad &&
+        wx <= a.x + w - 1 + pad &&
+        wz >= a.z - pad &&
+        wz <= a.z + d - 1 + pad &&
+        wy >= a.y - 2 &&
+        wy <= a.y + h + 1
+      ) {
+        return true;
+      }
+    }
+    if (includeActiveJob && store.activeJob?.anchor) {
+      const job = store.activeJob;
+      const a = job.anchor;
+      const bp = findBlueprint(job.id);
+      let w = 16;
+      let h = 12;
+      let d = 16;
+      if (bp) {
+        const steps = computeRotationSteps(bp.building_orientation, job.facing || 'north');
+        w = steps % 2 === 1 ? bp.depth : bp.width;
+        d = steps % 2 === 1 ? bp.width : bp.depth;
+        h = bp.height || 12;
+      }
       if (
         wx >= a.x - pad &&
         wx <= a.x + w - 1 + pad &&
@@ -2222,7 +2279,12 @@ export function createMillenaireBuilder({
             continue;
           }
 
-          await placeSingleBlockTask(task, resolveStepDelay(bp), signal, {
+          const short = stripNamespace(task.name);
+          const isBedFoot = short.endsWith('_bed') && task.props?.part === 'foot';
+          const isDoorLower = short.endsWith('_door') && task.props?.half === 'lower';
+          const isPairedFirstHalf = isBedFoot || isDoorLower;
+
+          await placeSingleBlockTask(task, isPairedFirstHalf ? 0 : resolveStepDelay(bp), signal, {
             preferPhysicalCube: false,
             tempChest,
             consumedMap,
@@ -2233,29 +2295,38 @@ export function createMillenaireBuilder({
           completedSet.add(key);
           placedTotal += 1;
 
-          // 对床与门：紧接着把配对的 head / upper 也同时落位，防止方块更新掉落
-          const short = stripNamespace(task.name);
-          if ((short.endsWith('_bed') && task.props?.part === 'foot') || (short.endsWith('_door') && task.props?.half === 'lower')) {
+          // 对床与门：零延迟紧接着按精确朝向落位配对的 head / upper，避免相邻床串位或单半块被服务端刷新掉落
+          if (isPairedFirstHalf) {
+            const BED_HEAD_OFFSETS = {
+              north: [0, -1],
+              south: [0, 1],
+              east: [1, 0],
+              west: [-1, 0],
+            };
             const pairTask = plan.pass2.find((candidate) => {
               if (stripNamespace(candidate.name) !== short) return false;
-              if (short.endsWith('_door')) {
+              if (isDoorLower) {
                 return candidate.wx === task.wx && candidate.wz === task.wz && candidate.wy === task.wy + 1;
               }
-              return candidate.wy === task.wy && Math.abs(candidate.wx - task.wx) + Math.abs(candidate.wz - task.wz) === 1 && candidate.props?.part === 'head';
+              const bf = normalizeFacing(task.props?.facing || 'north');
+              const [hdx, hdz] = BED_HEAD_OFFSETS[bf] || [0, -1];
+              return (
+                candidate.wy === task.wy &&
+                candidate.wx === task.wx + hdx &&
+                candidate.wz === task.wz + hdz &&
+                candidate.props?.part === 'head'
+              );
             });
             if (pairTask) {
               const pairKey = `p2:${pairTask.dx},${pairTask.dy},${pairTask.dz}`;
               if (!completedSet.has(pairKey)) {
-                await placeSingleBlockTask(pairTask, Math.min(resolveStepDelay(bp), 60), signal, {
-                  preferPhysicalCube: false,
-                  tempChest,
-                  consumedMap,
-                  plan,
-                  anchor,
-                  stats,
-                });
+                const pairTargetStr = formatSetblockTarget(pairTask.name, pairTask.props);
+                bot.chat(`/minecraft:setblock ${pairTask.wx} ${pairTask.wy} ${pairTask.wz} ${pairTargetStr} replace`);
+                if (stats) stats.setblockFallback = (stats.setblockFallback || 0) + 1;
                 completedSet.add(pairKey);
                 placedTotal += 1;
+                const delayMs = resolveStepDelay(bp);
+                if (delayMs > 0) await sleep(Math.min(delayMs, 90));
               }
             }
           }

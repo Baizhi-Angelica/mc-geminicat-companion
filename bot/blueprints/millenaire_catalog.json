@@ -665,6 +665,26 @@
             "millBlockId": "dirt_wall"
           },
           {
+            "x": 1,
+            "y": 1,
+            "z": 2,
+            "name": "minecraft:yellow_bed",
+            "props": {
+              "part": "foot",
+              "facing": "north"
+            }
+          },
+          {
+            "x": 4,
+            "y": 1,
+            "z": 2,
+            "name": "minecraft:yellow_bed",
+            "props": {
+              "part": "foot",
+              "facing": "north"
+            }
+          },
+          {
             "x": 5,
             "y": 1,
             "z": 2,
@@ -748,6 +768,16 @@
             }
           },
           {
+            "x": 2,
+            "y": 1,
+            "z": 4,
+            "name": "minecraft:yellow_bed",
+            "props": {
+              "part": "foot",
+              "facing": "west"
+            }
+          },
+          {
             "x": 5,
             "y": 1,
             "z": 4,
@@ -794,6 +824,16 @@
             "name": "minecraft:yellow_bed",
             "props": {
               "part": "head",
+              "facing": "west"
+            }
+          },
+          {
+            "x": 2,
+            "y": 1,
+            "z": 5,
+            "name": "minecraft:yellow_bed",
+            "props": {
+              "part": "foot",
               "facing": "west"
             }
           },
@@ -3355,6 +3395,26 @@
             "props": {}
           },
           {
+            "x": 1,
+            "y": 1,
+            "z": 2,
+            "name": "minecraft:white_bed",
+            "props": {
+              "part": "foot",
+              "facing": "north"
+            }
+          },
+          {
+            "x": 4,
+            "y": 1,
+            "z": 2,
+            "name": "minecraft:white_bed",
+            "props": {
+              "part": "foot",
+              "facing": "north"
+            }
+          },
+          {
             "x": 7,
             "y": 1,
             "z": 2,
@@ -3413,6 +3473,16 @@
             }
           },
           {
+            "x": 2,
+            "y": 1,
+            "z": 4,
+            "name": "minecraft:white_bed",
+            "props": {
+              "part": "foot",
+              "facing": "west"
+            }
+          },
+          {
             "x": 7,
             "y": 1,
             "z": 4,
@@ -3442,6 +3512,16 @@
             "name": "minecraft:white_bed",
             "props": {
               "part": "head",
+              "facing": "west"
+            }
+          },
+          {
+            "x": 2,
+            "y": 1,
+            "z": 5,
+            "name": "minecraft:white_bed",
+            "props": {
+              "part": "foot",
               "facing": "west"
             }
           },
@@ -5667,6 +5747,16 @@
             }
           },
           {
+            "x": 4,
+            "y": 1,
+            "z": 4,
+            "name": "minecraft:yellow_bed",
+            "props": {
+              "part": "foot",
+              "facing": "west"
+            }
+          },
+          {
             "x": 7,
             "y": 1,
             "z": 4,
@@ -5739,6 +5829,16 @@
             "name": "minecraft:yellow_bed",
             "props": {
               "part": "head",
+              "facing": "west"
+            }
+          },
+          {
+            "x": 4,
+            "y": 1,
+            "z": 5,
+            "name": "minecraft:yellow_bed",
+            "props": {
+              "part": "foot",
               "facing": "west"
             }
           },
@@ -9298,6 +9398,16 @@
             "props": {}
           },
           {
+            "x": 2,
+            "y": 1,
+            "z": 2,
+            "name": "minecraft:white_bed",
+            "props": {
+              "part": "foot",
+              "facing": "east"
+            }
+          },
+          {
             "x": 3,
             "y": 1,
             "z": 2,
@@ -9394,6 +9504,16 @@
             "props": {}
           },
           {
+            "x": 2,
+            "y": 1,
+            "z": 3,
+            "name": "minecraft:white_bed",
+            "props": {
+              "part": "foot",
+              "facing": "south"
+            }
+          },
+          {
             "x": 5,
             "y": 1,
             "z": 3,
@@ -9420,6 +9540,26 @@
             "props": {
               "half": "top",
               "facing": "east"
+            }
+          },
+          {
+            "x": 10,
+            "y": 1,
+            "z": 3,
+            "name": "minecraft:white_bed",
+            "props": {
+              "part": "foot",
+              "facing": "north"
+            }
+          },
+          {
+            "x": 11,
+            "y": 1,
+            "z": 3,
+            "name": "minecraft:white_bed",
+            "props": {
+              "part": "foot",
+              "facing": "north"
             }
           },
           {
@@ -17734,12 +17874,32 @@
             "props": {}
           },
           {
+            "x": 5,
+            "y": 1,
+            "z": 6,
+            "name": "minecraft:white_bed",
+            "props": {
+              "part": "foot",
+              "facing": "east"
+            }
+          },
+          {
             "x": 6,
             "y": 1,
             "z": 6,
             "name": "minecraft:white_bed",
             "props": {
               "part": "head",
+              "facing": "east"
+            }
+          },
+          {
+            "x": 8,
+            "y": 1,
+            "z": 6,
+            "name": "minecraft:white_bed",
+            "props": {
+              "part": "foot",
               "facing": "east"
             }
           },
@@ -19964,6 +20124,16 @@
             "millBlockId": "dirt_wall"
           },
           {
+            "x": 3,
+            "y": 1,
+            "z": 2,
+            "name": "minecraft:yellow_bed",
+            "props": {
+              "part": "foot",
+              "facing": "east"
+            }
+          },
+          {
             "x": 4,
             "y": 1,
             "z": 2,
@@ -19980,6 +20150,16 @@
             "name": "minecraft:chest",
             "props": {
               "facing": "south"
+            }
+          },
+          {
+            "x": 6,
+            "y": 1,
+            "z": 2,
+            "name": "minecraft:yellow_bed",
+            "props": {
+              "part": "foot",
+              "facing": "east"
             }
           },
           {
@@ -20081,6 +20261,16 @@
             "millBlockId": "dirt_wall"
           },
           {
+            "x": 3,
+            "y": 1,
+            "z": 5,
+            "name": "minecraft:yellow_bed",
+            "props": {
+              "part": "foot",
+              "facing": "east"
+            }
+          },
+          {
             "x": 4,
             "y": 1,
             "z": 5,
@@ -20097,6 +20287,16 @@
             "name": "minecraft:chest",
             "props": {
               "facing": "north"
+            }
+          },
+          {
+            "x": 6,
+            "y": 1,
+            "z": 5,
+            "name": "minecraft:yellow_bed",
+            "props": {
+              "part": "foot",
+              "facing": "east"
             }
           },
           {
@@ -24471,12 +24671,32 @@
             "props": {}
           },
           {
+            "x": 3,
+            "y": 1,
+            "z": 2,
+            "name": "minecraft:white_bed",
+            "props": {
+              "part": "foot",
+              "facing": "east"
+            }
+          },
+          {
             "x": 4,
             "y": 1,
             "z": 2,
             "name": "minecraft:white_bed",
             "props": {
               "part": "head",
+              "facing": "east"
+            }
+          },
+          {
+            "x": 6,
+            "y": 1,
+            "z": 2,
+            "name": "minecraft:white_bed",
+            "props": {
+              "part": "foot",
               "facing": "east"
             }
           },
@@ -24498,12 +24718,32 @@
             "props": {}
           },
           {
+            "x": 3,
+            "y": 1,
+            "z": 5,
+            "name": "minecraft:white_bed",
+            "props": {
+              "part": "foot",
+              "facing": "east"
+            }
+          },
+          {
             "x": 4,
             "y": 1,
             "z": 5,
             "name": "minecraft:white_bed",
             "props": {
               "part": "head",
+              "facing": "east"
+            }
+          },
+          {
+            "x": 6,
+            "y": 1,
+            "z": 5,
+            "name": "minecraft:white_bed",
+            "props": {
+              "part": "foot",
               "facing": "east"
             }
           },
@@ -25637,6 +25877,16 @@
             }
           },
           {
+            "x": 5,
+            "y": 1,
+            "z": 3,
+            "name": "minecraft:yellow_bed",
+            "props": {
+              "part": "foot",
+              "facing": "north"
+            }
+          },
+          {
             "x": 6,
             "y": 1,
             "z": 3,
@@ -25672,6 +25922,16 @@
             "z": 5,
             "name": "minecraft:spruce_planks",
             "props": {}
+          },
+          {
+            "x": 5,
+            "y": 1,
+            "z": 5,
+            "name": "minecraft:yellow_bed",
+            "props": {
+              "part": "foot",
+              "facing": "south"
+            }
           },
           {
             "x": 6,
@@ -27206,6 +27466,16 @@
           {
             "x": 5,
             "y": 1,
+            "z": 3,
+            "name": "minecraft:yellow_bed",
+            "props": {
+              "part": "foot",
+              "facing": "south"
+            }
+          },
+          {
+            "x": 5,
+            "y": 1,
             "z": 4,
             "name": "minecraft:yellow_bed",
             "props": {
@@ -27224,12 +27494,32 @@
             }
           },
           {
+            "x": 2,
+            "y": 1,
+            "z": 5,
+            "name": "minecraft:yellow_bed",
+            "props": {
+              "part": "foot",
+              "facing": "west"
+            }
+          },
+          {
             "x": 1,
             "y": 1,
             "z": 6,
             "name": "minecraft:yellow_bed",
             "props": {
               "part": "head",
+              "facing": "west"
+            }
+          },
+          {
+            "x": 2,
+            "y": 1,
+            "z": 6,
+            "name": "minecraft:yellow_bed",
+            "props": {
+              "part": "foot",
               "facing": "west"
             }
           },
@@ -29329,6 +29619,16 @@
             }
           },
           {
+            "x": 2,
+            "y": 1,
+            "z": 2,
+            "name": "minecraft:white_bed",
+            "props": {
+              "part": "foot",
+              "facing": "west"
+            }
+          },
+          {
             "x": 6,
             "y": 1,
             "z": 2,
@@ -29429,6 +29729,16 @@
             "props": {}
           },
           {
+            "x": 4,
+            "y": 1,
+            "z": 5,
+            "name": "minecraft:white_bed",
+            "props": {
+              "part": "foot",
+              "facing": "east"
+            }
+          },
+          {
             "x": 5,
             "y": 1,
             "z": 5,
@@ -29470,6 +29780,26 @@
             "props": {
               "part": "head",
               "facing": "west"
+            }
+          },
+          {
+            "x": 2,
+            "y": 1,
+            "z": 6,
+            "name": "minecraft:white_bed",
+            "props": {
+              "part": "foot",
+              "facing": "west"
+            }
+          },
+          {
+            "x": 4,
+            "y": 1,
+            "z": 6,
+            "name": "minecraft:white_bed",
+            "props": {
+              "part": "foot",
+              "facing": "east"
             }
           },
           {
@@ -32918,6 +33248,16 @@
             "z": 5,
             "name": "minecraft:cobblestone",
             "props": {}
+          },
+          {
+            "x": 2,
+            "y": 6,
+            "z": 5,
+            "name": "minecraft:yellow_bed",
+            "props": {
+              "part": "foot",
+              "facing": "south"
+            }
           },
           {
             "x": 7,
@@ -43156,6 +43496,16 @@
             }
           },
           {
+            "x": 2,
+            "y": 1,
+            "z": 6,
+            "name": "minecraft:yellow_bed",
+            "props": {
+              "part": "foot",
+              "facing": "west"
+            }
+          },
+          {
             "x": 5,
             "y": 1,
             "z": 6,
@@ -43209,6 +43559,16 @@
               "powered": "true"
             },
             "millBlockId": "dirt_wall"
+          },
+          {
+            "x": 1,
+            "y": 1,
+            "z": 8,
+            "name": "minecraft:yellow_bed",
+            "props": {
+              "part": "foot",
+              "facing": "south"
+            }
           },
           {
             "x": 5,
@@ -43300,6 +43660,26 @@
               "powered": "true"
             },
             "millBlockId": "dirt_wall"
+          },
+          {
+            "x": 1,
+            "y": 1,
+            "z": 11,
+            "name": "minecraft:yellow_bed",
+            "props": {
+              "part": "foot",
+              "facing": "south"
+            }
+          },
+          {
+            "x": 4,
+            "y": 1,
+            "z": 11,
+            "name": "minecraft:yellow_bed",
+            "props": {
+              "part": "foot",
+              "facing": "south"
+            }
           },
           {
             "x": 5,
@@ -46562,12 +46942,52 @@
             }
           },
           {
+            "x": 2,
+            "y": 1,
+            "z": 6,
+            "name": "minecraft:white_bed",
+            "props": {
+              "part": "foot",
+              "facing": "west"
+            }
+          },
+          {
+            "x": 1,
+            "y": 1,
+            "z": 8,
+            "name": "minecraft:white_bed",
+            "props": {
+              "part": "foot",
+              "facing": "south"
+            }
+          },
+          {
             "x": 1,
             "y": 1,
             "z": 9,
             "name": "minecraft:white_bed",
             "props": {
               "part": "head",
+              "facing": "south"
+            }
+          },
+          {
+            "x": 1,
+            "y": 1,
+            "z": 11,
+            "name": "minecraft:white_bed",
+            "props": {
+              "part": "foot",
+              "facing": "south"
+            }
+          },
+          {
+            "x": 4,
+            "y": 1,
+            "z": 11,
+            "name": "minecraft:white_bed",
+            "props": {
+              "part": "foot",
               "facing": "south"
             }
           },
@@ -50876,6 +51296,16 @@
             "z": 5,
             "name": "minecraft:air",
             "props": {}
+          },
+          {
+            "x": 6,
+            "y": 2,
+            "z": 6,
+            "name": "minecraft:yellow_bed",
+            "props": {
+              "part": "foot",
+              "facing": "south"
+            }
           },
           {
             "x": 6,
@@ -60746,6 +61176,16 @@
             }
           },
           {
+            "x": 3,
+            "y": 2,
+            "z": 2,
+            "name": "minecraft:yellow_bed",
+            "props": {
+              "part": "foot",
+              "facing": "west"
+            }
+          },
+          {
             "x": 8,
             "y": 2,
             "z": 2,
@@ -60768,6 +61208,16 @@
             "name": "minecraft:acacia_log",
             "props": {
               "axis": "y"
+            }
+          },
+          {
+            "x": 7,
+            "y": 2,
+            "z": 3,
+            "name": "minecraft:yellow_bed",
+            "props": {
+              "part": "foot",
+              "facing": "east"
             }
           },
           {
@@ -60810,6 +61260,16 @@
             "z": 4,
             "name": "minecraft:spruce_planks",
             "props": {}
+          },
+          {
+            "x": 7,
+            "y": 2,
+            "z": 4,
+            "name": "minecraft:yellow_bed",
+            "props": {
+              "part": "foot",
+              "facing": "east"
+            }
           },
           {
             "x": 8,
@@ -68087,6 +68547,16 @@
             "props": {}
           },
           {
+            "x": 7,
+            "y": 2,
+            "z": 3,
+            "name": "minecraft:white_bed",
+            "props": {
+              "part": "foot",
+              "facing": "east"
+            }
+          },
+          {
             "x": 8,
             "y": 2,
             "z": 3,
@@ -68905,6 +69375,16 @@
             "z": 8,
             "name": "minecraft:smooth_stone",
             "props": {}
+          },
+          {
+            "x": 7,
+            "y": 2,
+            "z": 4,
+            "name": "minecraft:white_bed",
+            "props": {
+              "part": "foot",
+              "facing": "east"
+            }
           },
           {
             "x": 8,
@@ -71607,11 +72087,41 @@
             }
           },
           {
+            "x": 3,
+            "y": 1,
+            "z": 4,
+            "name": "minecraft:yellow_bed",
+            "props": {
+              "part": "foot",
+              "facing": "west"
+            }
+          },
+          {
             "x": 7,
             "y": 1,
             "z": 4,
             "name": "minecraft:cobblestone",
             "props": {}
+          },
+          {
+            "x": 2,
+            "y": 1,
+            "z": 7,
+            "name": "minecraft:yellow_bed",
+            "props": {
+              "part": "foot",
+              "facing": "south"
+            }
+          },
+          {
+            "x": 3,
+            "y": 1,
+            "z": 7,
+            "name": "minecraft:yellow_bed",
+            "props": {
+              "part": "foot",
+              "facing": "south"
+            }
           },
           {
             "x": 2,
@@ -74146,6 +74656,16 @@
             }
           },
           {
+            "x": 14,
+            "y": 1,
+            "z": 4,
+            "name": "minecraft:yellow_bed",
+            "props": {
+              "part": "foot",
+              "facing": "east"
+            }
+          },
+          {
             "x": 15,
             "y": 1,
             "z": 4,
@@ -74198,6 +74718,16 @@
             "z": 5,
             "name": "minecraft:chest",
             "props": {
+              "facing": "east"
+            }
+          },
+          {
+            "x": 14,
+            "y": 1,
+            "z": 5,
+            "name": "minecraft:yellow_bed",
+            "props": {
+              "part": "foot",
               "facing": "east"
             }
           },
@@ -75263,6 +75793,16 @@
             "z": 4,
             "name": "minecraft:sandstone",
             "props": {}
+          },
+          {
+            "x": 12,
+            "y": 3,
+            "z": 4,
+            "name": "minecraft:yellow_bed",
+            "props": {
+              "part": "foot",
+              "facing": "south"
+            }
           },
           {
             "x": 16,
@@ -79702,6 +80242,16 @@
             "props": {}
           },
           {
+            "x": 14,
+            "y": 1,
+            "z": 4,
+            "name": "minecraft:white_bed",
+            "props": {
+              "part": "foot",
+              "facing": "east"
+            }
+          },
+          {
             "x": 15,
             "y": 1,
             "z": 4,
@@ -79744,6 +80294,16 @@
             "z": 5,
             "name": "minecraft:spruce_planks",
             "props": {}
+          },
+          {
+            "x": 14,
+            "y": 1,
+            "z": 5,
+            "name": "minecraft:white_bed",
+            "props": {
+              "part": "foot",
+              "facing": "east"
+            }
           },
           {
             "x": 15,
@@ -92746,6 +93306,16 @@
               "powered": "true"
             },
             "millBlockId": "byzantine_sandstone_tiles"
+          },
+          {
+            "x": 12,
+            "y": 3,
+            "z": 4,
+            "name": "minecraft:white_bed",
+            "props": {
+              "part": "foot",
+              "facing": "south"
+            }
           },
           {
             "x": 6,
@@ -99625,6 +100195,16 @@
             "z": 4,
             "name": "minecraft:cobblestone",
             "props": {}
+          },
+          {
+            "x": 3,
+            "y": 1,
+            "z": 4,
+            "name": "minecraft:yellow_bed",
+            "props": {
+              "part": "foot",
+              "facing": "north"
+            }
           },
           {
             "x": 4,
@@ -106986,6 +107566,16 @@
             "z": 4,
             "name": "minecraft:stone_bricks",
             "props": {}
+          },
+          {
+            "x": 2,
+            "y": 7,
+            "z": 4,
+            "name": "minecraft:white_bed",
+            "props": {
+              "part": "foot",
+              "facing": "south"
+            }
           },
           {
             "x": 4,
@@ -138989,6 +139579,26 @@
             "props": {}
           },
           {
+            "x": 4,
+            "y": 16,
+            "z": 5,
+            "name": "minecraft:white_bed",
+            "props": {
+              "part": "foot",
+              "facing": "south"
+            }
+          },
+          {
+            "x": 5,
+            "y": 16,
+            "z": 5,
+            "name": "minecraft:white_bed",
+            "props": {
+              "part": "foot",
+              "facing": "south"
+            }
+          },
+          {
             "x": 7,
             "y": 16,
             "z": 5,
@@ -152816,6 +153426,26 @@
             "props": {}
           },
           {
+            "x": 17,
+            "y": 14,
+            "z": 8,
+            "name": "minecraft:yellow_bed",
+            "props": {
+              "part": "foot",
+              "facing": "south"
+            }
+          },
+          {
+            "x": 18,
+            "y": 14,
+            "z": 8,
+            "name": "minecraft:yellow_bed",
+            "props": {
+              "part": "foot",
+              "facing": "south"
+            }
+          },
+          {
             "x": 21,
             "y": 14,
             "z": 8,
@@ -172172,6 +172802,26 @@
             "z": 8,
             "name": "minecraft:spruce_planks",
             "props": {}
+          },
+          {
+            "x": 17,
+            "y": 14,
+            "z": 8,
+            "name": "minecraft:white_bed",
+            "props": {
+              "part": "foot",
+              "facing": "south"
+            }
+          },
+          {
+            "x": 18,
+            "y": 14,
+            "z": 8,
+            "name": "minecraft:white_bed",
+            "props": {
+              "part": "foot",
+              "facing": "south"
+            }
           },
           {
             "x": 21,
@@ -180530,6 +181180,16 @@
             }
           },
           {
+            "x": 4,
+            "y": 1,
+            "z": 2,
+            "name": "minecraft:yellow_bed",
+            "props": {
+              "part": "foot",
+              "facing": "east"
+            }
+          },
+          {
             "x": 5,
             "y": 1,
             "z": 2,
@@ -180562,6 +181222,16 @@
               "powered": "true"
             },
             "millBlockId": "timber_frame_plain"
+          },
+          {
+            "x": 4,
+            "y": 1,
+            "z": 3,
+            "name": "minecraft:yellow_bed",
+            "props": {
+              "part": "foot",
+              "facing": "east"
+            }
           },
           {
             "x": 5,
@@ -182400,6 +183070,16 @@
             "props": {}
           },
           {
+            "x": 4,
+            "y": 1,
+            "z": 2,
+            "name": "minecraft:white_bed",
+            "props": {
+              "part": "foot",
+              "facing": "east"
+            }
+          },
+          {
             "x": 5,
             "y": 1,
             "z": 2,
@@ -182422,6 +183102,16 @@
             "z": 3,
             "name": "minecraft:white_carpet",
             "props": {}
+          },
+          {
+            "x": 4,
+            "y": 1,
+            "z": 3,
+            "name": "minecraft:white_bed",
+            "props": {
+              "part": "foot",
+              "facing": "east"
+            }
           },
           {
             "x": 5,
@@ -183345,6 +184035,16 @@
             "name": "minecraft:yellow_bed",
             "props": {
               "part": "head",
+              "facing": "west"
+            }
+          },
+          {
+            "x": 2,
+            "y": 1,
+            "z": 3,
+            "name": "minecraft:yellow_bed",
+            "props": {
+              "part": "foot",
               "facing": "west"
             }
           },
@@ -186155,6 +186855,16 @@
             "name": "minecraft:white_bed",
             "props": {
               "part": "head",
+              "facing": "west"
+            }
+          },
+          {
+            "x": 2,
+            "y": 1,
+            "z": 3,
+            "name": "minecraft:white_bed",
+            "props": {
+              "part": "foot",
               "facing": "west"
             }
           }
@@ -192874,6 +193584,16 @@
             }
           },
           {
+            "x": 2,
+            "y": 1,
+            "z": 3,
+            "name": "minecraft:yellow_bed",
+            "props": {
+              "part": "foot",
+              "facing": "west"
+            }
+          },
+          {
             "x": 4,
             "y": 1,
             "z": 3,
@@ -194508,6 +195228,16 @@
             }
           },
           {
+            "x": 2,
+            "y": 1,
+            "z": 3,
+            "name": "minecraft:white_bed",
+            "props": {
+              "part": "foot",
+              "facing": "west"
+            }
+          },
+          {
             "x": 0,
             "y": 2,
             "z": 0,
@@ -196000,6 +196730,36 @@
             "props": {}
           },
           {
+            "x": 2,
+            "y": 1,
+            "z": 2,
+            "name": "minecraft:yellow_bed",
+            "props": {
+              "part": "foot",
+              "facing": "north"
+            }
+          },
+          {
+            "x": 4,
+            "y": 1,
+            "z": 2,
+            "name": "minecraft:yellow_bed",
+            "props": {
+              "part": "foot",
+              "facing": "north"
+            }
+          },
+          {
+            "x": 5,
+            "y": 1,
+            "z": 2,
+            "name": "minecraft:yellow_bed",
+            "props": {
+              "part": "foot",
+              "facing": "north"
+            }
+          },
+          {
             "x": 6,
             "y": 1,
             "z": 2,
@@ -196042,6 +196802,16 @@
             "z": 4,
             "name": "minecraft:chest",
             "props": {
+              "facing": "east"
+            }
+          },
+          {
+            "x": 4,
+            "y": 1,
+            "z": 4,
+            "name": "minecraft:yellow_bed",
+            "props": {
+              "part": "foot",
               "facing": "east"
             }
           },
@@ -198802,6 +199572,36 @@
             "props": {}
           },
           {
+            "x": 2,
+            "y": 1,
+            "z": 2,
+            "name": "minecraft:white_bed",
+            "props": {
+              "part": "foot",
+              "facing": "north"
+            }
+          },
+          {
+            "x": 4,
+            "y": 1,
+            "z": 2,
+            "name": "minecraft:white_bed",
+            "props": {
+              "part": "foot",
+              "facing": "north"
+            }
+          },
+          {
+            "x": 5,
+            "y": 1,
+            "z": 2,
+            "name": "minecraft:white_bed",
+            "props": {
+              "part": "foot",
+              "facing": "north"
+            }
+          },
+          {
             "x": 6,
             "y": 1,
             "z": 2,
@@ -198828,6 +199628,16 @@
             "z": 4,
             "name": "minecraft:cobblestone",
             "props": {}
+          },
+          {
+            "x": 4,
+            "y": 1,
+            "z": 4,
+            "name": "minecraft:white_bed",
+            "props": {
+              "part": "foot",
+              "facing": "east"
+            }
           },
           {
             "x": 5,
@@ -212499,6 +213309,16 @@
             "millBlockId": "dirt_wall"
           },
           {
+            "x": 5,
+            "y": 1,
+            "z": 12,
+            "name": "minecraft:yellow_bed",
+            "props": {
+              "part": "foot",
+              "facing": "east"
+            }
+          },
+          {
             "x": 6,
             "y": 1,
             "z": 12,
@@ -212524,6 +213344,16 @@
             "name": "minecraft:chest",
             "props": {
               "facing": "south"
+            }
+          },
+          {
+            "x": 11,
+            "y": 1,
+            "z": 12,
+            "name": "minecraft:yellow_bed",
+            "props": {
+              "part": "foot",
+              "facing": "east"
             }
           },
           {
@@ -212601,12 +213431,32 @@
             "millBlockId": "dirt_wall"
           },
           {
+            "x": 5,
+            "y": 1,
+            "z": 14,
+            "name": "minecraft:yellow_bed",
+            "props": {
+              "part": "foot",
+              "facing": "east"
+            }
+          },
+          {
             "x": 6,
             "y": 1,
             "z": 14,
             "name": "minecraft:yellow_bed",
             "props": {
               "part": "head",
+              "facing": "east"
+            }
+          },
+          {
+            "x": 11,
+            "y": 1,
+            "z": 14,
+            "name": "minecraft:yellow_bed",
+            "props": {
+              "part": "foot",
               "facing": "east"
             }
           },
@@ -222805,6 +223655,16 @@
             "props": {}
           },
           {
+            "x": 5,
+            "y": 1,
+            "z": 12,
+            "name": "minecraft:white_bed",
+            "props": {
+              "part": "foot",
+              "facing": "east"
+            }
+          },
+          {
             "x": 6,
             "y": 1,
             "z": 12,
@@ -222831,6 +223691,16 @@
               "half": "lower",
               "facing": "west",
               "open": "false"
+            }
+          },
+          {
+            "x": 5,
+            "y": 1,
+            "z": 14,
+            "name": "minecraft:white_bed",
+            "props": {
+              "part": "foot",
+              "facing": "east"
             }
           },
           {
@@ -225016,6 +225886,16 @@
             }
           },
           {
+            "x": 6,
+            "y": 1,
+            "z": 1,
+            "name": "minecraft:yellow_bed",
+            "props": {
+              "part": "foot",
+              "facing": "east"
+            }
+          },
+          {
             "x": 7,
             "y": 1,
             "z": 1,
@@ -225066,6 +225946,16 @@
               "powered": "true"
             },
             "millBlockId": "dirt_wall"
+          },
+          {
+            "x": 8,
+            "y": 1,
+            "z": 2,
+            "name": "minecraft:yellow_bed",
+            "props": {
+              "part": "foot",
+              "facing": "east"
+            }
           },
           {
             "x": 9,
@@ -225234,6 +226124,26 @@
             "name": "minecraft:chest",
             "props": {
               "facing": "east"
+            }
+          },
+          {
+            "x": 7,
+            "y": 1,
+            "z": 6,
+            "name": "minecraft:yellow_bed",
+            "props": {
+              "part": "foot",
+              "facing": "south"
+            }
+          },
+          {
+            "x": 8,
+            "y": 1,
+            "z": 6,
+            "name": "minecraft:yellow_bed",
+            "props": {
+              "part": "foot",
+              "facing": "south"
             }
           },
           {
@@ -232136,12 +233046,32 @@
             "props": {}
           },
           {
+            "x": 6,
+            "y": 1,
+            "z": 1,
+            "name": "minecraft:white_bed",
+            "props": {
+              "part": "foot",
+              "facing": "east"
+            }
+          },
+          {
             "x": 7,
             "y": 1,
             "z": 1,
             "name": "minecraft:white_bed",
             "props": {
               "part": "head",
+              "facing": "east"
+            }
+          },
+          {
+            "x": 8,
+            "y": 1,
+            "z": 2,
+            "name": "minecraft:white_bed",
+            "props": {
+              "part": "foot",
               "facing": "east"
             }
           },
@@ -232153,6 +233083,26 @@
             "props": {
               "part": "head",
               "facing": "east"
+            }
+          },
+          {
+            "x": 7,
+            "y": 1,
+            "z": 6,
+            "name": "minecraft:white_bed",
+            "props": {
+              "part": "foot",
+              "facing": "south"
+            }
+          },
+          {
+            "x": 8,
+            "y": 1,
+            "z": 6,
+            "name": "minecraft:white_bed",
+            "props": {
+              "part": "foot",
+              "facing": "south"
             }
           },
           {
@@ -233219,6 +234169,16 @@
             }
           },
           {
+            "x": 2,
+            "y": 1,
+            "z": 8,
+            "name": "minecraft:yellow_bed",
+            "props": {
+              "part": "foot",
+              "facing": "west"
+            }
+          },
+          {
             "x": 5,
             "y": 1,
             "z": 8,
@@ -233325,6 +234285,16 @@
               "powered": "true"
             },
             "millBlockId": "dirt_wall"
+          },
+          {
+            "x": 1,
+            "y": 1,
+            "z": 10,
+            "name": "minecraft:yellow_bed",
+            "props": {
+              "part": "foot",
+              "facing": "south"
+            }
           },
           {
             "x": 5,
@@ -233476,6 +234446,26 @@
               "powered": "true"
             },
             "millBlockId": "dirt_wall"
+          },
+          {
+            "x": 1,
+            "y": 1,
+            "z": 13,
+            "name": "minecraft:yellow_bed",
+            "props": {
+              "part": "foot",
+              "facing": "south"
+            }
+          },
+          {
+            "x": 4,
+            "y": 1,
+            "z": 13,
+            "name": "minecraft:yellow_bed",
+            "props": {
+              "part": "foot",
+              "facing": "south"
+            }
           },
           {
             "x": 5,
@@ -236701,12 +237691,52 @@
             }
           },
           {
+            "x": 2,
+            "y": 1,
+            "z": 8,
+            "name": "minecraft:white_bed",
+            "props": {
+              "part": "foot",
+              "facing": "west"
+            }
+          },
+          {
+            "x": 1,
+            "y": 1,
+            "z": 10,
+            "name": "minecraft:white_bed",
+            "props": {
+              "part": "foot",
+              "facing": "south"
+            }
+          },
+          {
             "x": 1,
             "y": 1,
             "z": 11,
             "name": "minecraft:white_bed",
             "props": {
               "part": "head",
+              "facing": "south"
+            }
+          },
+          {
+            "x": 1,
+            "y": 1,
+            "z": 13,
+            "name": "minecraft:white_bed",
+            "props": {
+              "part": "foot",
+              "facing": "south"
+            }
+          },
+          {
+            "x": 4,
+            "y": 1,
+            "z": 13,
+            "name": "minecraft:white_bed",
+            "props": {
+              "part": "foot",
               "facing": "south"
             }
           },
@@ -241479,6 +242509,36 @@
             "millBlockId": "dirt_wall"
           },
           {
+            "x": 1,
+            "y": 1,
+            "z": 9,
+            "name": "minecraft:yellow_bed",
+            "props": {
+              "part": "foot",
+              "facing": "north"
+            }
+          },
+          {
+            "x": 3,
+            "y": 1,
+            "z": 9,
+            "name": "minecraft:yellow_bed",
+            "props": {
+              "part": "foot",
+              "facing": "north"
+            }
+          },
+          {
+            "x": 4,
+            "y": 1,
+            "z": 9,
+            "name": "minecraft:yellow_bed",
+            "props": {
+              "part": "foot",
+              "facing": "north"
+            }
+          },
+          {
             "x": 5,
             "y": 1,
             "z": 9,
@@ -241575,6 +242635,16 @@
             "name": "minecraft:yellow_bed",
             "props": {
               "part": "head",
+              "facing": "west"
+            }
+          },
+          {
+            "x": 4,
+            "y": 1,
+            "z": 12,
+            "name": "minecraft:yellow_bed",
+            "props": {
+              "part": "foot",
               "facing": "west"
             }
           },
@@ -245831,6 +246901,46 @@
             }
           },
           {
+            "x": 1,
+            "y": 1,
+            "z": 9,
+            "name": "minecraft:white_bed",
+            "props": {
+              "part": "foot",
+              "facing": "north"
+            }
+          },
+          {
+            "x": 3,
+            "y": 1,
+            "z": 9,
+            "name": "minecraft:white_bed",
+            "props": {
+              "part": "foot",
+              "facing": "north"
+            }
+          },
+          {
+            "x": 4,
+            "y": 1,
+            "z": 9,
+            "name": "minecraft:white_bed",
+            "props": {
+              "part": "foot",
+              "facing": "north"
+            }
+          },
+          {
+            "x": 3,
+            "y": 1,
+            "z": 12,
+            "name": "minecraft:white_bed",
+            "props": {
+              "part": "foot",
+              "facing": "east"
+            }
+          },
+          {
             "x": 4,
             "y": 1,
             "z": 12,
@@ -248954,6 +250064,16 @@
             }
           },
           {
+            "x": 4,
+            "y": 1,
+            "z": 7,
+            "name": "minecraft:yellow_bed",
+            "props": {
+              "part": "foot",
+              "facing": "north"
+            }
+          },
+          {
             "x": 5,
             "y": 1,
             "z": 7,
@@ -248988,6 +250108,16 @@
             }
           },
           {
+            "x": 2,
+            "y": 1,
+            "z": 8,
+            "name": "minecraft:yellow_bed",
+            "props": {
+              "part": "foot",
+              "facing": "west"
+            }
+          },
+          {
             "x": 5,
             "y": 1,
             "z": 8,
@@ -249022,6 +250152,16 @@
             }
           },
           {
+            "x": 2,
+            "y": 1,
+            "z": 9,
+            "name": "minecraft:yellow_bed",
+            "props": {
+              "part": "foot",
+              "facing": "west"
+            }
+          },
+          {
             "x": 5,
             "y": 1,
             "z": 9,
@@ -249052,6 +250192,16 @@
             "name": "minecraft:chest",
             "props": {
               "facing": "east"
+            }
+          },
+          {
+            "x": 4,
+            "y": 1,
+            "z": 10,
+            "name": "minecraft:yellow_bed",
+            "props": {
+              "part": "foot",
+              "facing": "south"
             }
           },
           {
@@ -255514,12 +256664,32 @@
             }
           },
           {
+            "x": 4,
+            "y": 1,
+            "z": 7,
+            "name": "minecraft:white_bed",
+            "props": {
+              "part": "foot",
+              "facing": "north"
+            }
+          },
+          {
             "x": 1,
             "y": 1,
             "z": 8,
             "name": "minecraft:white_bed",
             "props": {
               "part": "head",
+              "facing": "west"
+            }
+          },
+          {
+            "x": 2,
+            "y": 1,
+            "z": 8,
+            "name": "minecraft:white_bed",
+            "props": {
+              "part": "foot",
               "facing": "west"
             }
           },
@@ -255531,6 +256701,26 @@
             "props": {
               "part": "head",
               "facing": "west"
+            }
+          },
+          {
+            "x": 2,
+            "y": 1,
+            "z": 9,
+            "name": "minecraft:white_bed",
+            "props": {
+              "part": "foot",
+              "facing": "west"
+            }
+          },
+          {
+            "x": 4,
+            "y": 1,
+            "z": 10,
+            "name": "minecraft:white_bed",
+            "props": {
+              "part": "foot",
+              "facing": "south"
             }
           },
           {
@@ -294338,6 +295528,16 @@
             "props": {}
           },
           {
+            "x": 14,
+            "y": 4,
+            "z": 6,
+            "name": "minecraft:white_bed",
+            "props": {
+              "part": "foot",
+              "facing": "north"
+            }
+          },
+          {
             "x": 16,
             "y": 4,
             "z": 6,
@@ -311800,6 +313000,26 @@
             "props": {}
           },
           {
+            "x": 3,
+            "y": 6,
+            "z": 8,
+            "name": "minecraft:white_bed",
+            "props": {
+              "part": "foot",
+              "facing": "north"
+            }
+          },
+          {
+            "x": 4,
+            "y": 6,
+            "z": 8,
+            "name": "minecraft:white_bed",
+            "props": {
+              "part": "foot",
+              "facing": "north"
+            }
+          },
+          {
             "x": 6,
             "y": 6,
             "z": 8,
@@ -320852,6 +322072,16 @@
             }
           },
           {
+            "x": 2,
+            "y": 4,
+            "z": 4,
+            "name": "minecraft:white_bed",
+            "props": {
+              "part": "foot",
+              "facing": "west"
+            }
+          },
+          {
             "x": 5,
             "y": 4,
             "z": 4,
@@ -324905,6 +326135,16 @@
             "props": {}
           },
           {
+            "x": 13,
+            "y": 1,
+            "z": 8,
+            "name": "minecraft:white_bed",
+            "props": {
+              "part": "foot",
+              "facing": "east"
+            }
+          },
+          {
             "x": 14,
             "y": 1,
             "z": 8,
@@ -324951,6 +326191,16 @@
             "z": 9,
             "name": "minecraft:crafting_table",
             "props": {}
+          },
+          {
+            "x": 13,
+            "y": 1,
+            "z": 9,
+            "name": "minecraft:white_bed",
+            "props": {
+              "part": "foot",
+              "facing": "east"
+            }
           },
           {
             "x": 14,
@@ -368158,6 +369408,16 @@
             }
           },
           {
+            "x": 5,
+            "y": 1,
+            "z": 3,
+            "name": "minecraft:yellow_bed",
+            "props": {
+              "part": "foot",
+              "facing": "west"
+            }
+          },
+          {
             "x": 14,
             "y": 1,
             "z": 3,
@@ -368255,6 +369515,16 @@
             "name": "minecraft:yellow_bed",
             "props": {
               "part": "head",
+              "facing": "west"
+            }
+          },
+          {
+            "x": 5,
+            "y": 1,
+            "z": 7,
+            "name": "minecraft:yellow_bed",
+            "props": {
+              "part": "foot",
               "facing": "west"
             }
           },
@@ -372554,6 +373824,16 @@
             }
           },
           {
+            "x": 2,
+            "y": 1,
+            "z": 12,
+            "name": "minecraft:white_bed",
+            "props": {
+              "part": "foot",
+              "facing": "west"
+            }
+          },
+          {
             "x": 4,
             "y": 1,
             "z": 12,
@@ -372571,6 +373851,16 @@
             "z": 12,
             "name": "minecraft:chest",
             "props": {
+              "facing": "east"
+            }
+          },
+          {
+            "x": 7,
+            "y": 1,
+            "z": 12,
+            "name": "minecraft:white_bed",
+            "props": {
+              "part": "foot",
               "facing": "east"
             }
           },

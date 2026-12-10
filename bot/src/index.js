@@ -2557,6 +2557,8 @@ function startBotSession() {
       baseState,
       isEnabled: () => featureFlags.opSelfKit && isOpSelfKitEnabled(),
     };
+    bot._isProtectedBuildingBlock = (x, y, z) =>
+      Boolean(millenaireBuilder?.isInsideExistingBuilding?.(x, y, z, 2, { includeActiveJob: true }));
 
     schedulePersonalKitSync(2500);
 
@@ -3109,6 +3111,8 @@ function startBotSession() {
       baseState,
       isEnabled: () => featureFlags.opSelfKit && isOpSelfKitEnabled(),
     };
+    bot._isProtectedBuildingBlock = (x, y, z) =>
+      Boolean(millenaireBuilder?.isInsideExistingBuilding?.(x, y, z, 2, { includeActiveJob: true }));
 
     schedulePersonalKitSync(2500);
 

@@ -497,6 +497,9 @@ export async function runFlattenChore(bot, { radius = 4, maxOps = 24, signal } =
         if (dx === 0 && dz === 0 && y === groundY) continue; // 不挖脚下站位
 
         const pos = new Vec3(anchor.x + dx, y, anchor.z + dz);
+        if (typeof bot._isProtectedBuildingBlock === 'function' && bot._isProtectedBuildingBlock(pos.x, pos.y, pos.z)) {
+          continue;
+        }
         const block = bot.blockAt(pos);
         if (!block || !SAFE_FLATTEN_TERRAIN.has(block.name)) continue;
         if (hasNearbyPlayerStructure(bot, pos)) continue;

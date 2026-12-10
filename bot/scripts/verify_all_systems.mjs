@@ -37,6 +37,7 @@ import {
   patchBotDigTimeFor121,
   equipBestArmor,
   equipBestToolForBlock,
+  isLikelyBuildingStructureLog,
   selectBestToolForBlock,
   sleepMacro,
 } from '../src/macros.js';
@@ -471,11 +472,59 @@ function checkBlueprintsAndRotation() {
     marvelOrientationsVerified += 1;
   }
 
+  // Verify every bed in all 41 blueprints has a paired foot block at head - dir(facing)
+  const BED_FOOT_OFF = { north: [0, 1], south: [0, -1], east: [-1, 0], west: [1, 0] };
+  let totalBedsPaired = 0;
+  for (const bp of catalog) {
+    for (const lvl of bp.levels) {
+      const posMap = new Map(lvl.blocks.map((b) => [`${b.x},${b.y},${b.z}`, b]));
+      for (const blk of lvl.blocks) {
+        if (String(blk.name).endsWith('_bed') && blk.props?.part === 'head') {
+          const f = String(blk.props?.facing || 'north').toLowerCase();
+          const [fdx, fdz] = BED_FOOT_OFF[f] || [0, 1];
+          const foot = posMap.get(`${blk.x + fdx},${blk.y},${blk.z + fdz}`);
+          assert.ok(
+            foot && foot.name === blk.name && foot.props?.part === 'foot' && foot.props?.facing === f,
+            `Unpaired bed head in ${bp.id} lv.${lvl.level} at (${blk.x},${blk.y},${blk.z}) facing=${f}`
+          );
+          totalBedsPaired += 1;
+        }
+      }
+    }
+  }
+  assert.ok(totalBedsPaired >= 130, `Expected >=130 paired beds across catalog, got ${totalBedsPaired}`);
+
+  // Also verify buildTransformedPlan auto-synthesizes missing foot half for any head-only bed blueprint
+  const headOnlyBedPlan = buildTransformedPlan(
+    {
+      id: 'test_head_only_bed',
+      width: 4,
+      height: 3,
+      depth: 4,
+      building_orientation: 0,
+      ground_level: -1,
+      levels: [
+        {
+          level: 0,
+          footprint: { width: 4, height: 3, depth: 4 },
+          blocks: [{ x: 2, y: 1, z: 2, name: 'minecraft:yellow_bed', props: { facing: 'east', part: 'head' } }],
+        },
+      ],
+    },
+    { anchor: { x: 0, y: 64, z: 0 }, facing: 'north', targetLevel: 0, isUpgrade: false }
+  );
+  const bedFootTasks = headOnlyBedPlan.pass2.filter((t) => t.name === 'minecraft:yellow_bed' && t.props?.part === 'foot');
+  const bedHeadTasks = headOnlyBedPlan.pass2.filter((t) => t.name === 'minecraft:yellow_bed' && t.props?.part === 'head');
+  assert.equal(bedFootTasks.length, 1);
+  assert.equal(bedHeadTasks.length, 1);
+  assert.equal(bedFootTasks[0].wx, bedHeadTasks[0].wx - 1);
+
   return {
     blueprints: catalog.length,
     millBlocks: blocksReg.length,
     millFoods: foodsReg.length,
     totalBlocksChecked,
+    totalBedsPaired,
     normanBlueprints: normanBlueprints.length,
     normanPlansVerified,
     doorOrientationsVerified,
@@ -855,7 +904,25 @@ async function checkOpKitManager() {
   const gotIronPick = await equipBestToolForBlock(fakeIronBot, { name: 'stone' });
   assert.equal(gotIronPick?.name, 'iron_pickaxe');
 
-  return { baseIron, withBotIron, autoRefillVerified: true, wrongToolUnequipVerified: true };
+  // Verify building structure logs are NEVER mistaken for wild trees
+  const houseBlocks = new Map([
+    ['10,64,10', { name: 'dark_oak_log', getProperties: () => ({ axis: 'y' }) }],
+    ['11,64,10', { name: 'oak_planks', getProperties: () => ({}) }],
+    ['20,64,20', { name: 'oak_log', getProperties: () => ({ axis: 'x' }) }],
+    ['30,64,30', { name: 'oak_log', getProperties: () => ({ axis: 'y' }) }],
+    ['30,65,30', { name: 'oak_log', getProperties: () => ({ axis: 'y' }) }],
+    ['30,66,30', { name: 'oak_leaves', getProperties: () => ({}) }],
+  ]);
+  const structBot = {
+    _isProtectedBuildingBlock: (x, y, z) => x === 50 && z === 50,
+    blockAt: (p) => houseBlocks.get(`${p.x},${p.y},${p.z}`) || { name: 'air', getProperties: () => ({}) },
+  };
+  assert.equal(isLikelyBuildingStructureLog(structBot, new Vec3(10, 64, 10)), true, 'Log next to oak_planks must be rejected');
+  assert.equal(isLikelyBuildingStructureLog(structBot, new Vec3(20, 64, 20)), true, 'Horizontal log beam must be rejected');
+  assert.equal(isLikelyBuildingStructureLog(structBot, new Vec3(50, 64, 50)), true, 'Log inside protected building region must be rejected');
+  assert.equal(isLikelyBuildingStructureLog(structBot, new Vec3(30, 64, 30)), false, 'Wild standing tree log must be allowed');
+
+  return { baseIron, withBotIron, autoRefillVerified: true, wrongToolUnequipVerified: true, buildingLogGuardVerified: true };
 }
 
 function checkStructuredMemory() {
@@ -2027,6 +2094,9 @@ function checkEmoteAndCpmAssets() {
     const raw = Buffer.from(fs.readFileSync(path.join(cpmDir, b64File), 'utf-8').trim(), 'base64');
     assert.equal(raw[0], 0x53, `${b64File} must start with CPM magic byte 0x53 ('S')`);
     assert.ok(raw.length > 5000 && raw.length < 200000, `${b64File} unexpected decoded size: ${raw.length}`);
+    // Must end with END block (0x00 0x00) followed by 4-byte ChecksumOutputStream trailer (prevents client EOFException)
+    assert.equal(raw[raw.length - 6], 0x00, `${b64File} missing END type byte before 4-byte CPM checksum`);
+    assert.equal(raw[raw.length - 5], 0x00, `${b64File} missing END length byte before 4-byte CPM checksum`);
   }
   return { ok: true, emotesCount: requiredEmotes.length, b64SkinsVerified: 2 };
 }

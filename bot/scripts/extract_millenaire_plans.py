@@ -792,6 +792,34 @@ def extract_millenaire_building(
                 item["millBlockId"] = mill_id
             blocks_out.append(item)
 
+        # Millénaire 9.x NBT schematics store only the `head` half of beds (straw_bed/charpoy/futon/*_bed);
+        # synthesize the paired `foot` block at `head - dir(facing)` so vanilla 1.21.11 renders complete 2-block beds.
+        bed_foot_offsets = {"north": (0, 1), "south": (0, -1), "east": (-1, 0), "west": (1, 0)}
+        occupied_pos = {(b["x"], b["y"], b["z"]): b["name"] for b in blocks_out}
+        synthesized_feet: list[dict[str, Any]] = []
+        for b in blocks_out:
+            if b["name"].endswith("_bed") and b.get("props", {}).get("part") == "head":
+                facing = str(b.get("props", {}).get("facing", "north")).lower()
+                dx, dz = bed_foot_offsets.get(facing, (0, 1))
+                fx, fy, fz = b["x"] + dx, b["y"], b["z"] + dz
+                existing = occupied_pos.get((fx, fy, fz))
+                if existing is None or existing == "minecraft:air":
+                    foot_props = dict(b.get("props", {}))
+                    foot_props["facing"] = facing
+                    foot_props["part"] = "foot"
+                    synthesized_feet.append(
+                        {"x": fx, "y": fy, "z": fz, "name": b["name"], "props": foot_props}
+                    )
+                    occupied_pos[(fx, fy, fz)] = b["name"]
+                    if fx >= w:
+                        w = fx + 1
+                        max_w = max(max_w, w)
+                    if fz >= d:
+                        d = fz + 1
+                        max_d = max(max_d, d)
+        if synthesized_feet:
+            blocks_out.extend(synthesized_feet)
+
         blocks_out.sort(key=lambda b: (b["y"], b["z"], b["x"]))
         levels_out.append(
             {
