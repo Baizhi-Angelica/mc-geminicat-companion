@@ -7,10 +7,20 @@
     "nutrition": 10,
     "saturation": 16.0,
     "effects": [
-      { "type": "REGENERATION", "durationTicks": 240, "amplifier": 0 },
-      { "type": "RESISTANCE", "durationTicks": 900, "amplifier": 0 }
+      {
+        "type": "REGENERATION",
+        "durationTicks": 240,
+        "amplifier": 0
+      },
+      {
+        "type": "RESISTANCE",
+        "durationTicks": 900,
+        "amplifier": 0
+      }
     ],
-    "description": "诺曼村庄传统炖牛肚，温热厚实，持续恢复生命并增强抗性。"
+    "description": "诺曼村庄传统炖牛肚，温热厚实，持续恢复生命并增强抗性。",
+    "maxUses": 2,
+    "alcoholic": false
   },
   {
     "id": "inuitmeatystew",
@@ -20,10 +30,20 @@
     "nutrition": 10,
     "saturation": 15.0,
     "effects": [
-      { "type": "STRENGTH", "durationTicks": 900, "amplifier": 0 },
-      { "type": "FIRE_RESISTANCE", "durationTicks": 600, "amplifier": 0 }
+      {
+        "type": "STRENGTH",
+        "durationTicks": 900,
+        "amplifier": 0
+      },
+      {
+        "type": "FIRE_RESISTANCE",
+        "durationTicks": 600,
+        "amplifier": 0
+      }
     ],
-    "description": "极地因纽特猎人浓汤炖肉，强健体魄并抵御严寒与烈焰。"
+    "description": "极地因纽特猎人浓汤炖肉，强健体魄并抵御严寒与烈焰。",
+    "maxUses": 2,
+    "alcoholic": false
   },
   {
     "id": "inuitbearstew",
@@ -33,10 +53,20 @@
     "nutrition": 12,
     "saturation": 18.0,
     "effects": [
-      { "type": "STRENGTH", "durationTicks": 1200, "amplifier": 0 },
-      { "type": "ABSORPTION", "durationTicks": 900, "amplifier": 0 }
+      {
+        "type": "STRENGTH",
+        "durationTicks": 1200,
+        "amplifier": 0
+      },
+      {
+        "type": "ABSORPTION",
+        "durationTicks": 900,
+        "amplifier": 0
+      }
     ],
-    "description": "珍稀北极熊肉慢炖佳肴，提供强力力量与伤害吸收护盾。"
+    "description": "珍稀北极熊肉慢炖佳肴，提供强力力量与伤害吸收护盾。",
+    "maxUses": 3,
+    "alcoholic": false
   },
   {
     "id": "inuitpotatostew",
@@ -46,9 +76,15 @@
     "nutrition": 8,
     "saturation": 12.0,
     "effects": [
-      { "type": "HASTE", "durationTicks": 900, "amplifier": 0 }
+      {
+        "type": "HASTE",
+        "durationTicks": 900,
+        "amplifier": 0
+      }
     ],
-    "description": "香浓绵密的奶油炖马铃薯，显著提升劳作与挖掘效率。"
+    "description": "香浓绵密的奶油炖马铃薯，显著提升劳作与挖掘效率。",
+    "maxUses": 2,
+    "alcoholic": false
   },
   {
     "id": "boudin",
@@ -58,9 +94,15 @@
     "nutrition": 8,
     "saturation": 12.8,
     "effects": [
-      { "type": "STRENGTH", "durationTicks": 500, "amplifier": 0 }
+      {
+        "type": "STRENGTH",
+        "durationTicks": 500,
+        "amplifier": 0
+      }
     ],
-    "description": "诺曼集市常见的高能量煎血肠，出征与伐木前的经典口粮。"
+    "description": "诺曼集市常见的高能量煎血肠，出征与伐木前的经典口粮。",
+    "maxUses": 2,
+    "alcoholic": false
   },
   {
     "id": "chickencurry",
@@ -70,10 +112,20 @@
     "nutrition": 9,
     "saturation": 14.0,
     "effects": [
-      { "type": "SPEED", "durationTicks": 900, "amplifier": 0 },
-      { "type": "REGENERATION", "durationTicks": 160, "amplifier": 0 }
+      {
+        "type": "SPEED",
+        "durationTicks": 900,
+        "amplifier": 0
+      },
+      {
+        "type": "REGENERATION",
+        "durationTicks": 160,
+        "amplifier": 0
+      }
     ],
-    "description": "辛香浓郁的印度拉杰普特咖喱鸡，提振敏捷度并回复生命。"
+    "description": "辛香浓郁的印度拉杰普特咖喱鸡，提振敏捷度并回复生命。",
+    "maxUses": 2,
+    "alcoholic": false
   },
   {
     "id": "vegcurry",
@@ -83,9 +135,15 @@
     "nutrition": 7,
     "saturation": 11.0,
     "effects": [
-      { "type": "HASTE", "durationTicks": 800, "amplifier": 0 }
+      {
+        "type": "HASTE",
+        "durationTicks": 800,
+        "amplifier": 0
+      }
     ],
-    "description": "多种印度香料炖煮的素食咖喱，清爽开胃并提高工作手速。"
+    "description": "多种印度香料炖煮的素食咖喱，清爽开胃并提高工作手速。",
+    "maxUses": 2,
+    "alcoholic": false
   },
   {
     "id": "udon",
@@ -95,10 +153,20 @@
     "nutrition": 9,
     "saturation": 14.0,
     "effects": [
-      { "type": "SPEED", "durationTicks": 600, "amplifier": 0 },
-      { "type": "REGENERATION", "durationTicks": 200, "amplifier": 0 }
+      {
+        "type": "SPEED",
+        "durationTicks": 600,
+        "amplifier": 0
+      },
+      {
+        "type": "REGENERATION",
+        "durationTicks": 200,
+        "amplifier": 0
+      }
     ],
-    "description": "鲜美昆布高汤配筋道手打乌冬面，暖胃舒心且步履轻快。"
+    "description": "鲜美昆布高汤配筋道手打乌冬面，暖胃舒心且步履轻快。",
+    "maxUses": 2,
+    "alcoholic": false
   },
   {
     "id": "ikayaki",
@@ -108,9 +176,15 @@
     "nutrition": 7,
     "saturation": 10.5,
     "effects": [
-      { "type": "WATER_BREATHING", "durationTicks": 900, "amplifier": 0 }
+      {
+        "type": "WATER_BREATHING",
+        "durationTicks": 900,
+        "amplifier": 0
+      }
     ],
-    "description": "沿海和风渔村秘制酱烤整只鱿鱼，赋予水下呼吸的海洋庇佑。"
+    "description": "沿海和风渔村秘制酱烤整只鱿鱼，赋予水下呼吸的海洋庇佑。",
+    "maxUses": 1,
+    "alcoholic": false
   },
   {
     "id": "souvlaki",
@@ -120,9 +194,15 @@
     "nutrition": 9,
     "saturation": 13.5,
     "effects": [
-      { "type": "STRENGTH", "durationTicks": 700, "amplifier": 0 }
+      {
+        "type": "STRENGTH",
+        "durationTicks": 700,
+        "amplifier": 0
+      }
     ],
-    "description": "地中海风味香草腌制炭烤肉串，令人精神振奋、力气倍增。"
+    "description": "地中海风味香草腌制炭烤肉串，令人精神振奋、力气倍增。",
+    "maxUses": 2,
+    "alcoholic": false
   },
   {
     "id": "feta",
@@ -132,9 +212,15 @@
     "nutrition": 7,
     "saturation": 10.0,
     "effects": [
-      { "type": "RESISTANCE", "durationTicks": 600, "amplifier": 0 }
+      {
+        "type": "RESISTANCE",
+        "durationTicks": 600,
+        "amplifier": 0
+      }
     ],
-    "description": "盐水熟成的传统绵羊奶酪，醇厚扎实并能提升伤害抗性。"
+    "description": "盐水熟成的传统绵羊奶酪，醇厚扎实并能提升伤害抗性。",
+    "maxUses": 2,
+    "alcoholic": false
   },
   {
     "id": "pide",
@@ -144,9 +230,15 @@
     "nutrition": 8,
     "saturation": 12.5,
     "effects": [
-      { "type": "ABSORPTION", "durationTicks": 700, "amplifier": 0 }
+      {
+        "type": "ABSORPTION",
+        "durationTicks": 700,
+        "amplifier": 0
+      }
     ],
-    "description": "塞尔柱砖炉现烤舟形肉馅芝士饼，带来厚实的额外护盾保护。"
+    "description": "塞尔柱砖炉现烤舟形肉馅芝士饼，带来厚实的额外护盾保护。",
+    "maxUses": 2,
+    "alcoholic": false
   },
   {
     "id": "rasgulla",
@@ -156,10 +248,20 @@
     "nutrition": 6,
     "saturation": 9.5,
     "effects": [
-      { "type": "REGENERATION", "durationTicks": 200, "amplifier": 0 },
-      { "type": "SPEED", "durationTicks": 500, "amplifier": 0 }
+      {
+        "type": "REGENERATION",
+        "durationTicks": 200,
+        "amplifier": 0
+      },
+      {
+        "type": "SPEED",
+        "durationTicks": 500,
+        "amplifier": 0
+      }
     ],
-    "description": "浸泡在糖浆中的松软印度奶豆腐球，甜美可口并加速行动与恢复。"
+    "description": "浸泡在糖浆中的松软印度奶豆腐球，甜美可口并加速行动与恢复。",
+    "maxUses": 1,
+    "alcoholic": false
   },
   {
     "id": "lokum",
@@ -169,9 +271,15 @@
     "nutrition": 6,
     "saturation": 9.0,
     "effects": [
-      { "type": "SPEED", "durationTicks": 600, "amplifier": 0 }
+      {
+        "type": "SPEED",
+        "durationTicks": 600,
+        "amplifier": 0
+      }
     ],
-    "description": "散发玫瑰花香的晶莹软糖，瞬间补充活力并提升奔跑速度。"
+    "description": "散发玫瑰花香的晶莹软糖，瞬间补充活力并提升奔跑速度。",
+    "maxUses": 1,
+    "alcoholic": false
   },
   {
     "id": "wah",
@@ -181,9 +289,15 @@
     "nutrition": 9,
     "saturation": 13.5,
     "effects": [
-      { "type": "HASTE", "durationTicks": 900, "amplifier": 0 }
+      {
+        "type": "HASTE",
+        "durationTicks": 900,
+        "amplifier": 0
+      }
     ],
-    "description": "芭蕉叶包裹烘烤的玛雅玉米肉卷，令石匠与矿工挥镐如飞。"
+    "description": "芭蕉叶包裹烘烤的玛雅玉米肉卷，令石匠与矿工挥镐如飞。",
+    "maxUses": 2,
+    "alcoholic": false
   },
   {
     "id": "cider",
@@ -193,9 +307,20 @@
     "nutrition": 5,
     "saturation": 8.0,
     "effects": [
-      { "type": "REGENERATION", "durationTicks": 240, "amplifier": 0 }
+      {
+        "type": "REGENERATION",
+        "durationTicks": 240,
+        "amplifier": 0
+      },
+      {
+        "type": "NAUSEA",
+        "durationTicks": 100,
+        "amplifier": 0
+      }
     ],
-    "description": "诺曼果园鲜榨苹果发酵而成的清甜果酒，温和回复体力与生命。"
+    "description": "诺曼果园鲜榨苹果发酵而成的清甜果酒，温和回复体力与生命。",
+    "maxUses": 3,
+    "alcoholic": true
   },
   {
     "id": "calva",
@@ -205,10 +330,25 @@
     "nutrition": 6,
     "saturation": 9.0,
     "effects": [
-      { "type": "STRENGTH", "durationTicks": 900, "amplifier": 0 },
-      { "type": "RESISTANCE", "durationTicks": 400, "amplifier": 0 }
+      {
+        "type": "STRENGTH",
+        "durationTicks": 900,
+        "amplifier": 0
+      },
+      {
+        "type": "RESISTANCE",
+        "durationTicks": 400,
+        "amplifier": 0
+      },
+      {
+        "type": "NAUSEA",
+        "durationTicks": 160,
+        "amplifier": 0
+      }
     ],
-    "description": "木桶陈酿的诺曼烈性苹果白兰地，带来勇武之力与坚韧防御。"
+    "description": "木桶陈酿的诺曼烈性苹果白兰地，带来勇武之力与坚韧防御。",
+    "maxUses": 4,
+    "alcoholic": true
   },
   {
     "id": "sake",
@@ -218,10 +358,25 @@
     "nutrition": 5,
     "saturation": 8.0,
     "effects": [
-      { "type": "STRENGTH", "durationTicks": 700, "amplifier": 0 },
-      { "type": "SPEED", "durationTicks": 500, "amplifier": 0 }
+      {
+        "type": "STRENGTH",
+        "durationTicks": 700,
+        "amplifier": 0
+      },
+      {
+        "type": "SPEED",
+        "durationTicks": 500,
+        "amplifier": 0
+      },
+      {
+        "type": "NAUSEA",
+        "durationTicks": 120,
+        "amplifier": 0
+      }
     ],
-    "description": "精米酿造的和风温润清酒，饮后气力涌动、身形敏捷。"
+    "description": "精米酿造的和风温润清酒，饮后气力涌动、身形敏捷。",
+    "maxUses": 3,
+    "alcoholic": true
   },
   {
     "id": "winefancy",
@@ -231,10 +386,25 @@
     "nutrition": 6,
     "saturation": 10.0,
     "effects": [
-      { "type": "REGENERATION", "durationTicks": 300, "amplifier": 0 },
-      { "type": "ABSORPTION", "durationTicks": 600, "amplifier": 0 }
+      {
+        "type": "REGENERATION",
+        "durationTicks": 300,
+        "amplifier": 0
+      },
+      {
+        "type": "ABSORPTION",
+        "durationTicks": 600,
+        "amplifier": 0
+      },
+      {
+        "type": "NAUSEA",
+        "durationTicks": 120,
+        "amplifier": 0
+      }
     ],
-    "description": "拜占庭贵族窖藏陈年红酒，兼具持续回血与护体金心效果。"
+    "description": "拜占庭贵族窖藏陈年红酒，兼具持续回血与护体金心效果。",
+    "maxUses": 3,
+    "alcoholic": true
   },
   {
     "id": "cacauhaa",
@@ -244,9 +414,19 @@
     "nutrition": 7,
     "saturation": 11.0,
     "effects": [
-      { "type": "SPEED", "durationTicks": 900, "amplifier": 0 },
-      { "type": "HASTE", "durationTicks": 600, "amplifier": 0 }
+      {
+        "type": "SPEED",
+        "durationTicks": 900,
+        "amplifier": 0
+      },
+      {
+        "type": "HASTE",
+        "durationTicks": 600,
+        "amplifier": 0
+      }
     ],
-    "description": "玛雅祭司调制的香浓辣味热可可饮品，极大提升移速与采掘效率。"
+    "description": "玛雅祭司调制的香浓辣味热可可饮品，极大提升移速与采掘效率。",
+    "maxUses": 3,
+    "alcoholic": false
   }
 ]

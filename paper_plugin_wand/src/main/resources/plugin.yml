@@ -13,6 +13,10 @@ commands:
     description: 发放或领取千年村庄特色美食
     usage: /millfood <player> <foodId|random> [count]
     permission: geminicat.millfood.use
+  millgear:
+    description: 发放或领取千年村庄各文明专属武器、工具与3D盔甲
+    usage: /millgear <player> <gearId|culture|armorSet|random> [count]
+    permission: geminicat.millgear.use
   millblock:
     description: 发放或领取千年村庄原生建筑方块
     usage: /millblock <player> <millBlockId|sample_pack> [count]
@@ -43,6 +47,9 @@ permissions:
     default: true
   geminicat.millfood.use:
     description: Allow giving Millenaire specialty foods
+    default: op
+  geminicat.millgear.use:
+    description: Allow giving Millenaire culture-specific gear and armor
     default: op
   geminicat.millblock.use:
     description: Allow giving Millenaire custom blocks

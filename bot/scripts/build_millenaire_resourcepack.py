@@ -39,6 +39,7 @@ PLUGIN_BLOCKS_REGISTRY_PATH = (
     MC_COMPANION_DIR / "paper_plugin_wand" / "src" / "main" / "resources" / "millenaire_blocks_registry.json"
 )
 FOODS_REGISTRY_PATH = BOT_DIR / "blueprints" / "millenaire_foods_registry.json"
+GEAR_REGISTRY_PATH = BOT_DIR / "blueprints" / "millenaire_gear_registry.json"
 def resolve_default_resourcepack_out() -> pathlib.Path:
     for base in (MC_COMPANION_DIR / "开玩点这里", MC_COMPANION_DIR.parent / "开玩点这里"):
         if base.exists():
@@ -617,6 +618,12 @@ def main() -> None:
     foods = json.loads(FOODS_REGISTRY_PATH.read_text(encoding="utf-8"))
     assert len(foods) == 20, f"Expected 20 food specs, got {len(foods)}"
 
+    gear_data = json.loads(GEAR_REGISTRY_PATH.read_text(encoding="utf-8"))
+    gear_items = gear_data.get("items", [])
+    equipment_sets = gear_data.get("equipmentSets", [])
+    assert len(gear_items) >= 40, f"Expected >=40 gear items, got {len(gear_items)}"
+    assert len(equipment_sets) >= 7, f"Expected >=7 equipment sets, got {len(equipment_sets)}"
+
     # Validate reserved note_block states are valid and unique
     reserved_map: dict[tuple[str, str, str], str] = {}
     allowed_instruments = {"banjo", "didgeridoo", "cow_bell", "iron_xylophone"}
@@ -660,6 +667,14 @@ def main() -> None:
         for food in foods:
             png_path = f"assets/millenaire/textures/item/{food['id']}.png"
             assert png_path in jar_names, f"Missing item texture in jar: {png_path}"
+
+        for gear in gear_items:
+            png_path = gear["jarTex"]
+            assert png_path in jar_names, f"Missing gear texture in jar: {png_path}"
+
+        for eq_set in equipment_sets:
+            assert eq_set["layer1"] in jar_names, f"Missing armor layer1 in jar: {eq_set['layer1']}"
+            assert eq_set["layer2"] in jar_names, f"Missing armor layer2 in jar: {eq_set['layer2']}"
 
         # Compute RGB & build registry
         for spec in BLOCK_SPECS:
@@ -709,7 +724,7 @@ def main() -> None:
                     "min_format": [64, 0],
                     "max_format": [99, 0],
                     "supported_formats": [64, 99],
-                    "description": "Millénaire Heritage 1.21.11 (36 Blocks + 20 Foods)",
+                    "description": f"Millénaire Heritage 1.21.11 (36 Blocks + {len(foods)} Foods + {len(gear_items)} Gear & {len(equipment_sets)} Armor Sets)",
                 }
             }
             out_zip.writestr("pack.mcmeta", json.dumps(pack_mcmeta, ensure_ascii=False, indent=2))
@@ -768,6 +783,59 @@ def main() -> None:
                     ),
                 )
 
+            # Culture gear textures, models & 1.21.11 item definitions
+            for gear in gear_items:
+                gid = gear["id"]
+                png_src = gear["jarTex"]
+                out_png = f"assets/millenaire/textures/item/{gid}.png"
+                out_zip.writestr(out_png, jar_zip.read(png_src))
+                mcmeta_src = png_src + ".mcmeta"
+                if mcmeta_src in jar_names:
+                    out_zip.writestr(out_png + ".mcmeta", jar_zip.read(mcmeta_src))
+
+                model_parent = gear.get("modelParent", "minecraft:item/generated")
+                out_zip.writestr(
+                    f"assets/millenaire/models/item/{gid}.json",
+                    json.dumps(
+                        {
+                            "parent": model_parent,
+                            "textures": {"layer0": f"millenaire:item/{gid}"},
+                        },
+                        indent=2,
+                    ),
+                )
+                out_zip.writestr(
+                    f"assets/millenaire/items/{gid}.json",
+                    json.dumps(
+                        {"model": {"type": "minecraft:model", "model": f"millenaire:item/{gid}"}},
+                        indent=2,
+                    ),
+                )
+
+            # 1.21.11 3D worn armor equipment definitions & humanoid layer textures
+            for eq_set in equipment_sets:
+                sid = eq_set["id"]
+                out_zip.writestr(
+                    f"assets/millenaire/textures/entity/equipment/humanoid/{sid}.png",
+                    jar_zip.read(eq_set["layer1"]),
+                )
+                out_zip.writestr(
+                    f"assets/millenaire/textures/entity/equipment/humanoid_leggings/{sid}.png",
+                    jar_zip.read(eq_set["layer2"]),
+                )
+                out_zip.writestr(
+                    f"assets/millenaire/equipment/{sid}.json",
+                    json.dumps(
+                        {
+                            "layers": {
+                                "humanoid": [{"texture": f"millenaire:{sid}"}],
+                                "humanoid_leggings": [{"texture": f"millenaire:{sid}"}],
+                            }
+                        },
+                        indent=2,
+                    ),
+                )
+
     # Self-verify generated zip
     with zipfile.ZipFile(out_path, "r") as vz:
         assert vz.testzip() is None, "Generated resource pack failed testzip()"
@@ -797,9 +865,18 @@ def main() -> None:
                     m_path = f"assets/millenaire/models/{rel}.json"
                     assert m_path in vnames, f"Missing item target model {m_path} referenced by {name}"
 
+        for name in sorted(vnames):
+            if name.startswith("assets/millenaire/equipment/") and name.endswith(".json"):
+                eq_json = json.loads(vz.read(name).decode("utf-8"))
+                for layer_key, layer_list in eq_json.get("layers", {}).items():
+                    for entry in layer_list:
+                        tex_id = entry["texture"].split(":", 1)[1]
+                        eq_tex_path = f"assets/millenaire/textures/entity/equipment/{layer_key}/{tex_id}.png"
+                        assert eq_tex_path in vnames, f"Missing equipment texture {eq_tex_path} referenced by {name}"
+
     print(
         f"RESOURCEPACK_BUILT={out_path} "
-        f"BLOCKS={len(blocks_registry)} FOODS={len(foods)} "
+        f"BLOCKS={len(blocks_registry)} FOODS={len(foods)} GEAR={len(gear_items)} ARMOR_SETS={len(equipment_sets)} "
         f"NOTE_BLOCK_VARIANTS={len(nb_bs['variants'])}"
     )
 
