@@ -380,17 +380,22 @@
       <div class="stage-hint" id="stage-hint">鼠标拖动可 360° 旋转查看猫猫</div>
     </div>
 
-    <div class="stat-box" style="margin-top:10px;display:flex;flex-direction:column;gap:6px;">
-      <div style="display:flex;align-items:center;justify-content:space-between;gap:8px;">
-        <div>
-          <b style="font-size:13px;">✨ 3D 立体猫娘皮肤 (CPM)</b>
-          <div id="skin-mode-desc" style="font-size:11px;opacity:.78;">当前：原先 2D Slim 皮肤</div>
-        </div>
-        <button class="btn sm" id="btn-toggle-3d-skin" onclick="toggle3DSkinMode()">开启 3D 皮肤</button>
+    <div class="stat-box" style="margin-top:10px;display:flex;flex-direction:column;gap:8px;">
+      <div>
+        <b style="font-size:13px;">✨ 双 3D 立体猫娘皮肤 (CPM) + 原版回退</b>
+        <div id="skin-mode-desc" style="font-size:11px;opacity:.8;margin-top:2px;">当前：原先 2D Slim 皮肤</div>
       </div>
-      <div style="font-size:11px;opacity:.7;display:flex;align-items:center;justify-content:space-between;gap:6px;flex-wrap:wrap;">
+      <div style="display:grid;grid-template-columns:repeat(3,1fr);gap:6px;">
+        <button class="btn sm" id="btn-skin-kimono" onclick="setSkinVariant('kimono')">🌸 3D 星空和服</button>
+        <button class="btn sm" id="btn-skin-starry" onclick="setSkinVariant('starry_dress')">✨ 3D 设定星空裙</button>
+        <button class="btn sm" id="btn-skin-vanilla" onclick="setSkinVariant('vanilla')">🐱 原版 2D 皮肤</button>
+      </div>
+      <div style="font-size:11px;opacity:.74;display:flex;align-items:center;justify-content:space-between;gap:6px;flex-wrap:wrap;">
         <span>灵感参考开源包：<a href="https://www.bilibili.com/video/BV1ax1XzNEHV" target="_blank" rel="noopener" style="color:#a78bfa;text-decoration:underline;">车万女仆·狐梦伴岁 (BV1ax1XzNEHV)</a></span>
-        <a href="/api/cpm_model.cpmproject" download style="color:#7dd3fc;text-decoration:underline;">下载 .cpmproject</a>
+        <span style="display:flex;gap:8px;flex-wrap:wrap;">
+          <a href="/api/cpm_model.cpmproject?variant=kimono" download="gemini_cat_model.cpmproject" style="color:#7dd3fc;text-decoration:underline;">下载和服版</a>
+          <a href="/api/cpm_model.cpmproject?variant=starry_dress" download="gemini_cat_starry_dress.cpmproject" style="color:#f0abfc;text-decoration:underline;">下载设定裙版</a>
+        </span>
       </div>
     </div>
 
@@ -903,30 +908,38 @@ function setInvTab(which) {
   document.getElementById('btn-inv-chest').classList.toggle('primary', which === 'chest');
 }
 
-let cpm3dSkinEnabled = false;
+let cpmSkinVariant = 'vanilla';
 
-function syncSkinModeUi(enabled, autoSwitchPreview = false) {
-  cpm3dSkinEnabled = Boolean(enabled);
-  const btn = document.getElementById('btn-toggle-3d-skin');
+function syncSkinModeUi(variant, autoSwitchPreview = false) {
+  const v = ['kimono', 'starry_dress', 'vanilla'].includes(variant) ? variant : (variant ? 'kimono' : 'vanilla');
+  cpmSkinVariant = v;
+  const is3d = v !== 'vanilla';
+  const bKimono = document.getElementById('btn-skin-kimono');
+  const bStarry = document.getElementById('btn-skin-starry');
+  const bVanilla = document.getElementById('btn-skin-vanilla');
+  if (bKimono) bKimono.classList.toggle('primary', v === 'kimono');
+  if (bStarry) bStarry.classList.toggle('primary', v === 'starry_dress');
+  if (bVanilla) bVanilla.classList.toggle('primary', v === 'vanilla');
+
   const desc = document.getElementById('skin-mode-desc');
-  const prevImg = document.getElementById('skin-preview-img');
-  if (btn) {
-    btn.textContent = cpm3dSkinEnabled ? '切回原先 2D 皮肤' : '开启 3D 皮肤';
-    btn.classList.toggle('primary', cpm3dSkinEnabled);
-  }
   if (desc) {
-    desc.textContent = cpm3dSkinEnabled
-      ? '当前：精致 3D 立体猫娘模型（可随时恢复原皮肤）'
-      : '当前：原先 2D Slim 皮肤（关闭 3D 模型）';
+    const descMap = {
+      kimono: '当前：3D 星空和服猫娘（和风百褶宽袖 + 异色瞳 + 细猫尾）',
+      starry_dress: '当前：3D 设定星空裙猫娘（原案露脐星空裙 + 燕尾飘带 + 堆堆袜 + 细猫尾）',
+      vanilla: '当前：原版 2D Slim 皮肤（已关闭 3D 模型）',
+    };
+    desc.textContent = descMap[v];
   }
+  const prevImg = document.getElementById('skin-preview-img');
   if (prevImg) {
-    const targetSrc = cpm3dSkinEnabled ? '/api/cpm_preview.png' : '/api/skin_preview.png';
-    if (!prevImg.src.endsWith(targetSrc)) {
+    const targetSrc = is3d ? `/api/cpm_preview.png?variant=${v}` : '/api/skin_preview.png';
+    if (!prevImg.getAttribute('data-src') || prevImg.getAttribute('data-src') !== targetSrc) {
+      prevImg.setAttribute('data-src', targetSrc);
       prevImg.src = targetSrc;
     }
   }
   if (autoSwitchPreview) {
-    showPreviewPhoto = cpm3dSkinEnabled;
+    showPreviewPhoto = is3d;
     document.getElementById('mc-scene').style.display = showPreviewPhoto ? 'none' : 'flex';
     document.getElementById('skin-preview-img').style.display = showPreviewPhoto ? 'block' : 'none';
     document.getElementById('btn-skin-view').textContent = showPreviewPhoto ? '切换 2D 互动模型' : '切换预览图';
@@ -934,21 +947,20 @@ function syncSkinModeUi(enabled, autoSwitchPreview = false) {
   }
 }
 
-async function toggle3DSkinMode() {
-  const next = !cpm3dSkinEnabled;
+async function setSkinVariant(variant) {
   try {
     const res = await fetch('/api/skin_mode', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ enabled: next }),
+      body: JSON.stringify({ variant }),
     });
     const data = await res.json();
     if (data && data.ok) {
-      syncSkinModeUi(data.cpm3dSkinEnabled, true);
+      syncSkinModeUi(data.cpmSkinVariant, true);
       if (typeof showToast === 'function') showToast(data.message || '皮肤模式已切换');
     }
   } catch (err) {
-    if (typeof showToast === 'function') showToast('切换 3D 皮肤失败: ' + err.message, true);
+    if (typeof showToast === 'function') showToast('切换皮肤失败: ' + err.message, true);
   }
 }
 
@@ -1133,7 +1145,8 @@ function renderDashboard(data) {
   document.getElementById('meta-time').textContent = `${timeIcon} · ${distStr}`;
   document.getElementById('meta-home').textContent = b.base?.home ? `(${b.base.home.x}, ${b.base.home.y}, ${b.base.home.z})` : '尚未设家';
   document.getElementById('meta-chests').textContent = `${(b.base?.sharedChests || []).length} 处`;
-  if (cfg && typeof cfg.cpm3dSkinEnabled === 'boolean') syncSkinModeUi(cfg.cpm3dSkinEnabled, false);
+  if (cfg && cfg.cpmSkinVariant) syncSkinModeUi(cfg.cpmSkinVariant, false);
+  else if (cfg && typeof cfg.cpm3dSkinEnabled === 'boolean') syncSkinModeUi(cfg.cpm3dSkinEnabled ? 'kimono' : 'vanilla', false);
     document.getElementById('meta-engine').textContent = `${b.planner?.lastBackend || config.plannerBackend} (${b.planner?.lastModel || config.plannerModel})`;
 
   // Plan timeline
