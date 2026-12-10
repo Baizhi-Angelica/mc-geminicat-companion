@@ -1,7 +1,7 @@
 /**
  * 三分仓结构化记忆与情绪状态管理（bot/src/structuredMemory.js）
  * 1. landmarks（永久地标册）：永不淘汰，按地名或同类别 4 格内自动更新去重
- * 2. episodes（共同经历事件）：保留最近 40 条高价值事件，同步兼容写入 legacy memory.json
+ * 2. episodes（短期共同经历事件）：保留最近 40 条（含美食投喂等日常互动），不污染永久长期记忆 memory.json
  * 3. emotion（当前情绪状态）：控制 Mia TTS <style> 语气，15 分钟后温柔自然衰减回元气/悠闲基线
  */
 import crypto from 'node:crypto';
@@ -92,14 +92,17 @@ export class StructuredMemoryManager {
     }
   }
 
-  _writeLegacyEntries() {
+  _appendLegacyMemory(fact) {
     if (!this.legacyPath) return;
+    const clean = String(fact || '').replace(/[\r\n]+/g, ' ').trim();
+    if (!clean) return;
     try {
-      const compact = this.data.episodes.slice(-30).map((ep) => ({
-        ts: ep.ts,
-        fact: ep.summary,
-      }));
-      fs.writeFileSync(this.legacyPath, JSON.stringify(compact, null, 2), 'utf-8');
+      const existing = this._readLegacyEntries();
+      const last = existing[existing.length - 1];
+      if (last && last.fact === clean) return;
+      existing.push({ ts: new Date().toISOString(), fact: clean.slice(0, 240) });
+      const trimmed = existing.slice(-30);
+      fs.writeFileSync(this.legacyPath, JSON.stringify(trimmed, null, 2), 'utf-8');
     } catch {
       // ignore legacy sync error
     }
@@ -214,8 +217,8 @@ export class StructuredMemoryManager {
     return [...this.data.landmarks];
   }
 
-  /** 记录共同经历事件（保留最近 40 条，同时写入 legacy memory.json） */
-  addEpisode(summary, { title = '', mood = '' } = {}) {
+  /** 记录短期共同经历事件（保留最近 40 条，默认仅写入 structured_memory.json，不写入长期 memory.json） */
+  addEpisode(summary, { title = '', mood = '', persistToLongTerm = false } = {}) {
     const clean = String(summary || '').replace(/[\r\n]+/g, ' ').trim();
     if (!clean) return null;
 
@@ -236,12 +239,15 @@ export class StructuredMemoryManager {
       this.data.episodes = this.data.episodes.slice(-40);
     }
     this._save();
-    this._writeLegacyEntries();
+    if (persistToLongTerm) {
+      this._appendLegacyMemory(ep.summary);
+    }
     return ep;
   }
 
+  /** 显式写入永久长期记忆（memory.json）并同步一条近期纪事 */
   addMemory(fact) {
-    return this.addEpisode(fact, { title: '长期记忆' });
+    return this.addEpisode(fact, { title: '长期记忆', persistToLongTerm: true });
   }
 
   getEpisodes(limit = 15) {

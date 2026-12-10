@@ -221,8 +221,9 @@ export async function giftMillenaireFood(
   ensureCommandFeedbackDisabled(bot);
 
   const recordFoodMemory = (msg) => {
+    // 投喂记录归类为短期 40 条共同经历（episodes），绝不写入永久长期记忆 memory.json
     if (reason === 'housewarming' || reason === 'low_hp' || reason === 'owner_request') {
-      structuredMemory?.addEpisode?.(msg, { title: '美食投喂', mood: 'happy' });
+      structuredMemory?.addEpisode?.(msg, { title: '美食投喂', mood: 'happy', persistToLongTerm: false });
     }
   };
 

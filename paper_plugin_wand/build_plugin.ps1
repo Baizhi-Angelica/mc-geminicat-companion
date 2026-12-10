@@ -119,6 +119,21 @@ if (Test-Path $ResourcesDir) {
     Copy-Item -Path (Join-Path $ResourcesDir "*") -Destination $ClassesDir -Recurse -Force
 }
 
+# 打包内置双套 3D CPM 猫娘 Base64 皮肤资源（供 /geminicat_skin 零延迟服务端直推）
+$AssetsCpmDir = Join-Path $CompanionRoot "assets\cpm"
+$CpmSkinsOut = Join-Path $ClassesDir "cpm_skins"
+$CpmSkinMap = @{
+    "gemini_cat_model.b64"        = "kimono.b64"
+    "gemini_cat_starry_dress.b64" = "starry_dress.b64"
+}
+foreach ($srcName in $CpmSkinMap.Keys) {
+    $srcPath = Join-Path $AssetsCpmDir $srcName
+    if (Test-Path $srcPath) {
+        New-Item -ItemType Directory -Force -Path $CpmSkinsOut | Out-Null
+        Copy-Item -Path $srcPath -Destination (Join-Path $CpmSkinsOut $CpmSkinMap[$srcName]) -Force
+    }
+}
+
 $OutDir = Split-Path -Parent $OutJar
 if (-not (Test-Path $OutDir)) {
     New-Item -ItemType Directory -Force -Path $OutDir | Out-Null

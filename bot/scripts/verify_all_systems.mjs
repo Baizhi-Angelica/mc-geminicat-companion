@@ -704,11 +704,18 @@ function checkStructuredMemory() {
     const lm = sm.addLandmark('樱花温泉', { x: 120, y: 65, z: -40 }, 'landmark');
     assert.ok(lm && lm.name === '樱花温泉');
 
+    // 显式写入一条长期记忆，再写入 45 条短期经历（含美食投喂）：长期 memory.json 绝不被短期经历污染或覆盖
+    sm.addMemory('主人喜欢诺曼风格村庄');
+    sm.addEpisode('亲手向 Owner 投喂了「诺曼慢炖牛肚」×2', { title: '美食投喂', mood: 'happy' });
     for (let i = 1; i <= 45; i++) {
       sm.addEpisode(`共同冒险事件 #${i}`, { title: `事件${i}`, mood: 'happy' });
     }
     const eps = sm.getEpisodes(100);
     assert.equal(eps.length, 40, `Episode cap should be 40, got ${eps.length}`);
+
+    const legacyAfter = JSON.parse(fs.readFileSync(legacyPath, 'utf-8'));
+    assert.equal(legacyAfter.length, 1, `Long-term memory.json must not be polluted by short-term episodes (got ${legacyAfter.length})`);
+    assert.equal(legacyAfter[0].fact, '主人喜欢诺曼风格村庄');
 
     // Reload from disk to verify persistence and landmark permanence
     const smReloaded = new StructuredMemoryManager(smPath, legacyPath);
@@ -1799,11 +1806,25 @@ function checkEmoteAndCpmAssets() {
     assert.ok(EMOTE_PRESETS[id], `Missing EMOTE_PRESETS entry: ${id}`);
   }
   const cpmDir = path.join(PROJECT_ROOT, 'assets', 'cpm');
-  for (const fname of ['gemini_cat_cpm_texture.png', 'gemini_cat_model.cpmproject', 'gemini_cat_cpm_preview.png', 'README.md']) {
+  for (const fname of [
+    'gemini_cat_cpm_texture.png',
+    'gemini_cat_model.cpmproject',
+    'gemini_cat_cpm_preview.png',
+    'gemini_cat_model.b64',
+    'gemini_cat_starry_dress.cpmproject',
+    'gemini_cat_starry_dress_preview.png',
+    'gemini_cat_starry_dress.b64',
+    'README.md',
+  ]) {
     const full = path.join(cpmDir, fname);
     assert.ok(fs.existsSync(full) && fs.statSync(full).size > 200, `Missing CPM asset: ${fname}`);
   }
-  return { ok: true, emotesCount: requiredEmotes.length };
+  for (const b64File of ['gemini_cat_model.b64', 'gemini_cat_starry_dress.b64']) {
+    const raw = Buffer.from(fs.readFileSync(path.join(cpmDir, b64File), 'utf-8').trim(), 'base64');
+    assert.equal(raw[0], 0x53, `${b64File} must start with CPM magic byte 0x53 ('S')`);
+    assert.ok(raw.length > 5000 && raw.length < 200000, `${b64File} unexpected decoded size: ${raw.length}`);
+  }
+  return { ok: true, emotesCount: requiredEmotes.length, b64SkinsVerified: 2 };
 }
 
 async function main() {

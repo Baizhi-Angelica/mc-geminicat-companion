@@ -234,6 +234,7 @@ public final class GeminiVillageWandPlugin extends JavaPlugin implements Listene
                 );
             } catch (Exception ignored) {
             }
+            ensureCpmRecommendedSafety();
         }, 40L);
         getLogger().info("GeminiVillageWand enabled (" + millBlocks.size() + " Millenaire blocks, "
                 + millFoods.size() + " foods, " + protectedRegions.size() + " protected regions, "
@@ -292,6 +293,9 @@ public final class GeminiVillageWandPlugin extends JavaPlugin implements Listene
         }
         if ("geminicat_emote".equals(cmdName)) {
             return handleGeminiCatEmoteCommand(sender, args);
+        }
+        if ("geminicat_skin".equals(cmdName)) {
+            return handleGeminiCatSkinCommand(sender, args);
         }
         if (!(sender instanceof Player player)) {
             sender.sendMessage("Only players can use /wand.");
@@ -458,6 +462,134 @@ public final class GeminiVillageWandPlugin extends JavaPlugin implements Listene
             }
         }.runTaskTimer(this, 2L, 2L);
         activeEmoteTasks.put(uid, followTask);
+        return true;
+    }
+
+    private org.bukkit.plugin.Plugin findCpmPlugin() {
+        org.bukkit.plugin.Plugin direct = Bukkit.getPluginManager().getPlugin("CustomizablePlayerModels");
+        if (direct != null && direct.isEnabled()) {
+            return direct;
+        }
+        for (org.bukkit.plugin.Plugin p : Bukkit.getPluginManager().getPlugins()) {
+            if (p == null || !p.isEnabled()) continue;
+            String pn = p.getName().toLowerCase(Locale.ROOT);
+            if (pn.contains("customplayermodels") || pn.contains("customizableplayermodels") || pn.equals("cpm")) {
+                return p;
+            }
+        }
+        return null;
+    }
+
+    private void ensureCpmRecommendedSafety() {
+        org.bukkit.plugin.Plugin cpm = findCpmPlugin();
+        if (cpm == null) return;
+        try {
+            Bukkit.dispatchCommand(Bukkit.getConsoleSender(), "cpm safety recommend true");
+        } catch (Exception ignored) {
+            // ignore if CPM command unavailable
+        }
+    }
+
+    private String loadBundledCpmSkinBase64(String variant) {
+        String fileName = "starry_dress".equals(variant) ? "starry_dress.b64" : "kimono.b64";
+        File overrideFile = new File(new File(getDataFolder(), "cpm_skins"), fileName);
+        if (overrideFile.isFile()) {
+            try {
+                String txt = Files.readString(overrideFile.toPath(), StandardCharsets.UTF_8).trim();
+                if (!txt.isEmpty()) return txt;
+            } catch (java.io.IOException ignored) {
+            }
+        }
+        try (InputStream in = getResource("cpm_skins/" + fileName)) {
+            if (in == null) return null;
+            String txt = new String(in.readAllBytes(), StandardCharsets.UTF_8).trim();
+            return txt.isEmpty() ? null : txt;
+        } catch (java.io.IOException e) {
+            getLogger().warning("Failed to load bundled CPM skin " + fileName + ": " + e.getMessage());
+            return null;
+        }
+    }
+
+    private boolean applyCpmSkinViaReflection(Player target, String base64, boolean forced, boolean save) {
+        org.bukkit.plugin.Plugin cpm = findCpmPlugin();
+        if (cpm == null) {
+            return false;
+        }
+        try {
+            java.lang.reflect.Field netField = cpm.getClass().getDeclaredField("net");
+            netField.setAccessible(true);
+            Object network = netField.get(cpm);
+            if (network == null) return false;
+
+            java.lang.reflect.Field handlerField = network.getClass().getField("netHandler");
+            Object netHandler = handlerField.get(network);
+            if (netHandler == null) return false;
+
+            java.lang.reflect.Method setSkinMethod = null;
+            for (java.lang.reflect.Method m : netHandler.getClass().getMethods()) {
+                if (!"setSkin".equals(m.getName())) continue;
+                Class<?>[] pt = m.getParameterTypes();
+                if (pt.length == 4 && pt[1] == String.class && pt[2] == boolean.class && pt[3] == boolean.class) {
+                    setSkinMethod = m;
+                    break;
+                }
+            }
+            if (setSkinMethod == null) return false;
+
+            setSkinMethod.invoke(netHandler, target, base64, forced, save);
+            return true;
+        } catch (Exception e) {
+            getLogger().warning("CPM reflection setSkin failed: " + e.getMessage());
+            return false;
+        }
+    }
+
+    private boolean handleGeminiCatSkinCommand(CommandSender sender, String[] args) {
+        if (args.length < 2) {
+            sender.sendMessage("Usage: /geminicat_skin <player> <kimono|starry_dress|vanilla>");
+            return true;
+        }
+        Player target = Bukkit.getPlayerExact(args[0]);
+        if (target == null || !target.isOnline()) {
+            sender.sendMessage("Target player not online: " + args[0]);
+            return true;
+        }
+        String variant = args[1].toLowerCase(Locale.ROOT).trim();
+        if (!"kimono".equals(variant) && !"starry_dress".equals(variant) && !"vanilla".equals(variant)) {
+            sender.sendMessage("Unknown skin variant: " + variant);
+            return true;
+        }
+
+        if ("vanilla".equals(variant)) {
+            boolean ok = applyCpmSkinViaReflection(target, null, false, true);
+            if (!ok) {
+                try {
+                    Bukkit.dispatchCommand(Bukkit.getConsoleSender(), "cpm setskin -r " + target.getName());
+                    ok = true;
+                } catch (Exception ignored) {
+                }
+            }
+            if (ok) {
+                getLogger().info("Reset CPM 3D skin to vanilla 2D for " + target.getName());
+            } else {
+                getLogger().warning("CPM plugin not installed; could not reset 3D skin for " + target.getName());
+            }
+            return true;
+        }
+
+        String b64 = loadBundledCpmSkinBase64(variant);
+        if (b64 == null) {
+            getLogger().warning("Missing bundled CPM Base64 skin for variant: " + variant);
+            sender.sendMessage("Missing bundled CPM skin data for: " + variant);
+            return true;
+        }
+
+        boolean ok = applyCpmSkinViaReflection(target, b64, true, true);
+        if (ok) {
+            getLogger().info("Applied CPM 3D skin '" + variant + "' to " + target.getName() + " (" + b64.length() + " b64 chars).");
+        } else {
+            getLogger().warning("CPM plugin unavailable or reflection failed for variant '" + variant + "'.");
+        }
         return true;
     }
 

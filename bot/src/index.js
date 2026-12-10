@@ -2555,6 +2555,25 @@ function startBotSession() {
 
     schedulePersonalKitSync(2500);
 
+    // 启动 2.5 秒后按 .env 的 CPM_SKIN_VARIANT 自动通过服务端插件下发 3D 立体猫娘皮肤（零延迟生效）
+    scheduleSessionTimeout(() => {
+      if (shuttingDown || !bot.entity) return;
+      const rawVar = String(process.env.CPM_SKIN_VARIANT || '').trim().toLowerCase();
+      const variant = ['kimono', 'starry_dress', 'vanilla'].includes(rawVar)
+        ? rawVar
+        : isEnvFlagEnabled('CPM_3D_SKIN_ENABLED', false)
+          ? 'kimono'
+          : 'vanilla';
+      if (variant === 'kimono' || variant === 'starry_dress') {
+        try {
+          bot.chat(`/geminicat_skin ${bot.username} ${variant}`);
+          console.log(`[CPM] 上线自动下发 3D 猫娘皮肤: ${variant}`);
+        } catch {
+          // ignore if disconnected
+        }
+      }
+    }, 2500);
+
     // 同步已建成/施工中村庄建筑到 Paper 插件防爆保护表，并检查断点续建
     scheduleSessionTimeout(() => {
       if (shuttingDown || !bot.entity || !millenaireBuilder) return;
@@ -3083,6 +3102,25 @@ function startBotSession() {
     schedulePhysicsScaleFix('respawn');
     schedulePersonalKitSync(2500);
 
+    // 启动 2.5 秒后按 .env 的 CPM_SKIN_VARIANT 自动通过服务端插件下发 3D 立体猫娘皮肤（零延迟生效）
+    scheduleSessionTimeout(() => {
+      if (shuttingDown || !bot.entity) return;
+      const rawVar = String(process.env.CPM_SKIN_VARIANT || '').trim().toLowerCase();
+      const variant = ['kimono', 'starry_dress', 'vanilla'].includes(rawVar)
+        ? rawVar
+        : isEnvFlagEnabled('CPM_3D_SKIN_ENABLED', false)
+          ? 'kimono'
+          : 'vanilla';
+      if (variant === 'kimono' || variant === 'starry_dress') {
+        try {
+          bot.chat(`/geminicat_skin ${bot.username} ${variant}`);
+          console.log(`[CPM] 上线自动下发 3D 猫娘皮肤: ${variant}`);
+        } catch {
+          // ignore if disconnected
+        }
+      }
+    }, 2500);
+
     // 同步已建成/施工中村庄建筑到 Paper 插件防爆保护表，并在死亡恢复完成后再检查断点续建
     scheduleSessionTimeout(async () => {
       if (deathRecoveryPromise) {
@@ -3243,14 +3281,18 @@ function startBotControlServer() {
         process.env.CPM_SKIN_VARIANT = variant;
         let liveCommand = null;
         if (currentBot && currentBot.username) {
-          if (!enabled) {
-            // 回退原版 2D 皮肤：立即通过 CPM 重置回原先的 2D Slim 皮肤
-            liveCommand = `/cpm setskin -r ${currentBot.username}`;
-            currentBot.chat(liveCommand);
-          } else {
+          liveCommand = `/geminicat_skin ${currentBot.username} ${variant}`;
+          currentBot.chat(liveCommand);
+          if (enabled) {
             const emote = variant === 'starry_dress' ? 'starry' : 'happy';
-            liveCommand = `/geminicat_emote ${currentBot.username} ${emote} 45`;
-            currentBot.chat(liveCommand);
+            const botRef = currentBot;
+            setTimeout(() => {
+              if (currentBot === botRef && botRef.username) {
+                try {
+                  botRef.chat(`/geminicat_emote ${botRef.username} ${emote} 45`);
+                } catch {}
+              }
+            }, 450);
           }
         }
         res.writeHead(200);

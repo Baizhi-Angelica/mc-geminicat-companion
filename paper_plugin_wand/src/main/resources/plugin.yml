@@ -33,6 +33,10 @@ commands:
     description: 触发 GeminiCat 头顶表情气泡、粒子与 CPM 3D 骨骼动作联动
     usage: /geminicat_emote <bot> <emoteId> [durationTicks]
     permission: geminicat.emote.use
+  geminicat_skin:
+    description: 实时切换 GeminiCat 的 CPM 3D 猫娘模型（kimono / starry_dress / vanilla）
+    usage: /geminicat_skin <bot> <kimono|starry_dress|vanilla>
+    permission: geminicat.emote.use
 permissions:
   geminicat.wand.use:
     description: Allow using the GeminiCat village wand

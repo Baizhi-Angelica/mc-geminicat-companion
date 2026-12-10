@@ -142,6 +142,66 @@ def deploy_to_dirs(opener, url: str, fname: str, out_dirs: list[Path], label: st
         print(f"[CPM] 部署完成并校验通过: {dest}")
 
 
+def merge_json_file(path: Path, updates: dict, dry_run: bool, label: str):
+    existing = {}
+    if path.is_file():
+        try:
+            parsed = json.loads(path.read_text(encoding="utf-8"))
+            if isinstance(parsed, dict):
+                existing = parsed
+        except Exception:
+            existing = {}
+    changed = False
+    for k, v in updates.items():
+        if existing.get(k) != v:
+            existing[k] = v
+            changed = True
+    if not changed and path.is_file():
+        print(f"[CPM] 配置已就绪，无需修改 ({label}): {path}")
+        return
+    if dry_run:
+        print(f"[CPM] [dry-run] 将更新安全档位配置 ({label}): {path} -> {updates}")
+        return
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(json.dumps(existing, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+    print(f"[CPM] 已写入高精 3D 模型安全档位配置 ({label}): {path}")
+
+
+def configure_cpm_safety_and_skins(client_mods_dirs: list[Path], server_plugins_dir: Path, dry_run: bool):
+    # 1. 客户端 config/cpm.json：默认 MEDIUM 档位限制 maxCubeCount=256，会拦截 485~577 方块的 3D 猫娘模型；
+    #    放宽至 low (maxCubeCount=1024, maxTex=512) 即可正常渲染两套高精 3D 皮肤与全部 13 组动画
+    for mods_dir in client_mods_dirs:
+        if mods_dir.name.lower() == "mods":
+            cfg_path = mods_dir.parent / "config" / "cpm.json"
+            merge_json_file(cfg_path, {"safetyProfile": "low"}, dry_run, "客户端安全档位")
+
+    # 2. 服务端 plugins/CustomizablePlayerModels/cpm.json：同步推荐 low 安全档位，并预写入当前默认 3D 模型 Base64
+    if server_plugins_dir.name.lower() == "plugins":
+        srv_cfg = server_plugins_dir / "CustomizablePlayerModels" / "cpm.json"
+        merge_json_file(
+            srv_cfg,
+            {"safetyProfile": "low", "recommendSafetySettings": True},
+            dry_run,
+            "服务端推荐安全档位",
+        )
+        # 同时同步两套导出好的 .b64 皮肤到 plugins/GeminiVillageWand/cpm_skins/（作为内置资源的外部覆盖备份）
+        assets_cpm = REPO_ROOT / "assets" / "cpm"
+        skin_out = server_plugins_dir / "GeminiVillageWand" / "cpm_skins"
+        for src_name, dst_name in (
+            ("gemini_cat_model.b64", "kimono.b64"),
+            ("gemini_cat_starry_dress.b64", "starry_dress.b64"),
+        ):
+            src = assets_cpm / src_name
+            dst = skin_out / dst_name
+            if src.is_file():
+                if dry_run:
+                    print(f"[CPM] [dry-run] 将同步原生 CPM Base64 皮肤: {dst}")
+                else:
+                    skin_out.mkdir(parents=True, exist_ok=True)
+                    shutil.copy2(src, dst)
+                    print(f"[CPM] 已同步原生 CPM Base64 皮肤: {dst}")
+
+
 def main():
     parser = argparse.ArgumentParser(description="Download & deploy CPM Fabric 1.21.11 + Paper plugin")
     parser.add_argument("--proxy", default=os.environ.get("HTTPS_PROXY") or os.environ.get("HTTP_PROXY") or "")
@@ -162,9 +222,11 @@ def main():
         ver, fname, url = fetch_latest_cpm(opener, loader, args.mc_version)
         deploy_to_dirs(opener, url, fname, out_dirs, label, ver, args.dry_run, args.force)
 
+    configure_cpm_safety_and_skins(client_dirs, server_dir, args.dry_run)
+
     print(
-        "\n下一步：重启 Paper 私服与 Fabric 1.21.11 客户端，在控制面板三态切换或 CPM 编辑器中载入 "
-        "assets/cpm/gemini_cat_model.cpmproject（星空和服）或 gemini_cat_starry_dress.cpmproject（设定星空裙）即可！"
+        "\n下一步：重启 Paper 私服与 Fabric 1.21.11 客户端，在控制面板点击【3D 星空和服 / 3D 设定星空裙 / 原版 2D 皮肤】"
+        "即可通过 /geminicat_skin 实时切换游戏内 3D 模型（无需手动导入 CPM 编辑器）！"
     )
 
 

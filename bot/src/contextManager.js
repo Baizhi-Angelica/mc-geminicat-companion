@@ -40,10 +40,9 @@ export class SandwichContextManager {
     if (this.memories.length > 30) {
       this.memories = this.memories.slice(-30);
     }
+    fs.writeFileSync(this.memoryPath, JSON.stringify(this.memories, null, 2), 'utf-8');
     if (this.structuredMemory && typeof this.structuredMemory.addEpisode === 'function') {
-      this.structuredMemory.addEpisode(clean, { title: '长期记忆' });
-    } else {
-      fs.writeFileSync(this.memoryPath, JSON.stringify(this.memories, null, 2), 'utf-8');
+      this.structuredMemory.addEpisode(clean, { title: '长期记忆', persistToLongTerm: false });
     }
   }
 

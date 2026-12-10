@@ -697,9 +697,9 @@ const server = http.createServer(async (req, res) => {
     });
     const fwd = await forwardBotPost('/skin/mode', { enabled, variant }, 6000);
     const msgMap = {
-      kimono: '已切换为【3D 星空和服】猫娘皮肤（可下载 gemini_cat_model.cpmproject 导入 CPM）',
-      starry_dress: '已切换为【3D 设定星空裙】猫娘皮肤（可下载 gemini_cat_starry_dress.cpmproject 导入 CPM）',
-      vanilla: '已回退为【原版 2D Slim】猫娘皮肤（在线时已自动发送 /cpm setskin -r 还原）',
+      kimono: '已切换为【3D 星空和服】猫娘皮肤（在线时已实时推送至游戏内显示）',
+      starry_dress: '已切换为【3D 设定星空裙】猫娘皮肤（在线时已实时推送至游戏内显示）',
+      vanilla: '已回退为【原版 2D Slim】猫娘皮肤（在线时已实时还原为 2D 皮肤）',
     };
     res.writeHead(200);
     res.end(
