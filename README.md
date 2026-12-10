@@ -16,6 +16,9 @@
   <img src="assets/cpm/gemini_cat_cpm_preview.png" width="760" alt="GeminiCat 3D 星空和服猫娘四视角预览" />
 </p>
 <p>
+  <img src="assets/skins/gemini_mc_skin_preview.png" width="760" alt="GeminiCat 原版 2D Slim 紫发猫娘皮肤预览" />
+</p>
+<p>
   <sub>✨ 控制面板支持 <b>3D 设定星空裙</b> / <b>3D 星空和服</b> / <b>原版 2D Slim 皮肤</b> 一键三态切换 · 3D 骨骼拓扑与手绘质感参考自开源资源包 <a href="https://www.bilibili.com/video/BV1ax1XzNEHV">车万女仆·狐梦伴岁 (BV1ax1XzNEHV)</a></sub>
 </p>
 
