@@ -12,7 +12,7 @@ import { fileURLToPath } from 'node:url';
 import nbt from 'prismarine-nbt';
 import pathfinderPkg from 'mineflayer-pathfinder';
 import { Vec3 } from 'vec3';
-import { gotoWithAbort } from './macros.js';
+import { equipBestToolForBlock, gotoWithAbort } from './macros.js';
 import { ensureCommandFeedbackDisabled, hasBuildTag } from './opKitManager.js';
 
 const { goals } = pathfinderPkg;
@@ -1756,6 +1756,7 @@ export function createMillenaireBuilder({
       try {
         await bot.lookAt(worldPos.offset(0.5, 0.5, 0.5), true);
         if (bot.canDigBlock(curBlk) && bot.entity.position.distanceTo(worldPos) <= 4.6) {
+          await equipBestToolForBlock(bot, curBlk);
           await bot.dig(curBlk, true);
         } else {
           bot.swingArm('right');
@@ -1897,6 +1898,7 @@ export function createMillenaireBuilder({
           try {
             await bot.lookAt(blk.position.offset(0.5, 0.5, 0.5), true);
             if (bot.canDigBlock(blk) && bot.entity.position.distanceTo(blk.position) <= 4.6) {
+              await equipBestToolForBlock(bot, blk);
               await bot.dig(blk, true);
             } else {
               bot.swingArm('right');
@@ -1988,6 +1990,7 @@ export function createMillenaireBuilder({
           try {
             await walkToReachable(bot, blk.position, signal);
             if (bot.canDigBlock(blk) && bot.entity.position.distanceTo(blk.position) <= 4.6) {
+              await equipBestToolForBlock(bot, blk);
               await bot.dig(blk, true);
             } else {
               bot.chat(`/minecraft:setblock ${wx} ${wy} ${wz} minecraft:air replace`);

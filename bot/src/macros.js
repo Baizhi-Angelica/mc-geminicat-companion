@@ -979,38 +979,204 @@ const TOOL_TIER_SCORE = {
   wooden: 100,
 };
 
-/** 按材质等级 + 效率/时运附魔 + 耐久保护挑选最佳采集工具（导出供离线测试复用） */
-export function selectBestToolForBlock(items, blockName, registry = null) {
-  if (!Array.isArray(items) || !items.length || !blockName) return null;
-  const bName = String(blockName);
-  let suffix = null;
-  if (bName.includes('log') || bName.includes('plank') || bName.includes('wood')) {
-    suffix = '_axe';
-  } else if (
+const NON_TOOL_INSTANT_BLOCKS = new Set([
+  'short_grass',
+  'tall_grass',
+  'seagrass',
+  'tall_seagrass',
+  'fern',
+  'large_fern',
+  'dead_bush',
+  'leaf_litter',
+  'bush',
+  'wheat',
+  'carrots',
+  'potatoes',
+  'beetroots',
+]);
+
+function resolveToolRequirementForBlock(blockName, registry = null) {
+  const bName = String(blockName || '').toLowerCase().replace(/^minecraft:/, '');
+  if (!bName || NON_TOOL_INSTANT_BLOCKS.has(bName)) {
+    return { suffix: null, exactName: null, harvestTools: null };
+  }
+
+  const blockDef = registry?.blocksByName?.[bName] || null;
+  const harvestTools = blockDef?.harvestTools && typeof blockDef.harvestTools === 'object' ? blockDef.harvestTools : null;
+
+  // 1. 优先读取 minecraft-data 1.21.11 官方 material 与 harvestTools（覆盖全部 1.21 方块）
+  const mat = String(blockDef?.material || '').toLowerCase();
+  if (mat.includes('mineable/pickaxe')) {
+    return { suffix: '_pickaxe', exactName: null, harvestTools };
+  }
+  if (mat.includes('mineable/axe')) {
+    return { suffix: '_axe', exactName: null, harvestTools };
+  }
+  if (mat.includes('mineable/shovel')) {
+    return { suffix: '_shovel', exactName: null, harvestTools };
+  }
+  if (mat.includes('mineable/hoe')) {
+    return { suffix: '_hoe', exactName: null, harvestTools };
+  }
+  if (mat === 'coweb' || mat === 'sword_instantly_mines') {
+    return { suffix: '_sword', exactName: null, harvestTools };
+  }
+  if (mat === 'wool') {
+    return { suffix: null, exactName: 'shears', harvestTools };
+  }
+
+  // 针对 incorrect_for_wooden_tool（如深板岩铁矿、钻石矿、远古残骸、黑曜石等），直接从 harvestTools 反推所需工具后缀
+  if (harvestTools && registry?.items) {
+    for (const idKey of Object.keys(harvestTools)) {
+      const itemDef = registry.items[Number(idKey)] || registry.items[idKey];
+      const itemName = String(itemDef?.name || '');
+      for (const sfx of ['_pickaxe', '_axe', '_shovel', '_hoe', '_sword']) {
+        if (itemName.endsWith(sfx)) {
+          return { suffix: sfx, exactName: null, harvestTools };
+        }
+      }
+      if (itemName === 'shears') {
+        return { suffix: null, exactName: 'shears', harvestTools };
+      }
+    }
+  }
+
+  // 2. 离线/无 registry 时的完整名称规则兜底
+  if (
+    bName.includes('log') ||
+    bName.includes('plank') ||
+    bName.includes('wood') ||
+    bName.includes('stem') ||
+    bName.includes('hyphae') ||
+    bName.includes('bamboo') ||
+    bName === 'chest' ||
+    bName === 'trapped_chest' ||
+    bName === 'barrel' ||
+    bName === 'crafting_table' ||
+    bName === 'bookshelf' ||
+    bName === 'ladder' ||
+    bName === 'pumpkin' ||
+    bName === 'carved_pumpkin' ||
+    bName === 'jack_o_lantern' ||
+    bName === 'melon' ||
+    bName.includes('campfire') ||
+    bName === 'note_block' ||
+    bName === 'jukebox' ||
+    bName.includes('fence') ||
+    bName.includes('sign')
+  ) {
+    return { suffix: '_axe', exactName: null, harvestTools };
+  }
+
+  if (
+    bName.includes('concrete_powder') ||
+    bName.includes('dirt') ||
+    bName === 'grass_block' ||
+    bName === 'podzol' ||
+    bName === 'mycelium' ||
+    bName === 'farmland' ||
+    (bName.includes('sand') && !bName.includes('sandstone')) ||
+    bName.includes('gravel') ||
+    bName === 'clay' ||
+    (bName === 'mud' || bName === 'muddy_mangrove_roots') ||
+    bName === 'soul_sand' ||
+    bName === 'soul_soil' ||
+    bName.includes('snow')
+  ) {
+    return { suffix: '_shovel', exactName: null, harvestTools };
+  }
+
+  if (
     bName.includes('ore') ||
     bName.includes('stone') ||
     bName.includes('deepslate') ||
     bName.includes('andesite') ||
     bName.includes('diorite') ||
-    bName.includes('granite')
+    bName.includes('granite') ||
+    bName.includes('tuff') ||
+    bName.includes('calcite') ||
+    bName.includes('terracotta') ||
+    bName.includes('brick') ||
+    bName.includes('netherrack') ||
+    bName.includes('basalt') ||
+    bName.includes('obsidian') ||
+    bName === 'ancient_debris' ||
+    bName.includes('amethyst') ||
+    bName.includes('copper') ||
+    bName.includes('quartz') ||
+    bName.includes('prismarine') ||
+    bName.includes('concrete') ||
+    bName.includes('ice') ||
+    bName.includes('dripstone') ||
+    bName === 'magma_block' ||
+    bName.includes('furnace') ||
+    bName === 'smoker' ||
+    bName === 'anvil' ||
+    bName === 'cauldron' ||
+    bName.includes('lantern') ||
+    bName === 'chain' ||
+    bName === 'iron_bars' ||
+    bName === 'iron_door' ||
+    bName === 'iron_trapdoor' ||
+    bName.includes('rail') ||
+    /_block$/.test(bName) && /(iron|gold|diamond|emerald|coal|lapis|redstone|netherite|raw_)/.test(bName)
   ) {
-    suffix = '_pickaxe';
-  } else if (bName.includes('dirt') || bName.includes('grass') || bName.includes('sand') || bName.includes('gravel')) {
-    suffix = '_shovel';
+    return { suffix: '_pickaxe', exactName: null, harvestTools };
   }
-  if (!suffix) return null;
 
-  const isOre = bName.includes('ore');
+  if (
+    bName.includes('leaves') ||
+    bName.includes('moss') ||
+    bName === 'hay_block' ||
+    bName.includes('wart_block') ||
+    bName === 'shroomlight' ||
+    bName.includes('sculk') ||
+    bName.includes('sponge') ||
+    bName === 'dried_kelp_block' ||
+    bName === 'target'
+  ) {
+    return { suffix: '_hoe', exactName: null, harvestTools };
+  }
+
+  return { suffix: null, exactName: null, harvestTools };
+}
+
+/** 按官方方块材质 + 最低采集等级(harvestTools) + 材质等级 + 效率/时运附魔 + 耐久保护挑选最佳采集工具（导出供建筑/平地/离线测试复用） */
+export function selectBestToolForBlock(items, blockName, registry = null) {
+  if (!Array.isArray(items) || !items.length || !blockName) return null;
+  const bName = String(blockName).toLowerCase().replace(/^minecraft:/, '');
+  const { suffix, exactName, harvestTools } = resolveToolRequirementForBlock(bName, registry);
+  if (!suffix && !exactName) return null;
+
+  const isOre = bName.includes('ore') || bName === 'ancient_debris';
   let bestTool = null;
   let bestScore = -Infinity;
 
   for (const item of items) {
-    if (!item?.name || !item.name.endsWith(suffix)) continue;
-    const tier = item.name.slice(0, -suffix.length);
-    const baseScore = TOOL_TIER_SCORE[tier];
-    if (!baseScore) continue;
+    if (!item?.name) continue;
+    let baseScore = 0;
+    if (exactName) {
+      if (item.name !== exactName) continue;
+      baseScore = 300;
+    } else {
+      if (!item.name.endsWith(suffix)) continue;
+      const tier = item.name.slice(0, -suffix.length);
+      baseScore = TOOL_TIER_SCORE[tier] || 0;
+      if (!baseScore) continue;
+    }
 
     let score = baseScore;
+    // 严格优先满足方块最低采集等级（harvestTools）的工具，避免用石镐挖钻石矿或用铁镐挖黑曜石/远古残骸
+    if (harvestTools) {
+      const itemTypeId =
+        typeof item.type === 'number'
+          ? item.type
+          : registry?.itemsByName?.[item.name]?.id;
+      if (itemTypeId != null && (harvestTools[itemTypeId] || harvestTools[String(itemTypeId)])) {
+        score += 2000;
+      }
+    }
+
     const enchants = normalizeItemEnchants(item, registry);
     for (const e of enchants) {
       const eName = String(e.name || '').toLowerCase();
@@ -1035,15 +1201,20 @@ export function selectBestToolForBlock(items, blockName, registry = null) {
   return bestTool;
 }
 
-async function equipBestToolForBlock(bot, block) {
+/** 统一挖掘切手助手（供 macros / chores / millenaireBuilder 复用，已手持目标工具时零开销跳过） */
+export async function equipBestToolForBlock(bot, block) {
+  if (!bot || !block) return null;
   const items = bot.inventory?.items?.() ?? [];
   const tool = selectBestToolForBlock(items, block?.name, bot.registry);
-  if (tool) {
-    try {
-      await bot.equip(tool, 'hand');
-    } catch {
-      // ignore
-    }
+  if (!tool) return null;
+  if (bot.heldItem && bot.heldItem.slot === tool.slot && bot.heldItem.name === tool.name) {
+    return tool;
+  }
+  try {
+    await bot.equip(tool, 'hand');
+    return tool;
+  } catch {
+    return null;
   }
 }
 

@@ -1584,6 +1584,46 @@ function checkCoreSkillOptimizations() {
   const pickedSafeTool = selectBestToolForBlock([dyingNetherite, healthyIron], 'diamond_ore');
   assert.equal(pickedSafeTool, healthyIron, 'Expected healthy iron pickaxe over nearly-broken netherite pickaxe');
 
+  // 1b. 基于 minecraft-data 1.21.11 全方块材质 + 最低采集等级 (harvestTools) 匹配校验
+  const mc121 = minecraftData('1.21.11');
+  const stonePick = { name: 'stone_pickaxe', enchants: [{ name: 'efficiency', lvl: 5 }], maxDurability: 131, durabilityUsed: 5 };
+  const ironPick = { name: 'iron_pickaxe', enchants: [], maxDurability: 250, durabilityUsed: 5 };
+  const diamondPick = { name: 'diamond_pickaxe', enchants: [], maxDurability: 1561, durabilityUsed: 5 };
+  const ironAxe = { name: 'iron_axe', enchants: [], maxDurability: 250, durabilityUsed: 5 };
+  const ironShovel = { name: 'iron_shovel', enchants: [], maxDurability: 250, durabilityUsed: 5 };
+  const ironHoe = { name: 'iron_hoe', enchants: [], maxDurability: 250, durabilityUsed: 5 };
+  const toolkit = [stonePick, ironPick, ironAxe, ironShovel, ironHoe];
+
+  assert.equal(selectBestToolForBlock([stonePick, ironPick], 'diamond_ore', mc121), ironPick, 'diamond_ore must prefer iron_pickaxe over stone_pickaxe');
+  assert.equal(selectBestToolForBlock([ironPick, diamondPick], 'ancient_debris', mc121), diamondPick, 'ancient_debris must prefer diamond_pickaxe over iron_pickaxe');
+  for (const pickBlk of ['stone', 'tuff', 'terracotta', 'sandstone', 'netherrack', 'deepslate_iron_ore']) {
+    assert.equal(selectBestToolForBlock(toolkit, pickBlk, mc121)?.name?.endsWith('_pickaxe'), true, `Expected pickaxe for ${pickBlk}`);
+  }
+  for (const axeBlk of ['oak_log', 'crimson_stem', 'oak_planks', 'chest']) {
+    assert.equal(selectBestToolForBlock(toolkit, axeBlk, mc121), ironAxe, `Expected axe for ${axeBlk}`);
+  }
+  for (const shovelBlk of ['dirt', 'grass_block', 'clay', 'mud', 'snow_block', 'sand', 'gravel']) {
+    assert.equal(selectBestToolForBlock(toolkit, shovelBlk, mc121), ironShovel, `Expected shovel for ${shovelBlk}`);
+  }
+  assert.equal(selectBestToolForBlock(toolkit, 'oak_leaves', mc121), ironHoe, 'Expected hoe for oak_leaves');
+  assert.equal(selectBestToolForBlock(toolkit, 'short_grass', mc121), null, 'short_grass should not waste shovel durability');
+  assert.equal(selectBestToolForBlock(toolkit, 'wheat', mc121), null, 'wheat should not swap tool');
+
+  // 1c. 静态防回归校验：millenaireBuilder.js 中所有 bot.dig() 前均已调用 equipBestToolForBlock
+  const builderSrc = fs.readFileSync(path.join(PROJECT_ROOT, 'bot', 'src', 'millenaireBuilder.js'), 'utf-8');
+  const builderLines = builderSrc.split(/\r?\n/);
+  const digLineIdxs = builderLines
+    .map((line, i) => (line.includes('bot.dig(') ? i : -1))
+    .filter((i) => i >= 0);
+  assert.ok(digLineIdxs.length >= 3, `Expected >=3 bot.dig calls in millenaireBuilder.js, found ${digLineIdxs.length}`);
+  for (const idx of digLineIdxs) {
+    const windowText = builderLines.slice(Math.max(0, idx - 3), idx + 1).join('\n');
+    assert.ok(
+      windowText.includes('equipBestToolForBlock'),
+      `millenaireBuilder.js line ${idx + 1} calls bot.dig() without equipBestToolForBlock`
+    );
+  }
+
   // 2. 钓竿优选：海之眷顾 + 饵钓优先，且避开濒临损坏钓竿
   const plainRod = { name: 'fishing_rod', enchants: [], maxDurability: 64, durabilityUsed: 5 };
   const luckyRod = { name: 'fishing_rod', enchants: [{ name: 'luck_of_the_sea', lvl: 3 }, { name: 'lure', lvl: 2 }], maxDurability: 64, durabilityUsed: 10 };

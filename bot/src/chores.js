@@ -3,7 +3,7 @@
  */
 import pathfinderPkg from 'mineflayer-pathfinder';
 import { Vec3 } from 'vec3';
-import { gotoWithAbort, collectNearbyDrops } from './macros.js';
+import { gotoWithAbort, collectNearbyDrops, equipBestToolForBlock } from './macros.js';
 
 const { goals } = pathfinderPkg;
 const { GoalNear } = goals;
@@ -214,25 +214,6 @@ export function scoreOpenWaterSpot(bot, pos) {
   // 满分宝藏开阔水域大幅加权，避免 Bot 瞄准 1 格浅水岸边永远钓不到宝藏
   const isTreasureGrade = waterNeighbors5x5 >= 21 && airAbove3x3 === 9 && deepCenter === 1;
   return (isTreasureGrade ? 50 : 0) + waterNeighbors3x3 * 3 + waterNeighbors5x5 + deepCenter * 10;
-}
-
-async function equipBestToolFor(bot, block) {
-  const items = bot.inventory.items();
-  let preferred = null;
-  if (block.name.includes('dirt') || block.name.includes('grass') || block.name.includes('sand') || block.name.includes('gravel')) {
-    preferred = items.find((i) => i.name.endsWith('_shovel'));
-  } else if (block.name.includes('stone') || block.name.includes('andesite') || block.name.includes('diorite') || block.name.includes('granite') || block.name.includes('ore')) {
-    preferred = items.find((i) => i.name.endsWith('_pickaxe'));
-  } else if (block.name.includes('log') || block.name.includes('wood')) {
-    preferred = items.find((i) => i.name.endsWith('_axe'));
-  }
-  if (preferred) {
-    try {
-      await bot.equip(preferred, 'hand');
-    } catch {
-      // ignore equip race
-    }
-  }
 }
 
 /**
@@ -524,7 +505,7 @@ export async function runFlattenChore(bot, { radius = 4, maxOps = 24, signal } =
           if (bot.entity.position.distanceTo(pos) > 4.2) {
             await moveNear(bot, pos, 2, signal);
           }
-          await equipBestToolFor(bot, block);
+          await equipBestToolForBlock(bot, block);
           await bot.dig(block);
           dug += 1;
         } catch (err) {
