@@ -72,11 +72,17 @@ def main():
     opener = build_opener(args.proxy.strip() or None)
 
     mods_dir = REPO_ROOT / "开玩点这里" / ".minecraft" / "mods"
-    plugins_dir = REPO_ROOT / "paper_server" / "plugins"
+    plugins_dir_121 = REPO_ROOT / "paper_server_1.21.11" / "plugins"
+    plugins_dir_legacy = REPO_ROOT / "paper_server" / "plugins"
     fallback_dir = REPO_ROOT / "assets" / "cpm" / "downloads"
 
     client_out_dir = mods_dir if mods_dir.exists() else fallback_dir / "client_mods"
-    server_out_dir = plugins_dir if plugins_dir.exists() else fallback_dir / "server_plugins"
+    if plugins_dir_121.exists():
+        server_out_dir = plugins_dir_121
+    elif plugins_dir_legacy.exists():
+        server_out_dir = plugins_dir_legacy
+    else:
+        server_out_dir = fallback_dir / "server_plugins"
 
     for loader, out_dir, label in [
         ("fabric", client_out_dir, "Fabric 客户端 Mod"),
@@ -88,7 +94,7 @@ def main():
         download_file(opener, url, dest)
         print(f"[CPM] 下载完成: {dest}")
 
-    print("\n下一步：重启 Paper 私服与 Fabric 1.21.11 客户端，在游戏内或 CPM 编辑器中载入 assets/cpm/gemini_cat_model.cpmproject 即可！")
+    print("\n下一步：重启 Paper 私服与 Fabric 1.21.11 客户端，在控制面板三态切换或 CPM 编辑器中载入 assets/cpm/gemini_cat_model.cpmproject（星空和服）或 gemini_cat_starry_dress.cpmproject（设定星空裙）即可！")
 
 
 if __name__ == "__main__":
