@@ -900,7 +900,43 @@ def render_uv_view(geo: dict, tex_arr: np.ndarray, W: int, H: int, yaw_deg: floa
     return Image.fromarray(color_buf.astype(np.uint8), "RGBA")
 
 
+
+def refine_geo_forearm_sleeves(geo: dict) -> dict:
+    """在 Bedrock geo 副本上同步收窄袖口，让逐像素 UV 渲染图真实反映收窄后的精致微喇袖口。"""
+    g = copy.deepcopy(geo)
+    bones = {b["name"]: b for b in g["minecraft:geometry"][0]["bones"]}
+    for side in ("left", "right"):
+        bname = "LeftForeArm" if side == "left" else "RightForeArm"
+        if bname not in bones:
+            continue
+        sgn = 1.0 if side == "left" else -1.0
+        cubes = bones[bname].get("cubes", [])
+        if len(cubes) < 13:
+            continue
+        keep = []
+        drop_idx = {3, 6, 9, 10, 11}
+        for i, c in enumerate(cubes):
+            if i in drop_idx:
+                continue
+            c = copy.deepcopy(c)
+            if i == 8:
+                c["rotation"] = [0.0, 0.0, 9.0 * sgn]
+                c["size"] = [1.32, 4.72, 3.6]
+                c["origin"] = [1.45 if side == "left" else -2.77, 17.85, -1.775]
+            elif i == 12:
+                c["rotation"] = [0.0, 0.0, -2.5 * sgn]
+                c["size"] = [3.78, 1.75, 3.94]
+                c["origin"] = [1.62 if side == "left" else -5.40, 17.32, -1.94]
+            elif i in (1, 4):
+                c["rotation"] = [0.0, 0.0, -3.0 * sgn]
+            elif i in (2, 5):
+                c["rotation"] = [0.0, 0.0, 1.5 * sgn]
+            keep.append(c)
+        bones[bname]["cubes"] = keep
+    return g
+
 def render_studio_preview(geo: dict, tex_img: Image.Image):
+    geo = refine_geo_forearm_sleeves(geo)
     W, H = 1360, 680
     img = Image.new("RGBA", (W, H), (18, 20, 34, 255))
     draw = ImageDraw.Draw(img)

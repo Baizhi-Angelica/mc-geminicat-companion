@@ -447,6 +447,7 @@ def build_cpm_project_starry_dress(geo: dict):
 
 
 def render_starry_dress_preview(geo: dict, tex_img: Image.Image):
+    geo = base_builder.refine_geo_forearm_sleeves(geo)
     old_excl = base_builder.EXCLUDED_BONES
     base_builder.EXCLUDED_BONES = DRESS_EXCLUDED_BONES
     try:
