@@ -1,0 +1,1049 @@
+{
+  "equipmentSets": [
+    {
+      "id": "norman",
+      "layer1": "assets/millenaire/textures/models/armor/norman_layer_1.png",
+      "layer2": "assets/millenaire/textures/models/armor/norman_layer_2.png"
+    },
+    {
+      "id": "byzantine",
+      "layer1": "assets/millenaire/textures/models/armor/byzantine_layer_1.png",
+      "layer2": "assets/millenaire/textures/models/armor/byzantine_layer_2.png"
+    },
+    {
+      "id": "japanese_red",
+      "layer1": "assets/millenaire/textures/models/armor/japanese_red_layer_1.png",
+      "layer2": "assets/millenaire/textures/models/armor/japanese_red_layer_2.png"
+    },
+    {
+      "id": "japanese_blue",
+      "layer1": "assets/millenaire/textures/models/armor/japanese_blue_layer_1.png",
+      "layer2": "assets/millenaire/textures/models/armor/japanese_blue_layer_2.png"
+    },
+    {
+      "id": "japanese_guard",
+      "layer1": "assets/millenaire/textures/models/armor/japanese_guard_layer_1.png",
+      "layer2": "assets/millenaire/textures/models/armor/japanese_guard_layer_2.png"
+    },
+    {
+      "id": "fur",
+      "layer1": "assets/millenaire/textures/models/armor/fur_layer_1.png",
+      "layer2": "assets/millenaire/textures/models/armor/fur_layer_2.png"
+    },
+    {
+      "id": "seljuk",
+      "layer1": "assets/millenaire/textures/models/armor/seljuk_layer_1.png",
+      "layer2": "assets/millenaire/textures/models/armor/seljuk_layer_2.png"
+    }
+  ],
+  "items": [
+    {
+      "id": "norman_sword",
+      "zhName": "诺曼骑士阔剑",
+      "culture": "norman",
+      "category": "weapon",
+      "material": "IRON_SWORD",
+      "jarTex": "assets/millenaire/textures/item/norman_sword.png",
+      "modelParent": "minecraft:item/handheld",
+      "enchants": [
+        {
+          "type": "SHARPNESS",
+          "level": 1
+        },
+        {
+          "type": "UNBREAKING",
+          "level": 2
+        }
+      ],
+      "description": "诺曼军械铺锻造的宽刃骑士长剑，厚重锋利。"
+    },
+    {
+      "id": "norman_axe",
+      "zhName": "诺曼精锻战斧",
+      "culture": "norman",
+      "category": "tool",
+      "material": "IRON_AXE",
+      "jarTex": "assets/millenaire/textures/item/norman_axe.png",
+      "modelParent": "minecraft:item/handheld",
+      "enchants": [
+        {
+          "type": "EFFICIENCY",
+          "level": 2
+        },
+        {
+          "type": "UNBREAKING",
+          "level": 2
+        }
+      ],
+      "description": "诺曼铁匠铺出品的重型伐木战斧。"
+    },
+    {
+      "id": "norman_pickaxe",
+      "zhName": "诺曼精锻矿镐",
+      "culture": "norman",
+      "category": "tool",
+      "material": "IRON_PICKAXE",
+      "jarTex": "assets/millenaire/textures/item/norman_pickaxe.png",
+      "modelParent": "minecraft:item/handheld",
+      "enchants": [
+        {
+          "type": "EFFICIENCY",
+          "level": 2
+        },
+        {
+          "type": "UNBREAKING",
+          "level": 2
+        }
+      ],
+      "description": "诺曼铁匠铺出品的精钢矿镐。"
+    },
+    {
+      "id": "norman_shovel",
+      "zhName": "诺曼工兵铁铲",
+      "culture": "norman",
+      "category": "tool",
+      "material": "IRON_SHOVEL",
+      "jarTex": "assets/millenaire/textures/item/norman_shovel.png",
+      "modelParent": "minecraft:item/handheld",
+      "enchants": [
+        {
+          "type": "EFFICIENCY",
+          "level": 2
+        },
+        {
+          "type": "UNBREAKING",
+          "level": 2
+        }
+      ],
+      "description": "诺曼村庄营造常用的结实铁铲。"
+    },
+    {
+      "id": "norman_hoe",
+      "zhName": "诺曼精锻农锄",
+      "culture": "norman",
+      "category": "tool",
+      "material": "IRON_HOE",
+      "jarTex": "assets/millenaire/textures/item/norman_hoe.png",
+      "modelParent": "minecraft:item/handheld",
+      "enchants": [
+        {
+          "type": "EFFICIENCY",
+          "level": 2
+        },
+        {
+          "type": "UNBREAKING",
+          "level": 2
+        }
+      ],
+      "description": "诺曼麦田农夫使用的铁制农锄。"
+    },
+    {
+      "id": "norman_helmet",
+      "zhName": "诺曼骑士头盔",
+      "culture": "norman",
+      "category": "armor",
+      "slot": "HEAD",
+      "material": "IRON_HELMET",
+      "jarTex": "assets/millenaire/textures/item/norman_helmet.png",
+      "equipmentAsset": "norman",
+      "enchants": [
+        {
+          "type": "PROTECTION",
+          "level": 2
+        },
+        {
+          "type": "UNBREAKING",
+          "level": 2
+        }
+      ],
+      "description": "带有护鼻梁的经典诺曼式铁盔。"
+    },
+    {
+      "id": "norman_chestplate",
+      "zhName": "诺曼锁子胸甲",
+      "culture": "norman",
+      "category": "armor",
+      "slot": "CHEST",
+      "material": "IRON_CHESTPLATE",
+      "jarTex": "assets/millenaire/textures/item/norman_chestplate.png",
+      "equipmentAsset": "norman",
+      "enchants": [
+        {
+          "type": "PROTECTION",
+          "level": 2
+        },
+        {
+          "type": "UNBREAKING",
+          "level": 2
+        }
+      ],
+      "description": "诺曼骑士披挂的精锻板锁胸甲。"
+    },
+    {
+      "id": "norman_leggings",
+      "zhName": "诺曼骑士护腿",
+      "culture": "norman",
+      "category": "armor",
+      "slot": "LEGS",
+      "material": "IRON_LEGGINGS",
+      "jarTex": "assets/millenaire/textures/item/norman_leggings.png",
+      "equipmentAsset": "norman",
+      "enchants": [
+        {
+          "type": "PROTECTION",
+          "level": 2
+        },
+        {
+          "type": "UNBREAKING",
+          "level": 2
+        }
+      ],
+      "description": "诺曼骑士团制式锁甲护腿。"
+    },
+    {
+      "id": "norman_boots",
+      "zhName": "诺曼骑士战靴",
+      "culture": "norman",
+      "category": "armor",
+      "slot": "FEET",
+      "material": "IRON_BOOTS",
+      "jarTex": "assets/millenaire/textures/item/norman_boots.png",
+      "equipmentAsset": "norman",
+      "enchants": [
+        {
+          "type": "PROTECTION",
+          "level": 2
+        },
+        {
+          "type": "UNBREAKING",
+          "level": 2
+        }
+      ],
+      "description": "包铁加固的诺曼骑士皮靴。"
+    },
+    {
+      "id": "byzantine_mace",
+      "zhName": "拜占庭钉头战锤",
+      "culture": "byzantines",
+      "category": "weapon",
+      "material": "IRON_SWORD",
+      "jarTex": "assets/millenaire/textures/item/byzantine_mace.png",
+      "modelParent": "minecraft:item/handheld",
+      "enchants": [
+        {
+          "type": "SHARPNESS",
+          "level": 2
+        },
+        {
+          "type": "KNOCKBACK",
+          "level": 1
+        }
+      ],
+      "description": "拜占庭具装骑兵使用的破甲钉头锤。"
+    },
+    {
+      "id": "byzantine_axe",
+      "zhName": "拜占庭双刃斧",
+      "culture": "byzantines",
+      "category": "tool",
+      "material": "IRON_AXE",
+      "jarTex": "assets/millenaire/textures/item/byzantine_axe.png",
+      "modelParent": "minecraft:item/handheld",
+      "enchants": [
+        {
+          "type": "EFFICIENCY",
+          "level": 2
+        },
+        {
+          "type": "UNBREAKING",
+          "level": 2
+        }
+      ],
+      "description": "拜占庭帝国工匠锻造的精钢手斧。"
+    },
+    {
+      "id": "byzantine_pickaxe",
+      "zhName": "拜占庭采石镐",
+      "culture": "byzantines",
+      "category": "tool",
+      "material": "IRON_PICKAXE",
+      "jarTex": "assets/millenaire/textures/item/byzantine_pickaxe.png",
+      "modelParent": "minecraft:item/handheld",
+      "enchants": [
+        {
+          "type": "EFFICIENCY",
+          "level": 2
+        },
+        {
+          "type": "UNBREAKING",
+          "level": 2
+        }
+      ],
+      "description": "开采大理石与花岗岩的拜占庭矿镐。"
+    },
+    {
+      "id": "byzantine_shovel",
+      "zhName": "拜占庭工兵铲",
+      "culture": "byzantines",
+      "category": "tool",
+      "material": "IRON_SHOVEL",
+      "jarTex": "assets/millenaire/textures/item/byzantine_shovel.png",
+      "modelParent": "minecraft:item/handheld",
+      "enchants": [
+        {
+          "type": "EFFICIENCY",
+          "level": 2
+        },
+        {
+          "type": "UNBREAKING",
+          "level": 2
+        }
+      ],
+      "description": "拜占庭工程兵制式铁铲。"
+    },
+    {
+      "id": "byzantine_hoe",
+      "zhName": "拜占庭橄榄农锄",
+      "culture": "byzantines",
+      "category": "tool",
+      "material": "IRON_HOE",
+      "jarTex": "assets/millenaire/textures/item/byzantine_hoe.png",
+      "modelParent": "minecraft:item/handheld",
+      "enchants": [
+        {
+          "type": "EFFICIENCY",
+          "level": 2
+        },
+        {
+          "type": "UNBREAKING",
+          "level": 2
+        }
+      ],
+      "description": "地中海庄园耕作使用的拜占庭农锄。"
+    },
+    {
+      "id": "byzantine_helmet",
+      "zhName": "拜占庭鳞甲头盔",
+      "culture": "byzantines",
+      "category": "armor",
+      "slot": "HEAD",
+      "material": "IRON_HELMET",
+      "jarTex": "assets/millenaire/textures/item/byzantine_helmet.png",
+      "equipmentAsset": "byzantine",
+      "enchants": [
+        {
+          "type": "PROTECTION",
+          "level": 2
+        },
+        {
+          "type": "UNBREAKING",
+          "level": 2
+        }
+      ],
+      "description": "饰有帝国纹章的拜占庭重甲头盔。"
+    },
+    {
+      "id": "byzantine_chestplate",
+      "zhName": "拜占庭札甲胸铠",
+      "culture": "byzantines",
+      "category": "armor",
+      "slot": "CHEST",
+      "material": "IRON_CHESTPLATE",
+      "jarTex": "assets/millenaire/textures/item/byzantine_chestplate.png",
+      "equipmentAsset": "byzantine",
+      "enchants": [
+        {
+          "type": "PROTECTION",
+          "level": 2
+        },
+        {
+          "type": "UNBREAKING",
+          "level": 2
+        }
+      ],
+      "description": "镶金边饰的拜占庭帝国札甲胸铠。"
+    },
+    {
+      "id": "byzantine_leggings",
+      "zhName": "拜占庭鳞甲护腿",
+      "culture": "byzantines",
+      "category": "armor",
+      "slot": "LEGS",
+      "material": "IRON_LEGGINGS",
+      "jarTex": "assets/millenaire/textures/item/byzantine_leggings.png",
+      "equipmentAsset": "byzantine",
+      "enchants": [
+        {
+          "type": "PROTECTION",
+          "level": 2
+        },
+        {
+          "type": "UNBREAKING",
+          "level": 2
+        }
+      ],
+      "description": "拜占庭禁卫军制式鳞甲护腿。"
+    },
+    {
+      "id": "byzantine_boots",
+      "zhName": "拜占庭帝国战靴",
+      "culture": "byzantines",
+      "category": "armor",
+      "slot": "FEET",
+      "material": "IRON_BOOTS",
+      "jarTex": "assets/millenaire/textures/item/byzantine_boots.png",
+      "equipmentAsset": "byzantine",
+      "enchants": [
+        {
+          "type": "PROTECTION",
+          "level": 2
+        },
+        {
+          "type": "UNBREAKING",
+          "level": 2
+        }
+      ],
+      "description": "坚固轻便的拜占庭军用战靴。"
+    },
+    {
+      "id": "japanese_tachi",
+      "zhName": "和风玉钢太刀",
+      "culture": "japanese",
+      "category": "weapon",
+      "material": "DIAMOND_SWORD",
+      "jarTex": "assets/millenaire/textures/item/japanese_tachi.png",
+      "modelParent": "minecraft:item/handheld",
+      "enchants": [
+        {
+          "type": "SHARPNESS",
+          "level": 2
+        },
+        {
+          "type": "SWEEPING_EDGE",
+          "level": 1
+        }
+      ],
+      "description": "和风刀匠百炼锻造的弧刃太刀，出鞘如秋水。"
+    },
+    {
+      "id": "yumibow",
+      "zhName": "和风长和弓",
+      "culture": "japanese",
+      "category": "weapon",
+      "material": "BOW",
+      "jarTex": "assets/millenaire/textures/item/yumibow.png",
+      "modelParent": "minecraft:item/handheld",
+      "enchants": [
+        {
+          "type": "POWER",
+          "level": 2
+        },
+        {
+          "type": "UNBREAKING",
+          "level": 2
+        }
+      ],
+      "description": "竹木复合制成的和风传统非对称长弓。"
+    },
+    {
+      "id": "japaneseredhelmet",
+      "zhName": "朱红大铠·兜",
+      "culture": "japanese",
+      "category": "armor",
+      "slot": "HEAD",
+      "material": "IRON_HELMET",
+      "jarTex": "assets/millenaire/textures/item/japaneseredhelmet.png",
+      "equipmentAsset": "japanese_red",
+      "enchants": [
+        {
+          "type": "PROTECTION",
+          "level": 2
+        },
+        {
+          "type": "UNBREAKING",
+          "level": 2
+        }
+      ],
+      "description": "饰有金色立物的朱红漆大铠武士兜。"
+    },
+    {
+      "id": "japaneseredplate",
+      "zhName": "朱红大铠·胴",
+      "culture": "japanese",
+      "category": "armor",
+      "slot": "CHEST",
+      "material": "IRON_CHESTPLATE",
+      "jarTex": "assets/millenaire/textures/item/japaneseredplate.png",
+      "equipmentAsset": "japanese_red",
+      "enchants": [
+        {
+          "type": "PROTECTION",
+          "level": 2
+        },
+        {
+          "type": "UNBREAKING",
+          "level": 2
+        }
+      ],
+      "description": "赤威丝编织的武士大铠胸胴。"
+    },
+    {
+      "id": "japaneseredlegs",
+      "zhName": "朱红大铠·佩楯",
+      "culture": "japanese",
+      "category": "armor",
+      "slot": "LEGS",
+      "material": "IRON_LEGGINGS",
+      "jarTex": "assets/millenaire/textures/item/japaneseredlegs.png",
+      "equipmentAsset": "japanese_red",
+      "enchants": [
+        {
+          "type": "PROTECTION",
+          "level": 2
+        },
+        {
+          "type": "UNBREAKING",
+          "level": 2
+        }
+      ],
+      "description": "朱红大铠配套的札片护腿。"
+    },
+    {
+      "id": "japaneseredboots",
+      "zhName": "朱红大铠·胫当",
+      "culture": "japanese",
+      "category": "armor",
+      "slot": "FEET",
+      "material": "IRON_BOOTS",
+      "jarTex": "assets/millenaire/textures/item/japaneseredboots.png",
+      "equipmentAsset": "japanese_red",
+      "enchants": [
+        {
+          "type": "PROTECTION",
+          "level": 2
+        },
+        {
+          "type": "UNBREAKING",
+          "level": 2
+        }
+      ],
+      "description": "朱红大铠配套的武士护胫战靴。"
+    },
+    {
+      "id": "japanesebluehelmet",
+      "zhName": "绀青大铠·兜",
+      "culture": "japanese",
+      "category": "armor",
+      "slot": "HEAD",
+      "material": "IRON_HELMET",
+      "jarTex": "assets/millenaire/textures/item/japanesebluehelmet.png",
+      "equipmentAsset": "japanese_blue",
+      "enchants": [
+        {
+          "type": "PROTECTION",
+          "level": 2
+        },
+        {
+          "type": "UNBREAKING",
+          "level": 2
+        }
+      ],
+      "description": "深蓝绀糸威大铠武士头盔。"
+    },
+    {
+      "id": "japaneseblueplate",
+      "zhName": "绀青大铠·胴",
+      "culture": "japanese",
+      "category": "armor",
+      "slot": "CHEST",
+      "material": "IRON_CHESTPLATE",
+      "jarTex": "assets/millenaire/textures/item/japaneseblueplate.png",
+      "equipmentAsset": "japanese_blue",
+      "enchants": [
+        {
+          "type": "PROTECTION",
+          "level": 2
+        },
+        {
+          "type": "UNBREAKING",
+          "level": 2
+        }
+      ],
+      "description": "绀青漆札编织的武士大铠胸胴。"
+    },
+    {
+      "id": "japanesebluelegs",
+      "zhName": "绀青大铠·佩楯",
+      "culture": "japanese",
+      "category": "armor",
+      "slot": "LEGS",
+      "material": "IRON_LEGGINGS",
+      "jarTex": "assets/millenaire/textures/item/japanesebluelegs.png",
+      "equipmentAsset": "japanese_blue",
+      "enchants": [
+        {
+          "type": "PROTECTION",
+          "level": 2
+        },
+        {
+          "type": "UNBREAKING",
+          "level": 2
+        }
+      ],
+      "description": "绀青大铠配套的护腿佩楯。"
+    },
+    {
+      "id": "japaneseblueboots",
+      "zhName": "绀青大铠·胫当",
+      "culture": "japanese",
+      "category": "armor",
+      "slot": "FEET",
+      "material": "IRON_BOOTS",
+      "jarTex": "assets/millenaire/textures/item/japaneseblueboots.png",
+      "equipmentAsset": "japanese_blue",
+      "enchants": [
+        {
+          "type": "PROTECTION",
+          "level": 2
+        },
+        {
+          "type": "UNBREAKING",
+          "level": 2
+        }
+      ],
+      "description": "绀青大铠配套的武士战靴。"
+    },
+    {
+      "id": "japaneseguardhelmet",
+      "zhName": "和风守卫·阵笠兜",
+      "culture": "japanese",
+      "category": "armor",
+      "slot": "HEAD",
+      "material": "IRON_HELMET",
+      "jarTex": "assets/millenaire/textures/item/japaneseguardhelmet.png",
+      "equipmentAsset": "japanese_guard",
+      "enchants": [
+        {
+          "type": "PROTECTION",
+          "level": 1
+        },
+        {
+          "type": "UNBREAKING",
+          "level": 2
+        }
+      ],
+      "description": "和风村落巡逻守卫佩戴的轻便铁兜。"
+    },
+    {
+      "id": "japaneseguardplate",
+      "zhName": "和风守卫·腹卷",
+      "culture": "japanese",
+      "category": "armor",
+      "slot": "CHEST",
+      "material": "IRON_CHESTPLATE",
+      "jarTex": "assets/millenaire/textures/item/japaneseguardplate.png",
+      "equipmentAsset": "japanese_guard",
+      "enchants": [
+        {
+          "type": "PROTECTION",
+          "level": 1
+        },
+        {
+          "type": "UNBREAKING",
+          "level": 2
+        }
+      ],
+      "description": "轻便灵活的和风守卫腹卷铠甲。"
+    },
+    {
+      "id": "japaneseguardlegs",
+      "zhName": "和风守卫·护腿",
+      "culture": "japanese",
+      "category": "armor",
+      "slot": "LEGS",
+      "material": "IRON_LEGGINGS",
+      "jarTex": "assets/millenaire/textures/item/japaneseguardlegs.png",
+      "equipmentAsset": "japanese_guard",
+      "enchants": [
+        {
+          "type": "PROTECTION",
+          "level": 1
+        },
+        {
+          "type": "UNBREAKING",
+          "level": 2
+        }
+      ],
+      "description": "和风守卫制式轻量护腿。"
+    },
+    {
+      "id": "japaneseguardboots",
+      "zhName": "和风守卫·足袋靴",
+      "culture": "japanese",
+      "category": "armor",
+      "slot": "FEET",
+      "material": "IRON_BOOTS",
+      "jarTex": "assets/millenaire/textures/item/japaneseguardboots.png",
+      "equipmentAsset": "japanese_guard",
+      "enchants": [
+        {
+          "type": "PROTECTION",
+          "level": 1
+        },
+        {
+          "type": "UNBREAKING",
+          "level": 2
+        }
+      ],
+      "description": "便于疾行的和风铁包足袋战靴。"
+    },
+    {
+      "id": "mayan_mace",
+      "zhName": "玛雅黑曜石战棍",
+      "culture": "mayan",
+      "category": "weapon",
+      "material": "STONE_SWORD",
+      "jarTex": "assets/millenaire/textures/item/mayan_mace.png",
+      "modelParent": "minecraft:item/handheld",
+      "enchants": [
+        {
+          "type": "SHARPNESS",
+          "level": 2
+        },
+        {
+          "type": "UNBREAKING",
+          "level": 2
+        }
+      ],
+      "description": "镶嵌锋利黑曜石片的玛雅玛夸威特尔战棍。"
+    },
+    {
+      "id": "mayan_axe",
+      "zhName": "玛雅黑曜石战斧",
+      "culture": "mayan",
+      "category": "tool",
+      "material": "IRON_AXE",
+      "jarTex": "assets/millenaire/textures/item/mayan_axe.png",
+      "modelParent": "minecraft:item/handheld",
+      "enchants": [
+        {
+          "type": "EFFICIENCY",
+          "level": 2
+        },
+        {
+          "type": "UNBREAKING",
+          "level": 2
+        }
+      ],
+      "description": "丛林砍伐与雕木专用的玛雅石刃斧。"
+    },
+    {
+      "id": "mayan_pickaxe",
+      "zhName": "玛雅神庙采石镐",
+      "culture": "mayan",
+      "category": "tool",
+      "material": "IRON_PICKAXE",
+      "jarTex": "assets/millenaire/textures/item/mayan_pickaxe.png",
+      "modelParent": "minecraft:item/handheld",
+      "enchants": [
+        {
+          "type": "EFFICIENCY",
+          "level": 2
+        },
+        {
+          "type": "UNBREAKING",
+          "level": 2
+        }
+      ],
+      "description": "开凿金字塔石块的玛雅硬石镐。"
+    },
+    {
+      "id": "mayan_shovel",
+      "zhName": "玛雅青石工铲",
+      "culture": "mayan",
+      "category": "tool",
+      "material": "IRON_SHOVEL",
+      "jarTex": "assets/millenaire/textures/item/mayan_shovel.png",
+      "modelParent": "minecraft:item/handheld",
+      "enchants": [
+        {
+          "type": "EFFICIENCY",
+          "level": 2
+        },
+        {
+          "type": "UNBREAKING",
+          "level": 2
+        }
+      ],
+      "description": "玛雅修筑台地与农田的实用铲具。"
+    },
+    {
+      "id": "mayan_hoe",
+      "zhName": "玛雅玉米农锄",
+      "culture": "mayan",
+      "category": "tool",
+      "material": "IRON_HOE",
+      "jarTex": "assets/millenaire/textures/item/mayan_hoe.png",
+      "modelParent": "minecraft:item/handheld",
+      "enchants": [
+        {
+          "type": "EFFICIENCY",
+          "level": 2
+        },
+        {
+          "type": "UNBREAKING",
+          "level": 2
+        }
+      ],
+      "description": "玛雅梯田种植玉米与可可的农锄。"
+    },
+    {
+      "id": "inuittrident",
+      "zhName": "因纽特极地鱼叉",
+      "culture": "inuit",
+      "category": "weapon",
+      "material": "TRIDENT",
+      "jarTex": "assets/millenaire/textures/item/inuittrident.png",
+      "modelParent": "minecraft:item/handheld",
+      "enchants": [
+        {
+          "type": "LOYALTY",
+          "level": 1
+        },
+        {
+          "type": "IMPALING",
+          "level": 2
+        }
+      ],
+      "description": "极地因纽特猎人投掷捕猎的骨尖三叉鱼叉。"
+    },
+    {
+      "id": "inuitbow",
+      "zhName": "因纽特骨角弓",
+      "culture": "inuit",
+      "category": "weapon",
+      "material": "BOW",
+      "jarTex": "assets/millenaire/textures/item/inuitbow_standby.png",
+      "modelParent": "minecraft:item/handheld",
+      "enchants": [
+        {
+          "type": "POWER",
+          "level": 1
+        },
+        {
+          "type": "UNBREAKING",
+          "level": 2
+        }
+      ],
+      "description": "驯鹿角与筋腱复合制成的极地猎弓。"
+    },
+    {
+      "id": "furhelmet",
+      "zhName": "因纽特兽皮风帽",
+      "culture": "inuit",
+      "category": "armor",
+      "slot": "HEAD",
+      "material": "LEATHER_HELMET",
+      "jarTex": "assets/millenaire/textures/item/furhelmet.png",
+      "equipmentAsset": "fur",
+      "enchants": [
+        {
+          "type": "PROTECTION",
+          "level": 2
+        },
+        {
+          "type": "UNBREAKING",
+          "level": 2
+        }
+      ],
+      "description": "厚实保暖的北极兽皮兜帽。"
+    },
+    {
+      "id": "furplate",
+      "zhName": "因纽特厚毛皮大衣",
+      "culture": "inuit",
+      "category": "armor",
+      "slot": "CHEST",
+      "material": "LEATHER_CHESTPLATE",
+      "jarTex": "assets/millenaire/textures/item/furplate.png",
+      "equipmentAsset": "fur",
+      "enchants": [
+        {
+          "type": "PROTECTION",
+          "level": 2
+        },
+        {
+          "type": "UNBREAKING",
+          "level": 2
+        }
+      ],
+      "description": "抵御极地暴风雪的双层兽皮大衣。"
+    },
+    {
+      "id": "furlegs",
+      "zhName": "因纽特防寒皮裤",
+      "culture": "inuit",
+      "category": "armor",
+      "slot": "LEGS",
+      "material": "LEATHER_LEGGINGS",
+      "jarTex": "assets/millenaire/textures/item/furlegs.png",
+      "equipmentAsset": "fur",
+      "enchants": [
+        {
+          "type": "PROTECTION",
+          "level": 2
+        },
+        {
+          "type": "UNBREAKING",
+          "level": 2
+        }
+      ],
+      "description": "柔软暖和的极地毛皮护腿。"
+    },
+    {
+      "id": "furboots",
+      "zhName": "因纽特雪地皮靴",
+      "culture": "inuit",
+      "category": "armor",
+      "slot": "FEET",
+      "material": "LEATHER_BOOTS",
+      "jarTex": "assets/millenaire/textures/item/furboots.png",
+      "equipmentAsset": "fur",
+      "enchants": [
+        {
+          "type": "PROTECTION",
+          "level": 2
+        },
+        {
+          "type": "FROST_WALKER",
+          "level": 1
+        }
+      ],
+      "description": "防滑保暖的因纽特海豹皮雪地靴。"
+    },
+    {
+      "id": "seljuk_scimitar",
+      "zhName": "塞尔柱大马士革弯刀",
+      "culture": "seljuk",
+      "category": "weapon",
+      "material": "DIAMOND_SWORD",
+      "jarTex": "assets/millenaire/textures/item/seljuk_scimitar.png",
+      "modelParent": "minecraft:item/handheld",
+      "enchants": [
+        {
+          "type": "SHARPNESS",
+          "level": 2
+        },
+        {
+          "type": "FIRE_ASPECT",
+          "level": 1
+        }
+      ],
+      "description": "花纹钢锻造的塞尔柱弯刀，轻灵凌厉。"
+    },
+    {
+      "id": "seljuk_bow",
+      "zhName": "塞尔柱反曲复合弓",
+      "culture": "seljuk",
+      "category": "weapon",
+      "material": "BOW",
+      "jarTex": "assets/millenaire/textures/item/seljuk_bow_standby.png",
+      "modelParent": "minecraft:item/handheld",
+      "enchants": [
+        {
+          "type": "POWER",
+          "level": 2
+        },
+        {
+          "type": "PUNCH",
+          "level": 1
+        }
+      ],
+      "description": "游牧骑射传承的强力反曲复合弓。"
+    },
+    {
+      "id": "seljuk_helmet",
+      "zhName": "塞尔柱尖顶铁盔",
+      "culture": "seljuk",
+      "category": "armor",
+      "slot": "HEAD",
+      "material": "IRON_HELMET",
+      "jarTex": "assets/millenaire/textures/item/seljuk_helmet.png",
+      "equipmentAsset": "seljuk",
+      "enchants": [
+        {
+          "type": "PROTECTION",
+          "level": 2
+        },
+        {
+          "type": "UNBREAKING",
+          "level": 2
+        }
+      ],
+      "description": "带有锁甲垂领的塞尔柱尖顶头盔。"
+    },
+    {
+      "id": "seljuk_chestplate",
+      "zhName": "塞尔柱锦缎锁甲",
+      "culture": "seljuk",
+      "category": "armor",
+      "slot": "CHEST",
+      "material": "IRON_CHESTPLATE",
+      "jarTex": "assets/millenaire/textures/item/seljuk_chestplate.png",
+      "equipmentAsset": "seljuk",
+      "enchants": [
+        {
+          "type": "PROTECTION",
+          "level": 2
+        },
+        {
+          "type": "UNBREAKING",
+          "level": 2
+        }
+      ],
+      "description": "华丽刺绣罩袍与精钢锁甲结合的胸甲。"
+    },
+    {
+      "id": "seljuk_leggings",
+      "zhName": "塞尔柱骑兵护腿",
+      "culture": "seljuk",
+      "category": "armor",
+      "slot": "LEGS",
+      "material": "IRON_LEGGINGS",
+      "jarTex": "assets/millenaire/textures/item/seljuk_leggings.png",
+      "equipmentAsset": "seljuk",
+      "enchants": [
+        {
+          "type": "PROTECTION",
+          "level": 2
+        },
+        {
+          "type": "UNBREAKING",
+          "level": 2
+        }
+      ],
+      "description": "适合马背作战的塞尔柱锁甲护腿。"
+    },
+    {
+      "id": "seljuk_boots",
+      "zhName": "塞尔柱骑兵战靴",
+      "culture": "seljuk",
+      "category": "armor",
+      "slot": "FEET",
+      "material": "IRON_BOOTS",
+      "jarTex": "assets/millenaire/textures/item/seljuk_boots.png",
+      "equipmentAsset": "seljuk",
+      "enchants": [
+        {
+          "type": "PROTECTION",
+          "level": 2
+        },
+        {
+          "type": "UNBREAKING",
+          "level": 2
+        }
+      ],
+      "description": "翘尖马镫设计的塞尔柱皮革铁靴。"
+    }
+  ]
+}

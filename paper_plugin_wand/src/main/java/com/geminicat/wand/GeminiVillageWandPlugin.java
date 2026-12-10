@@ -62,7 +62,9 @@ import org.bukkit.inventory.Inventory;
 import org.bukkit.inventory.InventoryHolder;
 import org.bukkit.inventory.ItemFlag;
 import org.bukkit.inventory.ItemStack;
+import org.bukkit.inventory.meta.Damageable;
 import org.bukkit.inventory.meta.ItemMeta;
+import org.bukkit.inventory.meta.components.EquippableComponent;
 import org.bukkit.inventory.meta.components.FoodComponent;
 import org.bukkit.persistence.PersistentDataContainer;
 import org.bukkit.persistence.PersistentDataType;
@@ -166,6 +168,8 @@ public final class GeminiVillageWandPlugin extends JavaPlugin implements Listene
     private NamespacedKey blueprintKey;
     private NamespacedKey millBlockSpecKey;
     private NamespacedKey millFoodKey;
+    private NamespacedKey millFoodUsesKey;
+    private NamespacedKey millGearKey;
     private NamespacedKey marvelWandKey;
     private NamespacedKey marvelTokenKey;
 
@@ -173,6 +177,8 @@ public final class GeminiVillageWandPlugin extends JavaPlugin implements Listene
     private final List<MillBlockDef> millBlocks = new ArrayList<>();
     private final Map<String, MillFoodDef> millFoodsById = new LinkedHashMap<>();
     private final List<MillFoodDef> millFoods = new ArrayList<>();
+    private final Map<String, MillGearDef> millGearById = new LinkedHashMap<>();
+    private final List<MillGearDef> millGear = new ArrayList<>();
 
     private final Map<UUID, PreviewState> activePreviews = new ConcurrentHashMap<>();
     private final Map<UUID, TextDisplay> activeEmoteDisplays = new ConcurrentHashMap<>();
@@ -213,6 +219,8 @@ public final class GeminiVillageWandPlugin extends JavaPlugin implements Listene
         this.blueprintKey = NamespacedKey.fromString("geminicat:selected_blueprint");
         this.millBlockSpecKey = NamespacedKey.fromString("geminicat:mill_block_spec");
         this.millFoodKey = NamespacedKey.fromString("geminicat:mill_food");
+        this.millFoodUsesKey = NamespacedKey.fromString("geminicat:mill_food_uses");
+        this.millGearKey = NamespacedKey.fromString("geminicat:mill_gear");
         this.marvelWandKey = NamespacedKey.fromString("geminicat:notre_dame_wand");
         this.marvelTokenKey = NamespacedKey.fromString("geminicat:notre_dame_token");
         this.protectedRegionsFile = new File(getDataFolder(), "protected_regions.json");
@@ -220,6 +228,7 @@ public final class GeminiVillageWandPlugin extends JavaPlugin implements Listene
         this.milestonesFile = new File(getDataFolder(), "milestones.json");
         loadMillenaireBlocks();
         loadMillenaireFoods();
+        loadMillenaireGear();
         loadProtectedRegions();
         loadShopBuildings();
         loadMilestones();
@@ -237,7 +246,7 @@ public final class GeminiVillageWandPlugin extends JavaPlugin implements Listene
             ensureCpmRecommendedSafety();
         }, 40L);
         getLogger().info("GeminiVillageWand enabled (" + millBlocks.size() + " Millenaire blocks, "
-                + millFoods.size() + " foods, " + protectedRegions.size() + " protected regions, "
+                + millFoods.size() + " foods, " + millGear.size() + " gear items, " + protectedRegions.size() + " protected regions, "
                 + shopBuildings.size() + " shop buildings, spawnRadius="
                 + spawnProtectionRadius + ", antiCreeperBot=" + botUsername
                 + ", autoOpLocal=" + autoOpLocalPlayers + ").");
@@ -281,6 +290,9 @@ public final class GeminiVillageWandPlugin extends JavaPlugin implements Listene
         }
         if ("millfood".equals(cmdName)) {
             return handleMillFoodCommand(sender, args);
+        }
+        if ("millgear".equals(cmdName)) {
+            return handleMillGearCommand(sender, args);
         }
         if ("millprotect".equals(cmdName)) {
             return handleMillProtectCommand(sender, args);
@@ -698,8 +710,40 @@ public final class GeminiVillageWandPlugin extends JavaPlugin implements Listene
                 player.addPotionEffect(new PotionEffect(type, eff.durationTicks, eff.amplifier));
             }
         }
-        player.playSound(player.getLocation(), Sound.ENTITY_PLAYER_LEVELUP, 0.5f, 1.4f);
-        player.sendActionBar("§6🍽 享用了猫猫准备的「" + def.zhName + "」，浑身暖洋洋充满干劲！");
+        int remainingUses = def.maxUses;
+        Integer storedUses = meta.getPersistentDataContainer().get(millFoodUsesKey, PersistentDataType.INTEGER);
+        if (storedUses != null && storedUses > 0) {
+            remainingUses = storedUses;
+        }
+        if (def.maxUses > 1 && remainingUses > 1) {
+            int nextUses = remainingUses - 1;
+            ItemStack updated = item.clone();
+            updated.setAmount(1);
+            ItemMeta updatedMeta = updated.getItemMeta();
+            if (updatedMeta != null) {
+                updatedMeta.getPersistentDataContainer().set(millFoodUsesKey, PersistentDataType.INTEGER, nextUses);
+                if (updatedMeta instanceof Damageable dmg) {
+                    dmg.setMaxDamage(def.maxUses);
+                    dmg.setDamage(Math.max(0, def.maxUses - nextUses));
+                }
+                updatedMeta.setLore(buildMillFoodLore(def, nextUses));
+                updated.setItemMeta(updatedMeta);
+            }
+            event.setReplacement(updated);
+            player.playSound(player.getLocation(), Sound.ENTITY_GENERIC_EAT, 0.7f, 1.15f);
+            if (def.alcoholic) {
+                player.sendActionBar("§d🍺 浅酌一口「" + def.zhName + "」，微醺上头～ §7(剩余 " + nextUses + "/" + def.maxUses + " 份)");
+            } else {
+                player.sendActionBar("§6🍽 享用了「" + def.zhName + "」 §7(剩余 " + nextUses + "/" + def.maxUses + " 份)");
+            }
+        } else {
+            player.playSound(player.getLocation(), Sound.ENTITY_PLAYER_LEVELUP, 0.5f, 1.4f);
+            if (def.alcoholic) {
+                player.sendActionBar("§d🍺 干了这杯「" + def.zhName + "」，微醺飘飘然～");
+            } else {
+                player.sendActionBar("§6🍽 享用了猫猫准备的「" + def.zhName + "」，浑身暖洋洋充满干劲！");
+            }
+        }
     }
 
     @EventHandler
@@ -2794,7 +2838,8 @@ public final class GeminiVillageWandPlugin extends JavaPlugin implements Listene
                     "norman_bakery", "norman_tavern", "norman_cattlefarm", "norman_pigfarm",
                     "norman_orchard", "norman_farm", "norman_inn", "norman_guesthouse",
                     "norman_manor", "norman_carpenter", "norman_lumberman",
-                    "norman_glassblower", "norman_weaver", "norman_guardhouse" -> true;
+                    "norman_glassblower", "norman_weaver", "norman_guardhouse",
+                    "byzantine_taverna" -> true;
             default -> false;
         };
     }
@@ -2804,8 +2849,8 @@ public final class GeminiVillageWandPlugin extends JavaPlugin implements Listene
             return "";
         }
         return switch (blueprintId.trim().toLowerCase(Locale.ROOT)) {
-            case "norman_forge" -> "工具类 1-2个/小时 (诺曼铁斧/镐/铲/锄)";
-            case "norman_armoury" -> "工具装备类 1-2个/小时 (诺曼骑士剑/长弓/盔甲)";
+            case "norman_forge" -> "工具类 1-2个/小时 (千年村庄诺曼精锻斧/镐/铲/锄)";
+            case "norman_armoury" -> "装备类 1-2个/小时 (千年村庄诺曼骑士阔剑/3D锁甲套装)";
             case "norman_bakery" -> "食物类 6-10个/小时 (诺曼烘烤面包)";
             case "norman_tavern" -> "食物类 6-10个/小时 (鲜酿苹果酒/卡尔瓦多斯)";
             case "norman_cattlefarm" -> "食物类 6-10个/小时 (诺曼慢炖牛肚/牛排)";
@@ -2819,6 +2864,7 @@ public final class GeminiVillageWandPlugin extends JavaPlugin implements Listene
             case "norman_glassblower" -> "装饰方块类 64个/小时 (彩绘玻璃/玻璃)";
             case "norman_weaver" -> "装饰方块类 64个/小时 (彩色地毯/羊毛)";
             case "norman_guardhouse" -> "装饰方块类 64个/小时 (石砖/圆石)";
+            case "byzantine_taverna" -> "食物类 6-10个/小时 (拜占庭烤肉/菲达奶酪/皇室葡萄酒)";
             default -> "";
         };
     }
@@ -2842,7 +2888,7 @@ public final class GeminiVillageWandPlugin extends JavaPlugin implements Listene
             case "norman_armoury" -> {
                 int count = rnd.nextInt(1, 3);
                 for (int i = 0; i < count; i++) {
-                    items.add(createNormanArmouryItem(rnd.nextInt(6)));
+                    items.add(createNormanArmouryItem(rnd.nextInt(5)));
                 }
             }
 
@@ -2933,6 +2979,13 @@ public final class GeminiVillageWandPlugin extends JavaPlugin implements Listene
             case "norman_guardhouse" -> {
                 items.add(new ItemStack(rnd.nextBoolean() ? Material.STONE_BRICKS : Material.COBBLESTONE, 64));
             }
+            case "byzantine_taverna" -> {
+                int total = rnd.nextInt(6, 11);
+                int[] parts = splitCountAcross(total, 3, rnd);
+                addMillFoodOrFallback(items, "souvlaki", Material.COOKED_BEEF, parts[0]);
+                addMillFoodOrFallback(items, "feta", Material.BREAD, parts[1]);
+                addMillFoodOrFallback(items, "winefancy", Material.HONEY_BOTTLE, parts[2]);
+            }
             default -> {
             }
         }
@@ -2953,7 +3006,13 @@ public final class GeminiVillageWandPlugin extends JavaPlugin implements Listene
         }
         MillFoodDef def = millFoodsById.get(foodId);
         if (def != null) {
-            out.add(createMillFoodItem(def, count));
+            if (def.maxUses > 1) {
+                for (int i = 0; i < count; i++) {
+                    out.add(createMillFoodItem(def, 1));
+                }
+            } else {
+                out.add(createMillFoodItem(def, count));
+            }
         } else {
             out.add(new ItemStack(fallbackMat, count));
         }
@@ -2984,95 +3043,33 @@ public final class GeminiVillageWandPlugin extends JavaPlugin implements Listene
         return stack;
     }
 
-    private static ItemStack createNormanToolItem(int kind) {
-        Material mat;
-        String title;
-        switch (kind) {
-            case 0 -> {
-                mat = Material.IRON_AXE;
-                title = "§b⚒ 诺曼精锻·铁斧";
-            }
-            case 1 -> {
-                mat = Material.IRON_PICKAXE;
-                title = "§b⚒ 诺曼精锻·铁镐";
-            }
-            case 2 -> {
-                mat = Material.IRON_SHOVEL;
-                title = "§b⚒ 诺曼精锻·铁铲";
-            }
-            default -> {
-                mat = Material.IRON_HOE;
-                title = "§b⚒ 诺曼精锻·铁锄";
-            }
+    private ItemStack createNormanToolItem(int kind) {
+        String gearId = switch (kind) {
+            case 0 -> "norman_axe";
+            case 1 -> "norman_pickaxe";
+            case 2 -> "norman_shovel";
+            default -> "norman_hoe";
+        };
+        MillGearDef def = millGearById.get(gearId);
+        if (def != null) {
+            return createMillGearItem(def, 1);
         }
-        ItemStack stack = createNamedItem(mat, 1, title, List.of("§7诺曼铁匠工坊出品的精良农工用具", "§8每小时商铺补货产出"));
-        ItemMeta meta = stack.getItemMeta();
-        if (meta != null) {
-            meta.addEnchant(Enchantment.EFFICIENCY, 1, true);
-            meta.addEnchant(Enchantment.UNBREAKING, 1, true);
-            stack.setItemMeta(meta);
-        }
-        return stack;
+        return createNamedItem(Material.IRON_AXE, 1, "§b⚒ 诺曼精锻战斧", List.of("§7诺曼铁匠工坊出品"));
     }
 
-    private static ItemStack createNormanArmouryItem(int kind) {
-        ItemStack stack;
-        switch (kind) {
-            case 0 -> {
-                stack = createNamedItem(Material.IRON_SWORD, 1, "§b⚔ 诺曼骑士·长剑", List.of("§7诺曼军械盔甲铺锻造", "§8每小时商铺补货产出"));
-                ItemMeta meta = stack.getItemMeta();
-                if (meta != null) {
-                    meta.addEnchant(Enchantment.SHARPNESS, 1, true);
-                    meta.addEnchant(Enchantment.UNBREAKING, 1, true);
-                    stack.setItemMeta(meta);
-                }
-            }
-            case 1 -> {
-                stack = createNamedItem(Material.BOW, 1, "§b🏹 诺曼猎兵·长弓", List.of("§7诺曼军械盔甲铺锻造", "§8每小时商铺补货产出"));
-                ItemMeta meta = stack.getItemMeta();
-                if (meta != null) {
-                    meta.addEnchant(Enchantment.POWER, 1, true);
-                    stack.setItemMeta(meta);
-                }
-            }
-            case 2 -> {
-                stack = createNamedItem(Material.IRON_HELMET, 1, "§b🛡 诺曼骑士·铁盔", List.of("§7诺曼军械盔甲铺锻造", "§8每小时商铺补货产出"));
-                ItemMeta meta = stack.getItemMeta();
-                if (meta != null) {
-                    meta.addEnchant(Enchantment.PROTECTION, 1, true);
-                    meta.addEnchant(Enchantment.UNBREAKING, 1, true);
-                    stack.setItemMeta(meta);
-                }
-            }
-            case 3 -> {
-                stack = createNamedItem(Material.IRON_CHESTPLATE, 1, "§b🛡 诺曼骑士·胸甲", List.of("§7诺曼军械盔甲铺锻造", "§8每小时商铺补货产出"));
-                ItemMeta meta = stack.getItemMeta();
-                if (meta != null) {
-                    meta.addEnchant(Enchantment.PROTECTION, 1, true);
-                    meta.addEnchant(Enchantment.UNBREAKING, 1, true);
-                    stack.setItemMeta(meta);
-                }
-            }
-            case 4 -> {
-                stack = createNamedItem(Material.IRON_LEGGINGS, 1, "§b🛡 诺曼骑士·护腿", List.of("§7诺曼军械盔甲铺锻造", "§8每小时商铺补货产出"));
-                ItemMeta meta = stack.getItemMeta();
-                if (meta != null) {
-                    meta.addEnchant(Enchantment.PROTECTION, 1, true);
-                    meta.addEnchant(Enchantment.UNBREAKING, 1, true);
-                    stack.setItemMeta(meta);
-                }
-            }
-            default -> {
-                stack = createNamedItem(Material.IRON_BOOTS, 1, "§b🛡 诺曼骑士·战靴", List.of("§7诺曼军械盔甲铺锻造", "§8每小时商铺补货产出"));
-                ItemMeta meta = stack.getItemMeta();
-                if (meta != null) {
-                    meta.addEnchant(Enchantment.PROTECTION, 1, true);
-                    meta.addEnchant(Enchantment.UNBREAKING, 1, true);
-                    stack.setItemMeta(meta);
-                }
-            }
+    private ItemStack createNormanArmouryItem(int kind) {
+        String gearId = switch (kind) {
+            case 0 -> "norman_sword";
+            case 1 -> "norman_helmet";
+            case 2 -> "norman_chestplate";
+            case 3 -> "norman_leggings";
+            default -> "norman_boots";
+        };
+        MillGearDef def = millGearById.get(gearId);
+        if (def != null) {
+            return createMillGearItem(def, 1);
         }
-        return stack;
+        return createNamedItem(Material.IRON_SWORD, 1, "§b⚔ 诺曼骑士阔剑", List.of("§7诺曼军械盔甲铺锻造"));
     }
 
     private void loadShopBuildings() {
@@ -3162,7 +3159,25 @@ public final class GeminiVillageWandPlugin extends JavaPlugin implements Listene
             String kind,
             int nutrition,
             float saturation,
+            int maxUses,
+            boolean alcoholic,
             List<FoodEffectDef> effects,
+            String description
+    ) {
+    }
+
+    private record GearEnchantDef(String type, int level) {
+    }
+
+    private record MillGearDef(
+            String id,
+            String zhName,
+            String culture,
+            String category,
+            String slot,
+            Material material,
+            String equipmentAsset,
+            List<GearEnchantDef> enchants,
             String description
     ) {
     }
@@ -3268,8 +3283,83 @@ public final class GeminiVillageWandPlugin extends JavaPlugin implements Listene
                 return true;
             }
         }
-        giveItemOrDrop(target, createMillFoodItem(def, count));
+        if (def.maxUses > 1 && count > 1) {
+            for (int i = 0; i < count; i++) {
+                giveItemOrDrop(target, createMillFoodItem(def, 1));
+            }
+        } else {
+            giveItemOrDrop(target, createMillFoodItem(def, count));
+        }
         sender.sendMessage("§6[千年美食] §a已发放 §e" + def.zhName + " §7x" + count + " §a给 " + target.getName() + "。");
+        return true;
+    }
+
+    private boolean handleMillGearCommand(CommandSender sender, String[] args) {
+        if (!hasPrivilegedSenderAccess(sender, "geminicat.millgear.use")) {
+            sender.sendMessage("§c你没有权限使用 /millgear。");
+            return true;
+        }
+        if (args.length < 2) {
+            sender.sendMessage("§e用法: /millgear <player> <gearId|culture|armorSet|random> [count]");
+            return true;
+        }
+        Player target = Bukkit.getPlayerExact(args[0]);
+        if (target == null) {
+            target = Bukkit.getPlayer(args[0]);
+        }
+        if (target == null) {
+            sender.sendMessage("§c找不到在线玩家: " + args[0]);
+            return true;
+        }
+        if (millGear.isEmpty()) {
+            sender.sendMessage("§c千年装备目录未加载。");
+            return true;
+        }
+        String gearArg = args[1].trim().toLowerCase(Locale.ROOT);
+        int count = 1;
+        if (args.length >= 3) {
+            try {
+                count = Math.max(1, Math.min(16, Integer.parseInt(args[2].trim())));
+            } catch (NumberFormatException ex) {
+                sender.sendMessage("§c数量必须是 1~16 的整数。");
+                return true;
+            }
+        }
+
+        if ("random".equals(gearArg)) {
+            MillGearDef def = millGear.get(ThreadLocalRandom.current().nextInt(millGear.size()));
+            for (int i = 0; i < count; i++) {
+                giveItemOrDrop(target, createMillGearItem(def, 1));
+            }
+            sender.sendMessage("§6[千年装备] §a已发放 §e" + def.zhName + " §7x" + count + " §a给 " + target.getName() + "。");
+            return true;
+        }
+
+        MillGearDef exact = millGearById.get(gearArg);
+        if (exact != null) {
+            for (int i = 0; i < count; i++) {
+                giveItemOrDrop(target, createMillGearItem(exact, 1));
+            }
+            sender.sendMessage("§6[千年装备] §a已发放 §e" + exact.zhName + " §7x" + count + " §a给 " + target.getName() + "。");
+            return true;
+        }
+
+        List<MillGearDef> matched = new ArrayList<>();
+        for (MillGearDef g : millGear) {
+            if (g.equipmentAsset.equalsIgnoreCase(gearArg) || g.culture.equalsIgnoreCase(gearArg)) {
+                matched.add(g);
+            }
+        }
+        if (matched.isEmpty()) {
+            sender.sendMessage("§c未知千年装备/文明/套装 ID: " + args[1]);
+            return true;
+        }
+        for (MillGearDef g : matched) {
+            for (int i = 0; i < count; i++) {
+                giveItemOrDrop(target, createMillGearItem(g, 1));
+            }
+        }
+        sender.sendMessage("§6[千年装备] §a已发放 §e" + gearArg + " §a系列共 §e" + matched.size() + " §a件装备给 " + target.getName() + "。");
         return true;
     }
 
@@ -3306,18 +3396,37 @@ public final class GeminiVillageWandPlugin extends JavaPlugin implements Listene
         return stack;
     }
 
+    private static List<String> buildMillFoodLore(MillFoodDef def, int remainingUses) {
+        List<String> lore = new ArrayList<>();
+        lore.add("§7文化: §e" + def.culture);
+        lore.add("§7" + def.description);
+        if (def.maxUses > 1) {
+            lore.add("§e剩余份数: §f" + remainingUses + " / " + def.maxUses);
+        }
+        if (def.alcoholic) {
+            lore.add("§d🍺 含酒精饮品 · 饮用后微醺眩晕");
+        }
+        return lore;
+    }
+
     private ItemStack createMillFoodItem(MillFoodDef def, int count) {
-        ItemStack stack = new ItemStack(Material.COOKED_BEEF, count);
+        int actualCount = def.maxUses > 1 ? 1 : Math.max(1, count);
+        ItemStack stack = new ItemStack(Material.COOKED_BEEF, actualCount);
         ItemMeta meta = stack.getItemMeta();
         if (meta != null) {
             meta.setItemModel(NamespacedKey.fromString("millenaire:" + def.id));
             String prefix = "drink".equalsIgnoreCase(def.kind) ? "§b🍶 千年饮品 · " : "§6🍲 千年美食 · ";
             meta.setDisplayName(prefix + def.zhName);
-            meta.setLore(List.of(
-                    "§7文化: §e" + def.culture,
-                    "§7" + def.description
-            ));
+            meta.setLore(buildMillFoodLore(def, def.maxUses));
             meta.getPersistentDataContainer().set(millFoodKey, PersistentDataType.STRING, def.id);
+            if (def.maxUses > 1) {
+                meta.setMaxStackSize(1);
+                meta.getPersistentDataContainer().set(millFoodUsesKey, PersistentDataType.INTEGER, def.maxUses);
+                if (meta instanceof Damageable dmg) {
+                    dmg.setMaxDamage(def.maxUses);
+                    dmg.setDamage(0);
+                }
+            }
             FoodComponent food = meta.getFood();
             food.setNutrition(def.nutrition);
             food.setSaturation(def.saturation);
@@ -3326,6 +3435,64 @@ public final class GeminiVillageWandPlugin extends JavaPlugin implements Listene
             stack.setItemMeta(meta);
         }
         return stack;
+    }
+
+    private ItemStack createMillGearItem(MillGearDef def, int count) {
+        ItemStack stack = new ItemStack(def.material, Math.max(1, count));
+        ItemMeta meta = stack.getItemMeta();
+        if (meta != null) {
+            meta.setItemModel(NamespacedKey.fromString("millenaire:" + def.id));
+            String icon = switch (def.category) {
+                case "weapon" -> "§b⚔ ";
+                case "armor" -> "§b🛡 ";
+                default -> "§b⚒ ";
+            };
+            meta.setDisplayName(icon + def.zhName);
+            meta.setLore(List.of(
+                    "§7文化: §e" + def.culture,
+                    "§7" + def.description,
+                    "§8千年村庄原生装备"
+            ));
+            meta.getPersistentDataContainer().set(millGearKey, PersistentDataType.STRING, def.id);
+            if (def.equipmentAsset != null && !def.equipmentAsset.isEmpty()) {
+                EquippableComponent eq = meta.getEquippable();
+                EquipmentSlot eqSlot = resolveEquipmentSlot(def.slot);
+                if (eqSlot != null) {
+                    eq.setSlot(eqSlot);
+                }
+                eq.setModel(NamespacedKey.fromString("millenaire:" + def.equipmentAsset));
+                meta.setEquippable(eq);
+            }
+            for (GearEnchantDef ench : def.enchants) {
+                Enchantment eType = resolveEnchantment(ench.type);
+                if (eType != null) {
+                    meta.addEnchant(eType, ench.level, true);
+                }
+            }
+            stack.setItemMeta(meta);
+        }
+        return stack;
+    }
+
+    private static EquipmentSlot resolveEquipmentSlot(String rawSlot) {
+        if (rawSlot == null || rawSlot.isBlank()) {
+            return null;
+        }
+        return switch (rawSlot.trim().toUpperCase(Locale.ROOT)) {
+            case "HEAD" -> EquipmentSlot.HEAD;
+            case "CHEST" -> EquipmentSlot.CHEST;
+            case "LEGS" -> EquipmentSlot.LEGS;
+            case "FEET" -> EquipmentSlot.FEET;
+            default -> null;
+        };
+    }
+
+    private static Enchantment resolveEnchantment(String rawType) {
+        if (rawType == null || rawType.isBlank()) {
+            return null;
+        }
+        NamespacedKey key = NamespacedKey.minecraft(rawType.trim().toLowerCase(Locale.ROOT));
+        return Registry.ENCHANTMENT.get(key);
     }
 
     private void giveItemOrDrop(Player player, ItemStack stack) {
@@ -3411,6 +3578,8 @@ public final class GeminiVillageWandPlugin extends JavaPlugin implements Listene
                 String kind = obj.has("kind") ? obj.get("kind").getAsString().trim() : "food";
                 int nutrition = obj.has("nutrition") ? obj.get("nutrition").getAsInt() : 6;
                 float saturation = obj.has("saturation") ? obj.get("saturation").getAsFloat() : 8.0f;
+                int maxUses = obj.has("maxUses") ? Math.max(1, obj.get("maxUses").getAsInt()) : 1;
+                boolean alcoholic = obj.has("alcoholic") && obj.get("alcoholic").getAsBoolean();
                 String description = obj.has("description") ? obj.get("description").getAsString().trim() : "";
                 List<FoodEffectDef> effects = new ArrayList<>();
                 if (obj.has("effects") && obj.get("effects").isJsonArray()) {
@@ -3427,12 +3596,73 @@ public final class GeminiVillageWandPlugin extends JavaPlugin implements Listene
                         }
                     }
                 }
-                MillFoodDef def = new MillFoodDef(id, zhName, culture, kind, nutrition, saturation, List.copyOf(effects), description);
+                MillFoodDef def = new MillFoodDef(id, zhName, culture, kind, nutrition, saturation, maxUses, alcoholic, List.copyOf(effects), description);
                 millFoodsById.put(id, def);
                 millFoods.add(def);
             }
         } catch (Exception ex) {
             getLogger().warning("Failed to load millenaire_foods_registry.json: " + ex.getMessage());
+        }
+    }
+
+    private void loadMillenaireGear() {
+        millGearById.clear();
+        millGear.clear();
+        try (InputStream is = getResource("millenaire_gear_registry.json")) {
+            if (is == null) {
+                getLogger().warning("Bundled resource millenaire_gear_registry.json not found.");
+                return;
+            }
+            JsonElement root = JsonParser.parseReader(new InputStreamReader(is, StandardCharsets.UTF_8));
+            if (!root.isJsonObject()) {
+                return;
+            }
+            JsonObject rootObj = root.getAsJsonObject();
+            if (!rootObj.has("items") || !rootObj.get("items").isJsonArray()) {
+                return;
+            }
+            for (JsonElement el : rootObj.getAsJsonArray("items")) {
+                if (!el.isJsonObject()) {
+                    continue;
+                }
+                JsonObject obj = el.getAsJsonObject();
+                String id = obj.has("id") ? obj.get("id").getAsString().trim().toLowerCase(Locale.ROOT) : "";
+                if (id.isEmpty()) {
+                    continue;
+                }
+                String zhName = obj.has("zhName") ? obj.get("zhName").getAsString().trim() : id;
+                String culture = obj.has("culture") ? obj.get("culture").getAsString().trim() : "norman";
+                String category = obj.has("category") ? obj.get("category").getAsString().trim() : "tool";
+                String slot = obj.has("slot") ? obj.get("slot").getAsString().trim() : "";
+                String matName = obj.has("material") ? obj.get("material").getAsString().trim().toUpperCase(Locale.ROOT) : "IRON_SWORD";
+                Material material = Material.matchMaterial(matName);
+                if (material == null) {
+                    material = Material.IRON_SWORD;
+                }
+                String equipmentAsset = obj.has("equipmentAsset") ? obj.get("equipmentAsset").getAsString().trim() : "";
+                String description = obj.has("description") ? obj.get("description").getAsString().trim() : "";
+                List<GearEnchantDef> enchants = new ArrayList<>();
+                if (obj.has("enchants") && obj.get("enchants").isJsonArray()) {
+                    for (JsonElement enchEl : obj.getAsJsonArray("enchants")) {
+                        if (!enchEl.isJsonObject()) {
+                            continue;
+                        }
+                        JsonObject enchObj = enchEl.getAsJsonObject();
+                        String type = enchObj.has("type") ? enchObj.get("type").getAsString().trim() : "";
+                        int level = enchObj.has("level") ? Math.max(1, enchObj.get("level").getAsInt()) : 1;
+                        if (!type.isEmpty()) {
+                            enchants.add(new GearEnchantDef(type, level));
+                        }
+                    }
+                }
+                MillGearDef def = new MillGearDef(
+                        id, zhName, culture, category, slot, material, equipmentAsset, List.copyOf(enchants), description
+                );
+                millGearById.put(id, def);
+                millGear.add(def);
+            }
+        } catch (Exception ex) {
+            getLogger().warning("Failed to load millenaire_gear_registry.json: " + ex.getMessage());
         }
     }
 
