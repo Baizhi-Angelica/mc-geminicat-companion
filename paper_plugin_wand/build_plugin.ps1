@@ -159,8 +159,23 @@ if ($JarExe) {
         throw "jar failed with exit code $LASTEXITCODE"
     }
 } else {
+    Add-Type -AssemblyName System.IO.Compression
     Add-Type -AssemblyName System.IO.Compression.FileSystem
-    [System.IO.Compression.ZipFile]::CreateFromDirectory($ClassesDir, $OutJar, [System.IO.Compression.CompressionLevel]::Optimal, $false)
+    $zip = [System.IO.Compression.ZipFile]::Open($OutJar, [System.IO.Compression.ZipArchiveMode]::Create)
+    try {
+        $baseFull = (Resolve-Path $ClassesDir).Path.TrimEnd('\', '/')
+        Get-ChildItem -Path $ClassesDir -Recurse -File | ForEach-Object {
+            $rel = $_.FullName.Substring($baseFull.Length + 1).Replace('\', '/')
+            [System.IO.Compression.ZipFileExtensions]::CreateEntryFromFile(
+                $zip,
+                $_.FullName,
+                $rel,
+                [System.IO.Compression.CompressionLevel]::Optimal
+            ) | Out-Null
+        }
+    } finally {
+        $zip.Dispose()
+    }
 }
 
 Write-Host "Built $OutJar successfully." -ForegroundColor Green
