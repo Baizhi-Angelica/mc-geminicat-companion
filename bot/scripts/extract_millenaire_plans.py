@@ -53,6 +53,9 @@ SKIP_MOD_BLOCKS = {
     "mock_marker",
     "mock_facing_marker",
     "mock_decor",
+    "mock_animal_spawn",
+    "mock_tree_spawn",
+    "mock_crop",
     "animalspawn",
     "soil",
     "mock_soil",
@@ -81,6 +84,10 @@ EXACT_BLOCK_MAP: dict[str, str] = {
     "thatch_slab": "minecraft:spruce_slab",
     "thatch_stairs": "minecraft:spruce_stairs",
     "timber_frame": "minecraft:stripped_oak_wood",
+    "timber_frame_stairs": "minecraft:oak_stairs",
+    "timber_frame_slab": "minecraft:oak_slab",
+    "stained_glass_yellow_red": "minecraft:orange_stained_glass",
+    "rosette": "minecraft:magenta_stained_glass",
     "cooked_brick": "minecraft:bricks",
     "cooked_brick_slab": "minecraft:brick_slab",
     "cooked_brick_stairs": "minecraft:brick_stairs",
@@ -604,10 +611,12 @@ def map_block_entry(
         return target, filter_props(raw_props, target, mc_blocks), None
 
     short = raw_name.split(":", 1)[1] if ":" in raw_name else raw_name
-    if short in SKIP_MOD_BLOCKS or any(tok in short for tok in ("animalspawn", "treespawn", "freeblock")):
+    if short in SKIP_MOD_BLOCKS or any(
+        tok in short for tok in ("animalspawn", "animal_spawn", "treespawn", "tree_spawn", "freeblock")
+    ):
         return None
 
-    # Direct match in 35 custom Millénaire architectural blocks -> reserved note_block state
+    # Direct match in 36 custom Millénaire architectural blocks -> reserved note_block state
     if short in mill_registry:
         reg = mill_registry[short]
         return (
@@ -659,6 +668,10 @@ def map_vanilla_fallback(short: str, mc_blocks: dict[str, set[str]]) -> str | No
             return "minecraft:spruce_stairs"
         return "minecraft:hay_block"
     if short.startswith("timber_frame"):
+        if "stair" in short:
+            return "minecraft:oak_stairs"
+        if "slab" in short:
+            return "minecraft:oak_slab"
         return "minecraft:white_terracotta" if "plain" in short else "minecraft:stripped_oak_wood"
     if short.startswith("cooked_brick"):
         if "slab" in short:

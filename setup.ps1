@@ -78,10 +78,57 @@ if (-not $SkipPiExtensions) {
     }
 }
 
+$CompanionParent = Split-Path -Parent $PSScriptRoot
+$Utf8NoBom = [System.Text.UTF8Encoding]::new($false)
+
+foreach ($paperCand in @((Join-Path $PSScriptRoot "paper_server_1.21.11"), (Join-Path $CompanionParent "paper_server_1.21.11"))) {
+    $paperGlobalYml = Join-Path $paperCand "config\paper-global.yml"
+    if (Test-Path $paperGlobalYml) {
+        $ymlContent = [System.IO.File]::ReadAllText($paperGlobalYml, $Utf8NoBom)
+        if ($ymlContent -match '(?m)^(\s*disable-noteblock-updates:\s*)false\b') {
+            $updatedYml = [System.Text.RegularExpressions.Regex]::Replace(
+                $ymlContent,
+                '(?m)^(\s*disable-noteblock-updates:\s*)false\b',
+                '${1}true'
+            )
+            [System.IO.File]::WriteAllText($paperGlobalYml, $updatedYml, $Utf8NoBom)
+            Write-Host "  已将 paper-global.yml 中 disable-noteblock-updates 修正为 true: $paperGlobalYml" -ForegroundColor Green
+        }
+    }
+}
+
 if (-not $SkipResourcePack) {
     Write-Host "`n[6/8] 生成千年村庄 1.21.11 自定义方块与美食资源包 (Millenaire_Heritage_1.21.11.zip)..." -ForegroundColor Yellow
     $RpScript = Join-Path $PSScriptRoot "bot\scripts\build_millenaire_resourcepack.py"
-    $RpTarget = Join-Path $PSScriptRoot "开玩点这里\.minecraft\resourcepacks\Millenaire_Heritage_1.21.11.zip"
+    $RpTarget = $null
+    $RpCandidates = @(
+        (Join-Path $PSScriptRoot "开玩点这里\.minecraft\versions\1.21.11-Fabric\resourcepacks\Millenaire_Heritage_1.21.11.zip"),
+        (Join-Path $CompanionParent "开玩点这里\.minecraft\versions\1.21.11-Fabric\resourcepacks\Millenaire_Heritage_1.21.11.zip"),
+        (Join-Path $PSScriptRoot "开玩点这里\.minecraft\resourcepacks\Millenaire_Heritage_1.21.11.zip"),
+        (Join-Path $CompanionParent "开玩点这里\.minecraft\resourcepacks\Millenaire_Heritage_1.21.11.zip")
+    )
+    foreach ($cand in $RpCandidates) {
+        if (Test-Path $cand) {
+            $RpTarget = $cand
+            break
+        }
+    }
+    if (-not $RpTarget) {
+        foreach ($base in @((Join-Path $PSScriptRoot "开玩点这里"), (Join-Path $CompanionParent "开玩点这里"))) {
+            $verDir = Join-Path $base ".minecraft\versions\1.21.11-Fabric"
+            if (Test-Path $verDir) {
+                $RpTarget = Join-Path $verDir "resourcepacks\Millenaire_Heritage_1.21.11.zip"
+                break
+            }
+            if (Test-Path $base) {
+                $RpTarget = Join-Path $base ".minecraft\resourcepacks\Millenaire_Heritage_1.21.11.zip"
+                break
+            }
+        }
+    }
+    if (-not $RpTarget) {
+        $RpTarget = Join-Path $PSScriptRoot "开玩点这里\.minecraft\resourcepacks\Millenaire_Heritage_1.21.11.zip"
+    }
     if (Test-Path $RpTarget) {
         Write-Host "  资源包已存在: $RpTarget" -ForegroundColor Green
     } elseif (Test-Path $RpScript) {

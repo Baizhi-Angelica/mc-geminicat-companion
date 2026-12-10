@@ -789,20 +789,21 @@ public final class GeminiVillageWandPlugin extends JavaPlugin implements Listene
 
     @EventHandler
     public void onPlayerInteract(PlayerInteractEvent event) {
+        ItemStack item = event.getItem();
+        if (event.getAction() == Action.RIGHT_CLICK_BLOCK
+                && isMillenaireCustomBlock(event.getClickedBlock())
+                && !isVillageWand(item)
+                && !isNotreDameWand(item)) {
+            event.setUseInteractedBlock(Event.Result.DENY);
+        }
         if (event.getHand() != EquipmentSlot.HAND) {
             return;
         }
-        ItemStack item = event.getItem();
         if (isNotreDameWand(item)) {
             handleNotreDameWandInteract(event, item);
             return;
         }
         if (!isVillageWand(item)) {
-            if (event.getAction() == Action.RIGHT_CLICK_BLOCK && isMillenaireCustomBlock(event.getClickedBlock())) {
-                if (item == null || !item.getType().isBlock()) {
-                    event.setUseInteractedBlock(Event.Result.DENY);
-                }
-            }
             return;
         }
         Action action = event.getAction();

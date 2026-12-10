@@ -141,11 +141,25 @@ function checkBlueprintsAndRotation() {
   const blocksReg = JSON.parse(
     fs.readFileSync(path.join(BOT_ROOT, 'blueprints', 'millenaire_blocks_registry.json'), 'utf-8')
   );
+  const pluginBlocksReg = JSON.parse(
+    fs.readFileSync(
+      path.join(PROJECT_ROOT, 'paper_plugin_wand', 'src', 'main', 'resources', 'millenaire_blocks_registry.json'),
+      'utf-8'
+    )
+  );
   const foodsReg = JSON.parse(
     fs.readFileSync(path.join(BOT_ROOT, 'blueprints', 'millenaire_foods_registry.json'), 'utf-8')
   );
-  assert.equal(blocksReg.length, 35, `Expected 35 Millenaire blocks, got ${blocksReg.length}`);
+  assert.equal(blocksReg.length, 36, `Expected 36 Millenaire blocks, got ${blocksReg.length}`);
+  assert.equal(pluginBlocksReg.length, 36, `Expected 36 plugin Millenaire blocks, got ${pluginBlocksReg.length}`);
   assert.equal(foodsReg.length, 20, `Expected 20 Millenaire foods, got ${foodsReg.length}`);
+
+  const blocksById = new Map(blocksReg.map((entry) => [entry.id, entry]));
+  const sodSpruceSpec = blocksById.get('sod_spruce');
+  assert.ok(sodSpruceSpec, 'Missing sod_spruce in millenaire_blocks_registry.json');
+  assert.equal(sodSpruceSpec.instrument, 'iron_xylophone');
+  assert.equal(String(sodSpruceSpec.note), '9');
+  assert.equal(String(sodSpruceSpec.powered), 'true');
 
   let totalBlocksChecked = 0;
   for (const bp of catalog) {
@@ -161,10 +175,67 @@ function checkBlueprintsAndRotation() {
           Boolean(mcData.blocksByName[shortName]),
           `Invalid 1.21.11 block "${blk.name}" in ${bp.id} lv.${lvl.level}`
         );
+        if (blk.millBlockId || shortName === 'note_block') {
+          assert.ok(blk.millBlockId, `note_block missing millBlockId in ${bp.id} lv.${lvl.level}`);
+          const regEntry = blocksById.get(blk.millBlockId);
+          assert.ok(regEntry, `Unknown millBlockId "${blk.millBlockId}" in ${bp.id} lv.${lvl.level}`);
+          assert.equal(blk.props?.instrument, regEntry.instrument);
+          assert.equal(String(blk.props?.note), String(regEntry.note));
+          assert.equal(String(blk.props?.powered), String(regEntry.powered || 'true'));
+        }
         totalBlocksChecked += 1;
       }
     }
   }
+
+  // Targeted Millenaire mapping & custom note_block regression assertions
+  const inuitHouse = catalog.find((b) => b.id === 'inuit_large_house');
+  assert.ok(inuitHouse, 'Missing blueprint inuit_large_house');
+  const sodSpruceBlocks = inuitHouse.levels
+    .flatMap((l) => l.blocks)
+    .filter((b) => b.name === 'minecraft:note_block' && b.millBlockId === 'sod_spruce');
+  assert.ok(sodSpruceBlocks.length > 0, 'inuit_large_house must use sod_spruce custom note_block');
+  for (const b of sodSpruceBlocks) {
+    assert.equal(b.props?.instrument, 'iron_xylophone');
+    assert.equal(String(b.props?.note), '9');
+    assert.equal(String(b.props?.powered), 'true');
+  }
+
+  const normanEstate = catalog.find((b) => b.id === 'norman_estate');
+  assert.ok(normanEstate, 'Missing blueprint norman_estate');
+  const estateBlocks = normanEstate.levels.flatMap((l) => l.blocks);
+  assert.ok(
+    estateBlocks.some((b) => b.name === 'minecraft:orange_stained_glass'),
+    'norman_estate must map stained_glass_yellow_red to orange_stained_glass'
+  );
+  assert.ok(
+    estateBlocks.some((b) => b.name === 'minecraft:magenta_stained_glass'),
+    'norman_estate must map rosette to magenta_stained_glass'
+  );
+
+  const normanManor = catalog.find((b) => b.id === 'norman_manor');
+  assert.ok(normanManor, 'Missing blueprint norman_manor');
+  const manorBlocks = normanManor.levels.flatMap((l) => l.blocks);
+  assert.equal(
+    manorBlocks.filter((b) => b.name === 'minecraft:stripped_oak_wood').length,
+    0,
+    'norman_manor must map timber_frame_stairs cleanly without stripped_oak_wood regression'
+  );
+  assert.ok(
+    manorBlocks.filter((b) => b.name === 'minecraft:oak_stairs').length >= 297,
+    'norman_manor must include mapped timber_frame_stairs as oak_stairs'
+  );
+
+  const normanCattlefarm = catalog.find((b) => b.id === 'norman_cattlefarm');
+  assert.ok(normanCattlefarm, 'Missing blueprint norman_cattlefarm');
+  const cattleLv0 = normanCattlefarm.levels.find((l) => Number(l.level) === 0);
+  assert.ok(cattleLv0, 'Missing norman_cattlefarm lv.0');
+  const legacySpawnCoords = new Set(['8,1,1', '12,1,1', '8,1,8', '12,1,8']);
+  assert.equal(
+    cattleLv0.blocks.some((b) => legacySpawnCoords.has(`${b.x},${b.y},${b.z}`) && b.name === 'minecraft:oak_planks'),
+    false,
+    'norman_cattlefarm must have zero mock_animal_spawn oak_planks regressions'
+  );
 
   // Unit assertions for rotateBlockStateProps & transformLocalCoords
   const r1 = rotateBlockStateProps(
@@ -594,11 +665,23 @@ function checkClientAssetsAndShaders() {
     fs.readFileSync(optionsTxt, 'utf-8').includes('file/Millenaire_Heritage_1.21.11.zip'),
     'options.txt missing auto-enabled Millenaire_Heritage_1.21.11.zip'
   );
+  const paperGlobalCandidates = [
+    path.join(PROJECT_ROOT, 'paper_server_1.21.11', 'config', 'paper-global.yml'),
+    path.join(COMPANION_ROOT, 'paper_server_1.21.11', 'config', 'paper-global.yml'),
+  ];
+  const paperGlobalYml = paperGlobalCandidates.find((p) => fs.existsSync(p));
+  assert.ok(paperGlobalYml, 'Missing paper_server_1.21.11/config/paper-global.yml');
+  assert.match(
+    fs.readFileSync(paperGlobalYml, 'utf-8'),
+    /^\s*disable-noteblock-updates:\s*true\b/m,
+    'paper-global.yml must keep disable-noteblock-updates: true'
+  );
   return {
     irisBytes: fs.statSync(irisJar).size,
     resourcePackBytes: fs.statSync(rpZip).size,
     shader1Bytes: fs.statSync(shader1).size,
     shader2Bytes: fs.statSync(shader2).size,
+    disableNoteblockUpdates: true,
   };
 }
 

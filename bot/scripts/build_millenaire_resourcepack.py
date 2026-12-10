@@ -35,6 +35,9 @@ BLOCKS_JSON_PATH = (
     BOT_DIR / "node_modules" / "minecraft-data" / "minecraft-data" / "data" / "pc" / "1.21.11" / "blocks.json"
 )
 BLOCKS_REGISTRY_PATH = BOT_DIR / "blueprints" / "millenaire_blocks_registry.json"
+PLUGIN_BLOCKS_REGISTRY_PATH = (
+    MC_COMPANION_DIR / "paper_plugin_wand" / "src" / "main" / "resources" / "millenaire_blocks_registry.json"
+)
 FOODS_REGISTRY_PATH = BOT_DIR / "blueprints" / "millenaire_foods_registry.json"
 def resolve_default_resourcepack_out() -> pathlib.Path:
     for base in (MC_COMPANION_DIR / "开玩点这里", MC_COMPANION_DIR.parent / "开玩点这里"):
@@ -54,7 +57,7 @@ def resolve_default_resourcepack_out() -> pathlib.Path:
 
 RESOURCEPACK_OUT_PATH = resolve_default_resourcepack_out()
 
-# 35 Millénaire architectural full-cube blocks mapped to reserved powered note_block states
+# 36 Millénaire architectural full-cube blocks mapped to reserved powered note_block states
 BLOCK_SPECS: list[dict[str, str]] = [
     # banjo (1..9)
     {
@@ -329,7 +332,7 @@ BLOCK_SPECS: list[dict[str, str]] = [
         "sideTex": "gray_tiles",
         "frontTex": "gray_tiles",
     },
-    # iron_xylophone (1..8)
+    # iron_xylophone (1..9)
     {
         "id": "green_tiles",
         "zhName": "翡翠琉璃屋瓦",
@@ -409,6 +412,16 @@ BLOCK_SPECS: list[dict[str, str]] = [
         "topTex": "snow_brick",
         "sideTex": "snow_brick",
         "frontTex": "snow_brick",
+    },
+    {
+        "id": "sod_spruce",
+        "zhName": "因纽特云杉草皮墙",
+        "culture": "inuit",
+        "instrument": "iron_xylophone",
+        "note": "9",
+        "topTex": "minecraft:block/spruce_planks",
+        "sideTex": "sod_spruce",
+        "frontTex": "sod_spruce",
     },
 ]
 
@@ -548,11 +561,16 @@ def download_official_millenaire_jar(proxy: str = "") -> bytes:
     return data
 
 
+def resolve_block_texture_ref(tex: str) -> str:
+    """Resolve texture name to a namespaced Minecraft texture reference."""
+    return tex if ":" in tex else f"millenaire:block/{tex}"
+
+
 def build_block_model(spec: dict[str, str]) -> dict[str, Any]:
     """Build Minecraft 1.21.11 block model JSON dict for a Millénaire block."""
-    top_t = f"millenaire:block/{spec['topTex']}"
-    side_t = f"millenaire:block/{spec['sideTex']}"
-    front_t = f"millenaire:block/{spec['frontTex']}"
+    top_t = resolve_block_texture_ref(spec["topTex"])
+    side_t = resolve_block_texture_ref(spec["sideTex"])
+    front_t = resolve_block_texture_ref(spec["frontTex"])
     if top_t == side_t == front_t:
         return {
             "parent": "minecraft:block/cube_all",
@@ -594,7 +612,7 @@ def main() -> None:
     args = parse_args()
     out_path = args.out if args.out is not None else resolve_default_resourcepack_out()
     instruments, notes, powered_vals = load_note_block_states()
-    assert len(BLOCK_SPECS) == 35, f"Expected 35 block specs, got {len(BLOCK_SPECS)}"
+    assert len(BLOCK_SPECS) == 36, f"Expected 36 block specs, got {len(BLOCK_SPECS)}"
 
     foods = json.loads(FOODS_REGISTRY_PATH.read_text(encoding="utf-8"))
     assert len(foods) == 20, f"Expected 20 food specs, got {len(foods)}"
@@ -628,11 +646,13 @@ def main() -> None:
     with zipfile.ZipFile(io.BytesIO(jar_bytes), "r") as jar_zip:
         jar_names = set(jar_zip.namelist())
 
-        # Verify all textures exist in Millenaire jar
+        # Verify all textures exist in Millenaire jar (vanilla namespaced refs use client assets directly)
         needed_block_tex: set[str] = set()
         for spec in BLOCK_SPECS:
             for field in ("topTex", "sideTex", "frontTex"):
                 tex = spec[field]
+                if ":" in tex:
+                    continue
                 png_path = f"assets/millenaire/textures/block/{tex}.png"
                 assert png_path in jar_names, f"Missing block texture in jar: {png_path}"
                 needed_block_tex.add(tex)
@@ -643,8 +663,11 @@ def main() -> None:
 
         # Compute RGB & build registry
         for spec in BLOCK_SPECS:
-            side_png = jar_zip.read(f"assets/millenaire/textures/block/{spec['sideTex']}.png")
-            rgb = compute_png_avg_rgb(side_png)
+            if ":" in spec["sideTex"]:
+                rgb = [160, 140, 120]
+            else:
+                side_png = jar_zip.read(f"assets/millenaire/textures/block/{spec['sideTex']}.png")
+                rgb = compute_png_avg_rgb(side_png)
             blocks_registry.append(
                 {
                     "id": spec["id"],
@@ -662,8 +685,10 @@ def main() -> None:
 
         if not args.no_update_registry:
             reg_text = json.dumps(blocks_registry, ensure_ascii=False, indent=2)
-            if not BLOCKS_REGISTRY_PATH.exists() or BLOCKS_REGISTRY_PATH.read_text(encoding="utf-8") != reg_text:
-                BLOCKS_REGISTRY_PATH.write_text(reg_text, encoding="utf-8")
+            for reg_path in (BLOCKS_REGISTRY_PATH, PLUGIN_BLOCKS_REGISTRY_PATH):
+                reg_path.parent.mkdir(parents=True, exist_ok=True)
+                if not reg_path.exists() or reg_path.read_text(encoding="utf-8") != reg_text:
+                    reg_path.write_text(reg_text, encoding="utf-8")
 
         # Build note_block.json blockstates covering every 1.21.11 combination
         variants: dict[str, dict[str, str]] = {}
@@ -684,7 +709,7 @@ def main() -> None:
                     "min_format": [64, 0],
                     "max_format": [99, 0],
                     "supported_formats": [64, 99],
-                    "description": "Millénaire Heritage 1.21.11 (35 Blocks + 20 Foods)",
+                    "description": "Millénaire Heritage 1.21.11 (36 Blocks + 20 Foods)",
                 }
             }
             out_zip.writestr("pack.mcmeta", json.dumps(pack_mcmeta, ensure_ascii=False, indent=2))

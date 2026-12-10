@@ -30,6 +30,22 @@ Write-Host "=================================================" -ForegroundColor 
 Write-Host "   MC 1.21.11 私服 + Gatekeeper + 猫猫 Bot 启动中" -ForegroundColor Magenta
 Write-Host "=================================================" -ForegroundColor Magenta
 
+# 保护千年村庄自定义方块 (note_block)：确保 Paper 全局禁用音符盒邻居更新
+$paperGlobalYml = Join-Path $paperDir "config\paper-global.yml"
+if (Test-Path $paperGlobalYml) {
+    $utf8NoBom = [System.Text.UTF8Encoding]::new($false)
+    $ymlContent = [System.IO.File]::ReadAllText($paperGlobalYml, $utf8NoBom)
+    if ($ymlContent -match '(?m)^(\s*disable-noteblock-updates:\s*)false\b') {
+        $updatedYml = [System.Text.RegularExpressions.Regex]::Replace(
+            $ymlContent,
+            '(?m)^(\s*disable-noteblock-updates:\s*)false\b',
+            '${1}true'
+        )
+        [System.IO.File]::WriteAllText($paperGlobalYml, $updatedYml, $utf8NoBom)
+        Write-Host "[配置保护] 已将 paper-global.yml 中 disable-noteblock-updates 修正为 true (保护千年村庄自定义方块)" -ForegroundColor Green
+    }
+}
+
 # 1. 启动 Paper 1.21.11 私服
 if (Test-TcpPort "127.0.0.1" 25565) {
     Write-Host "[1/3] Paper 1.21.11 私服已在运行 (127.0.0.1:25565)" -ForegroundColor Green

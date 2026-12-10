@@ -558,5 +558,21 @@
       244,
       244
     ]
+  },
+  {
+    "id": "sod_spruce",
+    "zhName": "因纽特云杉草皮墙",
+    "culture": "inuit",
+    "instrument": "iron_xylophone",
+    "note": "9",
+    "powered": "true",
+    "topTex": "minecraft:block/spruce_planks",
+    "sideTex": "sod_spruce",
+    "frontTex": "sod_spruce",
+    "rgb": [
+      124,
+      90,
+      56
+    ]
   }
 ]
