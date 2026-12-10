@@ -6,7 +6,7 @@ import { Vec3 } from 'vec3';
 import { gotoWithAbort, collectNearbyDrops, equipBestToolForBlock } from './macros.js';
 
 const { goals } = pathfinderPkg;
-const { GoalNear } = goals;
+const { GoalNear, GoalBlock } = goals;
 
 const RARE_FISHING_ITEMS = new Set([
   'enchanted_book',
@@ -216,6 +216,63 @@ export function scoreOpenWaterSpot(bot, pos) {
   return (isTreasureGrade ? 50 : 0) + waterNeighbors3x3 * 3 + waterNeighbors5x5 + deepCenter * 10;
 }
 
+
+function isDryStandablePos(bot, pos) {
+  if (!bot || !pos) return false;
+  const floor = bot.blockAt(pos.offset(0, -1, 0));
+  const feet = bot.blockAt(pos);
+  const head = bot.blockAt(pos.offset(0, 1, 0));
+  if (!floor || floor.boundingBox !== 'block') return false;
+  const badFloor = new Set(['water', 'lava', 'cactus', 'magma_block', 'campfire', 'soul_campfire', 'sweet_berry_bush', 'powder_snow']);
+  if (badFloor.has(floor.name)) return false;
+  const okAir = (b) => !b || b.name === 'air' || b.name === 'cave_air' || b.name === 'void_air' || (b.boundingBox === 'empty' && b.name !== 'water' && b.name !== 'lava');
+  return okAir(feet) && okAir(head);
+}
+
+function isBotStandingInWater(bot) {
+  if (!bot?.entity?.position) return false;
+  if (bot.entity.isInWater) return true;
+  const feet = bot.blockAt(bot.entity.position.floored());
+  const below = bot.blockAt(bot.entity.position.floored().offset(0, -1, 0));
+  return feet?.name === 'water' || below?.name === 'water';
+}
+
+/** 从候选开阔水面附近寻找干燥、非水下、视线可抛竿的岸边站立格 */
+export function findDryShoreSpot(bot, openWaterPositions) {
+  if (!bot || !Array.isArray(openWaterPositions) || !openWaterPositions.length) return null;
+  const origin = bot.entity?.position || openWaterPositions[0];
+  let best = null;
+  let bestScore = -Infinity;
+
+  // 检查排名靠前的水面点位附近 1..5 格内的干燥岸边
+  const candidates = openWaterPositions.slice(0, 20);
+  for (const wPos of candidates) {
+    const wScore = scoreOpenWaterSpot(bot, wPos);
+    for (let dx = -5; dx <= 5; dx++) {
+      for (let dz = -5; dz <= 5; dz++) {
+        const horizDist = Math.hypot(dx, dz);
+        if (horizDist < 1.5 || horizDist > 5.5) continue;
+        for (let dy = 0; dy <= 2; dy++) {
+          const standPos = wPos.offset(dx, dy, dz);
+          if (!isDryStandablePos(bot, standPos)) continue;
+          // 确保水面与站位之间不会被高墙挡住拋竿
+          const mid = standPos.offset(-dx * 0.5, 1, -dz * 0.5).floored();
+          const midBlk = bot.blockAt(mid);
+          if (midBlk && midBlk.boundingBox === 'block') continue;
+
+          const walkDist = standPos.distanceTo(origin);
+          const totalScore = wScore - walkDist * 1.4 - Math.abs(horizDist - 3.0) * 2.5 - dy * 1.5;
+          if (totalScore > bestScore) {
+            bestScore = totalScore;
+            best = { shorePos: standPos, waterPos: wPos };
+          }
+        }
+      }
+    }
+  }
+  return best;
+}
+
 /**
  * 执行一轮自动钓鱼（默认钓 maxCasts 杆），自动走到水边岸上、甩杆、等待吸取掉落物。
  * 若钓到附魔书、附魔弓/钓竿、命名牌、鹦鹉螺壳或鞍，立即触发 onRareLoot 回调唤醒模型报喜！
@@ -248,20 +305,43 @@ export async function runFishingChore(bot, { maxCasts = 5, onRareLoot, signal } 
       return scoreB - scoreA;
     });
   }
-  const waterBlock = openWaterPositions.length > 0 ? bot.blockAt(openWaterPositions[0]) : null;
+  const shorePlan = findDryShoreSpot(bot, openWaterPositions);
+  const waterBlock = shorePlan
+    ? bot.blockAt(shorePlan.waterPos)
+    : (openWaterPositions.length > 0 ? bot.blockAt(openWaterPositions[0]) : null);
 
   if (!waterBlock || !waterBlock.position) {
     console.log('[Chore:fish] 附近 28 格没有露天水域，跳过钓鱼');
     return { ok: false, reason: 'no_water', casts: 0, rares: [] };
   }
 
-  // 如果距离水域超过 4 格，先走到水边岸上
-  if (bot.entity.position.distanceTo(waterBlock.position) > 4.5) {
+  const moveToShore = async () => {
+    if (shorePlan?.shorePos) {
+      const sp = shorePlan.shorePos;
+      if (bot.entity.position.distanceTo(sp) > 1.2 || isBotStandingInWater(bot)) {
+        await gotoWithAbort(bot, new GoalBlock(sp.x, sp.y, sp.z), {
+          allowClearFoliage: false,
+          canOpenDoors: true,
+          allowParkour: true,
+          timeoutMs: 8000,
+          thinkTimeout: 1500,
+          searchRadius: 36,
+          stuckTimeoutMs: 2600,
+          signal,
+        });
+      }
+    } else if (bot.entity.position.distanceTo(waterBlock.position) > 5.0) {
+      await moveNear(bot, waterBlock.position, 4, signal);
+    }
+  };
+
+  // 站在干燥岸边方块上钓鱼（绝不走入深水中心）
+  if (isBotStandingInWater(bot) || (shorePlan?.shorePos && bot.entity.position.distanceTo(shorePlan.shorePos) > 1.6) || (!shorePlan && bot.entity.position.distanceTo(waterBlock.position) > 5.0)) {
     try {
-      await moveNear(bot, waterBlock.position, 3, signal);
+      await moveToShore();
     } catch (err) {
       if (err.name === 'AbortError') throw err;
-      console.log('[Chore:fish] 前往水边寻路失败:', err.message);
+      console.log('[Chore:fish] 前往干燥岸边寻路失败:', err.message);
       return { ok: false, reason: 'path_failed', casts: 0, rares: [] };
     }
   }
@@ -277,6 +357,9 @@ export async function runFishingChore(bot, { maxCasts = 5, onRareLoot, signal } 
       break;
     }
 
+    if (isBotStandingInWater(bot) && shorePlan?.shorePos) {
+      await moveToShore().catch(() => {});
+    }
     await bot.equip(activeRod, 'hand');
     await bot.lookAt(waterBlock.position.offset(0.5, 0.35, 0.5), true);
 
