@@ -142,7 +142,19 @@ def deploy_to_dirs(opener, url: str, fname: str, out_dirs: list[Path], label: st
         print(f"[CPM] 部署完成并校验通过: {dest}")
 
 
-def merge_json_file(path: Path, updates: dict, dry_run: bool, label: str):
+def deep_merge_dict(target: dict, updates: dict) -> bool:
+    changed = False
+    for k, v in updates.items():
+        if isinstance(v, dict) and isinstance(target.get(k), dict):
+            if deep_merge_dict(target[k], v):
+                changed = True
+        elif target.get(k) != v:
+            target[k] = v
+            changed = True
+    return changed
+
+
+def merge_json_file(path: Path, updates: dict, dry_run: bool, label: str, remove_keys: tuple[str, ...] = ()):
     existing = {}
     if path.is_file():
         try:
@@ -151,10 +163,10 @@ def merge_json_file(path: Path, updates: dict, dry_run: bool, label: str):
                 existing = parsed
         except Exception:
             existing = {}
-    changed = False
-    for k, v in updates.items():
-        if existing.get(k) != v:
-            existing[k] = v
+    changed = deep_merge_dict(existing, updates)
+    for rk in remove_keys:
+        if rk in existing:
+            del existing[rk]
             changed = True
     if not changed and path.is_file():
         print(f"[CPM] 配置已就绪，无需修改 ({label}): {path}")
@@ -168,21 +180,28 @@ def merge_json_file(path: Path, updates: dict, dry_run: bool, label: str):
 
 
 def configure_cpm_safety_and_skins(client_mods_dirs: list[Path], server_plugins_dir: Path, dry_run: bool):
-    # 1. 客户端 config/cpm.json：默认 MEDIUM 档位限制 maxCubeCount=256，会拦截 485~577 方块的 3D 猫娘模型；
-    #    放宽至 low (maxCubeCount=1024, maxTex=512) 即可正常渲染两套高精 3D 皮肤与全部 13 组动画
+    # 1. 客户端 config/cpm.json：CPM 实际读取 globalSettings.safetyProfile（默认 medium 限制 maxCubeCount=256），
+    #    设为 low (maxCubeCount=1024, maxTex=512) 即可正常渲染两套 485~577 方块 3D 猫娘模型与全部 13 组动画
     for mods_dir in client_mods_dirs:
         if mods_dir.name.lower() == "mods":
             cfg_path = mods_dir.parent / "config" / "cpm.json"
-            merge_json_file(cfg_path, {"safetyProfile": "low"}, dry_run, "客户端安全档位")
+            merge_json_file(
+                cfg_path,
+                {"globalSettings": {"safetyProfile": "low"}},
+                dry_run,
+                "客户端全局安全档位",
+                remove_keys=("safetyProfile",),
+            )
 
-    # 2. 服务端 plugins/CustomizablePlayerModels/cpm.json：同步推荐 low 安全档位，并预写入当前默认 3D 模型 Base64
+    # 2. 服务端 plugins/CustomizablePlayerModels/cpm.json：同步推荐 low 安全档位（精确键名 serverRecommendSafetySettings）
     if server_plugins_dir.name.lower() == "plugins":
         srv_cfg = server_plugins_dir / "CustomizablePlayerModels" / "cpm.json"
         merge_json_file(
             srv_cfg,
-            {"safetyProfile": "low", "recommendSafetySettings": True},
+            {"safetyProfile": "low", "serverRecommendSafetySettings": True},
             dry_run,
             "服务端推荐安全档位",
+            remove_keys=("recommendSafetySettings",),
         )
         # 同时同步两套导出好的 .b64 皮肤到 plugins/GeminiVillageWand/cpm_skins/（作为内置资源的外部覆盖备份）
         assets_cpm = REPO_ROOT / "assets" / "cpm"
