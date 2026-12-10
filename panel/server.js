@@ -128,6 +128,12 @@ function isEnvFlagEnabled(val, defaultVal = true) {
   return !['0', 'false', 'no', 'off'].includes(String(val).trim().toLowerCase());
 }
 
+function resolveSkinVariant(env) {
+  const raw = String(env?.CPM_SKIN_VARIANT || '').trim().toLowerCase();
+  if (['kimono', 'starry_dress', 'vanilla'].includes(raw)) return raw;
+  return isEnvFlagEnabled(env?.CPM_3D_SKIN_ENABLED, false) ? 'kimono' : 'vanilla';
+}
+
 let cachedWandCatalog = null;
 function getWandCatalogSummaries() {
   if (cachedWandCatalog) return cachedWandCatalog;
@@ -247,7 +253,8 @@ function buildPublicConfig(env) {
     offlineChoreMaxMinutes: Number(env.OFFLINE_CHORE_MAX_MINUTES ?? 60),
     voiceHearDistance: Number(env.VOICE_HEAR_MAX_DISTANCE || 20),
     buildStepDelayMs: Number(env.BUILD_STEP_DELAY_MS || 140),
-    cpm3dSkinEnabled: isEnvFlagEnabled(env.CPM_3D_SKIN_ENABLED, false),
+    cpm3dSkinEnabled: resolveSkinVariant(env) !== 'vanilla',
+    cpmSkinVariant: resolveSkinVariant(env),
     backupOrder: env.BACKUP_API_ORDER || 'deepseek,glm,gemini,custom',
     backups,
     ttsConfig: buildPublicTtsConfig(env),
@@ -318,7 +325,9 @@ const server = http.createServer(async (req, res) => {
   }
 
   if (req.method === 'GET' && urlPath === '/api/cpm_preview.png') {
-    const cpmPrev = path.join(PROJECT_ROOT, 'assets', 'cpm', 'gemini_cat_cpm_preview.png');
+    const variant = String(urlObj.searchParams.get('variant') || resolveSkinVariant(loadFreshEnv())).toLowerCase();
+    const fileName = variant === 'starry_dress' ? 'gemini_cat_starry_dress_preview.png' : 'gemini_cat_cpm_preview.png';
+    const cpmPrev = path.join(PROJECT_ROOT, 'assets', 'cpm', fileName);
     if (fs.existsSync(cpmPrev)) {
       res.writeHead(200, { 'Content-Type': 'image/png', 'Cache-Control': 'no-cache' });
       fs.createReadStream(cpmPrev).pipe(res);
@@ -330,11 +339,13 @@ const server = http.createServer(async (req, res) => {
   }
 
   if (req.method === 'GET' && urlPath === '/api/cpm_model.cpmproject') {
-    const cpmProj = path.join(PROJECT_ROOT, 'assets', 'cpm', 'gemini_cat_model.cpmproject');
+    const variant = String(urlObj.searchParams.get('variant') || resolveSkinVariant(loadFreshEnv())).toLowerCase();
+    const fileName = variant === 'starry_dress' ? 'gemini_cat_starry_dress.cpmproject' : 'gemini_cat_model.cpmproject';
+    const cpmProj = path.join(PROJECT_ROOT, 'assets', 'cpm', fileName);
     if (fs.existsSync(cpmProj)) {
       res.writeHead(200, {
         'Content-Type': 'application/octet-stream',
-        'Content-Disposition': 'attachment; filename="gemini_cat_model.cpmproject"',
+        'Content-Disposition': `attachment; filename="${fileName}"`,
         'Cache-Control': 'no-cache',
       });
       fs.createReadStream(cpmProj).pipe(res);
@@ -668,18 +679,29 @@ const server = http.createServer(async (req, res) => {
 
   if (req.method === 'POST' && urlPath === '/api/skin_mode') {
     const body = await readBody(req);
-    const enabled = Boolean(body?.enabled);
-    updateEnvFile({ CPM_3D_SKIN_ENABLED: enabled ? 'true' : 'false' });
-    const fwd = await forwardBotPost('/skin/mode', { enabled }, 6000);
+    let variant = String(body?.variant || '').trim().toLowerCase();
+    if (!['kimono', 'starry_dress', 'vanilla'].includes(variant)) {
+      variant = body?.enabled ? 'kimono' : 'vanilla';
+    }
+    const enabled = variant !== 'vanilla';
+    updateEnvFile({
+      CPM_3D_SKIN_ENABLED: enabled ? 'true' : 'false',
+      CPM_SKIN_VARIANT: variant,
+    });
+    const fwd = await forwardBotPost('/skin/mode', { enabled, variant }, 6000);
+    const msgMap = {
+      kimono: '已切换为【3D 星空和服】猫娘皮肤（可下载 gemini_cat_model.cpmproject 导入 CPM）',
+      starry_dress: '已切换为【3D 设定星空裙】猫娘皮肤（可下载 gemini_cat_starry_dress.cpmproject 导入 CPM）',
+      vanilla: '已回退为【原版 2D Slim】猫娘皮肤（在线时已自动发送 /cpm setskin -r 还原）',
+    };
     res.writeHead(200);
     res.end(
       JSON.stringify({
         ok: true,
         cpm3dSkinEnabled: enabled,
+        cpmSkinVariant: variant,
         appliedLive: Boolean(fwd.reachable && fwd.data?.ok),
-        message: enabled
-          ? '已开启 3D 立体猫娘皮肤模式（需客户端安装 CPM 并在编辑器应用 gemini_cat_model.cpmproject）'
-          : '已关闭 3D 皮肤并切回原先的 2D Slim 猫娘皮肤',
+        message: msgMap[variant],
       })
     );
     return;
