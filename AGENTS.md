@@ -1,7 +1,7 @@
 # AGENTS.md — AI Agent 全自动一键部署指南（MC GeminiCat Companion）
 
 > **给接手部署的 AI Coding Agent（Antigravity / Claude Code / Codex / Cursor 等）**：
-> 当用户要求你“自动部署本项目”时，你的最终交付目标**不是**只跑完 `npm install`，而是要帮用户把**本地 Paper 1.21.11 私服 + 便携 Java 21 + 服务端插件（含编译 `GeminiVillageWand.jar`）+ HMCL 启动器 + 8 个 Fabric 1.21.11 Mod（含 Iris 光影引擎）+ 预调优光影包（Complementary Unbound + BSL）+ 千年村庄资源包 + 紫发猫娘皮肤 + MediaPipe 门控 + GeminiCat Bot + 3D 桌面控制面板**全部配好，并在项目目录下生成一个干净的 **`开玩点这里/`** 文件夹（`setup.ps1` 已自动生成其中的快捷 `.bat`，仓库根目录也自带 `0_GeminiCat控制面板.bat`），让用户最终只需按编号双击即可开玩！
+> 当用户要求你“自动部署本项目”时，你的最终交付目标**不是**只跑完 `npm install`，而是要帮用户把**本地 Paper 1.21.11 私服 + 便携 Java 21 + 服务端插件（含编译 `GeminiVillageWand.jar`）+ HMCL 启动器 + 8 个 Fabric 1.21.11 Mod（含 Iris 光影引擎）+ 预调优光影包（Complementary Unbound + BSL）+ 千年村庄资源包 + 紫发猫娘双 3D 立体皮肤（CPM：星空和服 & 设定星空裙）+ 原版 2D 皮肤回退 + 12 套互动表情 + 下界/鞘翅/劳逸结合系统 + MediaPipe 门控 + GeminiCat Bot + 3D 桌面控制面板**全部配好，并在项目目录下生成一个干净的 **`开玩点这里/`** 文件夹（`setup.ps1` 已自动生成其中的快捷 `.bat`，仓库根目录也自带 `0_GeminiCat控制面板.bat`），让用户最终只需按编号双击即可开玩！
 
 ---
 
@@ -31,7 +31,7 @@ $REPO_ROOT/
 │   ├── 开玩说明.txt                   # 极简开玩与 0ms 快捷指令速查卡
 │   └── .minecraft/
 │       ├── servers.dat               # 预设好 127.0.0.1「GeminiCat 猫猫陪伴私服」
-│       ├── mods/                     # 已校验完整的 8 个 Fabric 1.21.11 客户端 Mod（含 Sodium + Iris）
+│       ├── mods/                     # 已校验完整的 Fabric 1.21.11 客户端 Mod（含 Sodium + Iris + 可选 CustomPlayerModels）
 │       ├── config/iris.properties    # 预激活 Complementary Unbound 光影配置
 │       ├── resourcepacks/            # Millenaire_Heritage_1.21.11.zip（35 特色方块 + 20 美食贴图）
 │       └── shaderpacks/              # ComplementaryUnbound_*.zip（+流畅预设 .txt）与 BSL_*.zip 备用
@@ -42,7 +42,7 @@ $REPO_ROOT/
 │   ├── server.properties             # online-mode=false, 127.0.0.1, RCON 本地关服等
 │   ├── permissions.yml               # 默认开放 Essentials tpa/home/back/trash 与 chestsort
 │   ├── start_paper_server.ps1        # 自动调用便携 Java 21 (-Xms2G -Xmx4G) 与本机代理
-│   └── plugins/                      # EssentialsX, SkinsRestorer, ChestSort, BackpackPlus, GeminiVillageWand.jar (+ 可选 voicechat-bukkit-2.6.27.jar)
+│   └── plugins/                      # EssentialsX, SkinsRestorer, ChestSort, BackpackPlus, GeminiVillageWand.jar (+ 可选 CustomPlayerModels 插件 & voicechat-bukkit-2.6.27.jar)
 └── (仓库自带的 bot/, gatekeeper/, panel/, paper_plugin_wand/, models/, setup.ps1, .env ...)
 ```
 
@@ -76,7 +76,7 @@ $REPO_ROOT/
      ```powershell
      powershell -ExecutionPolicy Bypass -File paper_plugin_wand/build_plugin.ps1
      ```
-     自动将 `paper_plugin_wand/` 编译输出到 `paper_server_1.21.11/plugins/GeminiVillageWand.jar`。该插件除营造权杖、41 套建筑、防爆驱离苦力怕与诺曼商铺补货外，还会在**本机回环私服玩家及 `GeminiCat` 进服时自动授予 OP 与执行 `/tpauto <player> on`**（由 `autoOpLocalPlayers=true` 控制，可通过 `/millprotect autoop <on|off>` 开关），并在开服时自动执行 `minecraft:gamerule minecraft:players_sleeping_percentage 1`（同时通过 `TimeSkipEvent` 与 `setSleepingIgnored` 防止有人类玩家在线且未睡觉时被 Bot 误跳夜）。
+     自动将 `paper_plugin_wand/` 编译输出到 `paper_server_1.21.11/plugins/GeminiVillageWand.jar`。该插件除营造权杖、41 套建筑、防爆驱离苦力怕、诺曼商铺补货及 **12 套头顶表情气泡/粒子/CPM 骨骼动画联动（`/geminicat_emote` 自动桥接 `/cpm animate`）**外，还会在**本机回环私服玩家及 `GeminiCat` 进服时自动授予 OP 与执行 `/tpauto <player> on`**（由 `autoOpLocalPlayers=true` 控制，可通过 `/millprotect autoop <on|off>` 开关），并在开服时自动执行 `minecraft:gamerule minecraft:players_sleeping_percentage 1`（同时通过 `TimeSkipEvent` 与 `setSleepingIgnored` 防止有人类玩家在线且未睡觉时被 Bot 误跳夜）。
    - **可选 `voicechat-bukkit-2.6.27.jar`**：如需 3D 近距离语音，从 Modrinth 下载 Simple Voice Chat Paper 服务端 `voicechat-bukkit-2.6.27.jar` 放入 `plugins/`。
 4. **写入关键服务端配置**：
    - `eula.txt`：`eula=true`
@@ -144,7 +144,17 @@ $REPO_ROOT/
         - `LIGHTSHAFT_QUALI_DEFINE=1`（低档丁达尔体积光柱）
         - `GENERATED_NORMALS=true`（自动法线贴图，让原版与千年村庄建筑方块拥有立体微凹凸质感）
    - 交付时告知用户快捷键：进游戏按 **`K`** 随时一键开/关光影，按 **`O`** 打开 Iris 光影菜单切换 Complementary / BSL 或微调画质。
-8. **在 `开玩点这里/` 生成 3 个一键 `.bat` 脚本与 `开玩说明.txt`**：
+8. **部署双 3D 立体猫娘皮肤（CustomPlayerModels / CPM，可选但强烈推荐）**：
+   - 运行内置脚本一键从 Modrinth 拉取 Fabric 1.21.11 客户端 CPM Mod（到 `开玩点这里/.minecraft/mods/`）与 Paper 服务端 CPM 插件（自动识别 `paper_server_1.21.11/plugins/`）：
+     ```powershell
+     .\gatekeeper\.venv\Scripts\python.exe bot\scripts\setup_cpm.py
+     ```
+     （如有代理追加 `--proxy http://127.0.0.1:7890`；若 HMCL 启用了版本隔离，同步复制 CPM 客户端 Mod 到 `.minecraft/versions/1.21.11-Fabric/mods/`。）
+   - 仓库 `assets/cpm/` 已内置两套基于开源资源包 [车万女仆·狐梦伴岁 (BV1ax1XzNEHV)](https://www.bilibili.com/video/BV1ax1XzNEHV) 专业拓扑定制的 3D 模型（均含 13 组动画：待机 + 12 套带眼睑/眉毛/嘴型/手势/猫耳/细猫尾的互动表情，**无需安装车万女仆 Mod**）：
+     - `assets/cpm/gemini_cat_model.cpmproject`：**3D 星空和服猫娘**（604 节点）
+     - `assets/cpm/gemini_cat_starry_dress.cpmproject`：**3D 设定星空裙猫娘**（512 节点）
+   - 控制面板左侧卡片已支持 **🌸 3D 星空和服 / ✨ 3D 设定星空裙 / 🐱 原版 2D 皮肤** 一键三态切换（持久化到 `.env` 的 `CPM_SKIN_VARIANT`，切回原版时自动发 `/cpm setskin -r` 还原）及两套 `.cpmproject` 独立下载。
+9. **在 `开玩点这里/` 生成 3 个一键 `.bat` 脚本与 `开玩说明.txt`**：
    - 注意：`setup.ps1` 第 `[8/8]` 步现在会自动在 `开玩点这里/` 生成并刷新这 3 个 `.bat` 脚本（无 BOM UTF-8，双路径兼容 `..\` 与 `..\mc-gemini-companion\`），且仓库根目录本身已自带 `0_GeminiCat控制面板.bat`：
      - `0_GeminiCat控制面板.bat`：调用 `launch_panel.ps1`
      - `1_启动私服与猫猫Bot.bat`：调用 `launch_everything.ps1`
@@ -156,9 +166,11 @@ $REPO_ROOT/
 ## 3. 端到端实机验收标准（全部通过再交付用户）
 
 1. **Gatekeeper 实测**：`GET http://127.0.0.1:8765/health` 返回 `model_loaded: true`。
-2. **控制面板实测**：`panel/server.js` 启动后，`GET http://127.0.0.1:8780/`、`GET /api/skin.png`、`GET /api/dashboard` 全部 200。
+2. **控制面板实测**：`panel/server.js` 启动后，`GET http://127.0.0.1:8780/`、`GET /api/skin.png`、`GET /api/cpm_preview.png?variant=kimono`、`GET /api/cpm_preview.png?variant=starry_dress`、`GET /api/cpm_model.cpmproject?variant=starry_dress`、`GET /api/dashboard` 全部 200。
 3. **私服 + 猫猫冷启动实测**：
-   - 4 个插件全部无报错启用；
+   - 服务端插件（含最新编译的 `GeminiVillageWand.jar` 及可选 CPM 插件）全部无报错启用；
+   - 验证 `/geminicat_emote GeminiCat happy 45` 正常显示头顶气泡与粒子（装有 CPM 时同步触发 3D 表情动作）；
+   - 确认下界安全守护（`netherSurvival.js`）、鞘翅飞行（`elytraFlight.js`）与拟人化 1 小时工作/10 分钟离线休息（`restScheduler.js`）模块正常加载无报错；
    - `GeminiCat` 以 `1.21.11` 协议成功入服，且 `bot.players['GeminiCat'].skinData` 为目标 Slim 皮肤；
    - `gamerule minecraft:players_sleeping_percentage` 确认为 `1`；
    - 运行 `stop_everything.ps1` 验证通过 RCON `save-all` + `stop` 优雅存档并退出（无残留 `java.exe` / `node.exe` / `uvicorn`）。
