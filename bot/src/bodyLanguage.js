@@ -13,6 +13,34 @@ function randRange(min, max) {
   return min + Math.random() * (max - min);
 }
 
+/**
+ * 12 组移植自酒狐素材与原案的情景表情动作定义：
+ * - 自动联动 Paper /geminicat_emote（头顶 TextDisplay 气泡 + 粒子）与 CPM 3D 骨骼动画
+ * - 同时在 Mineflayer 端执行对应头部关键帧与身体节奏
+ */
+export const EMOTE_PRESETS = Object.freeze({
+  happy: { durationTicks: 50, kind: 'nod_happy', source: 'watchtheletter:got_complimented' },
+  starry: { durationTicks: 55, kind: 'celebrate_jump', source: 'original_concept:starry' },
+  shy: { durationTicks: 55, kind: 'shy_lookdown', source: 'original_concept:shy' },
+  sing: { durationTicks: 65, kind: 'sway_sing', source: 'original_concept:sing' },
+  question: { durationTicks: 55, kind: 'tilt_question', source: 'qusetion:啊_问号' },
+  beg: { durationTicks: 50, kind: 'beg_hop', source: 'plsdtlmg:beg' },
+  offer: { durationTicks: 50, kind: 'offer_swing', source: '交易:这个呢' },
+  clean_ears: { durationTicks: 55, kind: 'clean_ears', source: 'daliy_action:cleaning_right_ears' },
+  cry: { durationTicks: 65, kind: 'crouch_cry', source: 'diu_diao_le:cry' },
+  angry: { durationTicks: 50, kind: 'angry_shake', source: 'daliy_action:angry' },
+  illness: { durationTicks: 60, kind: 'dizzy_illness', source: 'illness:illness' },
+  sleepy: { durationTicks: 70, kind: 'sleepy_nod', source: 'restScheduler:sleepy' },
+});
+
+const SUPPORTED_EVENTS = new Set([
+  'nod',
+  'shake',
+  'celebrate',
+  'sneak_greet',
+  ...Object.keys(EMOTE_PRESETS),
+]);
+
 export function attachBodyLanguage(bot, opts = {}) {
   const {
     ownerUsername = '',
@@ -31,6 +59,8 @@ export function attachBodyLanguage(bot, opts = {}) {
   let nextGlanceAt = Date.now() + randRange(4000, 9000);
   let lastSneakGreetAt = 0;
   let lastCrouchReplyAt = 0;
+  let lastEmoteCmdAt = 0;
+  let nextIdleCuteAt = Date.now() + randRange(35000, 70000);
   let lastJoinAt = 0;
   let wasOwnerFar = true;
 
@@ -190,15 +220,110 @@ export function attachBodyLanguage(bot, opts = {}) {
     });
   }
 
+  function dispatchServerEmote(emoteId, durationTicks = 55) {
+    if (!bot?.username || typeof bot.chat !== 'function') return;
+    const now = Date.now();
+    if (now - lastEmoteCmdAt < 1000) return;
+    lastEmoteCmdAt = now;
+    try {
+      bot.chat(`/geminicat_emote ${bot.username} ${emoteId} ${durationTicks}`);
+    } catch {
+      // ignore if disconnected
+    }
+  }
+
+  async function performEmotePreset(emoteId) {
+    const preset = EMOTE_PRESETS[emoteId];
+    if (!preset) return false;
+    dispatchServerEmote(emoteId, preset.durationTicks);
+
+    return await runGesture(async (canContinue) => {
+      const baseYaw = bot.entity.yaw ?? 0;
+      const basePitch = Math.max(-0.5, Math.min(0.5, bot.entity.pitch ?? 0));
+
+      const lookSeq = async (steps, delayMs = 150) => {
+        for (const [dy, dp] of steps) {
+          if (!canContinue()) break;
+          const nextPitch = Math.max(-1.35, Math.min(1.35, basePitch + dp));
+          try {
+            await bot.look(baseYaw + dy, nextPitch, true);
+          } catch {
+            break;
+          }
+          await sleep(delayMs);
+        }
+      };
+
+      switch (preset.kind) {
+        case 'nod_happy':
+          await lookSeq([[0, -0.22], [0.08, 0.14], [-0.08, -0.2], [0, 0]], 115);
+          break;
+        case 'celebrate_jump':
+          for (let i = 0; i < 2; i++) {
+            if (!canContinue()) break;
+            bot.setControlState('jump', true);
+            await sleep(160);
+            bot.setControlState('jump', false);
+            await sleep(360);
+          }
+          break;
+        case 'shy_lookdown':
+          await lookSeq([[0.18, 0.35], [-0.18, 0.42], [0.12, 0.35], [0, 0.1]], 180);
+          break;
+        case 'sway_sing':
+          await lookSeq([[0.28, -0.08], [-0.28, -0.08], [0.24, -0.12], [-0.24, -0.06], [0, 0]], 220);
+          break;
+        case 'tilt_question':
+          await lookSeq([[0.32, -0.14], [0.35, -0.16], [0, 0]], 380);
+          break;
+        case 'beg_hop':
+          bot.setControlState('jump', true);
+          await sleep(140);
+          bot.setControlState('jump', false);
+          await lookSeq([[0.18, -0.18], [-0.18, -0.18], [0, 0]], 160);
+          break;
+        case 'offer_swing':
+          try { bot.swingArm?.('right'); } catch {}
+          await lookSeq([[0, -0.12], [0, 0.08], [0, 0]], 150);
+          break;
+        case 'clean_ears':
+          try { bot.swingArm?.('right'); } catch {}
+          await lookSeq([[-0.26, 0.18], [-0.32, 0.24], [-0.22, 0.16], [0, 0]], 210);
+          break;
+        case 'crouch_cry':
+          bot.setControlState('sneak', true);
+          await lookSeq([[0.12, 0.55], [-0.12, 0.58], [0.08, 0.52], [0, 0.2]], 260);
+          bot.setControlState('sneak', false);
+          break;
+        case 'angry_shake':
+          await lookSeq([[0.42, -0.05], [-0.42, -0.05], [0.34, -0.05], [-0.34, -0.05], [0, 0]], 85);
+          break;
+        case 'dizzy_illness':
+          await lookSeq([[0.25, 0.32], [-0.25, 0.38], [0.15, 0.35], [0, 0.12]], 260);
+          break;
+        case 'sleepy_nod':
+          await lookSeq([[0, 0.48], [0, 0.18], [0, 0.55], [0, 0.2]], 340);
+          break;
+        default:
+          break;
+      }
+    });
+  }
+
   async function executeEvent(eventName) {
+    if (EMOTE_PRESETS[eventName]) {
+      return await performEmotePreset(eventName);
+    }
     switch (eventName) {
       case 'nod':
         return await performNod();
       case 'shake':
         return await performShake();
       case 'celebrate':
+        dispatchServerEmote('starry', 55);
         return await performCelebrate();
       case 'sneak_greet':
+        dispatchServerEmote('happy', 45);
         return await performSneakGreet();
       default:
         return false;
@@ -207,7 +332,7 @@ export function attachBodyLanguage(bot, opts = {}) {
 
   function trigger(eventName) {
     if (stopped || !isEnabled()) return false;
-    if (!['nod', 'shake', 'celebrate', 'sneak_greet'].includes(eventName)) return false;
+    if (!SUPPORTED_EVENTS.has(eventName)) return false;
 
     if (isStrictlyIdle() && !performingGesture) {
       pendingTrigger = null;
@@ -321,6 +446,14 @@ export function attachBodyLanguage(bot, opts = {}) {
       }
     } else {
       wasOwnerFar = true;
+    }
+
+    if (now >= nextIdleCuteAt && now - lastEyeTrackAt >= 3000) {
+      nextIdleCuteAt = now + randRange(45000, 95000);
+      const idlePool = ['clean_ears', 'sing', 'question'];
+      const pickedEmote = idlePool[Math.floor(Math.random() * idlePool.length)];
+      executeEvent(pickedEmote).catch(() => {});
+      return;
     }
 
     if (now >= nextGlanceAt && now - lastEyeTrackAt >= 2500) {

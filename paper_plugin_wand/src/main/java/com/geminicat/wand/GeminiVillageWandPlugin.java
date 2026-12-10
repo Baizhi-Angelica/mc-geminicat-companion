@@ -33,6 +33,7 @@ import org.bukkit.entity.EnderDragon;
 import org.bukkit.entity.Entity;
 import org.bukkit.entity.Item;
 import org.bukkit.entity.Player;
+import org.bukkit.entity.TextDisplay;
 import org.bukkit.entity.Wither;
 import org.bukkit.event.Event;
 import org.bukkit.event.EventHandler;
@@ -174,6 +175,8 @@ public final class GeminiVillageWandPlugin extends JavaPlugin implements Listene
     private final List<MillFoodDef> millFoods = new ArrayList<>();
 
     private final Map<UUID, PreviewState> activePreviews = new ConcurrentHashMap<>();
+    private final Map<UUID, TextDisplay> activeEmoteDisplays = new ConcurrentHashMap<>();
+    private final Map<UUID, BukkitTask> activeEmoteTasks = new ConcurrentHashMap<>();
     private final Set<UUID> demolishModePlayers = ConcurrentHashMap.newKeySet();
     private final Map<UUID, List<BlueprintSummary>> playerGuiLayouts = new ConcurrentHashMap<>();
     private final Map<UUID, Integer> playerGuiPages = new ConcurrentHashMap<>();
@@ -253,6 +256,14 @@ public final class GeminiVillageWandPlugin extends JavaPlugin implements Listene
             clearPreviewState(state);
         }
         activePreviews.clear();
+        for (BukkitTask t : activeEmoteTasks.values()) {
+            if (t != null) t.cancel();
+        }
+        activeEmoteTasks.clear();
+        for (TextDisplay td : activeEmoteDisplays.values()) {
+            if (td != null && td.isValid()) td.remove();
+        }
+        activeEmoteDisplays.clear();
         demolishModePlayers.clear();
         playerGuiLayouts.clear();
         playerGuiPages.clear();
@@ -279,11 +290,165 @@ public final class GeminiVillageWandPlugin extends JavaPlugin implements Listene
         if ("millmarvel".equals(cmdName)) {
             return handleMillMarvelCommand(sender, args);
         }
+        if ("geminicat_emote".equals(cmdName)) {
+            return handleGeminiCatEmoteCommand(sender, args);
+        }
         if (!(sender instanceof Player player)) {
             sender.sendMessage("Only players can use /wand.");
             return true;
         }
         giveWandIfMissing(player, true);
+        return true;
+    }
+
+    private boolean handleGeminiCatEmoteCommand(CommandSender sender, String[] args) {
+        if (args.length < 2) {
+            return true;
+        }
+        Player target = Bukkit.getPlayerExact(args[0]);
+        if (target == null || !target.isOnline()) {
+            return true;
+        }
+        String emoteId = args[1].toLowerCase(Locale.ROOT).trim();
+        int durationTicks = 55;
+        if (args.length >= 3) {
+            try {
+                durationTicks = Math.max(20, Math.min(140, Integer.parseInt(args[2])));
+            } catch (NumberFormatException ignored) {
+                durationTicks = 55;
+            }
+        }
+
+        String bubbleText;
+        Particle particle = null;
+        int particleCount = 6;
+        switch (emoteId) {
+            case "happy" -> {
+                bubbleText = "§d^ω^ §c♡";
+                particle = Particle.HEART;
+            }
+            case "starry" -> {
+                bubbleText = "§e★§dω§e★";
+                particle = Particle.END_ROD;
+                particleCount = 10;
+            }
+            case "shy" -> {
+                bubbleText = "§d⁄(⁄ ⁄•⁄ω⁄•⁄ ⁄)⁄";
+                particle = Particle.CHERRY_LEAVES;
+                particleCount = 8;
+            }
+            case "sing" -> {
+                bubbleText = "§b♪ §d~ §e♫";
+                particle = Particle.NOTE;
+                particleCount = 6;
+            }
+            case "question" -> {
+                bubbleText = "§e§l?";
+                particle = Particle.ENCHANT;
+                particleCount = 6;
+            }
+            case "beg" -> {
+                bubbleText = "§d✨ §f(=^･ω･^=) §d✨";
+                particle = Particle.HEART;
+                particleCount = 5;
+            }
+            case "offer" -> {
+                bubbleText = "§6🎁 §e这个给你喵~";
+                particle = Particle.END_ROD;
+                particleCount = 8;
+            }
+            case "clean_ears" -> {
+                bubbleText = "§d(=^･ω･^=)";
+                particle = Particle.CHERRY_LEAVES;
+                particleCount = 4;
+            }
+            case "cry" -> {
+                bubbleText = "§bT_T";
+                particle = Particle.SPLASH;
+                particleCount = 10;
+            }
+            case "angry" -> {
+                bubbleText = "§c💢";
+                particle = Particle.ANGRY_VILLAGER;
+                particleCount = 6;
+            }
+            case "illness" -> {
+                bubbleText = "§7💫";
+                particle = Particle.SMOKE;
+                particleCount = 8;
+            }
+            case "sleepy" -> {
+                bubbleText = "§bZzz...";
+                particle = Particle.CAMPFIRE_COSY_SMOKE;
+                particleCount = 4;
+            }
+            default -> {
+                bubbleText = "§d^ω^";
+                particle = Particle.HEART;
+            }
+        }
+
+        UUID uid = target.getUniqueId();
+        BukkitTask prevTask = activeEmoteTasks.remove(uid);
+        if (prevTask != null) {
+            prevTask.cancel();
+        }
+        TextDisplay prevDisplay = activeEmoteDisplays.remove(uid);
+        if (prevDisplay != null && prevDisplay.isValid()) {
+            prevDisplay.remove();
+        }
+
+        Location spawnLoc = target.getLocation().add(0.0, 2.35, 0.0);
+        TextDisplay display = target.getWorld().spawn(spawnLoc, TextDisplay.class, td -> {
+            td.setText(bubbleText);
+            td.setBillboard(Display.Billboard.CENTER);
+            td.setSeeThrough(false);
+            td.setShadowed(true);
+            td.setBackgroundColor(Color.fromARGB(135, 36, 30, 68));
+            td.setPersistent(false);
+        });
+        activeEmoteDisplays.put(uid, display);
+
+        if (particle != null) {
+            target.getWorld().spawnParticle(
+                    particle,
+                    target.getLocation().add(0.0, 1.85, 0.0),
+                    particleCount,
+                    0.45, 0.35, 0.45, 0.02
+            );
+        }
+
+        // 方案二自动双联动：若服务端已安装 CustomPlayerModels 插件，同步触发 CPM 3D 骨骼与表情动画
+        if (Bukkit.getPluginManager().getPlugin("CustomPlayerModels") != null
+                || Bukkit.getPluginManager().getPlugin("CPM") != null) {
+            try {
+                Bukkit.dispatchCommand(Bukkit.getConsoleSender(), "cpm animate " + target.getName() + " " + emoteId);
+            } catch (Exception ignored) {
+                // ignore if CPM animation name not yet loaded
+            }
+        }
+
+        final int maxSteps = Math.max(1, durationTicks / 2);
+        BukkitTask followTask = new BukkitRunnable() {
+            int step = 0;
+
+            @Override
+            public void run() {
+                step++;
+                if (!target.isOnline() || !display.isValid() || step >= maxSteps) {
+                    if (display.isValid()) {
+                        display.remove();
+                    }
+                    activeEmoteDisplays.remove(uid, display);
+                    activeEmoteTasks.remove(uid);
+                    cancel();
+                    return;
+                }
+                double bob = Math.sin(step * 0.35) * 0.06;
+                display.teleport(target.getLocation().add(0.0, 2.35 + bob, 0.0));
+            }
+        }.runTaskTimer(this, 2L, 2L);
+        activeEmoteTasks.put(uid, followTask);
         return true;
     }
 

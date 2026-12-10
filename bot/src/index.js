@@ -226,6 +226,13 @@ const FAST_COMMANDS = {
   cancel_build: new Set(['取消建造', '停止建造']),
   gift_food: new Set(['送吃的', '给牛肚', '给炖肉', '做好吃的', '投喂']),
   look_scene: new Set(['看看', '看看这个', '好看吗', '风景怎么样', '看看我盖的']),
+  emote_beg: new Set(['卖萌', '撒娇', '卖个萌', '贴贴']),
+  emote_shy: new Set(['害羞', '脸红', '好可爱', '真可爱']),
+  emote_starry: new Set(['星星眼', '哇塞', '厉害']),
+  emote_sing: new Set(['哼歌', '唱歌', '开心']),
+  emote_question: new Set(['歪头', '问号', '？']),
+  emote_cry: new Set(['委屈', '哭哭']),
+  emote_angry: new Set(['生气', '气鼓鼓']),
 };
 
 // 玩家关键进度欢呼词（命中时自然庆祝并把里程碑记入长期记忆）
@@ -1370,6 +1377,27 @@ function startBotSession() {
           signal,
         })
       );
+    } else if (intent === 'emote_beg') {
+      bodyLanguage?.trigger('beg');
+      safeChat('喵呜~ 主人摸摸头嘛 (=^･ω･^=)');
+    } else if (intent === 'emote_shy') {
+      bodyLanguage?.trigger('shy');
+      safeChat('呜哇突然夸人家会害羞的啦喵 ⁄(⁄ ⁄•⁄ω⁄•⁄ ⁄)⁄');
+    } else if (intent === 'emote_starry') {
+      bodyLanguage?.trigger('starry');
+      safeChat('哇啊啊星星眼模式启动 ★ω★');
+    } else if (intent === 'emote_sing') {
+      bodyLanguage?.trigger('sing');
+      safeChat('啦啦啦~ 今天也是元气满满的一天喵 ♪');
+    } else if (intent === 'emote_question') {
+      bodyLanguage?.trigger('question');
+      safeChat('嗯？怎么啦主人喵？');
+    } else if (intent === 'emote_cry') {
+      bodyLanguage?.trigger('cry');
+      safeChat('呜呜呜人家好委屈喵 T_T');
+    } else if (intent === 'emote_angry') {
+      bodyLanguage?.trigger('angry');
+      safeChat('哼！猫猫气鼓鼓啦，哄不好那种喵！');
     } else if (intent === 'look_scene') {
       const ownerPos =
         actor && bot.players?.[actor]?.entity?.position
@@ -1466,6 +1494,7 @@ function startBotSession() {
         restMins === 10
           ? DEFAULT_REST_REMINDER_MESSAGE
           : `连续忙活一小时啦喵~ 主人也记得喝点水、看看远处放松一下眼睛哦！猫猫先回家休息 ${restMins} 分钟，一会儿再回来陪你~`;
+      bodyLanguage?.trigger('sleepy');
       safeChat(reminder, { allowDuringRest: true });
 
       if (baseState.getHome()) {
@@ -2851,6 +2880,9 @@ function startBotSession() {
   bot.on('entityHurt', (entity) => {
     if (entity === bot.entity) {
       lastHurtAt = Date.now();
+      if ((bot.health ?? 20) <= 10) {
+        bodyLanguage?.trigger('illness');
+      }
     }
   });
 

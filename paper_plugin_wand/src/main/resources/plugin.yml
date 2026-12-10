@@ -29,6 +29,10 @@ commands:
     description: 查看末影龙里程碑与诺曼巴黎圣母院奇观权杖状态（只读）
     usage: /millmarvel [status]
     permission: geminicat.millmarvel.use
+  geminicat_emote:
+    description: 触发 GeminiCat 头顶表情气泡、粒子与 CPM 3D 骨骼动作联动
+    usage: /geminicat_emote <bot> <emoteId> [durationTicks]
+    permission: geminicat.emote.use
 permissions:
   geminicat.wand.use:
     description: Allow using the GeminiCat village wand
@@ -48,3 +52,6 @@ permissions:
   geminicat.millmarvel.use:
     description: Allow viewing Ender Dragon Notre Dame marvel milestone status
     default: true
+  geminicat.emote.use:
+    description: Allow triggering GeminiCat emote bubbles and CPM animations
+    default: op
