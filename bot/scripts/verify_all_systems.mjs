@@ -56,6 +56,7 @@ import {
   DEFAULT_REST_REMINDER_MESSAGE,
 } from '../src/restScheduler.js';
 import { giftMillenaireFood } from '../src/millenaireFoods.js';
+import { EMOTE_PRESETS } from '../src/bodyLanguage.js';
 import * as choresMod from '../src/chores.js';
 import {
   normalizeEchoText,
@@ -1789,6 +1790,22 @@ function checkRestCycleAndStability() {
   return { ok: true, completedRestCount: rc.getStatus().completedRestCount };
 }
 
+function checkEmoteAndCpmAssets() {
+  const requiredEmotes = [
+    'happy', 'starry', 'shy', 'sing', 'question', 'beg',
+    'offer', 'clean_ears', 'cry', 'angry', 'illness', 'sleepy',
+  ];
+  for (const id of requiredEmotes) {
+    assert.ok(EMOTE_PRESETS[id], `Missing EMOTE_PRESETS entry: ${id}`);
+  }
+  const cpmDir = path.join(PROJECT_ROOT, 'assets', 'cpm');
+  for (const fname of ['gemini_cat_cpm_texture.png', 'gemini_cat_model.cpmproject', 'gemini_cat_cpm_preview.png', 'README.md']) {
+    const full = path.join(cpmDir, fname);
+    assert.ok(fs.existsSync(full) && fs.statSync(full).size > 200, `Missing CPM asset: ${fname}`);
+  }
+  return { ok: true, emotesCount: requiredEmotes.length };
+}
+
 async function main() {
   const report = { ok: true, checks: {} };
   try {
@@ -1806,6 +1823,7 @@ async function main() {
     report.checks.coreSkillOptimizations = checkCoreSkillOptimizations();
     report.checks.netherAndElytraSystems = await checkNetherAndElytraSystems();
     report.checks.restCycleAndStability = checkRestCycleAndStability();
+    report.checks.emoteAndCpmAssets = checkEmoteAndCpmAssets();
     report.checks.giftTeleportAndBack = await checkGiftTeleportAndBack();
     report.checks.pluggableTts = await checkPluggableTtsProvider();
     report.checks.backupApiProviders = await checkBackupApiProviders();
