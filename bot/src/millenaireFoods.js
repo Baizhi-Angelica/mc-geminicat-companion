@@ -337,7 +337,7 @@ export async function giftMillenaireFood(
     await bot.toss(latestItem.type, latestItem.metadata ?? null, latestItem.count);
   }
 
-  bodyLanguage?.trigger?.('nod');
+  bodyLanguage?.trigger?.('offer');
   recordFoodMemory(`亲手向 ${owner.name} 投喂了「${food.zhName}」×${count}`);
   say?.(buildWarmGiftLine(food, { reason, buildingName }));
 

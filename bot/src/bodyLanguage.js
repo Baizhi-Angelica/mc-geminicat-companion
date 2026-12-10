@@ -60,6 +60,8 @@ export function attachBodyLanguage(bot, opts = {}) {
   let lastSneakGreetAt = 0;
   let lastCrouchReplyAt = 0;
   let lastEmoteCmdAt = 0;
+  let lastAutoBegAt = 0;
+  let lastNightSleepyAt = 0;
   let nextIdleCuteAt = Date.now() + randRange(35000, 70000);
   let lastJoinAt = 0;
   let wasOwnerFar = true;
@@ -334,13 +336,22 @@ export function attachBodyLanguage(bot, opts = {}) {
     if (stopped || !isEnabled()) return false;
     if (!SUPPORTED_EVENTS.has(eventName)) return false;
 
+    // Paper 头顶表情气泡 + CPM 3D 骨骼表情动画绝不抢占行走/战斗/挖掘控制，因此无论是否空闲都立刻触发！
+    if (EMOTE_PRESETS[eventName]) {
+      dispatchServerEmote(eventName, EMOTE_PRESETS[eventName].durationTicks);
+    } else if (eventName === 'celebrate') {
+      dispatchServerEmote('starry', 55);
+    } else if (eventName === 'sneak_greet') {
+      dispatchServerEmote('happy', 45);
+    }
+
     if (isStrictlyIdle() && !performingGesture) {
       pendingTrigger = null;
       executeEvent(eventName).catch(() => {});
       return true;
     }
 
-    // 若当前正在收尾挖掘/钓鱼等短动作，缓存短暂延迟动作待空闲后立刻补跳/点头
+    // 若当前正在收尾挖掘/钓鱼等短动作，缓存短暂延迟动作待空闲后补齐肢体动作
     const ttlMs = eventName === 'celebrate' ? 8000 : 2500;
     pendingTrigger = { eventName, expiresAt: Date.now() + ttlMs };
     return true;
@@ -448,9 +459,32 @@ export function attachBodyLanguage(bot, opts = {}) {
       wasOwnerFar = true;
     }
 
+    // 近距离看到主人拿着美食/鱼/蛋糕/钻石，或猫猫肚子饿了 -> 卖萌讨食 (beg)
+    if (ownerEnt?.position && now - lastAutoBegAt >= 65000) {
+      const dOwner = ownerEnt.position.distanceTo(botPos);
+      const heldName = String(ownerEnt.heldItem?.name || '').toLowerCase();
+      const temptingItem = /(cake|cookie|cod|salmon|cooked_|beef|porkchop|chicken|mutton|apple|berry|bread|pie|diamond|emerald|nether_star)/.test(heldName);
+      const hungryNearOwner = dOwner <= 6 && (bot.food ?? 20) <= 12;
+      if ((dOwner <= 4.5 && temptingItem) || hungryNearOwner) {
+        lastAutoBegAt = now;
+        executeEvent('beg').catch(() => {});
+        return;
+      }
+    }
+
+    // 深夜空闲犯困打盹 (sleepy)
+    const tod = bot.time?.timeOfDay ?? 0;
+    if (tod >= 13000 && tod <= 22800 && now - lastNightSleepyAt >= 90000 && now - lastEyeTrackAt >= 4000) {
+      lastNightSleepyAt = now;
+      executeEvent('sleepy').catch(() => {});
+      return;
+    }
+
+    // 平时闲置自主萌态：理耳朵 / 哼歌(晴天偏高) / 好奇歪头
     if (now >= nextIdleCuteAt && now - lastEyeTrackAt >= 3000) {
       nextIdleCuteAt = now + randRange(45000, 95000);
-      const idlePool = ['clean_ears', 'sing', 'question'];
+      const isSunnyDay = Boolean(bot.time?.isDay) && !bot.isRaining;
+      const idlePool = isSunnyDay ? ['clean_ears', 'sing', 'sing', 'question'] : ['clean_ears', 'sing', 'question'];
       const pickedEmote = idlePool[Math.floor(Math.random() * idlePool.length)];
       executeEvent(pickedEmote).catch(() => {});
       return;
