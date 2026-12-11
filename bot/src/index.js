@@ -214,12 +214,13 @@ const FAST_COMMANDS = {
   report_status: new Set(['背包', '状态', 'bag', 'status', '包']),
   deposit_chest: new Set(['存箱子', '存东西', '放箱子', 'store']),
   place_torch: new Set(['插火把', '点亮', 'torch']),
-  toggle_guard: new Set(['护卫', '保护我', '打怪', 'guard']),
+  toggle_guard: new Set(['护卫', '保护我', '打怪', 'guard', 'fight']),
   go_sleep: new Set(['睡觉', 'sleep']),
   set_home: new Set(['设家', '定家', '安家', 'sethome']),
   go_home: new Set(['回家', '回基地', 'home']),
   go_back: new Set(['回去', 'back']),
-  mine_wood: new Set(['砍树', '砍点树', '砍木头', 'kanshu', 'chop', 'wood']),
+  mine_wood: new Set(['砍树', '砍点树', '砍木头', 'kanshu', 'chop', 'wood', 'tree']),
+  mine_ore: new Set(['挖矿', '去挖矿', '采矿', 'wakuang', 'mine']),
   give_wand: new Set(['权杖', '给权杖', '营造权杖', '村杖', 'wand']),
   upgrade_building: new Set(['升级建筑', '升级房子', 'upgrade']),
   pause_build: new Set(['暂停建造', '暂停施工']),
@@ -366,6 +367,7 @@ function startBotSession() {
   let activeTaskController = null;
   let activeTaskLabel = null;
   let activePlan = null;
+  let continuousWork = null;
   let threatLoopBusy = false;
   let deathRecoveryPromise = null;
   let interruptedBuildResumeAfter = 0;
@@ -479,7 +481,10 @@ function startBotSession() {
     return Boolean(getOnlineOwnerName());
   }
 
-  function cancelActiveTask({ preserveBuild = true } = {}) {
+  function cancelActiveTask({ preserveBuild = true, preserveContinuous = false } = {}) {
+    if (!preserveContinuous) {
+      continuousWork = null;
+    }
     if (preserveBuild && millenaireBuilder?.getStatus?.()?.building) {
       millenaireBuilder.pauseBuild({ reason: 'interrupted' });
     }
@@ -656,6 +661,322 @@ function startBotSession() {
         isBusy = false;
       }
     }
+  }
+
+  const CONTINUOUS_STACK_TARGET = 64;
+  const MINE_YIELD_ITEMS = new Set([
+    'coal',
+    'raw_iron',
+    'raw_copper',
+    'raw_gold',
+    'diamond',
+    'emerald',
+    'redstone',
+    'lapis_lazuli',
+    'quartz',
+    'amethyst_shard',
+    'coal_ore',
+    'deepslate_coal_ore',
+    'iron_ore',
+    'deepslate_iron_ore',
+    'copper_ore',
+    'deepslate_copper_ore',
+    'gold_ore',
+    'deepslate_gold_ore',
+    'cobblestone',
+    'cobbled_deepslate',
+  ]);
+  const FISH_YIELD_ITEMS = new Set([
+    'cod',
+    'salmon',
+    'tropical_fish',
+    'pufferfish',
+    'cooked_cod',
+    'cooked_salmon',
+  ]);
+  const SOFT_SKIPPABLE_STEP_REASONS = new Set([
+    'no_mature_crops',
+    'no_water',
+    'no_hostiles',
+    'no_breedable_animals_or_food',
+    'nothing_to_store',
+    'already_bright',
+  ]);
+
+  function countInventoryLogs() {
+    let total = 0;
+    for (const it of bot.inventory?.items?.() ?? []) {
+      if (it?.name && (it.name.endsWith('_log') || it.name.endsWith('_stem'))) {
+        total += Number(it.count || 0);
+      }
+    }
+    return total;
+  }
+
+  function countInventoryMineYield() {
+    let total = 0;
+    for (const it of bot.inventory?.items?.() ?? []) {
+      if (it?.name && MINE_YIELD_ITEMS.has(it.name)) {
+        total += Number(it.count || 0);
+      }
+    }
+    return total;
+  }
+
+  function countInventoryFish() {
+    let total = 0;
+    for (const it of bot.inventory?.items?.() ?? []) {
+      if (it?.name && FISH_YIELD_ITEMS.has(it.name)) {
+        total += Number(it.count || 0);
+      }
+    }
+    return total;
+  }
+
+  async function finishContinuousStackAndGoHome(mode, announceMsg, count, signal) {
+    continuousWork = null;
+    if (announceMsg && isOwnerOnline()) {
+      safeChat(announceMsg);
+    }
+    bodyLanguage?.trigger('celebrate');
+    ctx.pushOutcome(`[完成] 持续${mode}达成一组(${count}/${CONTINUOUS_STACK_TARGET})并回家整理`);
+    if (signal?.aborted) return;
+    if (baseState.getHome()) {
+      const homeRes = await goHomeMacro(bot, { baseState });
+      if (homeRes?.ok && !signal?.aborted) {
+        await new Promise((r) => setTimeout(r, 700));
+        if (!signal?.aborted) {
+          await depositMacro(bot, { radius: 24, baseState, signal }).catch(() => {});
+        }
+      }
+    }
+  }
+
+  async function runContinuousWorkMode(mode, actor, { silentStart = false } = {}) {
+    guardMode = false;
+    const label = `continuous:${mode}`;
+    const modeInfo = {
+      mode,
+      actor: actor || getOnlineOwnerName() || OWNER_USERNAME,
+      targetStack: CONTINUOUS_STACK_TARGET,
+      startedAt: Date.now(),
+    };
+
+    return await runExclusiveTask(label, async (signal) => {
+      continuousWork = modeInfo;
+      try {
+        if (mode === 'tree') {
+          const woodRadius = getWoodSearchRadius();
+          if (!silentStart && isOwnerOnline()) {
+            safeChat('收到！我去持续砍树啦，砍满一组（64个）就自动回家收拾家务喵~（发 stop 或 home 可随时叫停）');
+          }
+          let emptyBatches = 0;
+          while (!signal.aborted) {
+            const curLogs = countInventoryLogs();
+            modeInfo.currentCount = curLogs;
+            if (curLogs >= CONTINUOUS_STACK_TARGET) {
+              await finishContinuousStackAndGoHome(
+                'tree',
+                '主人主人，我已经砍一组木头啦，先回家收拾家务~',
+                curLogs,
+                signal
+              );
+              return { ok: true, completedStack: true, count: curLogs };
+            }
+            const freeSlots = typeof bot.inventory?.emptySlotCount === 'function'
+              ? bot.inventory.emptySlotCount()
+              : 10;
+            if (freeSlots <= 0 && curLogs < CONTINUOUS_STACK_TARGET) {
+              if (isOwnerOnline()) {
+                safeChat(`背包塞满啦（当前 ${curLogs} 个原木），我先回家存一下箱子再继续喵~`);
+              }
+              if (baseState.getHome()) {
+                await goHomeMacro(bot, { baseState });
+                await new Promise((r) => setTimeout(r, 600));
+                if (!signal.aborted) {
+                  await depositMacro(bot, { radius: 24, baseState, signal }).catch(() => {});
+                }
+              }
+              break;
+            }
+            const batchNeed = Math.min(16, Math.max(4, CONTINUOUS_STACK_TARGET - curLogs));
+            const res = await mineMacro(bot, {
+              target: 'log',
+              count: batchNeed,
+              maxDistance: woodRadius,
+              onRareMine: () => bodyLanguage?.trigger('celebrate'),
+              signal,
+            });
+            if (signal.aborted) break;
+            const afterLogs = countInventoryLogs();
+            modeInfo.currentCount = afterLogs;
+            if (afterLogs >= CONTINUOUS_STACK_TARGET) {
+              await finishContinuousStackAndGoHome(
+                'tree',
+                '主人主人，我已经砍一组木头啦，先回家收拾家务~',
+                afterLogs,
+                signal
+              );
+              return { ok: true, completedStack: true, count: afterLogs };
+            }
+            if (!res?.ok || !res.mined) {
+              emptyBatches += 1;
+              if (emptyBatches >= 2) {
+                if (isOwnerOnline()) {
+                  safeChat(
+                    afterLogs > 0
+                      ? `附近 ${woodRadius} 格内暂时没有更多可砍的树啦，目前背包有 ${afterLogs} 个原木，我先停下等你指令喵~`
+                      : `附近 ${woodRadius} 格内好像找不到能走过去的树呀~`
+                  );
+                }
+                bodyLanguage?.trigger('shake');
+                break;
+              }
+            } else {
+              emptyBatches = 0;
+            }
+          }
+          return { ok: true, count: countInventoryLogs() };
+        }
+
+        if (mode === 'mine') {
+          if (!silentStart && isOwnerOnline()) {
+            safeChat('收到！进入持续挖矿模式，挖满一组（64个矿石/圆石）就自动回家存箱子喵~（发 stop 或 home 可随时叫停）');
+          }
+          const targetOrder = ['coal', 'iron', 'copper', 'gold', 'diamond', 'stone'];
+          let emptySweeps = 0;
+          while (!signal.aborted) {
+            const curYield = countInventoryMineYield();
+            modeInfo.currentCount = curYield;
+            if (curYield >= CONTINUOUS_STACK_TARGET) {
+              await finishContinuousStackAndGoHome(
+                'mine',
+                '主人主人，我已经挖够一组矿石啦，先回家收拾家务~',
+                curYield,
+                signal
+              );
+              return { ok: true, completedStack: true, count: curYield };
+            }
+            let minedThisSweep = 0;
+            for (const target of targetOrder) {
+              if (signal.aborted) break;
+              const nowYield = countInventoryMineYield();
+              modeInfo.currentCount = nowYield;
+              if (nowYield >= CONTINUOUS_STACK_TARGET) break;
+              const batchNeed = Math.min(16, Math.max(4, CONTINUOUS_STACK_TARGET - nowYield));
+              const res = await mineMacro(bot, {
+                target,
+                count: batchNeed,
+                maxDistance: 48,
+                onRareMine: () => bodyLanguage?.trigger('celebrate'),
+                signal,
+              });
+              if (res?.mined > 0) {
+                minedThisSweep += res.mined;
+                break;
+              }
+            }
+            if (signal.aborted) break;
+            const afterYield = countInventoryMineYield();
+            modeInfo.currentCount = afterYield;
+            if (afterYield >= CONTINUOUS_STACK_TARGET) {
+              await finishContinuousStackAndGoHome(
+                'mine',
+                '主人主人，我已经挖够一组矿石啦，先回家收拾家务~',
+                afterYield,
+                signal
+              );
+              return { ok: true, completedStack: true, count: afterYield };
+            }
+            if (minedThisSweep === 0) {
+              emptySweeps += 1;
+              if (emptySweeps >= 1) {
+                if (isOwnerOnline()) {
+                  safeChat(
+                    afterYield > 0
+                      ? `附近 48 格内暂时找不到更多露天矿石/石头啦，目前背包有 ${afterYield} 个，先原地等你指令喵~`
+                      : '附近 48 格内暂时没有露天可挖的矿石或石头呀~'
+                  );
+                }
+                bodyLanguage?.trigger('shake');
+                break;
+              }
+            } else {
+              emptySweeps = 0;
+            }
+          }
+          return { ok: true, count: countInventoryMineYield() };
+        }
+
+        if (mode === 'fish') {
+          if (!silentStart && isOwnerOnline()) {
+            safeChat('收到！进入持续钓鱼模式，钓满一组（64条鱼）就自动回家收拾家务喵~（发 stop 或 home 可随时叫停）');
+          }
+          let emptyBatches = 0;
+          while (!signal.aborted) {
+            const curFish = countInventoryFish();
+            modeInfo.currentCount = curFish;
+            if (curFish >= CONTINUOUS_STACK_TARGET) {
+              await finishContinuousStackAndGoHome(
+                'fish',
+                '主人主人，我已经钓满一组鱼啦，先回家收拾家务~',
+                curFish,
+                signal
+              );
+              return { ok: true, completedStack: true, count: curFish };
+            }
+            const batchCasts = Math.min(8, Math.max(3, CONTINUOUS_STACK_TARGET - curFish));
+            const res = await runFishingChore(bot, {
+              maxCasts: batchCasts,
+              signal,
+              onRareLoot: async (loot) => {
+                bodyLanguage?.trigger('celebrate');
+                await wakeSlowPlanner({ type: 'rare_fishing_loot', loot });
+              },
+            });
+            if (signal.aborted) break;
+            const afterFish = countInventoryFish();
+            modeInfo.currentCount = afterFish;
+            if (afterFish >= CONTINUOUS_STACK_TARGET) {
+              await finishContinuousStackAndGoHome(
+                'fish',
+                '主人主人，我已经钓满一组鱼啦，先回家收拾家务~',
+                afterFish,
+                signal
+              );
+              return { ok: true, completedStack: true, count: afterFish };
+            }
+            if (res && !res.ok && res.reason === 'no_fishing_rod') {
+              if (isOwnerOnline()) {
+                safeChat('我背包里还没有钓竿呢，丢我一根钓竿就能继续钓啦~');
+              }
+              bodyLanguage?.trigger('shake');
+              break;
+            }
+            if (res && !res.ok && res.reason === 'no_water') {
+              if (isOwnerOnline()) {
+                safeChat('附近 28 格内好像没看到露天水域呀，带我去水边再发 fish 吧~');
+              }
+              bodyLanguage?.trigger('shake');
+              break;
+            }
+            if (!res?.ok) {
+              emptyBatches += 1;
+              if (emptyBatches >= 2) break;
+            } else {
+              emptyBatches = 0;
+            }
+          }
+          return { ok: true, count: countInventoryFish() };
+        }
+
+        return { ok: false, reason: 'unknown_continuous_mode' };
+      } finally {
+        if (continuousWork === modeInfo) {
+          continuousWork = null;
+        }
+      }
+    });
   }
 
   async function executeSingleStep(step, defaultSender, triggerEvent, signal) {
@@ -1076,7 +1397,21 @@ function startBotSession() {
     if (actionable.length === 1 && ['stop', 'follow', 'tpa', 'flee', 'sethome', 'home', 'back'].includes(actionable[0].action)) {
       cancelActiveTask();
       const res = await executeSingleStep(actionable[0], defaultSender, triggerEvent, null);
+      if (actionable[0].action === 'follow' && res?.ok) {
+        continuousWork = { mode: 'follow', actor: actionable[0].args?.player || defaultSender, startedAt: Date.now() };
+      }
       if (res?.keepBusy) isBusy = true;
+      return;
+    }
+
+    // 玩家在聊天里单独要求砍树时，自动走持续砍满一组（64个）流程，避免只砍 4 节就停
+    if (
+      triggerEvent?.type === 'chat' &&
+      actionable.length === 1 &&
+      actionable[0].action === 'mine' &&
+      isTreeMineTarget(actionable[0].args?.target || actionable[0].args?.block || 'log')
+    ) {
+      await runContinuousWorkMode('tree', defaultSender, { silentStart: Boolean(decision.say) });
       return;
     }
 
@@ -1105,6 +1440,11 @@ function startBotSession() {
           console.log(`[Plan] 执行步骤 ${i + 1}/${actionable.length}: ${step.action} ${JSON.stringify(step.args || {})}`);
           const res = await executeSingleStep(step, defaultSender, triggerEvent, signal);
           if (res && res.ok === false) {
+            if (SOFT_SKIPPABLE_STEP_REASONS.has(res.reason) && i < actionable.length - 1) {
+              stepLogs.push(`${step.action}:跳过(${res.reason})`);
+              console.log(`[Plan] 步骤 ${i + 1} (${step.action}) 无可执行目标 (${res.reason})，跳过并继续下一步`);
+              continue;
+            }
             allOk = false;
             stepLogs.push(`${step.action}:失败(${res.reason || 'err'})`);
             console.log(`[Plan] 步骤 ${i + 1} (${step.action}) 未完成 (${res.reason || 'failed'})，结束当前计划`);
@@ -1161,6 +1501,9 @@ function startBotSession() {
           step: `${activePlan.currentIndex + 1}/${activePlan.steps.length}`,
         };
       }
+      if (continuousWork) {
+        snap.continuousWork = { ...continuousWork };
+      }
       ctx.updateSnapshot(snap);
       const prompt = ctx.buildPlannerPrompt(triggerEvent);
       console.log(`[Planner] 唤醒慢规划层 (trigger=${triggerEvent.type}, mode=${snap.companionMode})...`);
@@ -1192,8 +1535,9 @@ function startBotSession() {
         smoothEnabled: featureFlags.smoothFollow,
         isSmoothEnabled: () => featureFlags.smoothFollow,
       })) {
+        continuousWork = { mode: 'follow', actor, startedAt: Date.now() };
         isBusy = true;
-        safeChat('来啦，我跟着你！');
+        safeChat('来啦，我会一直跟着你！（发 stop 或 home 结束跟随）');
       } else {
         safeChat('你离得有点远我看不到你呀，发个 tpwo 我直接传过去~');
         bodyLanguage?.trigger('shake');
@@ -1267,16 +1611,18 @@ function startBotSession() {
         bodyLanguage?.trigger('shake');
       }
     } else if (intent === 'toggle_guard') {
-      guardMode = !guardMode;
+      const explicitFight = String(meta?.message || '').trim().toLowerCase() === 'fight';
+      guardMode = explicitFight ? true : !guardMode;
       guardOwner = actor;
       if (guardMode) {
         cancelActiveTask();
+        continuousWork = { mode: 'guard', actor: guardOwner, startedAt: Date.now() };
         await equipBestArmor(bot, { preserveElytra: Boolean(elytraFlight?.getStatus?.()?.isFlying) });
         followMacro(bot, guardOwner, 3, {
           smoothEnabled: featureFlags.smoothFollow,
           isSmoothEnabled: () => featureFlags.smoothFollow,
         });
-        safeChat('护卫模式已开启！我会跟在你旁边帮打近身小怪（遇到苦力怕还是得一起跑哦）~');
+        safeChat('护卫战斗模式已开启！我会跟在你旁边自动迎敌（发 stop 或 home 结束）~');
       } else {
         cancelActiveTask();
         safeChat('已关闭护卫模式~');
@@ -1291,43 +1637,11 @@ function startBotSession() {
         bodyLanguage?.trigger('shake');
       }
     } else if (intent === 'start_fishing') {
-      safeChat('收到，我去水边甩两杆看看手气~');
-      const res = await runExclusiveTask('fish', (signal) =>
-        runFishingChore(bot, {
-          maxCasts: 5,
-          signal,
-          onRareLoot: async (loot) => {
-            bodyLanguage?.trigger('celebrate');
-            await wakeSlowPlanner({ type: 'rare_fishing_loot', loot });
-          },
-        })
-      );
-      if (res && !res.ok && res.reason === 'no_fishing_rod') {
-        safeChat('我背包里还没有钓竿呢，丢我一根钓竿就能去钓啦~');
-        bodyLanguage?.trigger('shake');
-      } else if (res && !res.ok && res.reason === 'no_water') {
-        safeChat('附近 28 格内好像没看到露天水域呀~');
-        bodyLanguage?.trigger('shake');
-      }
+      await runContinuousWorkMode('fish', actor);
     } else if (intent === 'mine_wood') {
-      const woodRadius = getWoodSearchRadius();
-      safeChat('收到，这就去附近砍点木头回来喵~');
-      const res = await runExclusiveTask('mine_wood', (signal) =>
-        mineMacro(bot, {
-          target: 'log',
-          count: 6,
-          maxDistance: woodRadius,
-          onRareMine: () => bodyLanguage?.trigger('celebrate'),
-          signal,
-        })
-      );
-      if (res && res.ok) {
-        safeChat(`砍回来 ${res.mined} 根原木并尽量捡干净啦~`);
-        bodyLanguage?.trigger('nod');
-      } else if (res && !res.ok) {
-        safeChat(`附近 ${woodRadius} 格内好像找不到能走过去的树呀~`);
-        bodyLanguage?.trigger('shake');
-      }
+      await runContinuousWorkMode('tree', actor);
+    } else if (intent === 'mine_ore') {
+      await runContinuousWorkMode('mine', actor);
     } else if (intent === 'give_wand') {
       if (!actor) {
         safeChat('我看不到你的玩家名呀，你在游戏里打 /wand 也能直接领营造权杖哦~');
@@ -1747,7 +2061,7 @@ function startBotSession() {
           }
         }
 
-        if (guardMode) return;
+        if (guardMode || continuousWork) return;
         if (activePlan || isBusy || isPlanning || bot.pathfinder.isMoving()) {
           if (activePlan) {
             console.log(

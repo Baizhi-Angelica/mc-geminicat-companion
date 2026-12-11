@@ -57,7 +57,7 @@ export class SandwichContextManager {
     const clean = String(summary || '').trim();
     if (!clean) return;
     this.recentOutcomes.push({ ts: new Date().toISOString(), summary: clean });
-    if (this.recentOutcomes.length > 5) {
+    if (this.recentOutcomes.length > 8) {
       this.recentOutcomes.shift();
     }
   }
@@ -75,8 +75,14 @@ export class SandwichContextManager {
       ? this.recentChat.map((c) => `[${c.sender}]: ${c.message}`).join('\n')
       : '(无近期对话)';
 
+    const nowMs = Date.now();
     const outcomeLines = this.recentOutcomes.length
-      ? this.recentOutcomes.map((o, i) => `${i + 1}. ${o.summary}`).join('\n')
+      ? this.recentOutcomes.map((o, i) => {
+          const tsMs = Date.parse(o.ts || '');
+          const agoSec = Number.isFinite(tsMs) ? Math.max(0, Math.round((nowMs - tsMs) / 1000)) : null;
+          const agoLabel = agoSec === null ? '' : agoSec < 60 ? `(${agoSec}秒前) ` : `(${Math.round(agoSec / 60)}分钟前) `;
+          return `${i + 1}. ${agoLabel}${o.summary}`;
+        }).join('\n')
       : '(暂无近期计划记录)';
 
     const snap = this.latestSnapshot || {};
@@ -96,6 +102,29 @@ export class SandwichContextManager {
     } else if (mode === 'owner_offline_chore') {
       dynamicHints.push(
         '【玩家暂离留守模式】玩家刚才玩过但暂时下线了，你在家安静帮他囤木头、种田、钓鱼、烧矿并存进共享箱子，把 say 保持为空字符串 ""（无人在线不用发公屏）！'
+      );
+    }
+    if (snap.env) {
+      const envGuards = [];
+      if (snap.env.hasOpenWater === false) {
+        envGuards.push('附近 28 格无露天水域，严禁规划 fish');
+      }
+      if (snap.env.matureCropCount === 0) {
+        envGuards.push('附近 24 格无成熟农作物，严禁规划 farm');
+      }
+      if (Array.isArray(snap.env.hasOres) && snap.env.hasOres.length === 0) {
+        envGuards.push('附近 24 格无露天矿石，勿盲目规划挖矿');
+      }
+      if (snap.env.hasLogs) {
+        envGuards.push(`附近有可砍伐原木（最近约 ${snap.env.nearestLogDist ?? '?'} 格），砍树建议一次砍够（例如 count:16 或持续砍至一整组）`);
+      }
+      if (envGuards.length) {
+        dynamicHints.push(`【当前环境可行性硬约束】${envGuards.join('；')}。请先核对 snapshot.env 和近期计划结果再决策，保持多步计划连贯，绝不重复规划刚失败的动作！`);
+      }
+    }
+    if (snap.continuousWork) {
+      dynamicHints.push(
+        `【当前持续工作模式】正在执行持续任务 ${JSON.stringify(snap.continuousWork)}，除非主人明确要求停止/回家/改做其他事，否则保持当前工作连贯！`
       );
     }
     if (snap.playerLookingAt) {
