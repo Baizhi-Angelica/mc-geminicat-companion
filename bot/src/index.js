@@ -700,6 +700,7 @@ function startBotSession() {
     'no_hostiles',
     'no_breedable_animals_or_food',
     'nothing_to_store',
+    'nothing_to_flatten',
     'already_bright',
   ]);
 
@@ -1000,7 +1001,8 @@ function startBotSession() {
           smoothEnabled: featureFlags.smoothFollow,
           isSmoothEnabled: () => featureFlags.smoothFollow,
         })) {
-          return { ok: true, keepBusy: true };
+          continuousWork = { mode: 'follow', actor: targetUser, startedAt: Date.now() };
+          return { ok: true };
         }
         if (triggerEvent?.type === 'chat') {
           safeChat('看不到你在哪儿，发个 tpwo 让我传过去吧~');
@@ -1400,7 +1402,6 @@ function startBotSession() {
       if (actionable[0].action === 'follow' && res?.ok) {
         continuousWork = { mode: 'follow', actor: actionable[0].args?.player || defaultSender, startedAt: Date.now() };
       }
-      if (res?.keepBusy) isBusy = true;
       return;
     }
 
@@ -1536,7 +1537,6 @@ function startBotSession() {
         isSmoothEnabled: () => featureFlags.smoothFollow,
       })) {
         continuousWork = { mode: 'follow', actor, startedAt: Date.now() };
-        isBusy = true;
         safeChat('来啦，我会一直跟着你！（发 stop 或 home 结束跟随）');
       } else {
         safeChat('你离得有点远我看不到你呀，发个 tpwo 我直接传过去~');
@@ -2845,7 +2845,8 @@ function startBotSession() {
         Boolean(activePlan) ||
         guardMode ||
         nightHomeStandby ||
-        isFollowActive(bot),
+        isFollowActive(bot) ||
+        Boolean(millenaireBuilder?.getStatus?.()?.building),
       getLastPlayerChatAt: () => lastPlayerChatAt,
       getOwnerName: () => getOnlineOwnerName() || OWNER_USERNAME,
     });
@@ -3038,6 +3039,12 @@ function startBotSession() {
 
         if ((bot.health ?? 0) <= 0 || bot.isSleeping) return;
 
+        const hazard = detectImmediateHazard(bot);
+        if (hazard) {
+          await executeLocalIntent('flee_danger', '', { reason: hazard.reason });
+          return;
+        }
+
         if (guardMode && !isBusy && !nightHomeStandby) {
           const guardAnchor = (guardOwner && bot.players[guardOwner]?.entity?.position) || bot.entity.position;
           const hasGuardThreat =
@@ -3086,15 +3093,9 @@ function startBotSession() {
           }))
           .sort((a, b) => a.dist - b.dist);
 
-        const hazard = detectImmediateHazard(bot);
         const hp = Math.round(bot.health ?? 20);
         const recentlyHurt = Date.now() - lastHurtAt <= 8000;
-        const realLowHp = hp <= 6 && (recentlyHurt || reachableHostiles.length > 0 || Boolean(hazard));
-
-        if (hazard) {
-          await executeLocalIntent('flee_danger', '', { reason: hazard.reason });
-          return;
-        }
+        const realLowHp = hp <= 6 && (recentlyHurt || reachableHostiles.length > 0);
 
         if (reachableHostiles.length === 0 && !realLowHp) {
           // 危险解除后，自动恢复因避险/自卫而临时中断的施工任务
@@ -3271,6 +3272,12 @@ function startBotSession() {
     ownerLeftAt = Date.now();
     offlineCapLogged = false;
     guardMode = false;
+    if (continuousWork && (continuousWork.mode === 'follow' || continuousWork.mode === 'guard')) {
+      continuousWork = null;
+    }
+    if (isFollowActive(bot)) {
+      stopFollowMacro(bot);
+    }
     console.log(`[Presence] 主人 ${player.username} 暂时下线，猫猫切换为看家留守杂活模式（上限 ${runtimeConfig.offlineChoreMaxMinutes} 分钟）`);
 
     if (!activePlan && baseState.getHome() && !nightHomeStandby) {

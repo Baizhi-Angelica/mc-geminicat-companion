@@ -705,8 +705,9 @@ export async function runFlattenChore(bot, { radius = 4, maxOps = 24, signal } =
     if (outOfDirt || filled >= maxFillOps) break;
   }
 
+  const ok = dug > 0 || filled > 0;
   console.log(`[Chore:flatten] 完成：清理 ${dug} 格，填平 ${filled} 处小坑`);
-  return { ok: dug > 0 || filled > 0, dug, filled };
+  return { ok, dug, filled, ...(ok ? {} : { reason: 'nothing_to_flatten' }) };
 }
 
 const ANIMAL_BREED_FOODS = {
