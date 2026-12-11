@@ -28,6 +28,7 @@ import {
   transformLocalCoords,
 } from '../src/millenaireBuilder.js';
 import {
+  depositMacro,
   giveMacro,
   isEngageableHostile,
   isHostileThreatEntity,
@@ -41,6 +42,17 @@ import {
   selectBestToolForBlock,
   sleepMacro,
 } from '../src/macros.js';
+import {
+  BaseStateManager,
+  classifyItemCategory,
+  inferChestCategory,
+} from '../src/baseState.js';
+import {
+  getGearCatalog,
+  getArmorSetsCatalog,
+  matchGearByQuery,
+  giftMillenaireGear,
+} from '../src/millenaireGear.js';
 import {
   getBotDimension,
   hasGoldArmorEquipped,
@@ -2071,7 +2083,7 @@ function checkRestCycleAndStability() {
 function checkEmoteAndCpmAssets() {
   const requiredEmotes = [
     'happy', 'starry', 'shy', 'sing', 'question', 'beg',
-    'offer', 'clean_ears', 'cry', 'angry', 'illness', 'sleepy',
+    'offer', 'offer_food', 'clean_ears', 'cry', 'angry', 'illness', 'sleepy',
   ];
   for (const id of requiredEmotes) {
     assert.ok(EMOTE_PRESETS[id], `Missing EMOTE_PRESETS entry: ${id}`);
@@ -2097,8 +2109,115 @@ function checkEmoteAndCpmAssets() {
     // Must end with END block (0x00 0x00) followed by 4-byte ChecksumOutputStream trailer (prevents client EOFException)
     assert.equal(raw[raw.length - 6], 0x00, `${b64File} missing END type byte before 4-byte CPM checksum`);
     assert.equal(raw[raw.length - 5], 0x00, `${b64File} missing END length byte before 4-byte CPM checksum`);
+    assert.ok(raw.includes(Buffer.from('offer_food')), `${b64File} must include exported offer_food gesture`);
   }
+  // Regression guard: ensure /maid/interaction triggerEmote is wired on sessionApi
+  const indexSrc = fs.readFileSync(path.join(BOT_ROOT, 'src', 'index.js'), 'utf-8');
+  assert.ok(indexSrc.includes('triggerEmote:'), 'sessionApi must expose triggerEmote for /maid/interaction');
   return { ok: true, emotesCount: requiredEmotes.length, b64SkinsVerified: 2 };
+}
+
+async function checkCategorizedChestsAndGear() {
+  // 1. Item category classification & chest auto-inference
+  assert.equal(classifyItemCategory('raw_iron'), 'ores');
+  assert.equal(classifyItemCategory('diamond'), 'ores');
+  assert.equal(classifyItemCategory('oak_log'), 'wood');
+  assert.equal(classifyItemCategory('wheat'), 'crops');
+  assert.equal(classifyItemCategory('enchanted_book'), 'books_gear');
+  assert.equal(classifyItemCategory('cobblestone'), 'blocks');
+  assert.equal(inferChestCategory({ oak_log: 32, spruce_log: 16, cobblestone: 4 }), 'wood');
+
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'geminicat-warehouse-'));
+  try {
+    const bs = new BaseStateManager(path.join(tmpDir, 'base_state.json'));
+    const oreChestPos = new Vec3(2, 64, 0);
+    const woodChestPos = new Vec3(-2, 64, 0);
+    bs.upsertSharedChest(oreChestPos);
+    bs.upsertSharedChest(woodChestPos);
+    bs.setChestCategory(oreChestPos, '矿石');
+    bs.setChestCategory(woodChestPos, '木材');
+    assert.equal(bs.getChestEffectiveCategory(oreChestPos), 'ores');
+    assert.equal(bs.getChestEffectiveCategory(woodChestPos), 'wood');
+
+    // Category-first depositMacro routing verification
+    const depositedLog = [];
+    const bag = [
+      { type: 1, name: 'raw_iron', count: 12 },
+      { type: 2, name: 'oak_log', count: 16 },
+    ];
+    const mockBot = {
+      entity: { position: new Vec3(0, 64, 0) },
+      registry: {
+        blocksByName: { chest: { id: 54 }, barrel: { id: 55 } },
+      },
+      findBlocks: () => [oreChestPos, woodChestPos],
+      blockAt: (p) => ({ name: 'chest', position: p }),
+      inventory: { items: () => [...bag] },
+      openContainer: async (blk) => {
+        const chestTag = blk.position.equals(oreChestPos) ? 'ores_chest' : 'wood_chest';
+        return {
+          containerItems: () => [],
+          deposit: async (type, _meta, count) => {
+            const idx = bag.findIndex((x) => x.type === type);
+            if (idx >= 0) {
+              depositedLog.push({ chestTag, item: bag[idx].name, count });
+              bag.splice(idx, 1);
+            }
+          },
+          close: () => {},
+        };
+      },
+    };
+    const depRes = await depositMacro(mockBot, { radius: 16, baseState: bs });
+    assert.equal(depRes.ok, true);
+    assert.equal(depRes.deposited, 28);
+    assert.ok(depositedLog.some((e) => e.chestTag === 'ores_chest' && e.item === 'raw_iron'));
+    assert.ok(depositedLog.some((e) => e.chestTag === 'wood_chest' && e.item === 'oak_log'));
+
+    // 2. Nether landmark 4-arg dimension persistence
+    const sm = new StructuredMemoryManager(
+      path.join(tmpDir, 'structured_memory.json'),
+      path.join(tmpDir, 'memory.json')
+    );
+    const netherLm = sm.addLandmark('下界要塞(10,20)', { x: 10, y: 60, z: 20 }, 'fortress', 'the_nether');
+    assert.equal(netherLm.dimension, 'the_nether');
+
+    // 3. Millenaire cultural gear catalog, matching & /millgear dispatch
+    const gearItems = getGearCatalog();
+    const armorSets = getArmorSetsCatalog();
+    assert.ok(gearItems.length >= 49, `Expected >=49 gear items, got ${gearItems.length}`);
+    assert.ok(armorSets.length >= 7, `Expected >=7 armor sets, got ${armorSets.length}`);
+    assert.equal(matchGearByQuery('诺曼骑士甲')?.arg, 'norman');
+    assert.equal(matchGearByQuery('武士红甲')?.arg, 'japanese_red');
+    assert.equal(matchGearByQuery('和风太刀')?.arg, 'japanese_tachi');
+    assert.equal(matchGearByQuery('inuit_trident')?.arg, 'inuit_trident');
+
+    const sentChats = [];
+    const mockGearBot = {
+      username: 'GeminiCat',
+      entity: { position: new Vec3(0, 64, 0) },
+      inventory: { items: () => [] },
+      chat: (msg) => sentChats.push(msg),
+    };
+    const gRes = await giftMillenaireGear(mockGearBot, {
+      query: '拜占庭盔甲',
+      targetName: 'OwnerPlayer',
+      forBot: false,
+      say: () => {},
+    });
+    assert.equal(gRes.ok, true);
+    assert.equal(gRes.gearArg, 'byzantine');
+    assert.ok(sentChats.some((c) => c === '/millgear OwnerPlayer byzantine 1'));
+
+    return {
+      ok: true,
+      gearCount: gearItems.length,
+      armorSetCount: armorSets.length,
+      categorizedDeposits: depositedLog.length,
+    };
+  } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
 }
 
 async function main() {
@@ -2119,6 +2238,7 @@ async function main() {
     report.checks.netherAndElytraSystems = await checkNetherAndElytraSystems();
     report.checks.restCycleAndStability = checkRestCycleAndStability();
     report.checks.emoteAndCpmAssets = checkEmoteAndCpmAssets();
+    report.checks.categorizedChestsAndGear = await checkCategorizedChestsAndGear();
     report.checks.giftTeleportAndBack = await checkGiftTeleportAndBack();
     report.checks.pluggableTts = await checkPluggableTtsProvider();
     report.checks.backupApiProviders = await checkBackupApiProviders();

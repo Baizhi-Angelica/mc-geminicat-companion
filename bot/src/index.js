@@ -10,13 +10,14 @@ import pvpPkg from 'mineflayer-pvp';
 import { loader as autoEat } from 'mineflayer-auto-eat';
 import { buildWorldSnapshot } from './snapshot.js';
 import { SandwichContextManager } from './contextManager.js';
-import { BaseStateManager } from './baseState.js';
+import { BaseStateManager, CHEST_CATEGORIES, normalizeChestCategory } from './baseState.js';
 import { selectRelevant121Suggestions } from './guide121.js';
 import { runFishingChore, runFarmingChore, runFlattenChore, breedAnimalsMacro, extractItemEnchants } from './chores.js';
 import { attachBodyLanguage } from './bodyLanguage.js';
 import { attachEventChatter } from './eventChatter.js';
 import { createMillenaireBuilder, computeGroundYOffset } from './millenaireBuilder.js';
-import { attachFoodGifter, getFoodsCatalog, giftMillenaireFood, matchFoodByQuery } from './millenaireFoods.js';
+import { attachFoodGifter, giftMillenaireFood, matchFoodByQuery } from './millenaireFoods.js';
+import { giftMillenaireGear, matchGearByQuery } from './millenaireGear.js';
 import {
   syncPersonalKit,
   refreshOneNearbyStaleChest,
@@ -256,6 +257,20 @@ function matchFastCommand(rawMessage) {
   const lmMatch = trimmed.match(/^(?:记住这里叫|记地标)\s*(.+)$/);
   if (lmMatch && lmMatch[1].trim()) {
     return { intent: 'mark_landmark', meta: { name: lmMatch[1].trim().slice(0, 60) } };
+  }
+  const chestTagMatch = trimmed.match(
+    /^(?:把?(?:面前|最近|这个)?箱子)?(?:标记为?|设为|分类为?)\s*(矿石|矿物|金属|木头|木材|原木|农作物|作物|食物|美食|附魔书|附魔|装备|武器|工具|石材|石头|建材|建筑|杂项|通用|默认|自动|清除)箱?$/
+  );
+  if (chestTagMatch && chestTagMatch[1]) {
+    return { intent: 'tag_chest', meta: { category: chestTagMatch[1] } };
+  }
+  const botGearMatch = trimmed.match(/^(?:给猫猫|帮猫猫|猫猫)(?:穿|换上?|发|来)(?:一套|一件|一把)?\s*(.+)$/);
+  if (botGearMatch && botGearMatch[1] && matchGearByQuery(botGearMatch[1].trim())) {
+    return { intent: 'gift_gear', meta: { query: botGearMatch[1].trim(), forBot: true } };
+  }
+  const ownerGearMatch = trimmed.match(/^(?:给我|来一套|来一件|来一把|发一套|发一件|发一把|换一套|送我)\s*(.+)$/);
+  if (ownerGearMatch && ownerGearMatch[1] && matchGearByQuery(ownerGearMatch[1].trim())) {
+    return { intent: 'gift_gear', meta: { query: ownerGearMatch[1].trim(), forBot: false } };
   }
   return null;
 }
@@ -557,6 +572,9 @@ function startBotSession() {
     if (!clean) return;
     try {
       bot.chat(clean.slice(0, 240));
+      if (!clean.startsWith('/')) {
+        ctx.pushChat(bot.username || 'GeminiCat', clean.slice(0, 240));
+      }
     } catch {
       return;
     }
@@ -1424,6 +1442,35 @@ function startBotSession() {
       } else {
         safeChat('告诉我这个地标想叫什么名字呀~');
       }
+    } else if (intent === 'tag_chest') {
+      const reg = bot.registry?.blocksByName;
+      const chestIds = reg ? ['chest', 'barrel'].map((n) => reg[n]?.id).filter((id) => id !== undefined) : [];
+      const nearestChest = chestIds.length ? bot.findBlock({ matching: chestIds, maxDistance: 12 }) : null;
+      if (!nearestChest?.position) {
+        safeChat('附近 12 格内没找到箱子或木桶呀，站到箱子旁边再叫我标记喵~');
+        bodyLanguage?.trigger('shake');
+      } else {
+        const normalized = normalizeChestCategory(meta?.category);
+        const rec = baseState.setChestCategory(nearestChest.position, normalized);
+        const label = normalized ? (CHEST_CATEGORIES[normalized] || normalized) : '自动识别';
+        safeChat(`记好啦！箱子 (${rec.x},${rec.y},${rec.z}) 已设为「${label}」分类箱，以后存东西优先按类放进去喵~`);
+        bodyLanguage?.trigger('nod');
+      }
+    } else if (intent === 'gift_gear') {
+      const targetPlayer = actor && actor !== bot.username ? actor : OWNER_USERNAME;
+      const res = await giftMillenaireGear(bot, {
+        query: meta?.query || '',
+        targetName: targetPlayer,
+        forBot: Boolean(meta?.forBot),
+        count: Number(meta?.count || 1),
+        say: safeChat,
+        bodyLanguage,
+        structuredMemory,
+      });
+      if (!res?.ok) {
+        safeChat('没认出这件千年装备呀，可以试试说「给我诺曼骑士甲」「换武士红甲」「给我一把太刀」喵~');
+        bodyLanguage?.trigger('question');
+      }
     } else if (intent === 'flee_danger') {
       const now = Date.now();
       if (now - lastFleeAt < 10000) return;
@@ -1647,7 +1694,10 @@ function startBotSession() {
 
       // 如果还没设过家，且周围已经出现了床，或同时出现了箱子 + 工作台/熔炉 -> 自动设家！
       if (!baseState.getHome()) {
-        const hasBed = Boolean(bot.findBlock({ matching: (b) => b.name.endsWith('_bed'), maxDistance: 16 }));
+        const bedIds = Object.values(reg)
+          .filter((b) => b && typeof b.name === 'string' && b.name.endsWith('_bed') && Number.isInteger(b.id))
+          .map((b) => b.id);
+        const hasBed = Boolean(bedIds.length && bot.findBlock({ matching: bedIds, maxDistance: 16 }));
         const hasTableOrFurnace = Boolean(
           (reg.crafting_table && bot.findBlock({ matching: reg.crafting_table.id, maxDistance: 16 })) ||
           (reg.furnace && bot.findBlock({ matching: reg.furnace.id, maxDistance: 16 }))
@@ -1832,7 +1882,6 @@ function startBotSession() {
       village: millenaireBuilder
         ? millenaireBuilder.getStatus()
         : { building: false, paused: false, activeJob: null, buildings: [] },
-      foodsCatalog: getFoodsCatalog(),
       opKit: {
         enabled: featureFlags.opSelfKit && isOpSelfKitEnabled(),
         ironKitUnlocked: baseState.isIronKitUnlocked(),
@@ -2281,6 +2330,37 @@ function startBotSession() {
     quickCmd: async (intent) => {
       await executeLocalIntent(intent, OWNER_USERNAME);
       return buildPanelState();
+    },
+    triggerEmote: (emoteId) => bodyLanguage?.trigger?.(emoteId),
+    panelChat: async (message) => {
+      const clean = String(message || '').trim();
+      if (!clean) return { ok: false, error: 'Empty message' };
+      const sender =
+        OWNER_USERNAME && OWNER_USERNAME !== 'YourMainMCName' ? OWNER_USERNAME : '主人';
+      await handleIncomingPlayerMessage(sender, clean, { source: 'panel' });
+      return { ok: true, state: buildPanelState() };
+    },
+    setChestCategory: (pos, category) => {
+      if (!pos || !Number.isFinite(Number(pos.x)) || !Number.isFinite(Number(pos.y)) || !Number.isFinite(Number(pos.z))) {
+        return { ok: false, error: 'Invalid chest coordinates' };
+      }
+      const rec = baseState.setChestCategory(
+        { x: Number(pos.x), y: Number(pos.y), z: Number(pos.z) },
+        category
+      );
+      return { ok: Boolean(rec), chest: rec, state: buildPanelState() };
+    },
+    giftMillGear: async ({ query = '', forBot = false, count = 1 } = {}) => {
+      const res = await giftMillenaireGear(bot, {
+        query,
+        targetName: OWNER_USERNAME,
+        forBot: Boolean(forBot),
+        count,
+        say: safeChat,
+        bodyLanguage,
+        structuredMemory,
+      });
+      return { ...res, state: buildPanelState() };
     },
     applySettings: (patch = {}) => {
       let timerChanged = false;
@@ -3041,7 +3121,10 @@ function startBotSession() {
       ownerLeftAt = 0;
     }
     lastPlayerChatAt = Date.now();
-    ctx.pushChat(username, source === 'voice' ? `[语音] ${cleanMsg}` : cleanMsg);
+    ctx.pushChat(
+      username,
+      source === 'voice' ? `[语音] ${cleanMsg}` : source === 'panel' ? `[面板] ${cleanMsg}` : cleanMsg
+    );
 
     // 0. 0ms 快捷指令直通
     const fastMatched = matchFastCommand(cleanMsg);
@@ -3069,16 +3152,18 @@ function startBotSession() {
       }
     }
 
-    // 1. 毫秒级唤醒门控（Boolean）
-    const gate = await callGatekeeper('/should_wake', {
-      sender: username,
-      message: cleanMsg,
-      snapshot: ctx.latestSnapshot,
-    });
+    // 1. 毫秒级唤醒门控（Boolean；来自桌面面板的直聊消息必唤醒）
+    if (source !== 'panel') {
+      const gate = await callGatekeeper('/should_wake', {
+        sender: username,
+        message: cleanMsg,
+        snapshot: ctx.latestSnapshot,
+      });
 
-    if (gate && !gate.wake) {
-      console.log(`[Gatekeeper:${source}] 忽略闲聊/低优先级消息 (p=${gate.probability?.toFixed(2)}, ${gate.latency_ms}ms): ${cleanMsg}`);
-      return;
+      if (gate && !gate.wake) {
+        console.log(`[Gatekeeper:${source}] 忽略闲聊/低优先级消息 (p=${gate.probability?.toFixed(2)}, ${gate.latency_ms}ms): ${cleanMsg}`);
+        return;
+      }
     }
 
     // 2. 毫秒级意图直通（Choice）
@@ -3420,24 +3505,6 @@ function startBotControlServer() {
       return;
     }
 
-    if (req.method === 'POST' && urlPath === '/config') {
-      try {
-        const payload = await readJsonBody(req);
-        if (!activeSessionApi) {
-          res.writeHead(503);
-          res.end(JSON.stringify({ ok: false, error: 'Bot session not ready' }));
-          return;
-        }
-        const state = activeSessionApi.applySettings(payload || {});
-        res.writeHead(200);
-        res.end(JSON.stringify({ ok: true, state }));
-      } catch (err) {
-        res.writeHead(500);
-        res.end(JSON.stringify({ ok: false, error: err.message }));
-      }
-      return;
-    }
-
     if (req.method === 'POST' && urlPath === '/control') {
       try {
         const payload = await readJsonBody(req);
@@ -3458,6 +3525,22 @@ function startBotControlServer() {
           const state = await activeSessionApi.quickCmd(payload.command);
           res.writeHead(200);
           res.end(JSON.stringify({ ok: true, state }));
+        } else if (payload.action === 'panel_chat' && payload.message) {
+          const result = await activeSessionApi.panelChat(payload.message);
+          res.writeHead(200);
+          res.end(JSON.stringify(result));
+        } else if (payload.action === 'set_chest_category' && payload.pos) {
+          const result = activeSessionApi.setChestCategory(payload.pos, payload.category);
+          res.writeHead(200);
+          res.end(JSON.stringify(result));
+        } else if (payload.action === 'mill_gear') {
+          const result = await activeSessionApi.giftMillGear({
+            query: payload.query || 'random',
+            forBot: Boolean(payload.forBot),
+            count: Number(payload.count || 1),
+          });
+          res.writeHead(200);
+          res.end(JSON.stringify(result));
         } else if (payload.action === 'update_settings') {
           const state = activeSessionApi.applySettings(payload.settings || {});
           res.writeHead(200);

@@ -235,10 +235,12 @@ export function attachBodyLanguage(bot, opts = {}) {
     }
   }
 
-  async function performEmotePreset(emoteId) {
+  async function performEmotePreset(emoteId, { skipServerEmote = false } = {}) {
     const preset = EMOTE_PRESETS[emoteId];
     if (!preset) return false;
-    dispatchServerEmote(emoteId, preset.durationTicks);
+    if (!skipServerEmote) {
+      dispatchServerEmote(emoteId, preset.durationTicks);
+    }
 
     return await runGesture(async (canContinue) => {
       const baseYaw = bot.entity.yaw ?? 0;
@@ -313,9 +315,9 @@ export function attachBodyLanguage(bot, opts = {}) {
     });
   }
 
-  async function executeEvent(eventName) {
+  async function executeEvent(eventName, { skipServerEmote = false } = {}) {
     if (EMOTE_PRESETS[eventName]) {
-      return await performEmotePreset(eventName);
+      return await performEmotePreset(eventName, { skipServerEmote });
     }
     switch (eventName) {
       case 'nod':
@@ -323,10 +325,10 @@ export function attachBodyLanguage(bot, opts = {}) {
       case 'shake':
         return await performShake();
       case 'celebrate':
-        dispatchServerEmote('starry', 55);
+        if (!skipServerEmote) dispatchServerEmote('starry', 55);
         return await performCelebrate();
       case 'sneak_greet':
-        dispatchServerEmote('happy', 45);
+        if (!skipServerEmote) dispatchServerEmote('happy', 45);
         return await performSneakGreet();
       default:
         return false;
@@ -348,7 +350,7 @@ export function attachBodyLanguage(bot, opts = {}) {
 
     if (isStrictlyIdle() && !performingGesture) {
       pendingTrigger = null;
-      executeEvent(eventName).catch(() => {});
+      executeEvent(eventName, { skipServerEmote: true }).catch(() => {});
       return true;
     }
 
@@ -447,6 +449,18 @@ export function attachBodyLanguage(bot, opts = {}) {
         return;
       }
 
+      // 近距离看到主人拿着美食/鱼/蛋糕/钻石，或猫猫肚子饿了 -> 卖萌讨食 (beg)
+      if (now - lastAutoBegAt >= 65000) {
+        const heldName = String(ownerEnt.heldItem?.name || '').toLowerCase();
+        const temptingItem = /(cake|cookie|cod|salmon|cooked_|beef|porkchop|chicken|mutton|apple|berry|bread|pie|diamond|emerald|nether_star)/.test(heldName);
+        const hungryNearOwner = dist <= 6 && (bot.food ?? 20) <= 12;
+        if ((dist <= 4.5 && temptingItem) || hungryNearOwner) {
+          lastAutoBegAt = now;
+          executeEvent('beg').catch(() => {});
+          return;
+        }
+      }
+
       const recentChat = now - Number(getLastPlayerChatAt?.() || 0) <= 6000;
       if (dist <= 6 || (recentChat && dist <= 18)) {
         if (now - lastEyeTrackAt >= 450) {
@@ -458,19 +472,6 @@ export function attachBodyLanguage(bot, opts = {}) {
       }
     } else {
       wasOwnerFar = true;
-    }
-
-    // 近距离看到主人拿着美食/鱼/蛋糕/钻石，或猫猫肚子饿了 -> 卖萌讨食 (beg)
-    if (ownerEnt?.position && now - lastAutoBegAt >= 65000) {
-      const dOwner = ownerEnt.position.distanceTo(botPos);
-      const heldName = String(ownerEnt.heldItem?.name || '').toLowerCase();
-      const temptingItem = /(cake|cookie|cod|salmon|cooked_|beef|porkchop|chicken|mutton|apple|berry|bread|pie|diamond|emerald|nether_star)/.test(heldName);
-      const hungryNearOwner = dOwner <= 6 && (bot.food ?? 20) <= 12;
-      if ((dOwner <= 4.5 && temptingItem) || hungryNearOwner) {
-        lastAutoBegAt = now;
-        executeEvent('beg').catch(() => {});
-        return;
-      }
     }
 
     // 深夜空闲犯困打盹 (sleepy)

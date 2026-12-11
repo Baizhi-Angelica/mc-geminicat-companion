@@ -154,19 +154,19 @@ export class StructuredMemoryManager {
   }
 
   /**
-   * 永久记录或更新地标（兼容 addLandmark(name, pos, category) 与 addLandmark({ name, pos, category, dimension })）
+   * 永久记录或更新地标（兼容 addLandmark(name, pos, category, dimension) 与 addLandmark({ name, pos, category, dimension })）
    */
-  addLandmark(nameOrObj, posArg = null, categoryArg = 'landmark') {
+  addLandmark(nameOrObj, posArg = null, categoryArg = 'landmark', dimensionArg = null) {
     let name = '';
     let pos = posArg;
     let category = categoryArg;
-    let dimension = 'overworld';
+    let dimension = dimensionArg ? String(dimensionArg).trim() : 'overworld';
 
     if (nameOrObj && typeof nameOrObj === 'object' && !Array.isArray(nameOrObj)) {
       name = String(nameOrObj.name || '').trim();
       pos = nameOrObj.pos || nameOrObj.anchor || posArg;
       category = String(nameOrObj.category || (nameOrObj.level !== undefined ? 'village_building' : categoryArg)).trim();
-      if (nameOrObj.dimension) dimension = String(nameOrObj.dimension);
+      if (nameOrObj.dimension) dimension = String(nameOrObj.dimension).trim();
     } else {
       name = String(nameOrObj || '').trim();
     }

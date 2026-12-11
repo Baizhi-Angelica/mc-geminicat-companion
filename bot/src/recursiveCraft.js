@@ -411,11 +411,6 @@ export async function recursiveCraft(
     }
   }
 
-  // 若方案规划了需要放置工作台但最终产物不是工作台且还没用过，仅按需放置即可（上面的 step.requiresTable 已覆盖）
-  if (flags.needsPlaceTable && !tableBlock && itemName === 'crafting_table') {
-    // target itself was crafting_table, no placement required
-  }
-
   return {
     ok: true,
     item: itemName,

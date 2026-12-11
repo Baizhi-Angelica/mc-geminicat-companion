@@ -14,6 +14,7 @@ import {
   ensurePersonalToolForSuffix,
 } from './opKitManager.js';
 import { recursiveCraft } from './recursiveCraft.js';
+import { classifyItemCategory } from './baseState.js';
 
 const { Movements, goals } = pathfinderPkg;
 const { GoalFollow, GoalNear, GoalXZ } = goals;
@@ -2370,7 +2371,7 @@ export async function smeltMacro(bot, { item, count = 4, baseState, signal } = {
   }
 }
 
-/** 存箱子宏：将采集到的多余矿石/原木/作物/鱼获存入附近共享箱子或木桶，并刷新共享箱子库存记录 */
+/** 存箱子宏：优先按多箱分类标签（矿石/木材/作物/装备附魔/建筑/杂项）分门别类入库，未分类或箱满时回退通用箱 */
 export async function depositMacro(bot, { radius = 24, baseState, signal } = {}) {
   checkAborted(signal);
   const chests = findNearbyChestBlocks(bot, radius);
@@ -2380,11 +2381,53 @@ export async function depositMacro(bot, { radius = 24, baseState, signal } = {})
     return { ok: false, reason: 'no_chest', deposited: 0 };
   }
 
+  const ironKitUnlocked = Boolean(baseState?.isIronKitUnlocked?.());
+  const isDepositableItem = (item, state) => {
+    if (
+      isEssentialBotItem(item.name) ||
+      isProtectedPersonalGear(item, { ironKitUnlocked }) ||
+      hasBuildTag(item)
+    ) {
+      return false;
+    }
+    if (item.name === 'dirt' && !state.keptDirt) {
+      state.keptDirt = true;
+      return false;
+    }
+    return true;
+  };
+
+  // 检查附近箱子是否配置了分类标签（手动标签或内容自动推断）
+  const chestEntries = chests.slice(0, 6).map((block) => ({
+    block,
+    category: baseState?.getChestEffectiveCategory?.(block.position) || 'misc',
+  }));
+  const hasSpecializedChests = chestEntries.some((entry) => entry.category && entry.category !== 'misc');
+
   let depositedTypes = 0;
   let depositedTotal = 0;
+  const depositedByCategory = {};
+  const depositState = { keptDirt: false };
 
-  for (const chestBlock of chests.slice(0, 3)) {
+  const depositIntoChest = async (chestBlock, filterCat = null) => {
     checkAborted(signal);
+    const itemsNow = bot.inventory.items();
+    const candidates = itemsNow.filter((item) => {
+      if (
+        isEssentialBotItem(item.name) ||
+        isProtectedPersonalGear(item, { ironKitUnlocked }) ||
+        hasBuildTag(item)
+      ) {
+        return false;
+      }
+      if (filterCat) {
+        const itemCat = classifyItemCategory(item.name, normalizeItemEnchants(item, bot.registry));
+        if (itemCat !== filterCat) return false;
+      }
+      return true;
+    });
+    if (!candidates.length) return { visited: false, chestFull: false };
+
     if (bot.entity.position.distanceTo(chestBlock.position) > 3.5) {
       try {
         await gotoWithAbort(
@@ -2393,32 +2436,23 @@ export async function depositMacro(bot, { radius = 24, baseState, signal } = {})
           { allowClearFoliage: true, signal }
         );
       } catch {
-        continue;
+        return { visited: false, chestFull: true };
       }
     }
 
     const container = await bot.openContainer(chestBlock);
-    let keptDirt = false;
     let chestFull = false;
-    const ironKitUnlocked = Boolean(baseState?.isIronKitUnlocked?.());
     try {
       for (const item of bot.inventory.items()) {
         checkAborted(signal);
-        if (
-          isEssentialBotItem(item.name) ||
-          isProtectedPersonalGear(item, { ironKitUnlocked }) ||
-          hasBuildTag(item)
-        ) {
-          continue;
-        }
-        if (item.name === 'dirt' && !keptDirt) {
-          keptDirt = true;
-          continue;
-        }
+        if (!isDepositableItem(item, depositState)) continue;
+        const itemCat = classifyItemCategory(item.name, normalizeItemEnchants(item, bot.registry));
+        if (filterCat && itemCat !== filterCat) continue;
         try {
           await container.deposit(item.type, null, item.count);
           depositedTypes += 1;
           depositedTotal += item.count;
+          depositedByCategory[itemCat] = (depositedByCategory[itemCat] || 0) + item.count;
         } catch {
           chestFull = true;
           break;
@@ -2434,11 +2468,33 @@ export async function depositMacro(bot, { radius = 24, baseState, signal } = {})
         // ignore
       }
     }
-    if (!chestFull) break;
+    return { visited: true, chestFull };
+  };
+
+  if (hasSpecializedChests) {
+    // Pass 1：先将匹配分类的物品分别送入对应分类箱
+    for (const entry of chestEntries) {
+      if (!entry.category || entry.category === 'misc') continue;
+      await depositIntoChest(entry.block, entry.category);
+    }
+    // Pass 2：剩余未匹配或溢出的物品存入通用箱（misc 优先，其次其他未满箱）
+    const fallbackChests = [
+      ...chestEntries.filter((e) => !e.category || e.category === 'misc'),
+      ...chestEntries.filter((e) => e.category && e.category !== 'misc'),
+    ].slice(0, 3);
+    for (const entry of fallbackChests) {
+      const res = await depositIntoChest(entry.block, null);
+      if (res.visited && !res.chestFull) break;
+    }
+  } else {
+    for (const entry of chestEntries.slice(0, 3)) {
+      const res = await depositIntoChest(entry.block, null);
+      if (res.visited && !res.chestFull) break;
+    }
   }
 
   console.log(`[Macro:store] 已存入共享箱子 ${depositedTypes} 类共 ${depositedTotal} 件物品`);
-  return { ok: depositedTotal > 0, depositedTypes, deposited: depositedTotal };
+  return { ok: depositedTotal > 0, depositedTypes, deposited: depositedTotal, byCategory: depositedByCategory };
 }
 
 /** 自主设置家 (/sethome) 并持久化记录基地坐标 */
@@ -2497,8 +2553,14 @@ export async function sleepMacro(bot, { radius = 20, signal } = {}) {
     console.warn(`[Macro:sleep] 当前处于非主世界维度 (${dim})，已拦截睡觉防止炸床！`);
     return { ok: false, reason: 'unsafe_dimension_bed_explosion', dimension: dim };
   }
+  const reg = bot.registry?.blocksByName;
+  const bedIds = reg
+    ? Object.values(reg)
+        .filter((b) => b && typeof b.name === 'string' && b.name.endsWith('_bed') && Number.isInteger(b.id))
+        .map((b) => b.id)
+    : [];
   const bedBlock = bot.findBlock({
-    matching: (b) => b.name.endsWith('_bed'),
+    matching: bedIds.length ? bedIds : (b) => b.name.endsWith('_bed'),
     maxDistance: radius,
   });
   if (!bedBlock) {
@@ -2728,7 +2790,7 @@ export async function defendNearbyHostiles(bot, { maxRange = 10, protectPlayer, 
           stopPvpFast();
           Promise.resolve(bot.pvp.attack(currentTarget)).catch(() => {});
         } else if (Date.now() - lastProgressAt >= (shieldRaised ? 6500 : 4000)) {
-          console.log(`[Macro:combat] 目标 ${currentTarget.name} 连续 4s 无法接近 (距离=${curDist.toFixed(1)})，放弃追击`);
+          console.log(`[Macro:combat] 目标 ${currentTarget.name} 连续 ${shieldRaised ? '6.5' : '4'}s 无法接近 (距离=${curDist.toFixed(1)})，放弃追击`);
           stopPvpFast();
           return { ok: false, reason: 'target_unreachable' };
         }

@@ -477,7 +477,28 @@
           <div class="inv-grid" id="inv-grid"></div>
         </div>
         <div id="inv-chest-view" style="display:none">
+          <div style="font-size:12px;color:var(--muted);margin-bottom:6px">🗂️ 多箱分类仓库标签（修改后猫猫存物资优先按类入库）</div>
+          <div class="list-mini" id="chest-tags-list" style="margin-bottom:10px;max-height:140px;overflow-y:auto"><div>暂未发现共享箱子</div></div>
           <div class="inv-grid" id="chest-grid"></div>
+        </div>
+      </div>
+
+      <div class="card">
+        <div class="card-title">
+          <span>💬 猫猫实时对话</span>
+          <div style="display:flex;gap:5px;flex-wrap:wrap">
+            <button class="btn sm" onclick="sendPanelChat('跟我来')">🏃 跟我来</button>
+            <button class="btn sm" onclick="sendPanelChat('汇报状态')">📊 汇报状态</button>
+            <button class="btn sm" onclick="sendPanelChat('看看周围')">👁️ 看看周围</button>
+            <button class="btn sm" onclick="sendPanelChat('送吃的')">🍲 投喂</button>
+          </div>
+        </div>
+        <div class="list-mini" id="panel-chat-feed" style="max-height:155px;overflow-y:auto;margin-bottom:8px">
+          <div style="color:var(--muted)">暂无近期聊天记录，可以在下方直接给猫猫发消息~</div>
+        </div>
+        <div style="display:flex;gap:8px;align-items:center">
+          <input id="panel-chat-input" type="text" placeholder="直接和 GeminiCat 聊天或发指令（按 Enter 发送）..." style="flex:1;padding:8px 11px;border-radius:9px;background:var(--slot-bg);border:1px solid #372f54;color:var(--text);font-size:12.5px" onkeydown="if(event.key==='Enter'){sendPanelChat();}" />
+          <button class="btn primary" onclick="sendPanelChat()">📨 发送</button>
         </div>
       </div>
     </div>
@@ -605,6 +626,25 @@
           <button class="btn sm" onclick="sendWandControl('pause_resume_build')">⏸ 暂停/继续</button>
           <button class="btn sm danger" onclick="sendWandControl('cancel_build')">✖ 取消施工</button>
           <button class="btn sm" onclick="sendControl({action:'wand_action', wandPayload:{action:'gift_food'}})">🍲 送一份千年美食（牛肚/炖肉）</button>
+        </div>
+        <div style="display:flex;gap:8px;flex-wrap:wrap;align-items:center;margin-bottom:10px">
+          <select id="mill-gear-select" style="flex:1;min-width:210px;padding:7px 10px;border-radius:9px;background:var(--slot-bg);border:1px solid #372f54;color:var(--text);font-size:12.5px">
+            <option value="norman">🛡️ 诺曼骑士锁甲套装 (3D 盔甲)</option>
+            <option value="japanese_red">🛡️ 和风红大铠套装 (3D 盔甲)</option>
+            <option value="japanese_blue">🛡️ 和风青大铠套装 (3D 盔甲)</option>
+            <option value="japanese_guard">🛡️ 和风卫队铠甲套装 (3D 盔甲)</option>
+            <option value="byzantine">🛡️ 拜占庭重骑鳞甲套装 (3D 盔甲)</option>
+            <option value="fur">🛡️ 因纽特极地毛皮套装 (3D 盔甲)</option>
+            <option value="seljuk">🛡️ 塞尔柱重装鳞甲套装 (3D 盔甲)</option>
+            <option value="norman_sword">⚔️ 诺曼骑士阔剑</option>
+            <option value="japanese_tachi">⚔️ 和风太刀</option>
+            <option value="japanese_yumi">🏹 和风大弓</option>
+            <option value="inuit_trident">🔱 因纽特极地鱼叉</option>
+            <option value="byzantine_mace">🔨 拜占庭重战锤</option>
+            <option value="seljuk_scimitar">⚔️ 塞尔柱弯刀</option>
+          </select>
+          <button class="btn sm primary" onclick="sendMillGear(false)">🎁 发千年装备给主人</button>
+          <button class="btn sm" onclick="sendMillGear(true)">🐱 给猫猫穿戴</button>
         </div>
         <div class="stat-box" style="margin-bottom:10px">
           <div class="stat-label"><span id="village-job-label">当前无正在施工的建筑</span><b id="village-job-pct">0 / 0</b></div>
@@ -787,7 +827,7 @@
           <div>✅ <b>单人睡觉立即跳夜</b>：已永久写入 1.21.11 世界规则 <code>minecraft:players_sleeping_percentage = 1</code></div>
           <div>✅ <b>双向自动免确认传送</b>：你与 GeminiCat 均已开启 <code>/tpauto on</code>，公屏发 <code>tpwo</code> 秒传</div>
           <div>✅ <b>紫发猫娘 Slim 皮肤自动穿戴</b>：已写入 SkinsRestorer 原生签名皮肤（MineSkin 68ed99...）</div>
-          <div>✅ <b>完整 4 插件 + 7 客户端 Mod</b>：EssentialsX、SkinsRestorer、ChestSort、BackpackPlus + Sodium、Xaero 双地图、IPN 一键整理</div>
+          <div>✅ <b>完整 7 插件 + 10 客户端 Mod</b>：EssentialsX、SkinsRestorer、ChestSort、BackpackPlus、Simple Voice Chat、CPM、GeminiVillageWand + Sodium、Iris、Xaero 双地图、IPN、语音与 3D 皮肤</div>
         </div>
       </div>
     </div>
@@ -1075,24 +1115,26 @@ function init3DSkin() {
 function startIdleAnimation() {
   let t = 0;
   function tick() {
-    t += 0.045;
-    const model = document.getElementById('mc-model');
-    if (model) {
-      if (!dragging) rotY += 0.25;
-      const busy = Boolean(latestData?.botState?.isBusy || latestData?.botState?.activePlan);
-      const bob = Math.sin(t * (busy ? 2.2 : 1.1)) * (busy ? 2.5 : 1.2);
-      model.style.transform = `translateY(${bob}px) rotateX(${rotX}deg) rotateY(${rotY}deg)`;
+    if (!document.hidden && !showPreviewPhoto) {
+      t += 0.045;
+      const model = document.getElementById('mc-model');
+      if (model) {
+        if (!dragging) rotY += 0.25;
+        const busy = Boolean(latestData?.botState?.isBusy || latestData?.botState?.activePlan);
+        const bob = Math.sin(t * (busy ? 2.2 : 1.1)) * (busy ? 2.5 : 1.2);
+        model.style.transform = `translateY(${bob}px) rotateX(${rotX}deg) rotateY(${rotY}deg)`;
 
-      const swing = Math.sin(t * (busy ? 2.6 : 1.0)) * (busy ? 22 : 6);
-      const S = 5.3;
-      const rarm = document.getElementById('part-rarm');
-      const larm = document.getElementById('part-larm');
-      const rleg = document.getElementById('part-rleg');
-      const lleg = document.getElementById('part-lleg');
-      if (rarm) rarm.style.transform = `translate3d(${-5.5*S}px,${-2*S}px,0px) rotateX(${swing}deg)`;
-      if (larm) larm.style.transform = `translate3d(${5.5*S}px,${-2*S}px,0px) rotateX(${-swing}deg)`;
-      if (rleg) rleg.style.transform = `translate3d(${-2*S}px,${10*S}px,0px) rotateX(${busy ? -swing*0.7 : 0}deg)`;
-      if (lleg) lleg.style.transform = `translate3d(${2*S}px,${10*S}px,0px) rotateX(${busy ? swing*0.7 : 0}deg)`;
+        const swing = Math.sin(t * (busy ? 2.6 : 1.0)) * (busy ? 22 : 6);
+        const S = 5.3;
+        const rarm = document.getElementById('part-rarm');
+        const larm = document.getElementById('part-larm');
+        const rleg = document.getElementById('part-rleg');
+        const lleg = document.getElementById('part-lleg');
+        if (rarm) rarm.style.transform = `translate3d(${-5.5*S}px,${-2*S}px,0px) rotateX(${swing}deg)`;
+        if (larm) larm.style.transform = `translate3d(${5.5*S}px,${-2*S}px,0px) rotateX(${-swing}deg)`;
+        if (rleg) rleg.style.transform = `translate3d(${-2*S}px,${10*S}px,0px) rotateX(${busy ? -swing*0.7 : 0}deg)`;
+        if (lleg) lleg.style.transform = `translate3d(${2*S}px,${10*S}px,0px) rotateX(${busy ? swing*0.7 : 0}deg)`;
+      }
     }
     requestAnimationFrame(tick);
   }
@@ -1217,9 +1259,57 @@ function renderDashboard(data) {
   const chestEntries = Object.entries(b.base?.aggregatedChestItems || {}).sort((a, c) => c[1] - a[1]);
   document.getElementById('chest-grid').innerHTML = chestEntries.length
     ? chestEntries.map(([name, cnt]) =>
-        `<div class="mc-slot"><span class="item-name">${name}</span><span class="item-cnt">×${cnt}</span></div>`
+        `<div class="mc-slot"><span class="item-name">${escapeHtml(name)}</span><span class="item-cnt">×${cnt}</span></div>`
       ).join('')
     : '<div style="color:var(--muted);font-size:12px">打开过共享箱子后会自动同步这里显示库存~</div>';
+
+  // Multi-chest warehouse category tags
+  const chestList = b.base?.sharedChests || [];
+  const catMap = data.chestCategories || { ores: '矿石金属', wood: '木材林产', crops: '作物美食', books_gear: '装备附魔', blocks: '石材建筑', misc: '综合杂项' };
+  const chestTagsEl = document.getElementById('chest-tags-list');
+  if (chestTagsEl) {
+    const chestSig = JSON.stringify(chestList.map((c) => [c.x, c.y, c.z, c.category || '', c.autoCategory || '', Object.keys(c.items || {}).length]));
+    if (chestTagsEl.dataset.sig !== chestSig) {
+      chestTagsEl.dataset.sig = chestSig;
+      chestTagsEl.innerHTML = chestList.length
+        ? chestList.map((c) => {
+            const effCat = c.category || c.autoCategory || 'misc';
+            const badgeText = c.category
+              ? `${catMap[c.category] || c.category}`
+              : c.autoCategory
+                ? `自动:${catMap[c.autoCategory] || c.autoCategory}`
+                : '未分类';
+            const opts = [
+              `<option value="auto" ${!c.category ? 'selected' : ''}>自动识别</option>`,
+              ...Object.entries(catMap).map(
+                ([k, label]) => `<option value="${k}" ${c.category === k ? 'selected' : ''}>${escapeHtml(label)}</option>`
+              ),
+            ].join('');
+            return `<div style="display:flex;align-items:center;justify-content:space-between;gap:8px;padding:3px 0">
+              <span>📦 (${c.x},${c.y},${c.z}) <span class="badge ${effCat !== 'misc' ? 'ok' : ''}">${escapeHtml(badgeText)}</span></span>
+              <select style="padding:2px 6px;border-radius:6px;background:var(--slot-bg);border:1px solid #372f54;color:var(--text);font-size:11.5px" onchange="setChestCategory(${c.x},${c.y},${c.z},this.value)">${opts}</select>
+            </div>`;
+          }).join('')
+        : '<div style="color:var(--muted)">暂未发现共享箱子</div>';
+    }
+  }
+
+  // Live chat feed
+  const chatFeedEl = document.getElementById('panel-chat-feed');
+  if (chatFeedEl) {
+    const chatRows = b.recentChat || [];
+    const chatSig = JSON.stringify(chatRows.slice(-14));
+    if (chatFeedEl.dataset.sig !== chatSig) {
+      chatFeedEl.dataset.sig = chatSig;
+      chatFeedEl.innerHTML = chatRows.length
+        ? chatRows.slice(-14).map((m) => {
+            const isBot = (m.user || '').toLowerCase() === (b.username || 'GeminiCat').toLowerCase();
+            return `<div style="padding:2px 0"><b style="color:${isBot ? 'var(--accent)' : 'var(--mint)'}">${escapeHtml(m.user || '?')}</b>：${escapeHtml(m.text || '')}</div>`;
+          }).join('')
+        : '<div style="color:var(--muted)">暂无近期聊天记录，可以在下方直接给猫猫发消息~</div>';
+      chatFeedEl.scrollTop = chatFeedEl.scrollHeight;
+    }
+  }
 
   // Engine telemetry & Backup status badges
   const p = b.planner || {};
@@ -1240,20 +1330,25 @@ function renderDashboard(data) {
     }
   }
 
-  // Features grid
+  // Features grid (skip DOM rebuild if flags unchanged)
   const flags = b.featureFlags || {};
-  document.getElementById('feature-grid').innerHTML = FEATURE_META.map((f) => {
-    const isChecked = f.key === 'ttsOutput' ? Boolean(flags[f.key]) : flags[f.key] !== false;
-    return `
-    <div class="feature-item">
-      <div><h4>${f.title}</h4><p>${f.desc}</p></div>
-      <label class="switch">
-        <input type="checkbox" ${isChecked ? 'checked' : ''} onchange="toggleFeature('${f.key}', this.checked)" />
-        <span class="slider"></span>
-      </label>
-    </div>
-  `;
-  }).join('');
+  const featGridEl = document.getElementById('feature-grid');
+  const flagsSig = JSON.stringify(flags);
+  if (featGridEl && featGridEl.dataset.sig !== flagsSig) {
+    featGridEl.dataset.sig = flagsSig;
+    featGridEl.innerHTML = FEATURE_META.map((f) => {
+      const isChecked = f.key === 'ttsOutput' ? Boolean(flags[f.key]) : flags[f.key] !== false;
+      return `
+      <div class="feature-item">
+        <div><h4>${f.title}</h4><p>${f.desc}</p></div>
+        <label class="switch">
+          <input type="checkbox" ${isChecked ? 'checked' : ''} onchange="toggleFeature('${f.key}', this.checked)" />
+          <span class="slider"></span>
+        </label>
+      </div>
+    `;
+    }).join('');
+  }
 
   // Memories & logs
   const mems = b.memories || [];
@@ -1510,6 +1605,24 @@ function quickCmd(command) {
   sendControl({ action: 'quick_cmd', command });
 }
 
+async function sendPanelChat(presetText) {
+  const input = document.getElementById('panel-chat-input');
+  const text = String(presetText ?? input?.value ?? '').trim();
+  if (!text) return;
+  if (presetText === undefined && input) input.value = '';
+  await sendControl({ action: 'panel_chat', message: text });
+}
+
+async function setChestCategory(x, y, z, category) {
+  await sendControl({ action: 'set_chest_category', pos: { x, y, z }, category });
+}
+
+async function sendMillGear(forBot) {
+  const sel = document.getElementById('mill-gear-select');
+  const query = sel?.value || 'norman';
+  await sendControl({ action: 'mill_gear', query, forBot: Boolean(forBot), count: 1 });
+}
+
 function togglePauseAtHome() {
   const b = latestData?.botState;
   const isPaused = b && (!b.proactiveEnabled || b.pausedAtHome);
@@ -1681,7 +1794,7 @@ async function testProvider(provider) {
     const unsavedHint = d.usedUnsaved ? ' · 当前为未保存预览值，记得点底部保存' : '';
     const msg = `✅ ${provider} 连通成功！（${d.model || ''}，${d.latencyMs}ms${unsavedHint}）`;
     if (resEl) {
-      resEl.style.color = 'var(--ok)';
+      resEl.style.color = 'var(--mint)';
       resEl.textContent = msg;
     }
     showToast(msg, 4500);

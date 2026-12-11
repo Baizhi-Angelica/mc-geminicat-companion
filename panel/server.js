@@ -10,6 +10,8 @@ import { spawn } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 import { testProviderConnection, getConfiguredBackupProviders } from '../bot/src/plannerBridge.js';
 import { getPublicTtsStatus } from '../bot/src/ttsProvider.js';
+import { CHEST_CATEGORIES } from '../bot/src/baseState.js';
+import { getArmorSetsCatalog } from '../bot/src/millenaireGear.js';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -35,13 +37,30 @@ function parseDotEnv(text) {
   return out;
 }
 
-function loadFreshEnv() {
-  if (!fs.existsSync(ENV_PATH)) return {};
-  const parsed = parseDotEnv(fs.readFileSync(ENV_PATH, 'utf-8'));
-  for (const [k, v] of Object.entries(parsed)) {
-    process.env[k] = v;
+let cachedEnvMtimeMs = -1;
+let cachedEnvMap = {};
+
+function loadFreshEnv(force = false) {
+  if (!fs.existsSync(ENV_PATH)) {
+    cachedEnvMtimeMs = -1;
+    cachedEnvMap = {};
+    return {};
   }
-  return parsed;
+  try {
+    const stat = fs.statSync(ENV_PATH);
+    if (!force && stat.mtimeMs === cachedEnvMtimeMs) {
+      return cachedEnvMap;
+    }
+    const parsed = parseDotEnv(fs.readFileSync(ENV_PATH, 'utf-8'));
+    for (const [k, v] of Object.entries(parsed)) {
+      process.env[k] = v;
+    }
+    cachedEnvMtimeMs = stat.mtimeMs;
+    cachedEnvMap = parsed;
+    return parsed;
+  } catch {
+    return cachedEnvMap;
+  }
 }
 
 loadFreshEnv();
@@ -79,7 +98,7 @@ function updateEnvFile(patch) {
   }
 
   fs.writeFileSync(ENV_PATH, updated.join('\n'), 'utf-8');
-  loadFreshEnv();
+  loadFreshEnv(true);
 }
 
 function checkTcpPort(host, port, timeoutMs = 450) {
@@ -208,7 +227,22 @@ function readRecentLogs(limit = 22) {
   const logPath = path.join(PROJECT_ROOT, 'data', 'bot.log');
   try {
     if (!fs.existsSync(logPath)) return [];
-    const lines = fs.readFileSync(logPath, 'utf-8').split(/\r?\n/).filter(Boolean);
+    const stat = fs.statSync(logPath);
+    if (stat.size <= 0) return [];
+    // 仅从文件尾部读取最多 24KB，避免长挂机产生大日志时每 2.5s 全量 readFileSync
+    const tailBytes = Math.min(stat.size, 24576);
+    const buf = Buffer.allocUnsafe(tailBytes);
+    const fd = fs.openSync(logPath, 'r');
+    try {
+      fs.readSync(fd, buf, 0, tailBytes, stat.size - tailBytes);
+    } finally {
+      fs.closeSync(fd);
+    }
+    const text = buf.toString('utf-8');
+    const lines = text.split(/\r?\n/).filter(Boolean);
+    if (tailBytes < stat.size && lines.length > 1) {
+      lines.shift();
+    }
     return lines.slice(-limit);
   } catch {
     return [];
@@ -379,45 +413,142 @@ const server = http.createServer(async (req, res) => {
       fetchJsonSafe(`${BOT_CONTROL_URL}/state`, {}, 1000),
     ]);
 
-    const offlineBase = readJsonFileSafe(path.join(PROJECT_ROOT, 'data', 'base_state.json'), {
-      home: null,
-      sharedChests: [],
-      introducedTips: [],
-      ironKitUnlocked: false,
-    });
-    const offlineMemories = readJsonFileSafe(path.join(PROJECT_ROOT, 'data', 'memory.json'), []);
-    const offlineStructured = readJsonFileSafe(path.join(PROJECT_ROOT, 'data', 'structured_memory.json'), {
-      landmarks: [],
-      episodes: offlineMemories.slice(-20).map((m) => ({
-        ts: m.ts || null,
-        title: '历史记忆',
-        mood: 'cozy',
-        summary: m.fact || '',
-      })),
-      emotion: {
-        mood: 'energetic',
-        label: '元气满满',
-        ttsStyle: '甜美俏皮、元气满满的二次元猫娘少女',
-        valence: 0.8,
-        reason: '离线待机',
-      },
-    });
-    const offlineVillage = readJsonFileSafe(path.join(PROJECT_ROOT, 'data', 'village_buildings.json'), {
-      buildings: [],
-      activeJob: null,
-    });
-    const visionPath = path.join(PROJECT_ROOT, 'data', 'last_vision.png');
-    let offlineVisionAt = null;
-    try {
-      if (fs.existsSync(visionPath)) {
-        offlineVisionAt = fs.statSync(visionPath).mtime.toISOString();
-      }
-    } catch {}
-
     const wandCatalog = getWandCatalogSummaries();
-    const offlineHearDist = Number(env.VOICE_HEAR_MAX_DISTANCE || 20);
-    const offlineBuildDelay = Number(env.BUILD_STEP_DELAY_MS || 140);
     const publicTts = buildPublicTtsConfig(env);
+
+    let effectiveBotState = botState;
+    if (!effectiveBotState) {
+      const offlineBase = readJsonFileSafe(path.join(PROJECT_ROOT, 'data', 'base_state.json'), {
+        home: null,
+        sharedChests: [],
+        introducedTips: [],
+        ironKitUnlocked: false,
+      });
+      const offlineMemories = readJsonFileSafe(path.join(PROJECT_ROOT, 'data', 'memory.json'), []);
+      const offlineStructured = readJsonFileSafe(path.join(PROJECT_ROOT, 'data', 'structured_memory.json'), {
+        landmarks: [],
+        episodes: offlineMemories.slice(-20).map((m) => ({
+          ts: m.ts || null,
+          title: '历史记忆',
+          mood: 'cozy',
+          summary: m.fact || '',
+        })),
+        emotion: {
+          mood: 'energetic',
+          label: '元气满满',
+          ttsStyle: '甜美俏皮、元气满满的二次元猫娘少女',
+          valence: 0.8,
+          reason: '离线待机',
+        },
+      });
+      const offlineVillage = readJsonFileSafe(path.join(PROJECT_ROOT, 'data', 'village_buildings.json'), {
+        buildings: [],
+        activeJob: null,
+      });
+      const visionPath = path.join(PROJECT_ROOT, 'data', 'last_vision.png');
+      let offlineVisionAt = null;
+      try {
+        if (fs.existsSync(visionPath)) {
+          offlineVisionAt = fs.statSync(visionPath).mtime.toISOString();
+        }
+      } catch {}
+      const offlineHearDist = Number(env.VOICE_HEAR_MAX_DISTANCE || 20);
+      const offlineBuildDelay = Number(env.BUILD_STEP_DELAY_MS || 140);
+      effectiveBotState = {
+        connected: false,
+        username: env.MC_USERNAME || 'GeminiCat',
+        version: env.MC_VERSION || '1.21.11',
+        ownerUsername: env.OWNER_USERNAME || '',
+        ownerOnline: false,
+        hasOwnerJoinedThisSession: false,
+        companionMode: 'offline',
+        proactiveEnabled: true,
+        pausedAtHome: false,
+        guardMode: false,
+        isBusy: false,
+        isPlanning: false,
+        vitals: { hp: 20, food: 20, pos: null, time: 'day', held: 'empty', freeSlots: 36, ownerDist: null },
+        equipment: { head: null, torso: null, legs: null, feet: null, offhand: null, hand: null },
+        inventory: [],
+        activePlan: null,
+        recentOutcomes: [],
+        memories: offlineMemories.slice(-12),
+        recentChat: [],
+        base: {
+          home: offlineBase.home,
+          sharedChests: offlineBase.sharedChests || [],
+          aggregatedChestItems: {},
+          introducedTips: offlineBase.introducedTips || [],
+          next121Tips: [],
+        },
+        planner: { lastBackend: null, lastModel: null, lastLatencyMs: null, quotaFallbackActive: false, totalCalls: 0, fallbackCalls: 0 },
+        voice: {
+          enabled: isEnvFlagEnabled(env.VOICE_ENABLED, true),
+          connected: false,
+          handshakeStage: 'offline',
+          serverPort: null,
+          hearDistance: offlineHearDist,
+          speaking: false,
+          lastTranscript: null,
+          lastTranscriptAt: null,
+          lastSpokenAt: null,
+          recentTranscripts: [],
+          error: null,
+          tts: publicTts,
+        },
+        tts: publicTts,
+        village: {
+          building: false,
+          paused: Boolean(offlineVillage?.activeJob?.paused),
+          activeJob: offlineVillage?.activeJob || null,
+          buildings: Array.isArray(offlineVillage?.buildings) ? offlineVillage.buildings : [],
+        },
+        opKit: {
+          enabled: isEnvFlagEnabled(env.OP_SELF_KIT, true),
+          ironKitUnlocked: Boolean(offlineBase.ironKitUnlocked),
+          warehouseIron: computeOfflineWarehouseIron(offlineBase),
+          threshold: Number(env.IRON_UPGRADE_THRESHOLD || 64),
+          protectedItems: 0,
+        },
+        structuredMemory: {
+          landmarks: Array.isArray(offlineStructured?.landmarks) ? offlineStructured.landmarks : [],
+          episodes: Array.isArray(offlineStructured?.episodes) ? offlineStructured.episodes.slice(-20) : [],
+          emotion: offlineStructured?.emotion || { mood: 'energetic', label: '元气满满', valence: 0.8, reason: '离线待机' },
+        },
+        lastVisionAt: offlineVisionAt,
+        runtimeConfig: {
+          plannerCooldownMs: Number(env.PLANNER_COOLDOWN_MS || 4000),
+          proactiveIntervalMs: Number(env.PROACTIVE_TASK_INTERVAL_MS || 120000),
+          progressCheckinIntervalMs: Number(env.PROGRESS_CHECKIN_INTERVAL_MS || 900000),
+          offlineChoreMaxMinutes: Number(env.OFFLINE_CHORE_MAX_MINUTES ?? 60),
+          voiceHearDistance: offlineHearDist,
+          buildStepDelayMs: offlineBuildDelay,
+          tts: publicTts,
+        },
+        featureFlags: {
+          autoTpOnJoin: true,
+          offlineBaseChores: true,
+          sharedChestEnabled: true,
+          autoSethome: true,
+          autoBackOnDayDeath: true,
+          guide121Enabled: true,
+          advancementCheers: true,
+          autoArmorEquip: true,
+          autoNightHome: isEnvFlagEnabled(env.AUTO_NIGHT_HOME, true),
+          bodyLanguage: isEnvFlagEnabled(env.BODY_LANGUAGE, true),
+          eventChatter: isEnvFlagEnabled(env.EVENT_CHATTER, true),
+          smoothFollow: isEnvFlagEnabled(env.SMOOTH_FOLLOW, true),
+          voiceChat: isEnvFlagEnabled(env.VOICE_ENABLED, true),
+          ttsOutput: isEnvFlagEnabled(env.TTS_ENABLED, false),
+          opSelfKit: isEnvFlagEnabled(env.OP_SELF_KIT, true),
+          miningPartner: isEnvFlagEnabled(env.MINING_PARTNER, true),
+          millenaireFoodGift: isEnvFlagEnabled(env.MILLENAIRE_FOOD_GIFT, true),
+          netherSurvival: isEnvFlagEnabled(env.NETHER_SURVIVAL, true),
+          elytraFlight: isEnvFlagEnabled(env.ELYTRA_FLIGHT, true),
+          autoRestBreak: isEnvFlagEnabled(env.AUTO_REST_BREAK, true),
+        },
+      };
+    }
 
     res.writeHead(200);
     res.end(
@@ -433,100 +564,9 @@ const server = http.createServer(async (req, res) => {
         config: buildPublicConfig(env),
         ttsConfig: publicTts,
         wandCatalog,
-        botState: botState || {
-          connected: false,
-          username: env.MC_USERNAME || 'GeminiCat',
-          version: env.MC_VERSION || '1.21.11',
-          ownerUsername: env.OWNER_USERNAME || '',
-          ownerOnline: false,
-          hasOwnerJoinedThisSession: false,
-          companionMode: 'offline',
-          proactiveEnabled: true,
-          pausedAtHome: false,
-          guardMode: false,
-          isBusy: false,
-          isPlanning: false,
-          vitals: { hp: 20, food: 20, pos: null, time: 'day', held: 'empty', freeSlots: 36, ownerDist: null },
-          equipment: { head: null, torso: null, legs: null, feet: null, offhand: null, hand: null },
-          inventory: [],
-          activePlan: null,
-          recentOutcomes: [],
-          memories: offlineMemories.slice(-12),
-          recentChat: [],
-          base: {
-            home: offlineBase.home,
-            sharedChests: offlineBase.sharedChests || [],
-            aggregatedChestItems: {},
-            introducedTips: offlineBase.introducedTips || [],
-            next121Tips: [],
-          },
-          planner: { lastBackend: null, lastModel: null, lastLatencyMs: null, quotaFallbackActive: false, totalCalls: 0, fallbackCalls: 0 },
-          voice: {
-            enabled: isEnvFlagEnabled(env.VOICE_ENABLED, true),
-            connected: false,
-            handshakeStage: 'offline',
-            serverPort: null,
-            hearDistance: offlineHearDist,
-            speaking: false,
-            lastTranscript: null,
-            lastTranscriptAt: null,
-            lastSpokenAt: null,
-            recentTranscripts: [],
-            error: null,
-            tts: publicTts,
-          },
-          tts: publicTts,
-          village: {
-            building: false,
-            paused: Boolean(offlineVillage?.activeJob?.paused),
-            activeJob: offlineVillage?.activeJob || null,
-            buildings: Array.isArray(offlineVillage?.buildings) ? offlineVillage.buildings : [],
-          },
-          opKit: {
-            enabled: isEnvFlagEnabled(env.OP_SELF_KIT, true),
-            ironKitUnlocked: Boolean(offlineBase.ironKitUnlocked),
-            warehouseIron: computeOfflineWarehouseIron(offlineBase),
-            threshold: Number(env.IRON_UPGRADE_THRESHOLD || 64),
-            protectedItems: 0,
-          },
-          structuredMemory: {
-            landmarks: Array.isArray(offlineStructured?.landmarks) ? offlineStructured.landmarks : [],
-            episodes: Array.isArray(offlineStructured?.episodes) ? offlineStructured.episodes.slice(-20) : [],
-            emotion: offlineStructured?.emotion || { mood: 'energetic', label: '元气满满', valence: 0.8, reason: '离线待机' },
-          },
-          lastVisionAt: offlineVisionAt,
-          runtimeConfig: {
-            plannerCooldownMs: Number(env.PLANNER_COOLDOWN_MS || 4000),
-            proactiveIntervalMs: Number(env.PROACTIVE_TASK_INTERVAL_MS || 120000),
-            progressCheckinIntervalMs: Number(env.PROGRESS_CHECKIN_INTERVAL_MS || 900000),
-            offlineChoreMaxMinutes: Number(env.OFFLINE_CHORE_MAX_MINUTES ?? 60),
-            voiceHearDistance: offlineHearDist,
-            buildStepDelayMs: offlineBuildDelay,
-            tts: publicTts,
-          },
-          featureFlags: {
-            autoTpOnJoin: true,
-            offlineBaseChores: true,
-            sharedChestEnabled: true,
-            autoSethome: true,
-            autoBackOnDayDeath: true,
-            guide121Enabled: true,
-            advancementCheers: true,
-            autoArmorEquip: true,
-            autoNightHome: isEnvFlagEnabled(env.AUTO_NIGHT_HOME, true),
-            bodyLanguage: isEnvFlagEnabled(env.BODY_LANGUAGE, true),
-            eventChatter: isEnvFlagEnabled(env.EVENT_CHATTER, true),
-            smoothFollow: isEnvFlagEnabled(env.SMOOTH_FOLLOW, true),
-            voiceChat: isEnvFlagEnabled(env.VOICE_ENABLED, true),
-            ttsOutput: isEnvFlagEnabled(env.TTS_ENABLED, false),
-            opSelfKit: isEnvFlagEnabled(env.OP_SELF_KIT, true),
-            miningPartner: isEnvFlagEnabled(env.MINING_PARTNER, true),
-            millenaireFoodGift: isEnvFlagEnabled(env.MILLENAIRE_FOOD_GIFT, true),
-            netherSurvival: isEnvFlagEnabled(env.NETHER_SURVIVAL, true),
-            elytraFlight: isEnvFlagEnabled(env.ELYTRA_FLIGHT, true),
-            autoRestBreak: isEnvFlagEnabled(env.AUTO_REST_BREAK, true),
-          },
-        },
+        chestCategories: CHEST_CATEGORIES,
+        gearSets: getArmorSetsCatalog(),
+        botState: effectiveBotState,
         logs: readRecentLogs(24),
       })
     );
@@ -739,51 +779,32 @@ const server = http.createServer(async (req, res) => {
       return;
     }
 
+    const proxyToBot = async (endpoint, payload, timeoutMs) => {
+      const fwd = await forwardBotPost(endpoint, payload, timeoutMs);
+      if (!fwd.reachable) {
+        res.writeHead(503);
+        res.end(JSON.stringify({ ok: false, error: '猫猫 Bot 当前未在线，请先点击「一键启动全部」' }));
+        return;
+      }
+      res.writeHead(fwd.status);
+      res.end(JSON.stringify(fwd.data));
+    };
+
     if (body.action === 'wand_action') {
-      const fwd = await forwardBotPost('/wand/action', body.wandPayload || body, 10000);
-      if (!fwd.reachable) {
-        res.writeHead(503);
-        res.end(JSON.stringify({ ok: false, error: '猫猫 Bot 当前未在线，请先点击「一键启动全部」' }));
-        return;
-      }
-      res.writeHead(fwd.status);
-      res.end(JSON.stringify(fwd.data));
+      await proxyToBot('/wand/action', body.wandPayload || body, 10000);
       return;
     }
-
     if (body.action === 'voice_test') {
-      const fwd = await forwardBotPost('/voice/test', body.voicePayload || body, 28000);
-      if (!fwd.reachable) {
-        res.writeHead(503);
-        res.end(JSON.stringify({ ok: false, error: '猫猫 Bot 当前未在线，请先点击「一键启动全部」' }));
-        return;
-      }
-      res.writeHead(fwd.status);
-      res.end(JSON.stringify(fwd.data));
+      await proxyToBot('/voice/test', body.voicePayload || body, 28000);
       return;
     }
-
     if (body.action === 'vision_capture') {
-      const fwd = await forwardBotPost('/vision/capture', body.visionPayload || body, 28000);
-      if (!fwd.reachable) {
-        res.writeHead(503);
-        res.end(JSON.stringify({ ok: false, error: '猫猫 Bot 当前未在线，请先点击「一键启动全部」' }));
-        return;
-      }
-      res.writeHead(fwd.status);
-      res.end(JSON.stringify(fwd.data));
+      await proxyToBot('/vision/capture', body.visionPayload || body, 28000);
       return;
     }
 
-    // 转发给运行中的 Bot 控制接口
-    const fwd = await forwardBotPost('/control', body, 6000);
-    if (!fwd.reachable) {
-      res.writeHead(503);
-      res.end(JSON.stringify({ ok: false, error: '猫猫 Bot 当前未在线，请先点击「一键启动全部」' }));
-      return;
-    }
-    res.writeHead(fwd.status);
-    res.end(JSON.stringify(fwd.data));
+    const ctrlTimeout = body.action === 'panel_chat' ? 25000 : 8000;
+    await proxyToBot('/control', body, ctrlTimeout);
     return;
   }
 

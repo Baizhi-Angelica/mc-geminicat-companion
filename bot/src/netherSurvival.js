@@ -307,9 +307,11 @@ export function attachNetherSurvival(
     if (typeof bot.findBlock !== 'function') return;
 
     const existing = structuredMemory.getLandmarks?.() || [];
+    const blocksByName = bot.registry?.blocksByName;
     for (const rule of NETHER_LANDMARK_SCAN_RULES) {
+      const blockId = blocksByName?.[rule.blockName]?.id;
       const blk = bot.findBlock({
-        matching: (b) => b && b.name === rule.blockName,
+        matching: Number.isInteger(blockId) ? blockId : (b) => b && b.name === rule.blockName,
         maxDistance: 32,
       });
       if (!blk?.position) continue;

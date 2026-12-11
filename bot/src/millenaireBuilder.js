@@ -169,15 +169,6 @@ function getItemMaxStack(itemName) {
   return 64;
 }
 
-function getCardinalsAround() {
-  return [
-    { name: 'north', dx: 0, dz: -1, opp: 'south' },
-    { name: 'south', dx: 0, dz: 1, opp: 'north' },
-    { name: 'east', dx: 1, dz: 0, opp: 'west' },
-    { name: 'west', dx: -1, dz: 0, opp: 'east' },
-  ];
-}
-
 function sleep(ms) {
   return new Promise((resolve) => setTimeout(resolve, ms));
 }
@@ -967,8 +958,6 @@ function logBuildingMemory(structuredMemory, { name, anchor, level, isUpgrade })
     }
     if (typeof structuredMemory.addEpisode === 'function') {
       structuredMemory.addEpisode(summary);
-    } else if (typeof structuredMemory.recordEpisode === 'function') {
-      structuredMemory.recordEpisode(summary);
     } else if (typeof structuredMemory.addMemory === 'function') {
       structuredMemory.addMemory(summary);
     }
@@ -1023,13 +1012,37 @@ export function createMillenaireBuilder({
     }
   }
 
+  let buildingsDirEnsured = false;
+  let lastCheckpointSaveAt = 0;
+
   function saveStore() {
     try {
-      fs.mkdirSync(path.dirname(buildingsPath), { recursive: true });
-      fs.writeFileSync(buildingsPath, JSON.stringify(store, null, 2), 'utf-8');
+      if (!buildingsDirEnsured) {
+        fs.mkdirSync(path.dirname(buildingsPath), { recursive: true });
+        buildingsDirEnsured = true;
+      }
+      // 当大型奇观/建筑处于施工中且 completedKeys 较长时，使用紧凑 JSON 避免 600KB+ 格式化卡顿主线程
+      const useCompact = Array.isArray(store.activeJob?.completedKeys) && store.activeJob.completedKeys.length > 200;
+      fs.writeFileSync(buildingsPath, useCompact ? JSON.stringify(store) : JSON.stringify(store, null, 2), 'utf-8');
+      lastCheckpointSaveAt = Date.now();
     } catch (err) {
       console.warn('[MillenaireBuilder] 保存 village_buildings.json 失败:', err.message);
     }
+  }
+
+  function loadBuiltinBlueprintsSync() {
+    if (fs.existsSync(catalogPath)) {
+      try {
+        const list = JSON.parse(fs.readFileSync(catalogPath, 'utf-8'));
+        for (const entry of Array.isArray(list) ? list : []) {
+          const norm = normalizeJsonBlueprint(entry);
+          if (norm) catalogMap.set(norm.id, norm);
+        }
+      } catch (err) {
+        console.warn('[MillenaireBuilder] 读取主蓝图目录失败:', err.message);
+      }
+    }
+    loadMarvelBlueprintIntoCatalog();
   }
 
   function loadMarvelBlueprintIntoCatalog() {
@@ -1047,21 +1060,11 @@ export function createMillenaireBuilder({
     }
   }
 
-  async function loadAllBlueprints() {
-    catalogMap.clear();
-    if (fs.existsSync(catalogPath)) {
-      try {
-        const list = JSON.parse(fs.readFileSync(catalogPath, 'utf-8'));
-        for (const entry of Array.isArray(list) ? list : []) {
-          const norm = normalizeJsonBlueprint(entry);
-          if (norm) catalogMap.set(norm.id, norm);
-        }
-      } catch (err) {
-        console.warn('[MillenaireBuilder] 读取主蓝图目录失败:', err.message);
-      }
+  async function loadAllBlueprints({ reloadBuiltin = true } = {}) {
+    if (reloadBuiltin || catalogMap.size === 0) {
+      catalogMap.clear();
+      loadBuiltinBlueprintsSync();
     }
-
-    loadMarvelBlueprintIntoCatalog();
 
     if (fs.existsSync(customBlueprintsDir)) {
       const files = fs.readdirSync(customBlueprintsDir);
@@ -1090,20 +1093,9 @@ export function createMillenaireBuilder({
     return [...catalogMap.values()];
   }
 
-  // 立即同步加载内置 JSON（含隐藏奇观蓝图），异步加载自定义 .nbt/.schem
-  if (fs.existsSync(catalogPath)) {
-    try {
-      const list = JSON.parse(fs.readFileSync(catalogPath, 'utf-8'));
-      for (const entry of Array.isArray(list) ? list : []) {
-        const norm = normalizeJsonBlueprint(entry);
-        if (norm) catalogMap.set(norm.id, norm);
-      }
-    } catch {
-      // ignore initial parse error
-    }
-  }
-  loadMarvelBlueprintIntoCatalog();
-  const initialCustomReady = loadAllBlueprints().catch(() => []);
+  // 启动时仅同步解析内置 JSON 一次，异步增量追加自定义 .nbt/.schem，避免双重解析 25k+ 块大蓝图
+  loadBuiltinBlueprintsSync();
+  const initialCustomReady = loadAllBlueprints({ reloadBuiltin: false }).catch(() => []);
 
   function resolveStepDelay(bp = null) {
     const val =
@@ -2240,7 +2232,7 @@ export function createMillenaireBuilder({
             store.activeJob.currentLayer = dy;
             store.activeJob.blockIndex = globalPass1Idx;
             store.activeJob.updatedAt = new Date().toISOString();
-            if (placedTotal % 4 === 0) {
+            if (placedTotal % 32 === 0 || Date.now() - lastCheckpointSaveAt >= 3000) {
               store.activeJob.completedKeys = [...completedSet];
               saveStore();
             }
@@ -2335,7 +2327,7 @@ export function createMillenaireBuilder({
           store.activeJob.currentLayer = Number(task.dy || 0);
           store.activeJob.blockIndex = plan.pass1.length + idx + 1;
           store.activeJob.updatedAt = new Date().toISOString();
-          if (placedTotal % 4 === 0) {
+          if (placedTotal % 32 === 0 || Date.now() - lastCheckpointSaveAt >= 3000) {
             store.activeJob.completedKeys = [...completedSet];
             saveStore();
           }

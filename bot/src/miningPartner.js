@@ -257,8 +257,12 @@ export function attachMiningPartner(
 
       // 2. 黑暗区域自动补火把（光照 < 7，6 格内无火把，12s 冷却）
       if (blockLight < 7 && now - lastTorchAt >= 12000) {
+        const reg = bot.registry?.blocksByName;
+        const torchIds = reg
+          ? [...TORCH_BLOCK_NAMES].map((n) => reg[n]?.id).filter((id) => Number.isInteger(id))
+          : [];
         const nearbyTorch = bot.findBlock({
-          matching: (b) => TORCH_BLOCK_NAMES.has(b.name),
+          matching: torchIds.length ? torchIds : (b) => TORCH_BLOCK_NAMES.has(b.name),
           maxDistance: 6,
         });
         if (!nearbyTorch) {

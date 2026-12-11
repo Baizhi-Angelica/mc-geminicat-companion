@@ -355,7 +355,7 @@ function setLruEntry(key, val) {
   ttsLruCache.set(key, val);
 }
 
-function sanitizeTtsText(text) {
+export function sanitizeTtsText(text) {
   return String(text || '')
     .replace(/§[0-9a-fk-or]/gi, '')
     .replace(/[\r\n]+/g, ' ')

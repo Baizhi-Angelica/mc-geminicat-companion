@@ -217,16 +217,35 @@ export function scoreOpenWaterSpot(bot, pos) {
 }
 
 
+const BAD_SHORE_FLOOR = new Set([
+  'water',
+  'lava',
+  'cactus',
+  'magma_block',
+  'campfire',
+  'soul_campfire',
+  'sweet_berry_bush',
+  'powder_snow',
+]);
+
+function isOkShoreAir(b) {
+  return (
+    !b ||
+    b.name === 'air' ||
+    b.name === 'cave_air' ||
+    b.name === 'void_air' ||
+    (b.boundingBox === 'empty' && b.name !== 'water' && b.name !== 'lava')
+  );
+}
+
 function isDryStandablePos(bot, pos) {
   if (!bot || !pos) return false;
   const floor = bot.blockAt(pos.offset(0, -1, 0));
   const feet = bot.blockAt(pos);
   const head = bot.blockAt(pos.offset(0, 1, 0));
   if (!floor || floor.boundingBox !== 'block') return false;
-  const badFloor = new Set(['water', 'lava', 'cactus', 'magma_block', 'campfire', 'soul_campfire', 'sweet_berry_bush', 'powder_snow']);
-  if (badFloor.has(floor.name)) return false;
-  const okAir = (b) => !b || b.name === 'air' || b.name === 'cave_air' || b.name === 'void_air' || (b.boundingBox === 'empty' && b.name !== 'water' && b.name !== 'lava');
-  return okAir(feet) && okAir(head);
+  if (BAD_SHORE_FLOOR.has(floor.name)) return false;
+  return isOkShoreAir(feet) && isOkShoreAir(head);
 }
 
 function isBotStandingInWater(bot) {
@@ -238,7 +257,7 @@ function isBotStandingInWater(bot) {
 }
 
 /** 从候选开阔水面附近寻找干燥、非水下、视线可抛竿的岸边站立格 */
-export function findDryShoreSpot(bot, openWaterPositions) {
+export function findDryShoreSpot(bot, openWaterPositions, precomputedScores = null) {
   if (!bot || !Array.isArray(openWaterPositions) || !openWaterPositions.length) return null;
   const origin = bot.entity?.position || openWaterPositions[0];
   let best = null;
@@ -247,7 +266,7 @@ export function findDryShoreSpot(bot, openWaterPositions) {
   // 检查排名靠前的水面点位附近 1..5 格内的干燥岸边
   const candidates = openWaterPositions.slice(0, 20);
   for (const wPos of candidates) {
-    const wScore = scoreOpenWaterSpot(bot, wPos);
+    const wScore = precomputedScores?.has(wPos) ? precomputedScores.get(wPos) : scoreOpenWaterSpot(bot, wPos);
     for (let dx = -5; dx <= 5; dx++) {
       for (let dz = -5; dz <= 5; dz++) {
         const horizDist = Math.hypot(dx, dz);
@@ -297,15 +316,20 @@ export async function runFishingChore(bot, { maxCasts = 5, onRareLoot, signal } 
     const above = bot.blockAt(pos.offset(0, 1, 0));
     return Boolean(above && (above.name === 'air' || above.name === 'cave_air'));
   });
+  // 预计算每个水面的开阔度评分，避免 O(N log N) 排序与岸边搜索重复调用数万次 blockAt
+  const waterScoreMap = new Map();
+  for (const pos of openWaterPositions) {
+    waterScoreMap.set(pos, scoreOpenWaterSpot(bot, pos));
+  }
   if (bot.entity?.position && openWaterPositions.length > 1) {
     const origin = bot.entity.position;
     openWaterPositions.sort((a, b) => {
-      const scoreA = scoreOpenWaterSpot(bot, a) - a.distanceTo(origin) * 1.8;
-      const scoreB = scoreOpenWaterSpot(bot, b) - b.distanceTo(origin) * 1.8;
+      const scoreA = (waterScoreMap.get(a) ?? 0) - a.distanceTo(origin) * 1.8;
+      const scoreB = (waterScoreMap.get(b) ?? 0) - b.distanceTo(origin) * 1.8;
       return scoreB - scoreA;
     });
   }
-  const shorePlan = findDryShoreSpot(bot, openWaterPositions);
+  const shorePlan = findDryShoreSpot(bot, openWaterPositions, waterScoreMap);
   const waterBlock = shorePlan
     ? bot.blockAt(shorePlan.waterPos)
     : (openWaterPositions.length > 0 ? bot.blockAt(openWaterPositions[0]) : null);

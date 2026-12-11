@@ -11,6 +11,7 @@
 import {
   parseWavToMonoFloat,
   resampleTo48kInt16,
+  sanitizeTtsText,
   synthesizeMiaPcm48k,
 } from './mimoSpeech.js';
 
@@ -34,14 +35,6 @@ function setLruEntry(key, val) {
     if (oldestKey !== undefined) ttsLruCache.delete(oldestKey);
   }
   ttsLruCache.set(key, val);
-}
-
-function sanitizeTtsText(text) {
-  return String(text || '')
-    .replace(/§[0-9a-fk-or]/gi, '')
-    .replace(/[\r\n]+/g, ' ')
-    .replace(/\s+/g, ' ')
-    .trim();
 }
 
 function parseExtraHeaders(rawJson) {

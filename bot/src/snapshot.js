@@ -40,6 +40,32 @@ let cachedEnv = {
   hasOres: [],
 };
 
+let cachedBedIds = null;
+let cachedOreIds = null;
+let cachedOreIdToName = null;
+
+function getBedBlockIds(reg) {
+  if (cachedBedIds) return cachedBedIds;
+  cachedBedIds = Object.values(reg)
+    .filter((b) => b && typeof b.name === 'string' && b.name.endsWith('_bed') && Number.isInteger(b.id))
+    .map((b) => b.id);
+  return cachedBedIds;
+}
+
+function getOreLookup(reg) {
+  if (cachedOreIds && cachedOreIdToName) return { ids: cachedOreIds, idToName: cachedOreIdToName };
+  cachedOreIds = [];
+  cachedOreIdToName = new Map();
+  for (const ore of ORE_NAMES) {
+    const id = reg[ore]?.id;
+    if (Number.isInteger(id)) {
+      cachedOreIds.push(id);
+      cachedOreIdToName.set(id, ore);
+    }
+  }
+  return { ids: cachedOreIds, idToName: cachedOreIdToName };
+}
+
 function scanEnvironment(bot, force = false, baseState = null, millenaireBuilder = null) {
   const now = Date.now();
   if (!force && now - lastEnvScanAt < 10000) return cachedEnv;
@@ -81,7 +107,8 @@ function scanEnvironment(bot, force = false, baseState = null, millenaireBuilder
     const nearestWater = reg.water ? bot.findBlock({ matching: reg.water.id, maxDistance: 28 }) : null;
     const nearestFurnace = furnaceIds.length ? bot.findBlock({ matching: furnaceIds, maxDistance: 24 }) : null;
     const nearestTable = reg.crafting_table ? bot.findBlock({ matching: reg.crafting_table.id, maxDistance: 24 }) : null;
-    const nearestBed = bot.findBlock({ matching: (b) => b.name.endsWith('_bed'), maxDistance: 20 });
+    const bedIds = getBedBlockIds(reg);
+    const nearestBed = bedIds.length ? bot.findBlock({ matching: bedIds, maxDistance: 20 }) : null;
 
     const chestPositions = chestIds.length
       ? bot.findBlocks({ matching: chestIds, maxDistance: 24, count: 8 })
@@ -93,19 +120,23 @@ function scanEnvironment(bot, force = false, baseState = null, millenaireBuilder
       }
     }
 
-    const foundOres = [];
-    for (const ore of ORE_NAMES) {
-      const id = reg[ore]?.id;
-      if (id === undefined) continue;
-      // 仅上报至少有一面暴露在空气中且垂直落差 <= 10 的露天/洞壁矿石，避免诱骗规划器挖地下死矿
-      const positions = bot.findBlocks({ matching: id, maxDistance: 24, count: 24 });
-      const hasExposed = positions.some(
-        (p) => (!botPos || Math.abs(p.y - botPos.y) <= 10) && isExposedToAir(bot, p)
-      );
-      if (hasExposed) {
-        foundOres.push(ore);
+    // 合并所有目标矿石为单次整型 ID 扫描（替代 5 次独立 findBlocks），仅上报露天/洞壁暴露矿石
+    const foundOresSet = new Set();
+    const { ids: oreIds, idToName: oreIdToName } = getOreLookup(reg);
+    if (oreIds.length) {
+      const positions = bot.findBlocks({ matching: oreIds, maxDistance: 24, count: 48 });
+      for (const p of positions) {
+        if (botPos && Math.abs(p.y - botPos.y) > 10) continue;
+        const blk = bot.blockAt(p);
+        const oreName = blk ? (oreIdToName.get(blk.type) || blk.name) : null;
+        if (!oreName || foundOresSet.has(oreName)) continue;
+        if (isExposedToAir(bot, p)) {
+          foundOresSet.add(oreName);
+          if (foundOresSet.size >= oreIds.length) break;
+        }
       }
     }
+    const foundOres = [...foundOresSet];
 
     cachedEnv = {
       hasLogs: Boolean(nearestLogPos),
@@ -275,7 +306,7 @@ export function buildWorldSnapshot(
   };
 
   if (includeEnv) {
-    snap.env = scanEnvironment(bot, true, baseState, millenaireBuilder);
+    snap.env = scanEnvironment(bot, false, baseState, millenaireBuilder);
     if (baseState) {
       const home = baseState.getHome();
       const nearHome = Boolean(

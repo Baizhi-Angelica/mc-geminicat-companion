@@ -75,10 +75,6 @@ function loadFoodsRegistry() {
   return cachedFoods;
 }
 
-function sleep(ms) {
-  return new Promise((resolve) => setTimeout(resolve, ms));
-}
-
 function checkAborted(signal) {
   if (signal?.aborted) {
     const err = new Error('Food gift aborted');
@@ -438,7 +434,15 @@ export function attachFoodGifter(
 
     const ownerName = ownerEnt.username || getOwnerName?.() || '';
     const playerRecord = ownerName ? bot.players?.[ownerName] : null;
-    const ownerHp = Number(ownerEnt.health ?? playerRecord?.health ?? 20);
+    const metaKeys = bot.registry?.entitiesByName?.player?.metadataKeys;
+    const healthMetaKey = Array.isArray(metaKeys) && metaKeys.indexOf('health') >= 0 ? metaKeys.indexOf('health') : 9;
+    const metaHp = ownerEnt.metadata?.[healthMetaKey];
+    const ownerHp = Number(
+      (typeof metaHp === 'number' && Number.isFinite(metaHp) ? metaHp : null) ??
+      ownerEnt.health ??
+      playerRecord?.health ??
+      20
+    );
     const tod = Number(bot.time?.timeOfDay ?? 6000);
     const isDinnerOrRain = (tod >= 11800 && tod <= 13800) || Boolean(bot.isRaining);
 

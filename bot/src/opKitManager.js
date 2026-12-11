@@ -57,10 +57,7 @@ function inspectValueForKey(val, targetKey, depth = 0) {
   }
   if (typeof val === 'object') {
     for (const [k, v] of Object.entries(val)) {
-      if (k.includes(targetKey)) return true;
-      if (k === 'value' || k === 'data' || k === 'components' || k === 'enchantments') {
-        if (inspectValueForKey(v, targetKey, depth + 1)) return true;
-      } else if (inspectValueForKey(v, targetKey, depth + 1)) {
+      if (k.includes(targetKey) || inspectValueForKey(v, targetKey, depth + 1)) {
         return true;
       }
     }
@@ -349,8 +346,6 @@ function logUnlockMemory(structuredMemory, text) {
   try {
     if (typeof structuredMemory.addEpisode === 'function') {
       structuredMemory.addEpisode(text);
-    } else if (typeof structuredMemory.recordEpisode === 'function') {
-      structuredMemory.recordEpisode(text);
     } else if (typeof structuredMemory.addMemory === 'function') {
       structuredMemory.addMemory(text);
     }

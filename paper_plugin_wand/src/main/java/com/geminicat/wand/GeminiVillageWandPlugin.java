@@ -186,6 +186,7 @@ public final class GeminiVillageWandPlugin extends JavaPlugin implements Listene
     private final Map<UUID, TextDisplay> activeEmoteDisplays = new ConcurrentHashMap<>();
     private final Map<UUID, BukkitTask> activeEmoteTasks = new ConcurrentHashMap<>();
     private final Map<UUID, Long> maidInteractCooldowns = new ConcurrentHashMap<>();
+    private int creeperPathTickCounter = 0;
     private final Set<UUID> demolishModePlayers = ConcurrentHashMap.newKeySet();
     private final Map<UUID, List<BlueprintSummary>> playerGuiLayouts = new ConcurrentHashMap<>();
     private final Map<UUID, Integer> playerGuiPages = new ConcurrentHashMap<>();
@@ -940,8 +941,12 @@ public final class GeminiVillageWandPlugin extends JavaPlugin implements Listene
 
     @EventHandler
     public void onPlayerQuit(PlayerQuitEvent event) {
-        clearPreview(event.getPlayer().getUniqueId());
-        demolishModePlayers.remove(event.getPlayer().getUniqueId());
+        UUID uid = event.getPlayer().getUniqueId();
+        clearPreview(uid);
+        demolishModePlayers.remove(uid);
+        playerGuiLayouts.remove(uid);
+        playerGuiPages.remove(uid);
+        maidInteractCooldowns.remove(uid);
         Bukkit.getScheduler().runTaskLater(this, this::syncBotSleepingIgnored, 5L);
     }
 
@@ -2404,6 +2409,7 @@ public final class GeminiVillageWandPlugin extends JavaPlugin implements Listene
         }
         Location botLoc = botPlayer.getLocation();
         double maxDistSq = CREEPER_REPEL_RADIUS * CREEPER_REPEL_RADIUS;
+        boolean repathThisTick = (++creeperPathTickCounter % 3 == 0);
 
         for (Entity nearby : botPlayer.getNearbyEntities(CREEPER_REPEL_RADIUS, 6.0, CREEPER_REPEL_RADIUS)) {
             if (!(nearby instanceof Creeper creeper) || !creeper.isValid() || creeper.isDead()) {
@@ -2426,17 +2432,19 @@ public final class GeminiVillageWandPlugin extends JavaPlugin implements Listene
             }
             away.normalize();
 
-            Location fleeTarget = cLoc.clone().add(away.clone().multiply(8.0));
-            World world = fleeTarget.getWorld();
-            if (world != null && world.isChunkLoaded(fleeTarget.getBlockX() >> 4, fleeTarget.getBlockZ() >> 4)) {
-                for (int stepUp = 0; stepUp < 2; stepUp++) {
-                    if (!world.getBlockAt(fleeTarget).getType().isSolid()) {
-                        break;
+            if (repathThisTick || !creeper.getPathfinder().hasPath()) {
+                Location fleeTarget = cLoc.clone().add(away.clone().multiply(8.0));
+                World world = fleeTarget.getWorld();
+                if (world != null && world.isChunkLoaded(fleeTarget.getBlockX() >> 4, fleeTarget.getBlockZ() >> 4)) {
+                    for (int stepUp = 0; stepUp < 2; stepUp++) {
+                        if (!world.getBlockAt(fleeTarget).getType().isSolid()) {
+                            break;
+                        }
+                        fleeTarget.add(0, 1, 0);
                     }
-                    fleeTarget.add(0, 1, 0);
                 }
+                creeper.getPathfinder().moveTo(fleeTarget, CREEPER_FLEE_SPEED);
             }
-            creeper.getPathfinder().moveTo(fleeTarget, CREEPER_FLEE_SPEED);
 
             if (distSq <= 36.0 && creeper.isOnGround()) {
                 Vector currentVel = creeper.getVelocity();
@@ -2821,10 +2829,17 @@ public final class GeminiVillageWandPlugin extends JavaPlugin implements Listene
             return;
         }
         long now = System.currentTimeMillis();
+        boolean anyUpdated = false;
         for (ShopBuildingRecord rec : new ArrayList<>(shopBuildings.values())) {
             if (rec.lastRestockAtMs() == 0L || (now - rec.lastRestockAtMs()) >= SHOP_RESTOCK_INTERVAL_MS) {
-                tryRestockShopBuilding(rec, now);
+                RestockResult res = tryRestockShopBuilding(rec, now, true);
+                if (res.ok()) {
+                    anyUpdated = true;
+                }
             }
+        }
+        if (anyUpdated) {
+            saveShopBuildings();
         }
     }
 
@@ -2832,6 +2847,10 @@ public final class GeminiVillageWandPlugin extends JavaPlugin implements Listene
     }
 
     private RestockResult tryRestockShopBuilding(ShopBuildingRecord rec, long nowMs) {
+        return tryRestockShopBuilding(rec, nowMs, false);
+    }
+
+    private RestockResult tryRestockShopBuilding(ShopBuildingRecord rec, long nowMs, boolean deferSave) {
         if (rec == null || !hasNormanShopProfile(rec.blueprintId())) {
             return new RestockResult(false, 0, 0, "no_shop_profile");
         }
@@ -2886,7 +2905,9 @@ public final class GeminiVillageWandPlugin extends JavaPlugin implements Listene
                 nowMs
         );
         shopBuildings.put(rec.id(), updated);
-        saveShopBuildings();
+        if (!deferSave) {
+            saveShopBuildings();
+        }
         if (placedCount > 0) {
             getLogger().info("[MillShop] Restocked " + rec.id() + " (" + rec.blueprintId() + "): +" + placedCount + " items across " + containers.size() + " container(s).");
         }
