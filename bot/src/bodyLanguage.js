@@ -58,6 +58,7 @@ export function attachBodyLanguage(bot, opts = {}) {
 
   let lastEyeTrackAt = 0;
   let nextGlanceAt = Date.now() + randRange(4000, 9000);
+  const SNEAK_GREET_COOLDOWN_MS = Math.max(600000, Number(process.env.SNEAK_GREET_COOLDOWN_MS || 720000) || 720000);
   let lastSneakGreetAt = 0;
   let lastCrouchReplyAt = 0;
   let lastEmoteCmdAt = 0;
@@ -440,11 +441,14 @@ export function attachBodyLanguage(bot, opts = {}) {
       const dist = ownerEnt.position.distanceTo(botPos);
       if (dist > 14) {
         wasOwnerFar = true;
-      } else if (dist <= 8 && (wasOwnerFar || now - lastJoinAt <= 12000) && now - lastSneakGreetAt >= 45000) {
+      } else if (dist <= 8) {
+        const shouldGreet = wasOwnerFar || now - lastJoinAt <= 12000;
         wasOwnerFar = false;
-        lastSneakGreetAt = now;
-        executeEvent('sneak_greet').catch(() => {});
-        return;
+        if (shouldGreet && now - lastSneakGreetAt >= SNEAK_GREET_COOLDOWN_MS) {
+          lastSneakGreetAt = now;
+          executeEvent('sneak_greet').catch(() => {});
+          return;
+        }
       }
 
       const recentChat = now - Number(getLastPlayerChatAt?.() || 0) <= 6000;

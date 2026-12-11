@@ -330,19 +330,19 @@ export function buildFallbackDecision(triggerEvent, snapshot = {}) {
       ];
       return { goal: '砍木头自制木镐', action: steps[0].action, args: steps[0].args, steps, say: '', memory: '', tipId: '', fallback: true };
     }
-    if (inv.fishing_rod) {
-      return { goal: '水边钓鱼', action: 'fish', args: { maxCasts: 3 }, steps: [{ action: 'fish', args: { maxCasts: 3 } }], say: '', memory: '', tipId: '', fallback: true };
+    if (inv.fishing_rod && snapshot?.env?.hasOpenWater !== false) {
+      return { goal: '水边钓鱼', action: 'fish', args: { maxCasts: 5 }, steps: [{ action: 'fish', args: { maxCasts: 5 } }], say: '', memory: '', tipId: '', fallback: true };
     }
-    if (inv.wheat_seeds || inv.carrot || inv.potato) {
+    if ((inv.wheat_seeds || inv.carrot || inv.potato) && (snapshot?.env?.matureCropCount ?? 0) > 0) {
       return { goal: '巡检农田', action: 'farm', args: { radius: 24 }, steps: [{ action: 'farm', args: { radius: 24 } }], say: '', memory: '', tipId: '', fallback: true };
     }
-    return { goal: '收集木材', action: 'mine', args: { target: 'log', count: 4 }, steps: [{ action: 'mine', args: { target: 'log', count: 4 } }], say: '', memory: '', tipId: '', fallback: true };
+    return { goal: '收集木材', action: 'mine', args: { target: 'log', count: 16 }, steps: [{ action: 'mine', args: { target: 'log', count: 16 } }], say: '', memory: '', tipId: '', fallback: true };
   }
 
   if (triggerEvent.type === 'chat') {
     const msg = String(triggerEvent.message || '');
     if (/砍树|木头|原木/.test(msg)) {
-      return { goal: '砍树', action: 'mine', args: { target: 'log', count: 4 }, steps: [{ action: 'mine', args: { target: 'log', count: 4 } }], say: '好哒，我去附近砍几根木头~', memory: '', tipId: '', fallback: true };
+      return { goal: '砍树囤一组木头', action: 'mine', args: { target: 'log', count: 64 }, steps: [{ action: 'mine', args: { target: 'log', count: 64 } }], say: '好哒，我去附近砍木头，砍够一组就回家整理喵~', memory: '', tipId: '', fallback: true };
     }
     if (/挖煤|煤矿/.test(msg)) {
       return { goal: '挖煤', action: 'mine', args: { target: 'coal', count: 4 }, steps: [{ action: 'mine', args: { target: 'coal', count: 4 } }], say: '收到，我去挖点煤矿！', memory: '', tipId: '', fallback: true };

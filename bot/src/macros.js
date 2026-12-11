@@ -1592,7 +1592,7 @@ export async function mineMacro(bot, { target = 'log', count = 4, maxDistance, o
   patchBotDigTimeFor121(bot);
   const targetNames = new Set(resolveMineTargets(target));
   const isTreeTarget = [...targetNames].some((n) => n.endsWith('_log'));
-  const desired = Math.max(1, Math.min(16, Number(count) || 4));
+  const desired = Math.max(1, Math.min(64, Number(count) || 4));
   const defaultWoodRadius = Math.max(24, Math.min(256, Number(process.env.WOOD_SEARCH_RADIUS || 128) || 128));
   const maxScanRadius = isTreeTarget
     ? Math.max(12, Math.min(256, Number(maxDistance) || defaultWoodRadius))

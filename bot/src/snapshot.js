@@ -78,7 +78,37 @@ function scanEnvironment(bot, force = false, baseState = null, millenaireBuilder
       }
     }
 
-    const nearestWater = reg.water ? bot.findBlock({ matching: reg.water.id, maxDistance: 28 }) : null;
+    // 仅检测顶部为空气的露天水域，避免地下/室内积水误导规划器去钓鱼导致 no_water
+    let hasOpenWater = false;
+    if (reg.water) {
+      const waterPositions = bot.findBlocks({ matching: reg.water.id, maxDistance: 28, count: 48 });
+      hasOpenWater = waterPositions.some((wp) => {
+        const above = bot.blockAt(wp.offset(0, 1, 0));
+        return Boolean(above && (above.name === 'air' || above.name === 'cave_air'));
+      });
+    }
+
+    // 统计 24 格内成熟农作物数量（与 runFarmingChore 判定一致），避免无成熟作物时反复规划 farm
+    const matureCropRules = [
+      { name: 'wheat', maxAge: 7 },
+      { name: 'carrots', maxAge: 7 },
+      { name: 'potatoes', maxAge: 7 },
+      { name: 'beetroots', maxAge: 3 },
+    ];
+    let matureCropCount = 0;
+    let totalCropCount = 0;
+    for (const rule of matureCropRules) {
+      const cid = reg[rule.name]?.id;
+      if (cid === undefined) continue;
+      const cropPositions = bot.findBlocks({ matching: cid, maxDistance: 24, count: 32 });
+      totalCropCount += cropPositions.length;
+      for (const cp of cropPositions) {
+        const blk = bot.blockAt(cp);
+        const age = Number(blk?.getProperties?.()?.age ?? blk?.metadata ?? 0);
+        if (age >= rule.maxAge) matureCropCount += 1;
+      }
+    }
+
     const nearestFurnace = furnaceIds.length ? bot.findBlock({ matching: furnaceIds, maxDistance: 24 }) : null;
     const nearestTable = reg.crafting_table ? bot.findBlock({ matching: reg.crafting_table.id, maxDistance: 24 }) : null;
     const nearestBed = bot.findBlock({ matching: (b) => b.name.endsWith('_bed'), maxDistance: 20 });
@@ -112,7 +142,11 @@ function scanEnvironment(bot, force = false, baseState = null, millenaireBuilder
       nearestLogDist: nearestLogPos && botPos
         ? Math.round(nearestLogPos.distanceTo(botPos))
         : null,
-      hasWater: Boolean(nearestWater),
+      hasWater: hasOpenWater,
+      hasOpenWater,
+      matureCropCount,
+      totalCropCount,
+      hasMatureCrops: matureCropCount > 0,
       hasChest: chestPositions.length > 0,
       hasFurnace: Boolean(nearestFurnace),
       hasTable: Boolean(nearestTable),
