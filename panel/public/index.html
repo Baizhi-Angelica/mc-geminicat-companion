@@ -335,6 +335,41 @@
     opacity: 0; pointer-events: none; transform: translateY(8px); transition: all 0.2s;
   }
   .toast.show { opacity: 1; transform: translateY(0); }
+  .btn.update-ready {
+    background: linear-gradient(135deg, #f59e0b, #ec4899);
+    color: #fff; border-color: rgba(251,191,36,0.55);
+    box-shadow: 0 0 16px rgba(236,72,153,0.35);
+    animation: pulseUpdate 2.2s infinite;
+  }
+  @keyframes pulseUpdate {
+    0%, 100% { transform: scale(1); }
+    50% { transform: scale(1.03); }
+  }
+  .modal-backdrop {
+    position: fixed; inset: 0; z-index: 120;
+    background: rgba(10, 8, 22, 0.76); backdrop-filter: blur(6px);
+    display: none; align-items: center; justify-content: center; padding: 18px;
+  }
+  .modal-backdrop.open { display: flex; }
+  .modal-card {
+    width: min(760px, 95vw); max-height: 88vh; overflow: auto;
+    background: #1b1730; border: 1px solid rgba(192,132,252,0.35);
+    border-radius: 16px; padding: 18px 20px; box-shadow: 0 18px 48px rgba(0,0,0,0.6);
+    display: flex; flex-direction: column; gap: 12px;
+  }
+  .modal-header { display: flex; align-items: center; justify-content: space-between; gap: 10px; }
+  .modal-header h3 { margin: 0; font-size: 16px; color: #f5d0fe; }
+  .modal-meta {
+    display: grid; grid-template-columns: repeat(auto-fit, minmax(180px, 1fr)); gap: 8px;
+    font-size: 12px; background: rgba(255,255,255,0.04); padding: 10px 12px; border-radius: 10px;
+  }
+  .update-prompt-box {
+    width: 100%; min-height: 290px; resize: vertical;
+    background: #110e20; color: #e9e4ff; border: 1px solid rgba(167,139,250,0.3);
+    border-radius: 10px; padding: 12px; font-family: ui-monospace, SFMono-Regular, Consolas, monospace;
+    font-size: 12px; line-height: 1.55; box-sizing: border-box;
+  }
+  .modal-actions { display: flex; align-items: center; justify-content: flex-end; gap: 8px; flex-wrap: wrap; }
 </style>
 </head>
 <body>
@@ -355,9 +390,10 @@
   </div>
 
   <div class="top-actions">
+    <button class="btn" id="btn-version-update" onclick="openUpdateModal()" title="检查 GitHub 最新版本并生成 AI Agent 一键更新提示词">🔄 检查版本中...</button>
     <button class="btn primary" onclick="sendControl({action:'start_stack'})">▶ 一键启动全部</button>
     <button class="btn pause" id="btn-pause-toggle" onclick="togglePauseAtHome()">🏠 暂时停止（回基地挂机）</button>
-    <button class="btn danger" onclick="sendControl({action:'stop_stack'})">⏹ 安全存档关服</button>
+    <button class="btn danger" id="btn-stop-stack" onclick="stopStackAndExit()">⏹ 一键关服退出</button>
   </div>
 </header>
 
@@ -884,6 +920,24 @@
     </div>
   </section>
 </main>
+
+<div class="modal-backdrop" id="update-modal" onclick="if(event.target===this) closeUpdateModal()">
+  <div class="modal-card">
+    <div class="modal-header">
+      <h3 id="update-modal-title">⬆️ 版本检查与 AI Agent 一键更新助手</h3>
+      <button class="btn sm" onclick="closeUpdateModal()">✕ 关闭</button>
+    </div>
+    <div class="modal-meta" id="update-modal-meta">正在比对本地与 GitHub main 分支版本...</div>
+    <div style="font-size:12px;color:#cbd5e1;line-height:1.5;">
+      把下面这段 <b>零歧义逐步更新 Prompt</b> 复制发给你的任意 AI Agent（如 Antigravity / Claude Code / Cursor / 本地 Qwen4-4B 等），它就能严格按步骤安全更新且不破坏你的存档和 <code>.env</code>：
+    </div>
+    <textarea class="update-prompt-box" id="update-prompt-text" readonly></textarea>
+    <div class="modal-actions">
+      <button class="btn sm" onclick="checkGithubVersionUI(true)">🔄 重新检测 GitHub</button>
+      <button class="btn primary" onclick="copyUpdatePrompt()">📋 一键复制更新 Prompt</button>
+    </div>
+  </div>
+</div>
 
 <div class="toast" id="toast"></div>
 
@@ -1822,8 +1876,134 @@ if (visionImg) {
   };
 }
 
+let latestVersionInfo = null;
+
+async function stopStackAndExit() {
+  const btn = document.getElementById('btn-stop-stack');
+  if (btn) {
+    btn.disabled = true;
+    btn.textContent = '⏳ 正在安全存档关服...';
+  }
+  showToast('⏳ 正在通过 RCON 执行 save-all & stop 并关闭全部服务，请稍候...', 8000);
+  try {
+    const res = await fetch('/api/control', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ action: 'stop_stack', exitPanel: true }),
+    });
+    const data = await res.json();
+    showToast('✅ ' + (data.message || '全部服务已安全关闭，面板即将退出！'), 6000);
+    setTimeout(() => {
+      try { window.close(); } catch {}
+      document.body.innerHTML =
+        '<div style="min-height:100vh;display:flex;flex-direction:column;align-items:center;justify-content:center;background:#120f24;color:#f5d0fe;font-family:sans-serif;gap:12px;padding:24px;text-align:center;">' +
+        '<div style="font-size:44px;">🌙</div>' +
+        '<h2 style="margin:0;">私服、猫猫 Bot 与控制面板已全部安全存档并退出</h2>' +
+        '<p style="margin:0;color:#cbd5e1;font-size:14px;">你现在可以放心关闭此窗口啦~ 下次游玩双击 0_GeminiCat控制面板.bat 即可重启。</p>' +
+        '</div>';
+    }, 1400);
+  } catch (err) {
+    showToast('⚠️ 关服请求异常：' + (err?.message || err), 5000);
+    if (btn) {
+      btn.disabled = false;
+      btn.textContent = '⏹ 一键关服退出';
+    }
+  }
+}
+
+function renderVersionUi(info) {
+  latestVersionInfo = info;
+  const btn = document.getElementById('btn-version-update');
+  const titleEl = document.getElementById('update-modal-title');
+  const metaEl = document.getElementById('update-modal-meta');
+  const promptEl = document.getElementById('update-prompt-text');
+
+  if (btn) {
+    btn.classList.remove('update-ready');
+    if (info?.updateAvailable) {
+      btn.classList.add('update-ready');
+      btn.textContent = `⬆️ 发现新版本 (+${info.behindBy || 1}) · 点击更新`;
+    } else if (info?.upToDate) {
+      btn.textContent = `✅ 已是最新 (${info.localShort || ''})`;
+    } else {
+      btn.textContent = `🔄 检查更新 (${info?.localShort || 'local'})`;
+    }
+  }
+  if (titleEl) {
+    titleEl.textContent = info?.updateAvailable
+      ? `⬆️ 发现 GitHub 新版本（落后 ${info.behindBy || 1} 个提交）· 推荐更新`
+      : info?.upToDate
+        ? `✅ 当前已是最新版本（${info.localShort || ''}）`
+        : '🔄 GitHub 版本检查与更新提示词';
+  }
+  if (metaEl) {
+    const statusLine = info?.error
+      ? `<span style="color:#fbbf24;">⚠️ ${info.error}</span>`
+      : info?.updateAvailable
+        ? `<span style="color:#f472b6;">有新版本可更新（落后 ${info.behindBy || 1} 个提交）</span>`
+        : '<span style="color:#4ade80;">与 GitHub main 分支完全一致</span>';
+    metaEl.innerHTML =
+      `<div><span style="opacity:.7;">本地版本：</span><b>${info?.localShort || 'unknown'}</b> (${info?.localBranch || 'main'})</div>` +
+      `<div><span style="opacity:.7;">GitHub 最新：</span><b>${info?.remoteShort || '--'}</b></div>` +
+      `<div><span style="opacity:.7;">同步状态：</span>${statusLine}</div>`;
+  }
+  if (promptEl && info?.updatePrompt) {
+    promptEl.value = info.updatePrompt;
+  }
+}
+
+async function checkGithubVersionUI(force = false) {
+  try {
+    const res = await fetch('/api/version_check' + (force ? '?force=1' : ''));
+    const info = await res.json();
+    renderVersionUi(info);
+    if (force) {
+      showToast(
+        info.updateAvailable
+          ? `⬆️ 检测到 GitHub 新版本（落后 ${info.behindBy || 1} 个提交），可点击一键复制更新 Prompt！`
+          : info.upToDate
+            ? `✅ 当前本地版本 (${info.localShort}) 已是最新！`
+            : `⚠️ ${info.error || '暂时无法检测远程版本'}`
+      );
+    }
+  } catch {
+    const btn = document.getElementById('btn-version-update');
+    if (btn) btn.textContent = '🔄 检查更新';
+  }
+}
+
+function openUpdateModal() {
+  const modal = document.getElementById('update-modal');
+  if (modal) modal.classList.add('open');
+  if (!latestVersionInfo) {
+    checkGithubVersionUI(false);
+  } else {
+    renderVersionUi(latestVersionInfo);
+  }
+}
+
+function closeUpdateModal() {
+  const modal = document.getElementById('update-modal');
+  if (modal) modal.classList.remove('open');
+}
+
+async function copyUpdatePrompt() {
+  const el = document.getElementById('update-prompt-text');
+  if (!el || !el.value) return;
+  try {
+    await navigator.clipboard.writeText(el.value);
+    showToast('📋 已复制更新 Prompt！直接粘贴发给你的 AI Agent 即可自动更新~', 4000);
+  } catch {
+    el.focus();
+    el.select();
+    document.execCommand('copy');
+    showToast('📋 已复制更新 Prompt！直接粘贴发给你的 AI Agent 即可自动更新~', 4000);
+  }
+}
+
 init3DSkin();
 refresh();
+checkGithubVersionUI(false);
 setInterval(refresh, 2500);
 </script>
 </body>

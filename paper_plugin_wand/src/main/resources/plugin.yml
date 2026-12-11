@@ -41,6 +41,10 @@ commands:
     description: 实时切换 GeminiCat 的 CPM 3D 猫娘模型（kimono / starry_dress / vanilla）
     usage: /geminicat_skin <bot> <kimono|starry_dress|vanilla>
     permission: geminicat.emote.use
+  geminicat_hidearmor:
+    description: 开关 GeminiCat 穿戴护甲的视觉隐藏（默认隐藏以展示 3D 皮肤，保留真实防御）
+    usage: /geminicat_hidearmor <on|off>
+    permission: geminicat.emote.use
 permissions:
   geminicat.wand.use:
     description: Allow using the GeminiCat village wand
