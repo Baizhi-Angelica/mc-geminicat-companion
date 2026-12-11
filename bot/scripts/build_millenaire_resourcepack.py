@@ -671,6 +671,8 @@ def main() -> None:
         for gear in gear_items:
             png_path = gear["jarTex"]
             assert png_path in jar_names, f"Missing gear texture in jar: {png_path}"
+            for pull_tex in gear.get("pullTextures", []):
+                assert pull_tex in jar_names, f"Missing bow pull texture in jar: {pull_tex}"
 
         for eq_set in equipment_sets:
             assert eq_set["layer1"] in jar_names, f"Missing armor layer1 in jar: {eq_set['layer1']}"
@@ -804,13 +806,47 @@ def main() -> None:
                         indent=2,
                     ),
                 )
-                out_zip.writestr(
-                    f"assets/millenaire/items/{gid}.json",
-                    json.dumps(
-                        {"model": {"type": "minecraft:model", "model": f"millenaire:item/{gid}"}},
-                        indent=2,
-                    ),
-                )
+                pull_textures = gear.get("pullTextures", [])
+                if len(pull_textures) == 3:
+                    for idx, pull_src in enumerate(pull_textures):
+                        pull_id = f"{gid}_pulling_{idx}"
+                        out_zip.writestr(f"assets/millenaire/textures/item/{pull_id}.png", jar_zip.read(pull_src))
+                        out_zip.writestr(
+                            f"assets/millenaire/models/item/{pull_id}.json",
+                            json.dumps(
+                                {
+                                    "parent": model_parent,
+                                    "textures": {"layer0": f"millenaire:item/{pull_id}"},
+                                },
+                                indent=2,
+                            ),
+                        )
+                    item_def = {
+                        "model": {
+                            "type": "minecraft:condition",
+                            "property": "minecraft:using_item",
+                            "on_false": {"type": "minecraft:model", "model": f"millenaire:item/{gid}"},
+                            "on_true": {
+                                "type": "minecraft:range_dispatch",
+                                "property": "minecraft:use_duration",
+                                "scale": 0.05,
+                                "fallback": {"type": "minecraft:model", "model": f"millenaire:item/{gid}_pulling_0"},
+                                "entries": [
+                                    {"threshold": 0.65, "model": {"type": "minecraft:model", "model": f"millenaire:item/{gid}_pulling_1"}},
+                                    {"threshold": 0.9, "model": {"type": "minecraft:model", "model": f"millenaire:item/{gid}_pulling_2"}},
+                                ],
+                            },
+                        }
+                    }
+                    out_zip.writestr(f"assets/millenaire/items/{gid}.json", json.dumps(item_def, indent=2))
+                else:
+                    out_zip.writestr(
+                        f"assets/millenaire/items/{gid}.json",
+                        json.dumps(
+                            {"model": {"type": "minecraft:model", "model": f"millenaire:item/{gid}"}},
+                            indent=2,
+                        ),
+                    )
 
             # 1.21.11 3D worn armor equipment definitions & humanoid layer textures
             for eq_set in equipment_sets:
@@ -859,11 +895,20 @@ def main() -> None:
                         assert t_path in vnames, f"Missing texture {t_path} referenced by {name}"
             elif name.startswith("assets/millenaire/items/") and name.endswith(".json"):
                 i_json = json.loads(vz.read(name).decode("utf-8"))
-                m_ref = i_json["model"]["model"]
-                if m_ref.startswith("millenaire:"):
-                    rel = m_ref.split(":", 1)[1]
-                    m_path = f"assets/millenaire/models/{rel}.json"
-                    assert m_path in vnames, f"Missing item target model {m_path} referenced by {name}"
+                def _collect_models(node):
+                    if isinstance(node, dict):
+                        if isinstance(node.get("model"), str):
+                            yield node["model"]
+                        for v in node.values():
+                            yield from _collect_models(v)
+                    elif isinstance(node, list):
+                        for elem in node:
+                            yield from _collect_models(elem)
+                for m_ref in _collect_models(i_json):
+                    if m_ref.startswith("millenaire:"):
+                        rel = m_ref.split(":", 1)[1]
+                        m_path = f"assets/millenaire/models/{rel}.json"
+                        assert m_path in vnames, f"Missing item target model {m_path} referenced by {name}"
 
         for name in sorted(vnames):
             if name.startswith("assets/millenaire/equipment/") and name.endswith(".json"):

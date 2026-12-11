@@ -26,6 +26,7 @@ export const EMOTE_PRESETS = Object.freeze({
   question: { durationTicks: 55, kind: 'tilt_question', source: 'qusetion:啊_问号' },
   beg: { durationTicks: 50, kind: 'beg_hop', source: 'plsdtlmg:beg' },
   offer: { durationTicks: 50, kind: 'offer_swing', source: '交易:这个呢' },
+  offer_food: { durationTicks: 60, kind: 'offer_swing', source: 'touhou_maid:two_hand_offer_food' },
   clean_ears: { durationTicks: 55, kind: 'clean_ears', source: 'daliy_action:cleaning_right_ears' },
   cry: { durationTicks: 65, kind: 'crouch_cry', source: 'diu_diao_le:cry' },
   angry: { durationTicks: 50, kind: 'angry_shake', source: 'daliy_action:angry' },

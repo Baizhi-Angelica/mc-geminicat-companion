@@ -500,9 +500,9 @@ export async function runFarmingChore(bot, { radius = 24, maxCrops = 16, signal 
     if (!cfg || getCropAge(cropBlock) < cfg.maxAge) continue;
 
     try {
-      if (bot.entity.position.distanceTo(pos) > 3.6) {
-        // 农田内禁用跑酷跳跃，避免落地踩坏耕地
-        await moveNear(bot, pos, 2, signal, { allowParkour: false });
+      if (bot.entity.position.distanceTo(pos) > 3.4) {
+        // 农田内禁用跑酷跳跃且保持 2.5 格伸手距离，避免高处走落踩坏耕地
+        await moveNear(bot, pos, 2.5, signal, { allowParkour: false });
       }
       await bot.dig(cropBlock);
       harvested += 1;
@@ -662,6 +662,10 @@ export async function runFlattenChore(bot, { radius = 4, maxOps = 24, signal } =
         try {
           if (bot.entity.position.distanceTo(fillPos) > 4.2) {
             await moveNear(bot, fillPos, 2, signal);
+          }
+          const curFeet = bot.entity.position.floored();
+          if (curFeet.x === fillPos.x && curFeet.z === fillPos.z && Math.abs(curFeet.y - fillPos.y) <= 1) {
+            break;
           }
           await bot.equip(fillItem, 'hand');
           await bot.placeBlock(supportBlock, new Vec3(0, 1, 0));

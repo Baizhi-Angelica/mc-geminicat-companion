@@ -51,6 +51,8 @@ import org.bukkit.event.entity.EntityExplodeEvent;
 import org.bukkit.event.entity.EntityTargetLivingEntityEvent;
 import org.bukkit.event.inventory.InventoryClickEvent;
 import org.bukkit.event.player.PlayerAdvancementDoneEvent;
+import org.bukkit.GameMode;
+import org.bukkit.event.player.PlayerInteractEntityEvent;
 import org.bukkit.event.player.PlayerInteractEvent;
 import org.bukkit.event.player.PlayerItemConsumeEvent;
 import org.bukkit.event.player.PlayerJoinEvent;
@@ -183,6 +185,7 @@ public final class GeminiVillageWandPlugin extends JavaPlugin implements Listene
     private final Map<UUID, PreviewState> activePreviews = new ConcurrentHashMap<>();
     private final Map<UUID, TextDisplay> activeEmoteDisplays = new ConcurrentHashMap<>();
     private final Map<UUID, BukkitTask> activeEmoteTasks = new ConcurrentHashMap<>();
+    private final Map<UUID, Long> maidInteractCooldowns = new ConcurrentHashMap<>();
     private final Set<UUID> demolishModePlayers = ConcurrentHashMap.newKeySet();
     private final Map<UUID, List<BlueprintSummary>> playerGuiLayouts = new ConcurrentHashMap<>();
     private final Map<UUID, Integer> playerGuiPages = new ConcurrentHashMap<>();
@@ -372,6 +375,11 @@ public final class GeminiVillageWandPlugin extends JavaPlugin implements Listene
                 bubbleText = "§6🎁 §e这个给你喵~";
                 particle = Particle.END_ROD;
                 particleCount = 8;
+            }
+            case "offer_food" -> {
+                bubbleText = "§6🍰 §d快尝尝喵~ ♡";
+                particle = Particle.HEART;
+                particleCount = 10;
             }
             case "clean_ears" -> {
                 bubbleText = "§d(=^･ω･^=)";
@@ -729,7 +737,14 @@ public final class GeminiVillageWandPlugin extends JavaPlugin implements Listene
                 updatedMeta.setLore(buildMillFoodLore(def, nextUses));
                 updated.setItemMeta(updatedMeta);
             }
-            event.setReplacement(updated);
+            if (item.getAmount() > 1) {
+                ItemStack rest = item.clone();
+                rest.setAmount(item.getAmount() - 1);
+                event.setReplacement(rest);
+                giveItemOrDrop(player, updated);
+            } else {
+                event.setReplacement(updated);
+            }
             player.playSound(player.getLocation(), Sound.ENTITY_GENERIC_EAT, 0.7f, 1.15f);
             if (def.alcoholic) {
                 player.sendActionBar("§d🍺 浅酌一口「" + def.zhName + "」，微醺上头～ §7(剩余 " + nextUses + "/" + def.maxUses + " 份)");
@@ -744,6 +759,152 @@ public final class GeminiVillageWandPlugin extends JavaPlugin implements Listene
                 player.sendActionBar("§6🍽 享用了猫猫准备的「" + def.zhName + "」，浑身暖洋洋充满干劲！");
             }
         }
+    }
+
+    @EventHandler(ignoreCancelled = true)
+    public void onPlayerInteractEntity(PlayerInteractEntityEvent event) {
+        if (event.getHand() != EquipmentSlot.HAND) {
+            return;
+        }
+        if (!(event.getRightClicked() instanceof Player targetBot) || !isGeminiCatBot(targetBot)) {
+            return;
+        }
+        Player player = event.getPlayer();
+        if (player.getUniqueId().equals(targetBot.getUniqueId())) {
+            return;
+        }
+
+        ItemStack handItem = player.getInventory().getItemInMainHand();
+        long now = System.currentTimeMillis();
+        long lastAt = maidInteractCooldowns.getOrDefault(player.getUniqueId(), 0L);
+
+        // 1. 空手潜行右键摸头互动（4秒冷却）
+        if (handItem == null || handItem.getType() == Material.AIR) {
+            if (!player.isSneaking() || now - lastAt < 4000L) {
+                return;
+            }
+            maidInteractCooldowns.put(player.getUniqueId(), now);
+            event.setCancelled(true);
+            Location botLoc = targetBot.getLocation();
+            targetBot.getWorld().spawnParticle(Particle.HEART, botLoc.clone().add(0.0, 2.0, 0.0), 6, 0.4, 0.25, 0.4, 0.02);
+            targetBot.getWorld().spawnParticle(Particle.CHERRY_LEAVES, botLoc.clone().add(0.0, 1.8, 0.0), 8, 0.45, 0.3, 0.45, 0.02);
+            targetBot.getWorld().playSound(botLoc, Sound.ENTITY_CAT_PURREOW, 0.7f, 1.25f);
+            player.sendActionBar("§d🐾 轻轻摸了摸 " + targetBot.getName() + " 的猫猫头~");
+            notifyBotMaidInteraction("pet", player.getName(), "", false);
+            return;
+        }
+
+        // 2. 手持任意食物（千年美食/饮品或原版食物）直接右键喂食 Bot（1.2秒冷却）
+        ItemMeta meta = handItem.hasItemMeta() ? handItem.getItemMeta() : null;
+        String millFoodId = meta != null
+                ? meta.getPersistentDataContainer().get(millFoodKey, PersistentDataType.STRING)
+                : null;
+        MillFoodDef millDef = (millFoodId != null && !millFoodId.isBlank())
+                ? millFoodsById.get(millFoodId.toLowerCase(Locale.ROOT))
+                : null;
+
+        if (millDef == null && !handItem.getType().isEdible()) {
+            return;
+        }
+        if (now - lastAt < 1200L) {
+            event.setCancelled(true);
+            return;
+        }
+        maidInteractCooldowns.put(player.getUniqueId(), now);
+        event.setCancelled(true);
+
+        String displayFoodName;
+        boolean alcoholic = false;
+        if (millDef != null) {
+            displayFoodName = millDef.zhName;
+            alcoholic = millDef.alcoholic;
+            for (FoodEffectDef eff : millDef.effects) {
+                PotionEffectType effType = resolvePotionEffectType(eff.type);
+                if (effType != null) {
+                    targetBot.addPotionEffect(new PotionEffect(effType, eff.durationTicks, eff.amplifier));
+                }
+            }
+            targetBot.setHealth(Math.min(20.0, targetBot.getHealth() + Math.max(2.0, millDef.nutrition * 0.5)));
+            targetBot.setFoodLevel(Math.min(20, targetBot.getFoodLevel() + millDef.nutrition));
+            targetBot.setSaturation(Math.min(20.0f, targetBot.getSaturation() + millDef.saturation * 0.5f));
+
+            if (player.getGameMode() != GameMode.CREATIVE) {
+                int remainingUses = millDef.maxUses;
+                Integer storedUses = meta.getPersistentDataContainer().get(millFoodUsesKey, PersistentDataType.INTEGER);
+                if (storedUses != null && storedUses > 0) {
+                    remainingUses = storedUses;
+                }
+                if (millDef.maxUses > 1 && remainingUses > 1) {
+                    int nextUses = remainingUses - 1;
+                    ItemStack updated = handItem.clone();
+                    updated.setAmount(1);
+                    ItemMeta uMeta = updated.getItemMeta();
+                    if (uMeta != null) {
+                        uMeta.getPersistentDataContainer().set(millFoodUsesKey, PersistentDataType.INTEGER, nextUses);
+                        if (uMeta instanceof Damageable dmg) {
+                            dmg.setMaxDamage(millDef.maxUses);
+                            dmg.setDamage(Math.max(0, millDef.maxUses - nextUses));
+                        }
+                        uMeta.setLore(buildMillFoodLore(millDef, nextUses));
+                        updated.setItemMeta(uMeta);
+                    }
+                    if (handItem.getAmount() > 1) {
+                        handItem.setAmount(handItem.getAmount() - 1);
+                        player.getInventory().setItemInMainHand(handItem);
+                        giveItemOrDrop(player, updated);
+                    } else {
+                        player.getInventory().setItemInMainHand(updated);
+                    }
+                } else if (handItem.getAmount() > 1) {
+                    handItem.setAmount(handItem.getAmount() - 1);
+                    player.getInventory().setItemInMainHand(handItem);
+                } else {
+                    player.getInventory().setItemInMainHand(new ItemStack(Material.AIR));
+                }
+            }
+        } else {
+            displayFoodName = (meta != null && meta.hasDisplayName())
+                    ? meta.getDisplayName()
+                    : handItem.getType().name().toLowerCase(Locale.ROOT).replace('_', ' ');
+            targetBot.setHealth(Math.min(20.0, targetBot.getHealth() + 3.0));
+            targetBot.setFoodLevel(Math.min(20, targetBot.getFoodLevel() + 4));
+            targetBot.setSaturation(Math.min(20.0f, targetBot.getSaturation() + 3.0f));
+            if (player.getGameMode() != GameMode.CREATIVE) {
+                if (handItem.getAmount() > 1) {
+                    handItem.setAmount(handItem.getAmount() - 1);
+                    player.getInventory().setItemInMainHand(handItem);
+                } else {
+                    player.getInventory().setItemInMainHand(new ItemStack(Material.AIR));
+                }
+            }
+        }
+
+        Location botLoc = targetBot.getLocation();
+        targetBot.getWorld().playSound(botLoc, Sound.ENTITY_GENERIC_EAT, 0.8f, 1.15f);
+        targetBot.getWorld().playSound(botLoc, Sound.ENTITY_CAT_PURR, 0.6f, 1.3f);
+        targetBot.getWorld().spawnParticle(Particle.HEART, botLoc.clone().add(0.0, 2.0, 0.0), 8, 0.4, 0.3, 0.4, 0.02);
+        player.sendActionBar("§d🍽 已亲手喂给 " + targetBot.getName() + "「" + displayFoodName + "」♡");
+        notifyBotMaidInteraction("feed", player.getName(), displayFoodName, alcoholic);
+    }
+
+    private void notifyBotMaidInteraction(String kind, String playerName, String itemName, boolean alcoholic) {
+        JsonObject payload = new JsonObject();
+        payload.addProperty("kind", kind);
+        payload.addProperty("player", playerName != null ? playerName : "");
+        payload.addProperty("itemName", itemName != null ? itemName : "");
+        payload.addProperty("alcoholic", alcoholic);
+        Bukkit.getScheduler().runTaskAsynchronously(this, () -> {
+            try {
+                HttpRequest req = HttpRequest.newBuilder()
+                        .uri(URI.create(BOT_BASE_URL + "/maid/interaction"))
+                        .timeout(Duration.ofSeconds(3))
+                        .header("Content-Type", "application/json")
+                        .POST(HttpRequest.BodyPublishers.ofString(gson.toJson(payload), StandardCharsets.UTF_8))
+                        .build();
+                httpClient.send(req, HttpResponse.BodyHandlers.discarding());
+            } catch (Exception ignored) {
+            }
+        });
     }
 
     @EventHandler
