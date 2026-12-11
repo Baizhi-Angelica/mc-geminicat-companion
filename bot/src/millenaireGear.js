@@ -115,6 +115,14 @@ export function matchGearByQuery(query = '') {
   return null;
 }
 
+function checkAborted(signal) {
+  if (signal?.aborted) {
+    const err = new Error('Gear gift aborted');
+    err.name = 'AbortError';
+    throw err;
+  }
+}
+
 /**
  * 发放千年村庄专属装备/3D 盔甲给主人或猫猫自己（给猫猫自己时自动穿戴并切武器）
  */
@@ -122,6 +130,7 @@ export async function giftMillenaireGear(
   bot,
   { query = '', targetName = '', forBot = false, count = 1, say, bodyLanguage, structuredMemory, signal } = {}
 ) {
+  checkAborted(signal);
   if (!bot?.entity || !bot.username) {
     return { ok: false, reason: 'bot_not_spawned' };
   }
@@ -141,7 +150,8 @@ export async function giftMillenaireGear(
   bot.chat(`/millgear ${recipient} ${matched.arg} ${qty}`);
 
   if (forBot) {
-    await sleepWithAbort(550, signal).catch(() => {});
+    await sleepWithAbort(550, signal);
+    checkAborted(signal);
     await equipBestArmor(bot).catch(() => {});
     await equipBestWeapon(bot).catch(() => {});
     bodyLanguage?.trigger?.('celebrate');

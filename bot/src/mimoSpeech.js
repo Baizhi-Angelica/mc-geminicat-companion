@@ -60,20 +60,25 @@ function httpsJsonRequest(urlObj, payloadBuf, headers, { socket = null, timeoutM
       else resolve(val);
     };
 
+    const isHttp = urlObj.protocol === 'http:';
+    const transport = isHttp ? http : https;
+    const defaultPort = isHttp ? 80 : 443;
     const reqOpts = {
       protocol: urlObj.protocol,
       hostname: urlObj.hostname,
-      port: urlObj.port ? Number(urlObj.port) : 443,
+      port: urlObj.port ? Number(urlObj.port) : defaultPort,
       path: `${urlObj.pathname}${urlObj.search}`,
       method: 'POST',
       headers,
       timeout: timeoutMs,
-      ...(socket ? { socket, agent: false, servername: urlObj.hostname } : {}),
+      ...(socket ? { socket, agent: false, ...(isHttp ? {} : { servername: urlObj.hostname }) } : {}),
     };
 
-    const req = https.request(reqOpts, (res) => {
+    const req = transport.request(reqOpts, (res) => {
       const chunks = [];
       res.on('data', (c) => chunks.push(c));
+      res.on('error', (err) => done(err));
+      res.on('aborted', () => done(new Error('MiMo response aborted')));
       res.on('end', () => {
         const text = Buffer.concat(chunks).toString('utf-8');
         if (res.statusCode < 200 || res.statusCode >= 300) {
@@ -145,7 +150,9 @@ function openConnectTunnel(proxyUrlStr, targetHost, targetPort, timeoutMs = 1500
     req.on('timeout', () => {
       if (settled) return;
       settled = true;
-      req.destroy(new Error('Proxy CONNECT timeout'));
+      const err = new Error('Proxy CONNECT timeout');
+      reject(err);
+      req.destroy(err);
     });
 
     req.on('error', (err) => {
@@ -159,13 +166,18 @@ function openConnectTunnel(proxyUrlStr, targetHost, targetPort, timeoutMs = 1500
 }
 
 /** 发送 MiMo /chat/completions POST 请求（直连优先，失败自动回退代理隧道或 fetch） */
-export async function postMiMoChatCompletion(body, { timeoutMs = 25000 } = {}) {
-  const apiKey = resolveMiMoApiKey();
+export async function postMiMoChatCompletion(body, { timeoutMs = 25000, apiKey: apiKeyOverride, baseUrl: baseUrlOverride } = {}) {
+  const apiKey = (apiKeyOverride !== undefined && String(apiKeyOverride).trim())
+    ? String(apiKeyOverride).trim()
+    : resolveMiMoApiKey();
   if (!apiKey) {
     throw new Error('MiMo API key not configured');
   }
 
-  const endpoint = `${getMiMoBaseUrl()}/chat/completions`;
+  const resolvedBaseUrl = (baseUrlOverride !== undefined && String(baseUrlOverride).trim())
+    ? String(baseUrlOverride).trim().replace(/\/+$/, '')
+    : getMiMoBaseUrl();
+  const endpoint = `${resolvedBaseUrl}/chat/completions`;
   const urlObj = new URL(endpoint);
   const payloadBuf = Buffer.from(JSON.stringify(body), 'utf-8');
   const headers = buildMiMoHeaders(apiKey, payloadBuf.length);
@@ -177,10 +189,12 @@ export async function postMiMoChatCompletion(body, { timeoutMs = 25000 } = {}) {
     if (proxyUrl) {
       let tunnelSock = null;
       try {
-        const targetPort = urlObj.port ? Number(urlObj.port) : 443;
+        const targetPort = urlObj.port ? Number(urlObj.port) : (urlObj.protocol === 'http:' ? 80 : 443);
         tunnelSock = await openConnectTunnel(proxyUrl, urlObj.hostname, targetPort, Math.min(12000, timeoutMs));
         return await httpsJsonRequest(urlObj, payloadBuf, headers, { socket: tunnelSock, timeoutMs });
       } catch {
+        // fall through to fetch fallback
+      } finally {
         if (tunnelSock) {
           try { tunnelSock.destroy(); } catch {}
         }
@@ -253,6 +267,12 @@ export function parseWavToMonoFloat(wavBuffer) {
 
   if (dataOffset < 0 || dataSize <= 0) {
     throw new Error('WAV missing data chunk');
+  }
+  if (!Number.isInteger(numChannels) || numChannels < 1 || numChannels > 8) {
+    throw new Error(`Invalid WAV numChannels=${numChannels}`);
+  }
+  if (!Number.isFinite(sampleRate) || sampleRate < 8000 || sampleRate > 192000) {
+    throw new Error(`Invalid WAV sampleRate=${sampleRate}`);
   }
 
   const bytesPerSample = Math.max(1, bitsPerSample >> 3);

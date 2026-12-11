@@ -123,24 +123,26 @@ function resolvePlanRecursive(
   if (qty <= 0) return { ok: true, steps: [] };
 
   let need = qty;
-  const haveBot = simBot.get(itemId) || 0;
-  if (haveBot >= need) {
-    simBot.set(itemId, haveBot - need);
-    return { ok: true, steps: [] };
-  }
-  if (haveBot > 0) {
-    simBot.set(itemId, 0);
-    need -= haveBot;
-  }
-
-  const haveChest = simChest.get(itemId) || 0;
-  if (haveChest > 0) {
-    const take = Math.min(haveChest, need);
-    simChest.set(itemId, haveChest - take);
-    withdrawNeeds.set(itemId, (withdrawNeeds.get(itemId) || 0) + take);
-    need -= take;
-    if (need <= 0) {
+  if (depth > 0) {
+    const haveBot = simBot.get(itemId) || 0;
+    if (haveBot >= need) {
+      simBot.set(itemId, haveBot - need);
       return { ok: true, steps: [] };
+    }
+    if (haveBot > 0) {
+      simBot.set(itemId, 0);
+      need -= haveBot;
+    }
+
+    const haveChest = simChest.get(itemId) || 0;
+    if (haveChest > 0) {
+      const take = Math.min(haveChest, need);
+      simChest.set(itemId, haveChest - take);
+      withdrawNeeds.set(itemId, (withdrawNeeds.get(itemId) || 0) + take);
+      need -= take;
+      if (need <= 0) {
+        return { ok: true, steps: [] };
+      }
     }
   }
 
@@ -357,19 +359,27 @@ export async function recursiveCraft(
     return { ok: false, reason: 'missing_materials_or_recipe', item: itemName };
   }
 
-  // 1. 从共享箱子批量借取计划所需原料
+  // 1. 从共享箱子批量借取计划所需原料（超过 64 时按 64 分批借取）
   for (const [ingId, needQty] of withdrawNeeds.entries()) {
     checkAborted(signal);
     const ingName = mcData.items[ingId]?.name;
     if (!ingName || needQty <= 0) continue;
-    const wRes = await withdrawMacro(bot, {
-      item: ingName,
-      count: needQty,
-      radius: 24,
-      baseState,
-      signal,
-    });
-    if (!wRes.ok || wRes.withdrawn < needQty) {
+    let totalWithdrawn = 0;
+    while (totalWithdrawn < needQty) {
+      checkAborted(signal);
+      const chunk = Math.min(64, needQty - totalWithdrawn);
+      const wRes = await withdrawMacro(bot, {
+        item: ingName,
+        count: chunk,
+        radius: 24,
+        baseState,
+        signal,
+      });
+      const got = Number(wRes?.withdrawn || 0);
+      totalWithdrawn += got;
+      if (!wRes?.ok || got <= 0) break;
+    }
+    if (totalWithdrawn < needQty) {
       return { ok: false, reason: `missing_${ingName}`, item: itemName };
     }
   }
@@ -395,9 +405,14 @@ export async function recursiveCraft(
     const itemId = step.itemId;
     let liveRecipe = step.recipe;
     if (typeof bot.recipesFor === 'function') {
-      const valid = bot.recipesFor(itemId, null, 1, activeTable);
+      const valid = bot.recipesFor(itemId, null, step.batches, activeTable);
       if (valid.length > 0) {
-        liveRecipe = valid[0];
+        const matched = valid.find(
+          (r) =>
+            JSON.stringify(r.inShape || null) === JSON.stringify(step.recipe?.inShape || null) &&
+            JSON.stringify(r.ingredients || null) === JSON.stringify(step.recipe?.ingredients || null)
+        );
+        liveRecipe = matched || valid[0];
       }
     }
 

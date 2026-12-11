@@ -284,37 +284,56 @@ export class BaseStateManager {
     this._save();
   }
 
-  _findChestRecord(pos) {
+  _findChestRecord(pos, { isDouble = false, kind = null } = {}) {
     if (!pos) return null;
     const x = Math.round(pos.x);
     const y = Math.round(pos.y);
     const z = Math.round(pos.z);
+    const exact = this.state.sharedChests.find((c) => c.x === x && c.y === y && c.z === z);
+    if (exact) return exact;
+    const allowAdjacent = Boolean(isDouble || kind === 'double_chest');
     return (
       this.state.sharedChests.find(
-        (c) => Math.abs(c.x - x) <= 1 && c.y === y && Math.abs(c.z - z) <= 1 && (Math.abs(c.x - x) + Math.abs(c.z - z) <= 1)
+        (c) =>
+          c.y === y &&
+          Math.abs(c.x - x) + Math.abs(c.z - z) === 1 &&
+          (allowAdjacent || c.isDouble || c.kind === 'double_chest')
       ) || null
     );
   }
 
   /** 注册或更新一个玩家放置的共享箱子/木桶坐标与内容摘要（内容无变化时跳过磁盘写入避免 15s 同步 I/O 风暴） */
-  upsertSharedChest(pos, itemsSummary = null) {
+  upsertSharedChest(pos, itemsSummary = null, opts = {}) {
     if (!pos) return false;
     const x = Math.round(pos.x);
     const y = Math.round(pos.y);
     const z = Math.round(pos.z);
+    const isDouble = Boolean(opts?.isDouble || opts?.kind === 'double_chest');
+    const kind = opts?.kind || (isDouble ? 'double_chest' : null);
 
-    const existing = this._findChestRecord({ x, y, z });
+    const existing = this._findChestRecord({ x, y, z }, { isDouble, kind });
 
     if (existing) {
       existing.lastSeenAt = new Date().toISOString();
+      let metaChanged = false;
+      if (isDouble && !existing.isDouble) {
+        existing.isDouble = true;
+        metaChanged = true;
+      }
+      if (kind && existing.kind !== kind) {
+        existing.kind = kind;
+        metaChanged = true;
+      }
       if (itemsSummary && typeof itemsSummary === 'object') {
         const nextAuto = inferChestCategory(itemsSummary);
-        const changed = !shallowEqualCounts(existing.items, itemsSummary) || existing.autoCategory !== nextAuto;
+        const changed = metaChanged || !shallowEqualCounts(existing.items, itemsSummary) || existing.autoCategory !== nextAuto;
         existing.items = itemsSummary;
         existing.autoCategory = nextAuto;
         if (changed) {
           this._save();
         }
+      } else if (metaChanged) {
+        this._save();
       }
       return false; // not brand new
     }
@@ -324,6 +343,8 @@ export class BaseStateManager {
       x,
       y,
       z,
+      ...(kind ? { kind } : {}),
+      ...(isDouble ? { isDouble: true } : {}),
       lastSeenAt: new Date().toISOString(),
       category: null,
       autoCategory: inferChestCategory(initialItems),
@@ -359,14 +380,11 @@ export class BaseStateManager {
     return rec.category || rec.autoCategory || 'misc';
   }
 
-  removeSharedChest(pos) {
+  removeSharedChest(pos, opts = {}) {
     if (!pos) return;
-    const x = Math.round(pos.x);
-    const y = Math.round(pos.y);
-    const z = Math.round(pos.z);
-    this.state.sharedChests = this.state.sharedChests.filter(
-      (c) => !(c.x === x && c.y === y && c.z === z)
-    );
+    const rec = this._findChestRecord(pos, opts);
+    if (!rec) return;
+    this.state.sharedChests = this.state.sharedChests.filter((c) => c !== rec);
     this._save();
   }
 

@@ -2074,10 +2074,11 @@ function findNearbyChestBlocks(bot, radius = 24) {
 }
 
 /** 从共享箱子取出指定材料或物品（支持 'log' / 'planks' / 'coal' 等通配名） */
-export async function withdrawMacro(bot, { item, count = 1, radius = 28, baseState, signal } = {}) {
+export async function withdrawMacro(bot, { item, count = 1, maxCap = 512, radius = 28, baseState, signal } = {}) {
   checkAborted(signal);
   const key = resolveItemName(item);
-  const desired = Math.max(1, Math.min(64, Number(count) || 1));
+  const cap = Math.max(1, Number(maxCap) || 512);
+  const desired = Math.max(1, Math.min(cap, Number(count) || 1));
   const chests = findNearbyChestBlocks(bot, radius);
   if (!chests.length) {
     return { ok: false, reason: 'no_chest', item: key, withdrawn: 0 };
@@ -2102,7 +2103,8 @@ export async function withdrawMacro(bot, { item, count = 1, radius = 28, baseSta
           new GoalNear(chestBlock.position.x, chestBlock.position.y, chestBlock.position.z, 2),
           { allowClearFoliage: true, signal }
         );
-      } catch {
+      } catch (err) {
+        if (err?.name === 'AbortError' || signal?.aborted) throw err;
         continue;
       }
     }
@@ -2121,6 +2123,7 @@ export async function withdrawMacro(bot, { item, count = 1, radius = 28, baseSta
       }
       baseState?.upsertSharedChest(chestBlock.position, summarizeContainer(container));
     } catch (err) {
+      if (err?.name === 'AbortError' || signal?.aborted) throw err;
       console.log('[Macro:withdraw] 取物跳过:', err.message);
     } finally {
       try {
@@ -2205,6 +2208,7 @@ export async function craftMacro(bot, { item, count = 1, baseState, signal } = {
   try {
     await pullMissingIngredientsFromChests(bot, itemName, qty, baseState, signal);
   } catch (err) {
+    if (err?.name === 'AbortError' || signal?.aborted) throw err;
     console.log(`[Macro:craft] 从共享箱子借原料跳过:`, err.message);
   }
 
@@ -2269,8 +2273,10 @@ export async function craftMacro(bot, { item, count = 1, baseState, signal } = {
   }
 
   try {
-    await bot.craft(recipes[0], qty, craftingTable);
-    console.log(`[Macro:craft] 成功合成 ${itemName} x${qty}`);
+    const outPerBatch = Math.max(1, recipes[0]?.result?.count || 1);
+    const batches = Math.ceil(qty / outPerBatch);
+    await bot.craft(recipes[0], batches, craftingTable);
+    console.log(`[Macro:craft] 成功合成 ${itemName} x${qty} (${batches} 批)`);
     await equipBestArmor(bot);
     return { ok: true, item: itemName, count: qty };
   } catch (err) {
@@ -2310,7 +2316,25 @@ export async function smeltMacro(bot, { item, count = 4, baseState, signal } = {
     return { ok: false, reason: 'no_fuel' };
   }
 
-  const furnaceNames = new Set(['furnace', 'blast_furnace', 'smoker']);
+  const SMOKER_FOODS = new Set([
+    'beef',
+    'porkchop',
+    'mutton',
+    'chicken',
+    'rabbit',
+    'cod',
+    'salmon',
+    'potato',
+    'kelp',
+  ]);
+  const isBlastable =
+    inputItem.name.startsWith('raw_') ||
+    inputItem.name.endsWith('_ore') ||
+    inputItem.name === 'ancient_debris';
+  const isSmokable = SMOKER_FOODS.has(inputItem.name);
+  const furnaceNames = new Set(['furnace']);
+  if (isBlastable) furnaceNames.add('blast_furnace');
+  if (isSmokable) furnaceNames.add('smoker');
   const furnaceIds = [...furnaceNames]
     .map((n) => bot.registry?.blocksByName?.[n]?.id)
     .filter((id) => id !== undefined);
@@ -2435,7 +2459,8 @@ export async function depositMacro(bot, { radius = 24, baseState, signal } = {})
           new GoalNear(chestBlock.position.x, chestBlock.position.y, chestBlock.position.z, 2),
           { allowClearFoliage: true, signal }
         );
-      } catch {
+      } catch (err) {
+        if (err?.name === 'AbortError' || signal?.aborted) throw err;
         return { visited: false, chestFull: true };
       }
     }
@@ -2443,12 +2468,41 @@ export async function depositMacro(bot, { radius = 24, baseState, signal } = {})
     const container = await bot.openContainer(chestBlock);
     let chestFull = false;
     try {
-      for (const item of bot.inventory.items()) {
+      const allInv = bot.inventory.items();
+      for (const item of allInv) {
         checkAborted(signal);
         if (!isDepositableItem(item, depositState)) continue;
         const itemCat = classifyItemCategory(item.name, normalizeItemEnchants(item, bot.registry));
         if (filterCat && itemCat !== filterCat) continue;
+        const hasEarlierProtected = (bot.inventory?.items?.() ?? []).some(
+          (other) =>
+            other.type === item.type &&
+            other.slot < item.slot &&
+            (isProtectedPersonalGear(other, { ironKitUnlocked }) ||
+              hasBuildTag(other) ||
+              isEssentialBotItem(other.name))
+        );
         try {
+          if (hasEarlierProtected) {
+            const winSlot =
+              typeof item.slot === 'number' && item.slot >= 9 && item.slot <= 44
+                ? Number(container.inventoryStart || 27) + (item.slot - 9)
+                : -1;
+            if (winSlot >= 0 && typeof bot.clickWindow === 'function') {
+              const beforeCount = container.slots?.[winSlot]?.count ?? item.count;
+              await bot.clickWindow(winSlot, 0, 1);
+              const afterCount = container.slots?.[winSlot]?.count ?? 0;
+              const moved = Math.max(0, beforeCount - afterCount);
+              if (moved <= 0) {
+                chestFull = true;
+                break;
+              }
+              depositedTypes += 1;
+              depositedTotal += moved;
+              depositedByCategory[itemCat] = (depositedByCategory[itemCat] || 0) + moved;
+            }
+            continue;
+          }
           await container.deposit(item.type, null, item.count);
           depositedTypes += 1;
           depositedTotal += item.count;
@@ -2894,7 +2948,14 @@ export async function teleportNearPlayerForGift(
     postTpaDist = getDist();
   }
 
-  return { ok: postTpaDist <= nearDistance, teleported: true, dist: postTpaDist };
+  const moved = Boolean(
+    startPos && bot.entity?.position && bot.entity.position.distanceTo(startPos) > 6
+  );
+  return {
+    ok: postTpaDist <= nearDistance,
+    teleported: postTpaDist <= nearDistance || moved,
+    dist: postTpaDist,
+  };
 }
 
 /** 递交物品宏：支持单品名或 "all"/"材料" 批量把多余资源丢给玩家（超距时自动 /tpa -> 丢物 -> 等待 -> /back） */
@@ -2969,96 +3030,130 @@ export async function giveMacro(bot, { item, count = 1, player, baseState, waitA
     return bot.entity.position.distanceTo(ent.position);
   };
 
-  let teleported = false;
-  if (getTargetDist() > 6) {
-    const tpRes = await teleportNearPlayerForGift(bot, targetPlayerObj.username, {
-      nearDistance: 6,
-      signal,
-    });
-    teleported = Boolean(tpRes?.teleported);
-    if (!tpRes?.ok) {
-      if (teleported) {
-        await backMacro(bot).catch(() => {});
+  const safeTossItem = async (targetItem, qtyToToss) => {
+    const qty = Math.min(targetItem.count, Math.max(1, qtyToToss));
+    if (qty >= targetItem.count && typeof bot.tossStack === 'function') {
+      await bot.tossStack(targetItem);
+      return qty;
+    }
+    const hasEarlierProtected = (bot.inventory?.items?.() ?? []).some(
+      (other) =>
+        other.type === targetItem.type &&
+        other.slot < targetItem.slot &&
+        (isProtectedPersonalGear(other, { ironKitUnlocked }) || hasBuildTag(other))
+    );
+    if (!hasEarlierProtected) {
+      await bot.toss(targetItem.type, null, qty);
+      return qty;
+    }
+    if (typeof bot.clickWindow === 'function' && typeof targetItem.slot === 'number') {
+      await bot.clickWindow(targetItem.slot, 0, 0);
+      for (let i = 0; i < qty; i++) {
+        await bot.clickWindow(-999, 1, 0);
       }
-      console.log(`[Macro:give] 传送后仍无法接近玩家 ${targetPlayerObj.username}，取消丢出以免掉在空地`);
+      if (targetItem.count > qty) {
+        await bot.clickWindow(targetItem.slot, 0, 0);
+      }
+      return qty;
+    }
+    if (typeof bot.tossStack === 'function') {
+      await bot.tossStack(targetItem);
+      return targetItem.count;
+    }
+    return 0;
+  };
+
+  let teleported = false;
+  let returnedBack = false;
+  try {
+    if (getTargetDist() > 6) {
+      const tpRes = await teleportNearPlayerForGift(bot, targetPlayerObj.username, {
+        nearDistance: 6,
+        signal,
+      });
+      teleported = Boolean(tpRes?.teleported);
+      if (!tpRes?.ok) {
+        console.log(`[Macro:give] 传送后仍无法接近玩家 ${targetPlayerObj.username}，取消丢出以免掉在空地`);
+        return { ok: false, reason: 'player_not_reachable', item: isGiveAll ? 'resources' : invItem.name };
+      }
+    }
+
+    if (getTargetDist() > 3.2) {
+      const ent = getTargetEntity();
+      if (ent?.position) {
+        try {
+          await gotoWithAbort(
+            bot,
+            new GoalNear(ent.position.x, ent.position.y, ent.position.z, 2),
+            {
+              allowClearFoliage: true,
+              timeoutMs: 4500,
+              stuckTimeoutMs: 1800,
+              signal,
+            }
+          );
+        } catch (err) {
+          if (err?.name === 'AbortError' || signal?.aborted) throw err;
+        }
+      }
+    }
+
+    // 丢出前再次确认最终距离 <= 6 格，绝不往空地乱丢
+    if (getTargetDist() > 6) {
+      console.log(`[Macro:give] 玩家 ${targetPlayerObj.username} 已离开 6 格范围，取消丢出`);
       return { ok: false, reason: 'player_not_reachable', item: isGiveAll ? 'resources' : invItem.name };
     }
-  }
 
-  if (getTargetDist() > 3.2) {
-    const ent = getTargetEntity();
-    if (ent?.position) {
-      try {
-        await gotoWithAbort(
-          bot,
-          new GoalNear(ent.position.x, ent.position.y, ent.position.z, 2),
-          {
-            allowClearFoliage: true,
-            timeoutMs: 4500,
-            stuckTimeoutMs: 1800,
-            signal,
-          }
-        );
-      } catch (err) {
-        if (err?.name === 'AbortError' || signal?.aborted) throw err;
+    const finalEntity = getTargetEntity();
+    if (finalEntity?.position) {
+      await bot.lookAt(finalEntity.position.offset(0, 1.4, 0), true);
+    }
+
+    let tossedTotal = 0;
+    if (isGiveAll) {
+      for (const extraItem of itemsToGiveAll) {
+        checkAborted(signal);
+        const dropped = await safeTossItem(extraItem, extraItem.count);
+        tossedTotal += dropped;
+        await sleepWithAbort(120, signal);
       }
+      console.log(`[Macro:give] 已批量递交多余资源共 ${tossedTotal} 个`);
+    } else {
+      tossedTotal = await safeTossItem(invItem, giveCount);
+      console.log(`[Macro:give] 已递交 ${invItem.name} x${tossedTotal}`);
     }
-  }
 
-  // 丢出前再次确认最终距离 <= 6 格，绝不往空地乱丢
-  if (getTargetDist() > 6) {
     if (teleported) {
-      await backMacro(bot).catch(() => {});
+      console.log(
+        `[Macro:give] 已传送赠送完毕，等待 ${Math.round(waitAfterGiftMs / 1000)} 秒后 /back 返回原位...`
+      );
+      await sleepWithAbort(waitAfterGiftMs, signal);
+      await backMacro(bot);
+      returnedBack = true;
     }
-    console.log(`[Macro:give] 玩家 ${targetPlayerObj.username} 已离开 6 格范围，取消丢出`);
-    return { ok: false, reason: 'player_not_reachable', item: isGiveAll ? 'resources' : invItem.name };
-  }
 
-  const finalEntity = getTargetEntity();
-  if (finalEntity?.position) {
-    await bot.lookAt(finalEntity.position.offset(0, 1.4, 0), true);
-  }
-
-  let tossedTotal = 0;
-  if (isGiveAll) {
-    for (const extraItem of itemsToGiveAll) {
-      checkAborted(signal);
-      await bot.toss(extraItem.type, null, extraItem.count);
-      tossedTotal += extraItem.count;
-      await sleepWithAbort(120, signal);
+    if (isGiveAll) {
+      return {
+        ok: tossedTotal > 0,
+        item: 'resources',
+        count: tossedTotal,
+        teleported,
+        returnedBack: teleported,
+      };
     }
-    console.log(`[Macro:give] 已批量递交多余资源共 ${tossedTotal} 个`);
-  } else {
-    await bot.toss(invItem.type, null, giveCount);
-    tossedTotal = giveCount;
-    console.log(`[Macro:give] 已递交 ${invItem.name} x${giveCount}`);
-  }
 
-  if (teleported) {
-    console.log(
-      `[Macro:give] 已传送赠送完毕，等待 ${Math.round(waitAfterGiftMs / 1000)} 秒后 /back 返回原位...`
-    );
-    await sleepWithAbort(waitAfterGiftMs, signal);
-    await backMacro(bot);
-  }
-
-  if (isGiveAll) {
     return {
-      ok: tossedTotal > 0,
-      item: 'resources',
+      ok: true,
+      item: invItem.name,
       count: tossedTotal,
       teleported,
       returnedBack: teleported,
     };
+  } finally {
+    if (teleported && !returnedBack) {
+      await backMacro(bot).catch(() => {});
+    }
   }
-
-  return {
-    ok: true,
-    item: invItem.name,
-    count: giveCount,
-    teleported,
-    returnedBack: teleported,
-  };
 }
 
 /** 寻路宏：前往坐标或指定玩家 */
@@ -3142,6 +3237,7 @@ export function stopFollowMacro(bot) {
     smoothFollowSessions.delete(bot);
     session.stop();
   }
+  bot.pathfinder?.setGoal(null);
   clearFollowControls(bot);
 }
 
@@ -3161,6 +3257,14 @@ export function followMacro(bot, username, range = 2, opts = {}) {
     const movements = buildSafeMovements(bot, { allowClearFoliage: true });
     bot.pathfinder.setMovements(movements);
     bot.pathfinder.setGoal(new GoalFollow(target, range), true);
+    smoothFollowSessions.set(bot, {
+      username,
+      mode: 'pathfinder',
+      stop() {
+        bot.pathfinder?.setGoal(null);
+        clearFollowControls(bot);
+      },
+    });
     return true;
   }
 
@@ -3210,6 +3314,14 @@ export function followMacro(bot, username, range = 2, opts = {}) {
         const movements = buildSafeMovements(bot, { allowClearFoliage: true });
         bot.pathfinder.setMovements(movements);
         bot.pathfinder.setGoal(new GoalFollow(liveTarget, range), true);
+        smoothFollowSessions.set(bot, {
+          username,
+          mode: 'pathfinder',
+          stop() {
+            bot.pathfinder?.setGoal(null);
+            clearFollowControls(bot);
+          },
+        });
       }
       return;
     }
@@ -3222,6 +3334,7 @@ export function followMacro(bot, username, range = 2, opts = {}) {
             (p) => p?.username && p.username.toLowerCase() === String(username).toLowerCase()
           ));
       if (stillOnline) {
+        mode = 'smooth';
         clearFollowControls(bot);
         bot.pathfinder?.setGoal(null);
         return;
@@ -3300,6 +3413,7 @@ export function followMacro(bot, username, range = 2, opts = {}) {
       if (stopped) return;
       stopped = true;
       bot.removeListener('physicsTick', onPhysicsTick);
+      bot.pathfinder?.setGoal(null);
       clearFollowControls(bot);
     },
   };

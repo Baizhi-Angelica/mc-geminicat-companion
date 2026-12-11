@@ -128,15 +128,24 @@ function snapshotItemCounts(bot) {
 }
 
 function findNewRareCatches(bot, beforeMap) {
-  const rares = [];
+  const afterMap = new Map();
   for (const item of bot.inventory.items()) {
     const enchants = extractItemEnchants(item);
     const key = `${item.name}|${JSON.stringify(enchants)}`;
+    const entry = afterMap.get(key);
+    if (entry) {
+      entry.count += item.count;
+    } else {
+      afterMap.set(key, { count: item.count, item, enchants });
+    }
+  }
+  const rares = [];
+  for (const [key, entry] of afterMap.entries()) {
     const prev = beforeMap.get(key) || 0;
-    if (item.count > prev && isRareFishingCatch(item)) {
+    if (entry.count > prev && isRareFishingCatch(entry.item)) {
       rares.push({
-        name: item.name,
-        enchants,
+        name: entry.item.name,
+        enchants: entry.enchants,
       });
     }
   }
@@ -399,11 +408,28 @@ export async function runFishingChore(bot, { maxCasts = 5, onRareLoot, signal } 
 
     let castTimer = null;
     let bobberCheckTimer = null;
+    let removeAbortReject = null;
     try {
       // 单杆 38 秒超时保护 + 2.8 秒浮漂落水校验（若卡在岸边/荷叶上立刻提前收杆避免干等）
+      const fishPromise = bot.fish();
+      fishPromise.catch(() => {});
       await Promise.race([
-        bot.fish(),
+        fishPromise,
         new Promise((_, reject) => {
+          const onSignalAbort = () => {
+            onAbort();
+            const err = new Error('Chore aborted');
+            err.name = 'AbortError';
+            reject(err);
+          };
+          if (signal?.aborted) {
+            onSignalAbort();
+            return;
+          }
+          if (signal) {
+            signal.addEventListener('abort', onSignalAbort, { once: true });
+            removeAbortReject = () => signal.removeEventListener('abort', onSignalAbort);
+          }
           castTimer = setTimeout(() => {
             onAbort();
             reject(new Error('Fishing cast timed out after 38s'));
@@ -440,6 +466,7 @@ export async function runFishingChore(bot, { maxCasts = 5, onRareLoot, signal } 
     } finally {
       if (castTimer) clearTimeout(castTimer);
       if (bobberCheckTimer) clearTimeout(bobberCheckTimer);
+      removeAbortReject?.();
       signal?.removeEventListener('abort', onAbort);
     }
 

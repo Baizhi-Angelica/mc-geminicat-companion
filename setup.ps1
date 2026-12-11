@@ -8,6 +8,8 @@ param(
 )
 
 $ErrorActionPreference = "Stop"
+Push-Location $PSScriptRoot
+try {
 Write-Host "=== MC Gemini Companion 环境初始化 ===" -ForegroundColor Cyan
 
 if ($Proxy) {
@@ -28,17 +30,23 @@ if (-not (Test-Path ".env")) {
 
 Write-Host "`n[2/8] 安装 bot (Mineflayer) Node.js 依赖..." -ForegroundColor Yellow
 Push-Location "bot"
-npm install
-Pop-Location
+try {
+    npm install
+} finally {
+    Pop-Location
+}
 
 Write-Host "`n[3/8] 配置 gatekeeper (Python MediaPipe Decision Maker) 虚拟环境..." -ForegroundColor Yellow
 Push-Location "gatekeeper"
-if (-not (Test-Path ".venv")) {
-    python -m venv .venv
+try {
+    if (-not (Test-Path ".venv")) {
+        python -m venv .venv
+    }
+    & .\.venv\Scripts\python.exe -m pip install --upgrade pip
+    & .\.venv\Scripts\python.exe -m pip install -r requirements.txt
+} finally {
+    Pop-Location
 }
-& .\.venv\Scripts\python.exe -m pip install --upgrade pip
-& .\.venv\Scripts\python.exe -m pip install -r requirements.txt
-Pop-Location
 
 if (-not $SkipModelDownload) {
     Write-Host "`n[4/8] 下载 EmbeddingGemma 2 270M 模型 (~165 MB)..." -ForegroundColor Yellow
@@ -184,3 +192,6 @@ foreach ($entry in $BatEntries) {
 Write-Host "  已就绪: 仓库根目录与「开玩点这里\」均已配备 0_GeminiCat控制面板.bat（含 1_启动私服与猫猫Bot.bat / 3_一键关闭全部.bat）" -ForegroundColor Green
 
 Write-Host "`n=== 初始化完成！可双击 0_GeminiCat控制面板.bat 或查看 README.md / AGENTS.md ===" -ForegroundColor Cyan
+} finally {
+    Pop-Location
+}

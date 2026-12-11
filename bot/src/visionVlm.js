@@ -7,7 +7,10 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { promisify } from 'node:util';
 import zlib from 'node:zlib';
+
+const deflateAsync = promisify(zlib.deflate);
 import { Vec3 } from 'vec3';
 import { postMiMoChatCompletion } from './mimoSpeech.js';
 
@@ -94,7 +97,7 @@ function makePngChunk(typeStr, dataBuf) {
   return Buffer.concat([lenBuf, crcInput, crcBuf]);
 }
 
-function encodeRgbPng(rgbBytes, width, height) {
+async function encodeRgbPng(rgbBytes, width, height) {
   const stride = width * 3;
   const raw = Buffer.allocUnsafe(height * (stride + 1));
   for (let y = 0; y < height; y++) {
@@ -112,7 +115,7 @@ function encodeRgbPng(rgbBytes, width, height) {
   ihdr[11] = 0; // filter
   ihdr[12] = 0; // interlace
 
-  const idat = zlib.deflateSync(raw, { level: 6 });
+  const idat = await deflateAsync(raw, { level: 6 });
   const sig = Buffer.from([137, 80, 78, 71, 13, 10, 26, 10]);
   return Buffer.concat([
     sig,
@@ -311,6 +314,9 @@ export async function renderFirstPersonPng(
   const seenBlocks = new Map();
 
   for (let py = 0; py < H; py++) {
+    if (py > 0 && (py & 15) === 0) {
+      await new Promise((r) => setImmediate(r));
+    }
     const ny = (1 - (2 * (py + 0.5)) / H) * tanHalfFovY;
     for (let px = 0; px < W; px++) {
       const nx = ((2 * (px + 0.5)) / W - 1) * tanHalfFovY * aspect;
@@ -478,10 +484,12 @@ export async function renderFirstPersonPng(
     visibleEntities.push({ name: e.username || e.name || e.type, dist: Number(zCam.toFixed(1)) });
   }
 
-  const pngBuf = encodeRgbPng(rgb, W, H);
+  const pngBuf = await encodeRgbPng(rgb, W, H);
   const resolvedOutPath = path.resolve(outPath || DEFAULT_OUT_PATH);
   fs.mkdirSync(path.dirname(resolvedOutPath), { recursive: true });
-  fs.writeFileSync(resolvedOutPath, pngBuf);
+  const tmpOutPath = `${resolvedOutPath}.tmp`;
+  fs.writeFileSync(tmpOutPath, pngBuf);
+  fs.renameSync(tmpOutPath, resolvedOutPath);
 
   const topBlocks = [...seenBlocks.entries()]
     .sort((a, b) => b[1] - a[1])

@@ -43,19 +43,25 @@ const MOOD_PRESETS = {
 
 const MOOD_DECAY_MS = 15 * 60 * 1000;
 
+function toFiniteCoord(value, fallback = 0) {
+  if (value === null || value === undefined || value === '') return fallback;
+  const num = Number(value);
+  return Number.isFinite(num) ? Math.round(num) : fallback;
+}
+
 function normalizePos(pos) {
   if (!pos) return { x: 0, y: 64, z: 0 };
   if (Array.isArray(pos)) {
     return {
-      x: Math.round(Number(pos[0] || 0)),
-      y: Math.round(Number(pos[1] ?? 64)),
-      z: Math.round(Number(pos[2] || 0)),
+      x: toFiniteCoord(pos[0], 0),
+      y: toFiniteCoord(pos[1], 64),
+      z: toFiniteCoord(pos[2], 0),
     };
   }
   return {
-    x: Math.round(Number(pos.x || 0)),
-    y: Math.round(Number(pos.y ?? 64)),
-    z: Math.round(Number(pos.z || 0)),
+    x: toFiniteCoord(pos.x, 0),
+    y: toFiniteCoord(pos.y, 64),
+    z: toFiniteCoord(pos.z, 0),
   };
 }
 

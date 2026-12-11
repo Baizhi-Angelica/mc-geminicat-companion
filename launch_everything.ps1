@@ -14,16 +14,31 @@ $dataDir = Join-Path $botProjDir "data"
 New-Item -ItemType Directory -Force -Path $dataDir | Out-Null
 
 function Test-TcpPort($HostName, $Port) {
+    $c = $null
     try {
         $c = New-Object System.Net.Sockets.TcpClient
         $ar = $c.BeginConnect($HostName, $Port, $null, $null)
         $ok = $ar.AsyncWaitHandle.WaitOne(500, $false)
-        if ($ok) { $c.EndConnect($ar); $c.Close(); return $true }
-        $c.Close()
+        if ($ok) { $c.EndConnect($ar); return $true }
         return $false
-    } catch { return $false }
+    } catch {
+        return $false
+    } finally {
+        if ($c) { try { $c.Close() } catch {} }
+    }
 }
 
+$repoPattern = [regex]::Escape($PSScriptRoot)
+$pidFilePath = Join-Path $dataDir "running_pids.json"
+$existingPids = @{ paper = $null; gatekeeper = $null; bot = $null }
+if (Test-Path $pidFilePath) {
+    try {
+        $loaded = Get-Content $pidFilePath -Raw | ConvertFrom-Json
+        if ($loaded.paper) { $existingPids.paper = $loaded.paper }
+        if ($loaded.gatekeeper) { $existingPids.gatekeeper = $loaded.gatekeeper }
+        if ($loaded.bot) { $existingPids.bot = $loaded.bot }
+    } catch {}
+}
 $pids = @{ paper = $null; gatekeeper = $null; bot = $null }
 
 Write-Host "=================================================" -ForegroundColor Magenta
@@ -49,10 +64,12 @@ if (Test-Path $paperGlobalYml) {
 # 1. 启动 Paper 1.21.11 私服
 if (Test-TcpPort "127.0.0.1" 25565) {
     Write-Host "[1/3] Paper 1.21.11 私服已在运行 (127.0.0.1:25565)" -ForegroundColor Green
+    $pids.paper = $existingPids.paper
 } else {
     Write-Host "[1/3] 正在启动 Paper 1.21.11 私服 (Java 21, 2G-4G)..." -ForegroundColor Yellow
     $paperScript = Join-Path $paperDir "start_paper_server.ps1"
-    $p1 = Start-Process powershell -ArgumentList "-NoExit", "-NoProfile", "-ExecutionPolicy", "Bypass", "-Command", "`$Host.UI.RawUI.WindowTitle='Paper 1.21.11 私服'; & '$paperScript'" -WindowStyle Minimized -PassThru
+    $paperScriptEsc = $paperScript -replace "'", "''"
+    $p1 = Start-Process powershell -ArgumentList "-NoProfile", "-ExecutionPolicy", "Bypass", "-Command", "`$Host.UI.RawUI.WindowTitle='Paper 1.21.11 私服'; & '$paperScriptEsc'" -WindowStyle Minimized -PassThru
     $pids.paper = $p1.Id
 }
 
@@ -65,10 +82,12 @@ try {
 
 if ($gkReady) {
     Write-Host "[2/3] Gatekeeper 门控服务已在运行 (127.0.0.1:8765)" -ForegroundColor Green
+    $pids.gatekeeper = $existingPids.gatekeeper
 } else {
     Write-Host "[2/3] 正在启动 Gatekeeper 本地门控 (MediaPipe CPU)..." -ForegroundColor Yellow
     $gkScript = Join-Path $botProjDir "start_gatekeeper.ps1"
-    $p2 = Start-Process powershell -ArgumentList "-NoExit", "-NoProfile", "-ExecutionPolicy", "Bypass", "-Command", "`$Host.UI.RawUI.WindowTitle='MC Gatekeeper (MediaPipe)'; & '$gkScript'" -WindowStyle Minimized -PassThru
+    $gkScriptEsc = $gkScript -replace "'", "''"
+    $p2 = Start-Process powershell -ArgumentList "-NoProfile", "-ExecutionPolicy", "Bypass", "-Command", "`$Host.UI.RawUI.WindowTitle='MC Gatekeeper (MediaPipe)'; & '$gkScriptEsc'" -WindowStyle Minimized -PassThru
     $pids.gatekeeper = $p2.Id
 }
 
@@ -104,14 +123,15 @@ if (-not $paperUp) {
 
 # 3. 启动 GeminiCat Bot（先清理可能残留的旧 Bot 进程避免重复上线）
 Get-CimInstance Win32_Process -Filter "Name = 'node.exe'" -ErrorAction SilentlyContinue |
-    Where-Object { $_.CommandLine -match 'src[\\/]index\.js' } |
+    Where-Object { $_.CommandLine -match $repoPattern -and $_.CommandLine -match 'src[\\/]index\.js' } |
     ForEach-Object { Stop-Process -Id $_.ProcessId -Force -ErrorAction SilentlyContinue }
 Write-Host "[3/3] 正在启动 GeminiCat 猫猫 Bot 进服..." -ForegroundColor Yellow
 $botScript = Join-Path $botProjDir "start_bot.ps1"
-$p3 = Start-Process powershell -ArgumentList "-NoExit", "-NoProfile", "-ExecutionPolicy", "Bypass", "-Command", "`$Host.UI.RawUI.WindowTitle='GeminiCat 猫猫 Bot'; & '$botScript'" -PassThru
+$botScriptEsc = $botScript -replace "'", "''"
+$p3 = Start-Process powershell -ArgumentList "-NoProfile", "-ExecutionPolicy", "Bypass", "-Command", "`$Host.UI.RawUI.WindowTitle='GeminiCat 猫猫 Bot'; & '$botScriptEsc'" -PassThru
 $pids.bot = $p3.Id
 
-$pids | ConvertTo-Json | Set-Content (Join-Path $dataDir "running_pids.json") -Encoding UTF8
+$pids | ConvertTo-Json | Set-Content $pidFilePath -Encoding UTF8
 
 Write-Host "`n=================================================" -ForegroundColor Green
 Write-Host "  全部就绪！现在打开旁边的 2_HMCL-*.exe 进服吧~" -ForegroundColor Green

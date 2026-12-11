@@ -320,6 +320,8 @@ export function attachVoiceChatClient(
   let lastHeardOwnerName = null;
   let lastHeardDist = 0;
   let transcribing = false;
+  let dispatchingTranscript = false;
+  let pendingTranscriptItem = null;
 
   let opusEncoder = null;
   let opusDecoder = null;
@@ -512,33 +514,61 @@ export function attachVoiceChatClient(
     utteranceSpeechFrames = 0;
     transcribing = true;
 
+    let text = '';
     try {
-      const text = await transcribePcm48k(combined, { language: 'auto' });
-      if (stopped || !text) return;
-
-      if (process.env.VOICE_ECHO_GUARD_ENABLED !== 'false' && isLikelyEchoTranscript(text, recentSpoken, Date.now())) {
-        console.log(`[VoiceChat] 忽略回声/重复播报内容: "${text}"`);
-        return;
-      }
-
-      lastTranscript = text;
-      lastTranscriptAt = new Date().toISOString();
-      recentTranscripts.push({
-        ts: lastTranscriptAt,
-        sender: speakerName,
-        text,
-        dist: Number.isFinite(speakerDist) ? Number(speakerDist.toFixed(1)) : null,
-      });
-      if (recentTranscripts.length > 10) recentTranscripts.shift();
-      emitState();
-
-      await onTranscript(speakerName, text, speakerDist);
+      text = await transcribePcm48k(combined, { language: 'auto' });
     } catch (err) {
       lastError = `ASR failed: ${err.message}`;
       console.warn('[VoiceChat] 语音转写失败:', err.message);
+      return;
     } finally {
       transcribing = false;
     }
+
+    if (stopped || !text) return;
+
+    if (process.env.VOICE_ECHO_GUARD_ENABLED !== 'false' && isLikelyEchoTranscript(text, recentSpoken, Date.now())) {
+      console.log(`[VoiceChat] 忽略回声/重复播报内容: "${text}"`);
+      return;
+    }
+
+    lastTranscript = text;
+    lastTranscriptAt = new Date().toISOString();
+    recentTranscripts.push({
+      ts: lastTranscriptAt,
+      sender: speakerName,
+      text,
+      dist: Number.isFinite(speakerDist) ? Number(speakerDist.toFixed(1)) : null,
+    });
+    if (recentTranscripts.length > 10) recentTranscripts.shift();
+    emitState();
+
+    dispatchTranscriptAsync(speakerName, text, speakerDist);
+  }
+
+  function dispatchTranscriptAsync(speakerName, text, speakerDist) {
+    if (dispatchingTranscript) {
+      pendingTranscriptItem = { speakerName, text, speakerDist };
+      return;
+    }
+    dispatchingTranscript = true;
+    (async () => {
+      let current = { speakerName, text, speakerDist };
+      try {
+        while (current && !stopped) {
+          try {
+            await onTranscript(current.speakerName, current.text, current.speakerDist);
+          } catch (err) {
+            lastError = `Transcript handler failed: ${err.message}`;
+            console.warn('[VoiceChat] 语音消息处理失败:', err.message);
+          }
+          current = pendingTranscriptItem;
+          pendingTranscriptItem = null;
+        }
+      } finally {
+        dispatchingTranscript = false;
+      }
+    })();
   }
 
   function handlePlayerSound(payloadBuf) {
@@ -710,10 +740,24 @@ export function attachVoiceChatClient(
             handshakeStage = 'checking';
             emitState();
             sendUdpPacket(PKT_CONNECTION_CHECK, Buffer.alloc(0));
+            if (checkRetryTimer) {
+              clearInterval(checkRetryTimer);
+              checkRetryTimer = null;
+            }
+            let checkRetries = 0;
             checkRetryTimer = setInterval(() => {
-              if (stopped || handshakeStage !== 'checking') {
+              if (stopped || udpSocket !== sock || handshakeStage !== 'checking') {
                 clearInterval(checkRetryTimer);
                 checkRetryTimer = null;
+                return;
+              }
+              checkRetries += 1;
+              if (checkRetries > 15) {
+                clearInterval(checkRetryTimer);
+                checkRetryTimer = null;
+                handshakeStage = 'check_timeout';
+                lastError = 'UDP connection check retry limit reached';
+                emitState();
                 return;
               }
               sendUdpPacket(PKT_CONNECTION_CHECK, Buffer.alloc(0));
@@ -748,13 +792,27 @@ export function attachVoiceChatClient(
     });
 
     sock.connect(serverPort, targetHost, () => {
-      if (stopped) return;
+      if (stopped || udpSocket !== sock) return;
       const authPayload = Buffer.concat([playerUUID, secret]);
       sendUdpPacket(PKT_AUTHENTICATE, authPayload);
+      if (authRetryTimer) {
+        clearInterval(authRetryTimer);
+        authRetryTimer = null;
+      }
+      let authRetries = 0;
       authRetryTimer = setInterval(() => {
-        if (stopped || handshakeStage !== 'authenticating') {
+        if (stopped || udpSocket !== sock || handshakeStage !== 'authenticating') {
           clearInterval(authRetryTimer);
           authRetryTimer = null;
+          return;
+        }
+        authRetries += 1;
+        if (authRetries > 15) {
+          clearInterval(authRetryTimer);
+          authRetryTimer = null;
+          handshakeStage = 'auth_timeout';
+          lastError = 'UDP auth retry limit reached';
+          emitState();
           return;
         }
         sendUdpPacket(PKT_AUTHENTICATE, authPayload);
@@ -874,6 +932,10 @@ export function attachVoiceChatClient(
     const clean = String(text || '').replace(/[\r\n]+/g, ' ').trim();
     if (!clean) return { ok: false, reason: 'empty_text' };
 
+    if (!urgent && speaking) {
+      interruptSpeech('superseded');
+    }
+
     const myToken = ++activeSpeechToken;
     let spokenEntry = null;
     try {
@@ -982,6 +1044,7 @@ export function attachVoiceChatClient(
     stopped = true;
     activeSpeechToken += 1;
     speaking = false;
+    pendingTranscriptItem = null;
 
     if (handshakeTimer) {
       clearTimeout(handshakeTimer);

@@ -348,9 +348,20 @@ function sendPaperRconShutdown({ host, port, password, timeoutMs = 4500 } = {}) 
     const sock = new net.Socket();
     let settled = false;
     let stage = 'auth';
+    let rxBuf = Buffer.alloc(0);
+    let saveTimer = null;
+    let stopTimer = null;
     const finish = (ok, detail = '') => {
       if (settled) return;
       settled = true;
+      if (saveTimer) {
+        clearTimeout(saveTimer);
+        saveTimer = null;
+      }
+      if (stopTimer) {
+        clearTimeout(stopTimer);
+        stopTimer = null;
+      }
       try { sock.destroy(); } catch {}
       resolve({ ok, detail });
     };
@@ -363,26 +374,75 @@ function sendPaperRconShutdown({ host, port, password, timeoutMs = 4500 } = {}) 
       sock.write(buildRconPacket(1, 3, password));
     });
 
-    sock.on('data', () => {
+    sock.on('data', (chunk) => {
       if (stage === 'auth') {
+        rxBuf = Buffer.concat([rxBuf, chunk]);
+        if (rxBuf.length < 8) return;
+        const pktLen = rxBuf.readInt32LE(0);
+        if (pktLen < 4 || rxBuf.length < 4 + pktLen) return;
+        const reqId = rxBuf.readInt32LE(4);
+        if (reqId === -1) {
+          finish(false, 'rcon_auth_failed');
+          return;
+        }
         stage = 'save';
         sock.write(buildRconPacket(2, 2, 'save-all'));
-        setTimeout(() => {
+        saveTimer = setTimeout(() => {
+          saveTimer = null;
           if (settled) return;
           stage = 'stop';
           try {
             sock.write(buildRconPacket(3, 2, 'stop'));
           } catch {}
-          setTimeout(() => finish(true, 'save_all_and_stop_sent'), 700);
+          stopTimer = setTimeout(() => {
+            stopTimer = null;
+            finish(true, 'save_all_and_stop_sent');
+          }, 700);
         }, 850);
       }
     });
   });
 }
 
-function killPidBestEffort(pid) {
+function verifyManagedPid(pid) {
+  if (process.platform !== 'win32') {
+    return Promise.resolve(true);
+  }
+  return new Promise((resolve) => {
+    const psScript = [
+      '$p = Get-CimInstance Win32_Process -Filter ("ProcessId = " + $env:TARGET_PID) -ErrorAction SilentlyContinue;',
+      'if (-not $p) { exit 2 }',
+      '$name = [string]$p.Name;',
+      '$cmd = [string]$p.CommandLine;',
+      'if ($name -notmatch "^(powershell|pwsh|node|python|java)\.exe$") { exit 3 }',
+      '$rootEsc = [regex]::Escape($env:TARGET_ROOT);',
+      '$compEsc = [regex]::Escape($env:TARGET_COMP_ROOT);',
+      'if ($cmd -match $rootEsc -or ($cmd -match $compEsc -and $cmd -match "paper_server_1\.21\.11")) { exit 0 }',
+      'exit 4',
+    ].join(' ');
+    execFile(
+      'powershell.exe',
+      ['-NoProfile', '-ExecutionPolicy', 'Bypass', '-Command', psScript],
+      {
+        windowsHide: true,
+        timeout: 4000,
+        env: {
+          ...process.env,
+          TARGET_PID: String(pid),
+          TARGET_ROOT: PROJECT_ROOT,
+          TARGET_COMP_ROOT: COMPANION_ROOT,
+        },
+      },
+      (err) => resolve(!err)
+    );
+  });
+}
+
+async function killPidBestEffort(pid) {
   const num = Number(pid);
-  if (!Number.isInteger(num) || num <= 0 || num === process.pid) return Promise.resolve(false);
+  if (!Number.isInteger(num) || num <= 0 || num === process.pid) return false;
+  const verified = await verifyManagedPid(num);
+  if (!verified) return false;
   if (process.platform === 'win32') {
     return new Promise((resolve) => {
       execFile('taskkill', ['/PID', String(num), '/T', '/F'], { windowsHide: true, timeout: 4000 }, (err) => {
@@ -392,9 +452,9 @@ function killPidBestEffort(pid) {
   }
   try {
     process.kill(num, 'SIGTERM');
-    return Promise.resolve(true);
+    return true;
   } catch {
-    return Promise.resolve(false);
+    return false;
   }
 }
 
@@ -429,19 +489,22 @@ async function stopStackSafely() {
     }
   }
 
+  // 先移除 running_pids.json，避免 stop_everything.ps1 重复强杀已释放/复用的 PID
+  try {
+    if (fs.existsSync(pidFile)) fs.unlinkSync(pidFile);
+  } catch {}
+
   // 在 Windows 上同步等待 stop_everything.ps1 扫尾（若 Paper 尚未停稳则等待 RCON 存档后关闭）
   const psRes = await runStopPsScriptAwait(path.join(PROJECT_ROOT, 'stop_everything.ps1'), 18000);
 
   // 兜底检查 Paper PID
   if (pidsData?.paper) {
-    const paperStillUp = await checkTcpPort('127.0.0.1', 25565, 350);
+    const mcPort = Number(loadFreshEnv().MC_PORT || 25565);
+    const paperStillUp = await checkTcpPort('127.0.0.1', mcPort, 350);
     if (paperStillUp) {
       await killPidBestEffort(pidsData.paper);
     }
   }
-  try {
-    if (fs.existsSync(pidFile)) fs.unlinkSync(pidFile);
-  } catch {}
 
   return {
     ok: true,
@@ -611,9 +674,9 @@ async function checkGithubVersion(force = false) {
               }));
           }
         } else {
-          result.upToDate = false;
-          result.updateAvailable = true;
-          result.behindBy = 1;
+          result.upToDate = null;
+          result.updateAvailable = false;
+          result.behindBy = 0;
         }
       }
     }
@@ -622,26 +685,71 @@ async function checkGithubVersion(force = false) {
   }
 
   result.updatePrompt = buildAgentUpdatePrompt(result);
-  cachedVersionCheck = result;
-  cachedVersionCheckAt = now;
+  if (!result.error) {
+    cachedVersionCheck = result;
+    cachedVersionCheckAt = now;
+  }
   return result;
 }
 
+const MAX_BODY_BYTES = 2 * 1024 * 1024;
+
 function readBody(req) {
-  return new Promise((resolve) => {
-    let raw = '';
-    req.on('data', (chunk) => { raw += chunk.toString('utf-8'); });
+  return new Promise((resolve, reject) => {
+    const chunks = [];
+    let totalBytes = 0;
+    let settled = false;
+    const done = (err, val) => {
+      if (settled) return;
+      settled = true;
+      if (err) reject(err);
+      else resolve(val);
+    };
+    req.on('data', (chunk) => {
+      totalBytes += chunk.length;
+      if (totalBytes > MAX_BODY_BYTES) {
+        const err = new Error('Request body too large');
+        err.statusCode = 413;
+        req.destroy();
+        done(err);
+        return;
+      }
+      chunks.push(chunk);
+    });
     req.on('end', () => {
+      const raw = Buffer.concat(chunks).toString('utf-8');
       try {
-        resolve(JSON.parse(raw || '{}'));
+        done(null, JSON.parse(raw || '{}'));
       } catch {
-        resolve({});
+        done(null, {});
       }
     });
+    req.on('error', (err) => done(err));
+    req.on('aborted', () => done(new Error('Request aborted')));
+  });
+}
+
+function streamFileSafe(res, filePath, headers) {
+  const stream = fs.createReadStream(filePath);
+  stream.on('open', () => {
+    if (!res.headersSent) {
+      res.writeHead(200, headers);
+    }
+    stream.pipe(res);
+  });
+  stream.on('error', (err) => {
+    console.warn(`[Panel] 读取静态文件失败 (${path.basename(filePath)}):`, err?.message || err);
+    if (!res.headersSent) {
+      res.writeHead(err?.code === 'ENOENT' ? 404 : 500, { 'Content-Type': 'text/plain; charset=utf-8' });
+      res.end(err?.code === 'ENOENT' ? 'File not found' : 'Failed to read file');
+    } else {
+      try { res.destroy(); } catch {}
+    }
   });
 }
 
 const server = http.createServer(async (req, res) => {
+  try {
   const urlObj = new URL(req.url || '/', `http://127.0.0.1:${PANEL_PORT}`);
   const urlPath = urlObj.pathname;
 
@@ -659,8 +767,7 @@ const server = http.createServer(async (req, res) => {
       path.join(PROJECT_ROOT, 'assets', 'skins', 'gemini_mc_skin_slim.png'),
     ].find((p) => fs.existsSync(p));
     if (skinPath) {
-      res.writeHead(200, { 'Content-Type': 'image/png', 'Cache-Control': 'no-cache' });
-      fs.createReadStream(skinPath).pipe(res);
+      streamFileSafe(res, skinPath, { 'Content-Type': 'image/png', 'Cache-Control': 'no-cache' });
       return;
     }
     res.writeHead(404);
@@ -674,8 +781,7 @@ const server = http.createServer(async (req, res) => {
       path.join(PROJECT_ROOT, 'assets', 'skins', 'gemini_mc_skin_preview.png'),
     ].find((p) => fs.existsSync(p));
     if (prevPath) {
-      res.writeHead(200, { 'Content-Type': 'image/png', 'Cache-Control': 'no-cache' });
-      fs.createReadStream(prevPath).pipe(res);
+      streamFileSafe(res, prevPath, { 'Content-Type': 'image/png', 'Cache-Control': 'no-cache' });
       return;
     }
     res.writeHead(404);
@@ -688,8 +794,7 @@ const server = http.createServer(async (req, res) => {
     const fileName = variant === 'starry_dress' ? 'gemini_cat_starry_dress_preview.png' : 'gemini_cat_cpm_preview.png';
     const cpmPrev = path.join(PROJECT_ROOT, 'assets', 'cpm', fileName);
     if (fs.existsSync(cpmPrev)) {
-      res.writeHead(200, { 'Content-Type': 'image/png', 'Cache-Control': 'no-cache' });
-      fs.createReadStream(cpmPrev).pipe(res);
+      streamFileSafe(res, cpmPrev, { 'Content-Type': 'image/png', 'Cache-Control': 'no-cache' });
       return;
     }
     res.writeHead(404);
@@ -702,12 +807,11 @@ const server = http.createServer(async (req, res) => {
     const fileName = variant === 'starry_dress' ? 'gemini_cat_starry_dress.cpmproject' : 'gemini_cat_model.cpmproject';
     const cpmProj = path.join(PROJECT_ROOT, 'assets', 'cpm', fileName);
     if (fs.existsSync(cpmProj)) {
-      res.writeHead(200, {
+      streamFileSafe(res, cpmProj, {
         'Content-Type': 'application/octet-stream',
         'Content-Disposition': `attachment; filename="${fileName}"`,
         'Cache-Control': 'no-cache',
       });
-      fs.createReadStream(cpmProj).pipe(res);
       return;
     }
     res.writeHead(404);
@@ -718,8 +822,7 @@ const server = http.createServer(async (req, res) => {
   if (req.method === 'GET' && urlPath === '/api/last_vision.png') {
     const visionPath = path.join(PROJECT_ROOT, 'data', 'last_vision.png');
     if (fs.existsSync(visionPath)) {
-      res.writeHead(200, { 'Content-Type': 'image/png', 'Cache-Control': 'no-cache' });
-      fs.createReadStream(visionPath).pipe(res);
+      streamFileSafe(res, visionPath, { 'Content-Type': 'image/png', 'Cache-Control': 'no-cache' });
       return;
     }
     res.writeHead(404, { 'Cache-Control': 'no-cache' });
@@ -1079,7 +1182,7 @@ const server = http.createServer(async (req, res) => {
   }
 
   if (req.method === 'GET' && urlPath === '/api/version_check') {
-    const force = parsedUrl.searchParams.get('force') === '1';
+    const force = urlObj.searchParams.get('force') === '1';
     const info = await checkGithubVersion(force);
     res.writeHead(200);
     res.end(JSON.stringify(info));
@@ -1154,6 +1257,16 @@ const server = http.createServer(async (req, res) => {
 
   res.writeHead(404);
   res.end(JSON.stringify({ ok: false, error: 'Not found' }));
+  } catch (err) {
+    console.error('[Panel] 请求处理异常:', err);
+    if (!res.headersSent) {
+      const status = Number.isInteger(err?.statusCode) ? err.statusCode : 500;
+      res.writeHead(status, { 'Content-Type': 'application/json; charset=utf-8' });
+      res.end(JSON.stringify({ ok: false, error: err?.message || 'Internal Server Error' }));
+    } else {
+      try { res.end(); } catch {}
+    }
+  }
 });
 
 server.on('error', (err) => {
