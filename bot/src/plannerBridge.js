@@ -113,14 +113,19 @@ function buildChildEnv() {
   };
 }
 
-function spawnCommand(cmd, args, { timeoutMs = 45000, useShell = false } = {}) {
+function spawnCommand(cmd, args, { timeoutMs = 45000, useShell = false, stdinText = null } = {}) {
   return new Promise((resolve, reject) => {
+    const hasStdin = stdinText !== null && stdinText !== undefined;
     const child = spawn(cmd, args, {
       env: buildChildEnv(),
       shell: useShell,
       windowsHide: true,
-      stdio: ['ignore', 'pipe', 'pipe'],
+      stdio: [hasStdin ? 'pipe' : 'ignore', 'pipe', 'pipe'],
     });
+    if (hasStdin && child.stdin) {
+      child.stdin.on('error', () => {});
+      child.stdin.end(String(stdinText), 'utf-8');
+    }
 
     let stdout = '';
     let stderr = '';
@@ -183,38 +188,46 @@ function extractFirstJsonObject(text) {
     }
   }
 
-  const start = trimmed.indexOf('{');
-  if (start === -1) return null;
-  let depth = 0;
-  let inString = false;
-  let escaped = false;
-  for (let i = start; i < trimmed.length; i++) {
-    const ch = trimmed[i];
-    if (inString) {
-      if (escaped) {
-        escaped = false;
-      } else if (ch === '\\') {
-        escaped = true;
-      } else if (ch === '"') {
-        inString = false;
+  let start = trimmed.indexOf('{');
+  while (start !== -1) {
+    let depth = 0;
+    let inString = false;
+    let escaped = false;
+    let matchedEnd = -1;
+    for (let i = start; i < trimmed.length; i++) {
+      const ch = trimmed[i];
+      if (inString) {
+        if (escaped) {
+          escaped = false;
+        } else if (ch === '\\') {
+          escaped = true;
+        } else if (ch === '"') {
+          inString = false;
+        }
+        continue;
       }
-      continue;
-    }
-    if (ch === '"') {
-      inString = true;
-    } else if (ch === '{') {
-      depth += 1;
-    } else if (ch === '}') {
-      depth -= 1;
-      if (depth === 0) {
-        const slice = trimmed.slice(start, i + 1);
-        try {
-          return JSON.parse(slice);
-        } catch {
-          return null;
+      if (ch === '"') {
+        inString = true;
+      } else if (ch === '{') {
+        depth += 1;
+      } else if (ch === '}') {
+        depth -= 1;
+        if (depth === 0) {
+          matchedEnd = i;
+          break;
         }
       }
     }
+    if (matchedEnd !== -1) {
+      const slice = trimmed.slice(start, matchedEnd + 1);
+      try {
+        const parsed = JSON.parse(slice);
+        if (parsed && typeof parsed === 'object') return parsed;
+      } catch {
+        // continue scanning from next '{'
+      }
+    }
+    start = trimmed.indexOf('{', start + 1);
   }
   return null;
 }
@@ -440,11 +453,11 @@ async function callPiCli(prompt, { provider, model, timeoutMs }) {
   } else if (model) {
     args.push('--model', model);
   }
-  args.push(prompt);
 
   const { stdout } = await spawnCommand(piBin, args, {
     timeoutMs: timeoutMs + 5000,
     useShell: process.platform === 'win32',
+    stdinText: prompt,
   });
   return { parsed: parsePlannerOutput(stdout), model: `${provider}/${model}` };
 }
@@ -596,7 +609,7 @@ async function callGeminiRestApi(prompt, { apiKey, baseUrl, model, timeoutMs }) 
 }
 
 /** 小米 MiMo 备用规划 API 调用 */
-async function callMiMoPlannerApi(prompt, { model, timeoutMs }) {
+async function callMiMoPlannerApi(prompt, { model, apiKey, baseUrl, timeoutMs }) {
   const m = model || 'mimo-v2.6-flash';
   const data = await postMiMoChatCompletion(
     {
@@ -608,7 +621,7 @@ async function callMiMoPlannerApi(prompt, { model, timeoutMs }) {
         { role: 'user', content: prompt },
       ],
     },
-    { timeoutMs }
+    { apiKey, baseUrl, timeoutMs }
   );
   const content = data?.choices?.[0]?.message?.content || '';
   const parsed = parsePlannerOutput(content);
@@ -750,7 +763,12 @@ export async function testProviderConnection(providerId, overrides = {}) {
             timeoutMs,
           })
         : backup.kind === 'mimo'
-          ? await callMiMoPlannerApi(testPrompt, { model: effectiveModel, timeoutMs })
+          ? await callMiMoPlannerApi(testPrompt, {
+              model: effectiveModel,
+              apiKey: effectiveApiKey,
+              baseUrl: effectiveBaseUrl,
+              timeoutMs,
+            })
           : await callOpenAICompatApi(testPrompt, {
               apiKey: effectiveApiKey,
               baseUrl: effectiveBaseUrl,
@@ -822,45 +840,52 @@ export async function requestSlowPlan(prompt, triggerEvent, snapshot = {}) {
     }
   }
 
-  // 2. 尝试已配置的备用 API（若用户主引擎直接指定了某个备用 API，优先尝试它）
-  const backups = getConfiguredBackupProviders().filter((b) => b.configured);
-  if (['deepseek', 'glm', 'gemini', 'mimo', 'custom'].includes(backend)) {
-    backups.sort((a, b) => (a.id === backend ? -1 : b.id === backend ? 1 : 0));
-  }
+  // 2. 尝试已配置的备用 API（若用户主引擎直接指定了某个备用 API，优先尝试它；fallback 模式直接跳过）
+  if (backend !== 'fallback') {
+    const backups = getConfiguredBackupProviders().filter((b) => b.configured);
+    if (['deepseek', 'glm', 'gemini', 'mimo', 'custom'].includes(backend)) {
+      backups.sort((a, b) => (a.id === backend ? -1 : b.id === backend ? 1 : 0));
+    }
 
-  for (const b of backups) {
-    try {
-      const res =
-        b.kind === 'gemini'
-          ? await callGeminiRestApi(prompt, {
-              apiKey: b.apiKey,
-              baseUrl: b.baseUrl,
-              model: b.model,
-              timeoutMs: Math.min(timeoutMs, 30000),
-            })
-          : b.kind === 'mimo'
-            ? await callMiMoPlannerApi(prompt, { model: b.model, timeoutMs: Math.min(timeoutMs, 30000) })
-            : await callOpenAICompatApi(prompt, {
+    for (const b of backups) {
+      try {
+        const res =
+          b.kind === 'gemini'
+            ? await callGeminiRestApi(prompt, {
                 apiKey: b.apiKey,
                 baseUrl: b.baseUrl,
                 model: b.model,
                 timeoutMs: Math.min(timeoutMs, 30000),
-                providerId: b.id,
-              });
-      if (res?.parsed) {
-        if (sawPrimaryFailure) plannerTelemetry.fallbackCalls += 1;
-        plannerTelemetry.lastBackend = `backup:${b.id}`;
-        plannerTelemetry.lastModel = res.model;
-        plannerTelemetry.lastLatencyMs = Date.now() - t0;
-        plannerTelemetry.lastAt = new Date().toISOString();
-        plannerTelemetry.lastError = lastErrMsg;
-        plannerTelemetry.quotaFallbackActive = sawPrimaryFailure;
-        console.log(`[Planner] 已无缝回退到备用接口 ${b.label} (${res.model})`);
-        return { ...res.parsed, backend: `backup:${b.id}`, model: res.model, latencyMs: plannerTelemetry.lastLatencyMs };
+              })
+            : b.kind === 'mimo'
+              ? await callMiMoPlannerApi(prompt, {
+                  model: b.model,
+                  apiKey: b.apiKey,
+                  baseUrl: b.baseUrl,
+                  timeoutMs: Math.min(timeoutMs, 30000),
+                })
+              : await callOpenAICompatApi(prompt, {
+                  apiKey: b.apiKey,
+                  baseUrl: b.baseUrl,
+                  model: b.model,
+                  timeoutMs: Math.min(timeoutMs, 30000),
+                  providerId: b.id,
+                });
+        if (res?.parsed) {
+          if (sawPrimaryFailure) plannerTelemetry.fallbackCalls += 1;
+          plannerTelemetry.lastBackend = `backup:${b.id}`;
+          plannerTelemetry.lastModel = res.model;
+          plannerTelemetry.lastLatencyMs = Date.now() - t0;
+          plannerTelemetry.lastAt = new Date().toISOString();
+          plannerTelemetry.lastError = lastErrMsg;
+          plannerTelemetry.quotaFallbackActive = sawPrimaryFailure;
+          console.log(`[Planner] 已无缝回退到备用接口 ${b.label} (${res.model})`);
+          return { ...res.parsed, backend: `backup:${b.id}`, model: res.model, latencyMs: plannerTelemetry.lastLatencyMs };
+        }
+      } catch (err) {
+        lastErrMsg = err.message;
+        console.warn(`[Planner:backup:${b.id}] 备用接口失败，尝试下一级:`, err.message);
       }
-    } catch (err) {
-      lastErrMsg = err.message;
-      console.warn(`[Planner:backup:${b.id}] 备用接口失败，尝试下一级:`, err.message);
     }
   }
 

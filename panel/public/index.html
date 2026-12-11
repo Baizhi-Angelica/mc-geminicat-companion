@@ -1260,7 +1260,7 @@ function renderDashboard(data) {
       const cls = idx < b.activePlan.currentIndex ? 'done' : idx === b.activePlan.currentIndex ? 'current' : '';
       const icon = idx < b.activePlan.currentIndex ? '✅' : idx === b.activePlan.currentIndex ? '🔄' : '⏳';
       const detail = Object.entries(s.args || {}).map(([k, v]) => `${k}:${v}`).join(' ');
-      return `<span class="step-chip ${cls}">${icon} ${idx + 1}. ${s.action}${detail ? ' (' + detail + ')' : ''}</span>`;
+      return `<span class="step-chip ${cls}">${icon} ${idx + 1}. ${escapeHtml(s.action)}${detail ? ' (' + escapeHtml(detail) + ')' : ''}</span>`;
     }).join('');
   } else {
     planBadge.className = 'badge';
@@ -1274,13 +1274,13 @@ function renderDashboard(data) {
   const outcomesEl = document.getElementById('recent-outcomes');
   const outcomes = b.recentOutcomes || [];
   outcomesEl.innerHTML = outcomes.length
-    ? outcomes.slice().reverse().map((o) => `<div>${o.summary}</div>`).join('')
+    ? outcomes.slice().reverse().map((o) => `<div>${escapeHtml(o.summary)}</div>`).join('')
     : '<div style="color:var(--muted)">暂无近期计划记录</div>';
 
   const tipsEl = document.getElementById('next-121-tips');
   const tips = b.base?.next121Tips || [];
   tipsEl.innerHTML = tips.length
-    ? tips.map((t) => `<div><b>${t.name}</b> ${t.canCraftNow ? '<span class="badge ok">材料齐·可现合送你</span>' : ''}</div>`).join('')
+    ? tips.map((t) => `<div><b>${escapeHtml(t.name)}</b> ${t.canCraftNow ? '<span class="badge ok">材料齐·可现合送你</span>' : ''}</div>`).join('')
     : '<div style="color:var(--muted)">进服后自动根据你的进度推荐 1.21.11 新道具</div>';
 
   // Equipment & Inventory
@@ -1295,17 +1295,17 @@ function renderDashboard(data) {
     ['靴子', eq.feet], ['副手', eq.offhand], ['主手', eq.hand],
   ];
   document.getElementById('equip-strip').innerHTML = eqList.map(([lbl, val]) =>
-    `<div class="mc-slot"><span class="slot-tag">${lbl}</span><span class="item-name">${val || '—'}</span></div>`
+    `<div class="mc-slot"><span class="slot-tag">${lbl}</span><span class="item-name">${escapeHtml(val || '—')}</span></div>`
   ).join('');
 
   const inv = b.inventory || [];
   document.getElementById('inv-grid').innerHTML = inv.length
     ? inv.map((it) => {
         const isEnch = (it.enchants || []).length > 0 || it.name === 'enchanted_book';
-        const enchTip = isEnch && it.enchants?.length ? ` title="${it.enchants.map(e=>e.name+' '+e.lvl).join(', ')}"` : '';
+        const enchTip = isEnch && it.enchants?.length ? ` title="${escapeHtml(it.enchants.map(e=>e.name+' '+e.lvl).join(', '))}"` : '';
         return `<div class="mc-slot ${isEnch ? 'enchanted' : ''}"${enchTip}>
-          <span class="item-name">${it.name}</span>
-          <span class="item-cnt">×${it.count}</span>
+          <span class="item-name">${escapeHtml(it.name)}</span>
+          <span class="item-cnt">×${escapeHtml(it.count)}</span>
         </div>`;
       }).join('')
     : '<div style="color:var(--muted);font-size:12px">背包空空如也（或 Bot 尚未上线）</div>';
@@ -1407,7 +1407,7 @@ function renderDashboard(data) {
   // Memories & logs
   const mems = b.memories || [];
   document.getElementById('memory-list').innerHTML = mems.length
-    ? mems.slice().reverse().map((m) => `<div>• ${m.fact}</div>`).join('')
+    ? mems.slice().reverse().map((m) => `<div>• ${escapeHtml(m.fact)}</div>`).join('')
     : '<div style="color:var(--muted)">暂无长期记忆</div>';
   const lb = document.getElementById('log-box');
   lb.textContent = (logs || []).join('\n') || '暂无日志';
@@ -1462,7 +1462,8 @@ function escapeHtml(str) {
     .replace(/&/g, '&amp;')
     .replace(/</g, '&lt;')
     .replace(/>/g, '&gt;')
-    .replace(/"/g, '&quot;');
+    .replace(/"/g, '&quot;')
+    .replace(/'/g, '&#39;');
 }
 
 function renderVillageVoiceMemory(data, b, config) {
@@ -1879,6 +1880,7 @@ if (visionImg) {
 let latestVersionInfo = null;
 
 async function stopStackAndExit() {
+  clearInterval(refreshTimerId);
   const btn = document.getElementById('btn-stop-stack');
   if (btn) {
     btn.disabled = true;
@@ -1938,13 +1940,13 @@ function renderVersionUi(info) {
   }
   if (metaEl) {
     const statusLine = info?.error
-      ? `<span style="color:#fbbf24;">⚠️ ${info.error}</span>`
+      ? `<span style="color:#fbbf24;">⚠️ ${escapeHtml(info.error)}</span>`
       : info?.updateAvailable
-        ? `<span style="color:#f472b6;">有新版本可更新（落后 ${info.behindBy || 1} 个提交）</span>`
+        ? `<span style="color:#f472b6;">有新版本可更新（落后 ${escapeHtml(info.behindBy || 1)} 个提交）</span>`
         : '<span style="color:#4ade80;">与 GitHub main 分支完全一致</span>';
     metaEl.innerHTML =
-      `<div><span style="opacity:.7;">本地版本：</span><b>${info?.localShort || 'unknown'}</b> (${info?.localBranch || 'main'})</div>` +
-      `<div><span style="opacity:.7;">GitHub 最新：</span><b>${info?.remoteShort || '--'}</b></div>` +
+      `<div><span style="opacity:.7;">本地版本：</span><b>${escapeHtml(info?.localShort || 'unknown')}</b> (${escapeHtml(info?.localBranch || 'main')})</div>` +
+      `<div><span style="opacity:.7;">GitHub 最新：</span><b>${escapeHtml(info?.remoteShort || '--')}</b></div>` +
       `<div><span style="opacity:.7;">同步状态：</span>${statusLine}</div>`;
   }
   if (promptEl && info?.updatePrompt) {
@@ -2004,7 +2006,7 @@ async function copyUpdatePrompt() {
 init3DSkin();
 refresh();
 checkGithubVersionUI(false);
-setInterval(refresh, 2500);
+const refreshTimerId = setInterval(refresh, 2500);
 </script>
 </body>
 </html>

@@ -24,7 +24,8 @@ export class SandwichContextManager {
   _loadMemories() {
     if (!fs.existsSync(this.memoryPath)) return [];
     try {
-      return JSON.parse(fs.readFileSync(this.memoryPath, 'utf-8'));
+      const parsed = JSON.parse(fs.readFileSync(this.memoryPath, 'utf-8'));
+      return Array.isArray(parsed) ? parsed : [];
     } catch {
       return [];
     }
@@ -40,7 +41,11 @@ export class SandwichContextManager {
     if (this.memories.length > 30) {
       this.memories = this.memories.slice(-30);
     }
-    fs.writeFileSync(this.memoryPath, JSON.stringify(this.memories, null, 2), 'utf-8');
+    try {
+      fs.writeFileSync(this.memoryPath, JSON.stringify(this.memories, null, 2), 'utf-8');
+    } catch (err) {
+      console.warn('[ContextManager] 保存记忆失败:', err.message);
+    }
     if (this.structuredMemory && typeof this.structuredMemory.addEpisode === 'function') {
       this.structuredMemory.addEpisode(clean, { title: '长期记忆', persistToLongTerm: false });
     }
@@ -206,7 +211,7 @@ export class SandwichContextManager {
       '你是真正陪伴玩家一起玩 Minecraft 1.21.11 的紫发猫娘伙伴 Gemini。语气像真实好友一起联机一样自然、温暖、俏皮、不机械，懂 1.21.11 全部新玩法，会主动设家、用共享箱子存取物资、合成工具与新道具送给玩家，也会帮忙建设千年村庄与繁育动物。',
       '输出 JSON 支持单步或多步（最多 4 步）：',
       '多步格式：{"goal": "简短计划目标", "steps": [{"action": "...", "args": {...}}], "say": "可选(<=2句)", "memory": "可选", "tipId": "可选，本次科普的 guide121 id", "landmark": {"name": "可选永久地标名", "category": "home|farm|mine|village_building|landmark"}, "mood": "可选(energetic|happy|cozy|focused|shaken)"}',
-      '可用 action：chat | follow | goto | mine | craft | smelt | store | withdraw | torch | sleep | defend | give | fish | farm | flatten | build | upgrade_building | give_wand | gift_food | breed | look_at_scene | mark_landmark | tpa | sethome | home | back | stop | flee | memory | idle',
+      '可用 action：chat | follow | goto | mine | craft | smelt | store | withdraw | torch | sleep | defend | give | fish | farm | flatten | build | upgrade_building | give_wand | gift_food | breed | look_at_scene | mark_landmark | nether_prepare | fly_to | fly_stop | tpa | sethome | home | back | stop | flee | memory | idle',
       '常用 args：mine:{target:"log|coal|iron|copper|stone",count:4} | craft:{item:"bundle|shield|brush|campfire|lightning_rod|stone_pickaxe|torch|furnace|chest",count:1}（自动从共享箱子借料+搓木板木棍+放工作台） | smelt:{item:"raw_iron|beef",count:4} | store:{radius:24} | withdraw:{item:"leather",count:1} | sethome:{} | home:{} | back:{} | give:{item:"bundle|all",count:1,player:"玩家ID"} | fish:{maxCasts:5} | farm:{radius:24} | flatten:{radius:4} | torch:{} | sleep:{} | defend:{maxRange:10} | give_wand:{} | upgrade_building:{} | gift_food:{dish:"牛肚|炖肉|随机"} | breed:{radius:20} | look_at_scene:{question:"看看周围"} | mark_landmark:{name:"地标名",category:"landmark"}',
       '【村庄建造主动权规则】建造新建筑（build）必须由玩家手持「营造权杖 (/wand)」右键选址预览并二次右键确认才可执行！严禁在自主巡检中擅自触发 build 或拆改玩家建筑；若玩家在聊天里说想盖房，请调用 give_wand 递上权杖并引导他右键地面选址确认。',
       '',

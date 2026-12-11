@@ -26,6 +26,9 @@ const LOG_NAMES = [
 const ORE_NAMES = ['coal_ore', 'iron_ore', 'copper_ore', 'deepslate_coal_ore', 'deepslate_iron_ore'];
 
 let lastEnvScanAt = 0;
+let lastEnvBot = null;
+let lastEnvDim = null;
+let lastEnvPos = null;
 let lastWideLogScanAt = 0;
 let lastWideLogScanPos = null;
 let cachedWideLogPos = null;
@@ -68,8 +71,28 @@ function getOreLookup(reg) {
 
 function scanEnvironment(bot, force = false, baseState = null, millenaireBuilder = null) {
   const now = Date.now();
+  const curPos = bot.entity?.position || null;
+  const curDim = bot.game?.dimension || null;
+  const botChanged = bot !== lastEnvBot;
+  const dimChanged = curDim !== lastEnvDim;
+  const jumpedFar = Boolean(curPos && lastEnvPos && curPos.distanceTo(lastEnvPos) > 16);
+  if (botChanged || dimChanged || jumpedFar) {
+    force = true;
+    lastEnvScanAt = 0;
+    lastWideLogScanAt = 0;
+    lastWideLogScanPos = null;
+    cachedWideLogPos = null;
+    if (botChanged) {
+      cachedBedIds = null;
+      cachedOreIds = null;
+      cachedOreIdToName = null;
+    }
+  }
   if (!force && now - lastEnvScanAt < 10000) return cachedEnv;
   lastEnvScanAt = now;
+  lastEnvBot = bot;
+  lastEnvDim = curDim;
+  lastEnvPos = curPos ? curPos.clone() : null;
 
   try {
     const reg = bot.registry?.blocksByName;
@@ -99,7 +122,12 @@ function scanEnvironment(bot, force = false, baseState = null, millenaireBuilder
           cachedWideLogPos = wideMatches.length ? wideMatches[0] : null;
         }
         if (cachedWideLogPos && (!botPos || cachedWideLogPos.distanceTo(botPos) <= woodRadius)) {
-          nearestLogPos = cachedWideLogPos;
+          const cachedBlk = bot.blockAt?.(cachedWideLogPos);
+          if (cachedBlk && LOG_NAMES.includes(cachedBlk.name)) {
+            nearestLogPos = cachedWideLogPos;
+          } else {
+            cachedWideLogPos = null;
+          }
         }
       }
     }
@@ -249,13 +277,12 @@ function computePlayerLookingAt(bot, ownerEnt, maxRange = 32) {
       ? String(hitEntity.username || hitEntity.name || hitEntity.displayName || hitEntity.type || 'entity')
       : null;
 
-    const pos = hitBlock?.position
-      ? [hitBlock.position.x, hitBlock.position.y, hitBlock.position.z]
-      : [Math.round(hitEntity.position.x), Math.round(hitEntity.position.y), Math.round(hitEntity.position.z)];
+    const entityCloser = Boolean(hitEntity && (!hitBlock || hitEntityDist <= blockDist));
+    const pos = entityCloser
+      ? [Math.round(hitEntity.position.x), Math.round(hitEntity.position.y), Math.round(hitEntity.position.z)]
+      : [hitBlock.position.x, hitBlock.position.y, hitBlock.position.z];
 
-    const dist = hitEntity && (!hitBlock || hitEntityDist <= blockDist)
-      ? hitEntityDist
-      : blockDist;
+    const dist = entityCloser ? hitEntityDist : blockDist;
 
     return {
       block: hitBlock ? hitBlock.name : null,

@@ -1,4 +1,5 @@
 import os
+import threading
 import time
 from contextlib import asynccontextmanager
 from typing import Any, Dict, Optional
@@ -12,6 +13,7 @@ PROJECT_ROOT = os.path.abspath(os.path.join(GATEKEEPER_DIR, ".."))
 load_dotenv(dotenv_path=os.path.join(PROJECT_ROOT, ".env"))
 
 MODEL_PATH = os.getenv("DECISION_MODEL_PATH", "./models/embeddinggemma-2-text-270m.litertlm")
+_maker_lock = threading.Lock()
 maker = None
 decision_mod = None
 resolved_model_path = None
@@ -144,8 +146,12 @@ async def lifespan(app: FastAPI):
         init_error = str(e)
         print(f"[Gatekeeper] MediaPipe 初始化失败，回退规则模式: {e}")
     yield
-    if maker is not None:
-        maker.close()
+    with _maker_lock:
+        if maker is not None:
+            try:
+                maker.close()
+            finally:
+                maker = None
 
 
 app = FastAPI(title="MC Gemini Gatekeeper (MediaPipe Decision Maker)", lifespan=lifespan)
@@ -178,18 +184,32 @@ def health():
     }
 
 
+def _safe_float(val: Any, default: float) -> float:
+    if val is None:
+        return default
+    try:
+        f = float(val)
+        return default if f != f else f
+    except (TypeError, ValueError):
+        return default
+
+
 @app.post("/should_wake")
 def should_wake(req: WakeRequest):
     t0 = time.perf_counter()
     text = f"Player {req.sender} says in Minecraft: {req.message}"
-    if maker and wake_question:
-        res = maker.evaluate_boolean(text, wake_question)
-        return {
-            "wake": bool(res.value),
-            "probability": float(res.probability_true),
-            "confidence": float(res.confidence),
-            "latency_ms": round((time.perf_counter() - t0) * 1000.0, 2),
-        }
+    with _maker_lock:
+        if maker and wake_question:
+            try:
+                res = maker.evaluate_boolean(text, wake_question)
+                return {
+                    "wake": bool(res.value),
+                    "probability": float(res.probability_true),
+                    "confidence": float(res.confidence),
+                    "latency_ms": round((time.perf_counter() - t0) * 1000.0, 2),
+                }
+            except Exception as e:
+                print(f"[Gatekeeper] should_wake 推理异常，回退规则模式: {e}")
     return {
         "wake": True,
         "probability": 1.0,
@@ -202,16 +222,20 @@ def should_wake(req: WakeRequest):
 def route_intent(req: RouteRequest):
     t0 = time.perf_counter()
     text = f"Player {req.sender} says in Minecraft: {req.message}"
-    if maker and intent_question:
-        res = maker.evaluate_choice(text, intent_question)
-        best_key = res.selected_key
-        conf = float(res.probabilities.get(best_key, 0.0))
-        return {
-            "intent": best_key,
-            "confidence": conf,
-            "probabilities": {k: float(v) for k, v in res.probabilities.items()},
-            "latency_ms": round((time.perf_counter() - t0) * 1000.0, 2),
-        }
+    with _maker_lock:
+        if maker and intent_question:
+            try:
+                res = maker.evaluate_choice(text, intent_question)
+                best_key = res.selected_key
+                conf = float(res.probabilities.get(best_key, 0.0))
+                return {
+                    "intent": best_key,
+                    "confidence": conf,
+                    "probabilities": {k: float(v) for k, v in res.probabilities.items()},
+                    "latency_ms": round((time.perf_counter() - t0) * 1000.0, 2),
+                }
+            except Exception as e:
+                print(f"[Gatekeeper] route_intent 推理异常，回退规则模式: {e}")
     return {
         "intent": "escalate_to_planner",
         "confidence": 1.0,
@@ -223,9 +247,10 @@ def route_intent(req: RouteRequest):
 @app.post("/score_threat")
 def score_threat(req: ThreatRequest):
     t0 = time.perf_counter()
-    snap = req.snapshot or {}
-    hp = snap.get("hp", 20)
-    nearby = snap.get("nearby", [])
+    snap = req.snapshot if isinstance(req.snapshot, dict) else {}
+    hp = _safe_float(snap.get("hp", 20), 20.0)
+    raw_nearby = snap.get("nearby")
+    nearby = [e for e in raw_nearby if isinstance(e, dict)] if isinstance(raw_nearby, list) else []
     hostile_types = {
         "creeper",
         "zombie",
@@ -251,7 +276,7 @@ def score_threat(req: ThreatRequest):
     }
     hostiles = [
         e for e in nearby
-        if str(e.get("type", "")).lower() in hostile_types and float(e.get("dist", 99)) <= 12.0
+        if str(e.get("type", "") or "").lower() in hostile_types and _safe_float(e.get("dist", 99), 99.0) <= 12.0
     ]
 
     if hp >= 16 and not hostiles:
@@ -262,9 +287,10 @@ def score_threat(req: ThreatRequest):
             "latency_ms": round((time.perf_counter() - t0) * 1000.0, 2),
         }
 
-    close_bonus = sum(1.0 for e in hostiles if float(e.get("dist", 99)) <= 5.0)
+    close_bonus = sum(1.0 for e in hostiles if _safe_float(e.get("dist", 99), 99.0) <= 5.0)
     creeper_bonus = sum(
-        1.5 for e in hostiles if str(e.get("type", "")).lower() == "creeper" and float(e.get("dist", 99)) <= 6.0
+        1.5 for e in hostiles
+        if str(e.get("type", "") or "").lower() == "creeper" and _safe_float(e.get("dist", 99), 99.0) <= 6.0
     )
     score = min(5.0, max(0.0, (20 - hp) * 0.25 + len(hostiles) * 1.1 + close_bonus * 0.6 + creeper_bonus))
     return {

@@ -92,7 +92,7 @@ $ArgLines = @(
 
 if ($Jdk21Javac) {
     Write-Host "[build_plugin] Using javac: $Jdk21Javac" -ForegroundColor Cyan
-    $AllArgs = @("--release", "17") + $ArgLines
+    $AllArgs = @("--release", "21") + $ArgLines
     [System.IO.File]::WriteAllLines($ArgFile, $AllArgs, (New-Object System.Text.UTF8Encoding($false)))
     & $Jdk21Javac "@$ArgFile"
 } else {
@@ -105,7 +105,7 @@ if ($Jdk21Javac) {
     if (-not (Test-Path $EcjJar)) {
         throw "JDK 21 javac not found and ECJ compiler jar is missing at $EcjJar. Please download portable Adoptium JDK 21 (image_type=jdk) into $ServerDir\jre21."
     }
-    $AllArgs = @("-17", "-nowarn") + $ArgLines
+    $AllArgs = @("-21", "-nowarn") + $ArgLines
     [System.IO.File]::WriteAllLines($ArgFile, $AllArgs, (New-Object System.Text.UTF8Encoding($false)))
     & $Jre21Java -jar $EcjJar "@$ArgFile"
 }

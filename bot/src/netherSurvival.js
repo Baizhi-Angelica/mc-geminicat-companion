@@ -237,6 +237,17 @@ export async function ensureFireResistance(
   if (potion) {
     try {
       await bot.equip(potion, 'hand');
+      const potionName = String(potion.name || '').toLowerCase();
+      if (potionName === 'splash_potion' || potionName === 'lingering_potion') {
+        const yaw = Number.isFinite(bot.entity?.yaw) ? bot.entity.yaw : 0;
+        await bot.look?.(yaw, -Math.PI / 2, true);
+        bot.activateItem?.();
+        await sleep(120);
+        bot.deactivateItem?.();
+        console.log(`[Nether] 已投掷抗火喷溅/滞留药水脱险 (reason=${reason}, opSupplied=${suppliedByOp})`);
+        say?.('哇烫烫烫！猫猫赶紧朝脚下砸了一瓶抗火药水，没事啦喵~');
+        return { ok: true, method: 'threw_potion', suppliedByOp, opSafetyApplied };
+      }
       if (typeof bot.consume === 'function') {
         await bot.consume();
       }

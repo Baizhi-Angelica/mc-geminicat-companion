@@ -55,6 +55,7 @@ export function attachBodyLanguage(bot, opts = {}) {
   let performingGesture = false;
   let gestureEpoch = 0;
   let pendingTrigger = null;
+  let controlsDirty = false;
 
   let lastEyeTrackAt = 0;
   let nextGlanceAt = Date.now() + randRange(4000, 9000);
@@ -71,7 +72,15 @@ export function attachBodyLanguage(bot, opts = {}) {
   let lastOwnerCrouching = false;
   let crouchPressTimestamps = [];
 
+  function setBodyControl(control, state) {
+    if (!bot || typeof bot.setControlState !== 'function') return;
+    if (state) controlsDirty = true;
+    bot.setControlState(control, state);
+  }
+
   function resetControls() {
+    if (!controlsDirty) return;
+    controlsDirty = false;
     if (!bot || typeof bot.setControlState !== 'function') return;
     try {
       bot.setControlState('sneak', false);
@@ -156,9 +165,9 @@ export function attachBodyLanguage(bot, opts = {}) {
       }
       for (let i = 0; i < count; i++) {
         if (!canContinue()) break;
-        bot.setControlState('sneak', true);
+        setBodyControl('sneak', true);
         await sleep(160);
-        bot.setControlState('sneak', false);
+        setBodyControl('sneak', false);
         if (i < count - 1) {
           await sleep(140);
         }
@@ -214,9 +223,9 @@ export function attachBodyLanguage(bot, opts = {}) {
       }
       for (let i = 0; i < 2; i++) {
         if (!canContinue()) break;
-        bot.setControlState('jump', true);
+        setBodyControl('jump', true);
         await sleep(170);
-        bot.setControlState('jump', false);
+        setBodyControl('jump', false);
         if (i === 0) {
           await sleep(430);
         }
@@ -267,9 +276,9 @@ export function attachBodyLanguage(bot, opts = {}) {
         case 'celebrate_jump':
           for (let i = 0; i < 2; i++) {
             if (!canContinue()) break;
-            bot.setControlState('jump', true);
+            setBodyControl('jump', true);
             await sleep(160);
-            bot.setControlState('jump', false);
+            setBodyControl('jump', false);
             await sleep(360);
           }
           break;
@@ -283,9 +292,9 @@ export function attachBodyLanguage(bot, opts = {}) {
           await lookSeq([[0.32, -0.14], [0.35, -0.16], [0, 0]], 380);
           break;
         case 'beg_hop':
-          bot.setControlState('jump', true);
+          setBodyControl('jump', true);
           await sleep(140);
-          bot.setControlState('jump', false);
+          setBodyControl('jump', false);
           await lookSeq([[0.18, -0.18], [-0.18, -0.18], [0, 0]], 160);
           break;
         case 'offer_swing':
@@ -297,9 +306,9 @@ export function attachBodyLanguage(bot, opts = {}) {
           await lookSeq([[-0.26, 0.18], [-0.32, 0.24], [-0.22, 0.16], [0, 0]], 210);
           break;
         case 'crouch_cry':
-          bot.setControlState('sneak', true);
+          setBodyControl('sneak', true);
           await lookSeq([[0.12, 0.55], [-0.12, 0.58], [0.08, 0.52], [0, 0.2]], 260);
-          bot.setControlState('sneak', false);
+          setBodyControl('sneak', false);
           break;
         case 'angry_shake':
           await lookSeq([[0.42, -0.05], [-0.42, -0.05], [0.34, -0.05], [-0.34, -0.05], [0, 0]], 85);
@@ -429,7 +438,7 @@ export function attachBodyLanguage(bot, opts = {}) {
       } else if (isStrictlyIdle() && !performingGesture) {
         const { eventName } = pendingTrigger;
         pendingTrigger = null;
-        executeEvent(eventName).catch(() => {});
+        executeEvent(eventName, { skipServerEmote: true }).catch(() => {});
         return;
       }
     }

@@ -1396,12 +1396,34 @@ export function createMillenaireBuilder({
   function chooseTempChestPlacement(plan, anchor) {
     const surfaceY = anchor.y - (plan.groundYOffset || 0);
     const chestAnchor = { x: anchor.x, y: surfaceY, z: anchor.z };
-    const candidates = buildTempChestCandidates(plan.rotWidth, plan.rotDepth, chestAnchor);
-    for (const c of candidates) {
+    const ringCandidates = [];
+    for (let offset = 2; offset <= 4; offset++) {
+      if (offset === 2) {
+        ringCandidates.push(...buildTempChestCandidates(plan.rotWidth, plan.rotDepth, chestAnchor));
+      } else {
+        ringCandidates.push(
+          { x: chestAnchor.x - offset, z: chestAnchor.z, x2: chestAnchor.x - offset, z2: chestAnchor.z + 1, facing: 'west', type1: 'right', type2: 'left' },
+          { x: chestAnchor.x + plan.rotWidth + offset - 1, z: chestAnchor.z + 1, x2: chestAnchor.x + plan.rotWidth + offset - 1, z2: chestAnchor.z, facing: 'east', type1: 'right', type2: 'left' },
+          { x: chestAnchor.x, z: chestAnchor.z - offset, x2: chestAnchor.x + 1, z2: chestAnchor.z - offset, facing: 'north', type1: 'right', type2: 'left' },
+          { x: chestAnchor.x + 1, z: chestAnchor.z + plan.rotDepth + offset - 1, x2: chestAnchor.x, z2: chestAnchor.z + plan.rotDepth + offset - 1, facing: 'south', type1: 'right', type2: 'left' }
+        );
+      }
+    }
+
+    let firstSafeFallback = null;
+    for (const c of ringCandidates) {
       const p1 = new Vec3(c.x, surfaceY, c.z);
       const p2 = new Vec3(c.x2, surfaceY, c.z2);
       if (isInsideExistingBuilding(c.x, surfaceY, c.z, 0) || isInsideExistingBuilding(c.x2, surfaceY, c.z2, 0)) {
         continue;
+      }
+      if (!firstSafeFallback) {
+        firstSafeFallback = {
+          ...c,
+          surfaceY,
+          needFloor1: true,
+          needFloor2: true,
+        };
       }
       const b1 = bot?.blockAt?.(p1);
       const b2 = bot?.blockAt?.(p2);
@@ -1418,12 +1440,7 @@ export function createMillenaireBuilder({
         };
       }
     }
-    return {
-      ...candidates[0],
-      surfaceY,
-      needFloor1: true,
-      needFloor2: true,
-    };
+    return firstSafeFallback;
   }
 
   async function ensureTempConstructionChest(plan, anchor, signal) {
@@ -1437,6 +1454,10 @@ export function createMillenaireBuilder({
     }
 
     const spot = chooseTempChestPlacement(plan, anchor);
+    if (!spot) {
+      console.warn('[MillenaireBuilder] 找不到不与已有建筑冲突的临时施工箱位置，跳过放置临时施工箱');
+      return null;
+    }
     const py = spot.surfaceY;
     ensureCommandFeedbackDisabled(bot);
     if (spot.needFloor1) {
@@ -1546,11 +1567,16 @@ export function createMillenaireBuilder({
           container = await bot.openContainer(chestBlk);
           await sleep(180);
 
-          // 若背包空位 < 6，先存回本层不需要的施工建材腾空间
+          // 若背包空位 < 6，先存回本层不需要的施工建材腾空间（仅安全存入不存在同类型未标记玩家物资的建材）
           if (getBotFreeInventorySlots() < 6) {
-            for (const item of bot.inventory?.items?.() ?? []) {
+            const invItems = bot.inventory?.items?.() ?? [];
+            const untaggedTypes = new Set(
+              invItems.filter((it) => !hasBuildTag(it)).map((it) => it.type)
+            );
+            for (const item of invItems) {
               if (!hasBuildTag(item)) continue;
               if (neededMap.has(item.name)) continue;
+              if (untaggedTypes.has(item.type)) continue;
               try {
                 await container.deposit(item.type, null, item.count);
               } catch {
@@ -1906,7 +1932,7 @@ export function createMillenaireBuilder({
     const surfaceY = anchor.y - (plan.groundYOffset || 0);
 
     // 先走到建造区外围边缘（使用地表高度 surfaceY，避免含地下室建筑寻路到地下）
-    const perimeterPos = new Vec3(anchor.x, surfaceY, Math.max(anchor.z - 2, anchor.z));
+    const perimeterPos = new Vec3(anchor.x, surfaceY, anchor.z - 2);
     if (bot.entity?.position && bot.entity.position.distanceTo(perimeterPos) > 6) {
       try {
         await gotoWithAbort(bot, new GoalNear(perimeterPos.x, perimeterPos.y, perimeterPos.z, 3), {
@@ -1953,7 +1979,8 @@ export function createMillenaireBuilder({
               bot.swingArm('right');
               bot.chat(`/minecraft:setblock ${wx} ${wy} ${wz} minecraft:air replace`);
             }
-          } catch {
+          } catch (err) {
+            if (err?.name === 'AbortError' || signal?.aborted) throw err;
             bot.chat(`/minecraft:setblock ${wx} ${wy} ${wz} minecraft:air replace`);
           }
           if (stepDelayMs > 0) await sleep(Math.min(stepDelayMs, 90));
@@ -2044,7 +2071,8 @@ export function createMillenaireBuilder({
             } else {
               bot.chat(`/minecraft:setblock ${wx} ${wy} ${wz} minecraft:air replace`);
             }
-          } catch {
+          } catch (err) {
+            if (err?.name === 'AbortError' || signal?.aborted) throw err;
             bot.chat(`/minecraft:setblock ${wx} ${wy} ${wz} minecraft:air replace`);
           }
           await sleep(40);
@@ -2168,11 +2196,18 @@ export function createMillenaireBuilder({
         // 工地旁放置临时施工大箱子（防背包溢出）
         const tempChest = await ensureTempConstructionChest(plan, anchor, signal);
 
-        // Stage A：全新建造时执行清场、地基填补与外围渐变修坡
-        if (!isUpgrade) {
+        // Stage A：全新建造时执行清场、地基填补与外围渐变修坡（断点续建若已完成 Stage A 则跳过，避免毁掉已放方块）
+        const resumePhase = isResumingSame ? store.activeJob?.phase : null;
+        const stageAAlreadyDone =
+          isResumingSame &&
+          (completedSet.has('stageA:done') || resumePhase === 'pass1' || resumePhase === 'pass2');
+        if (!isUpgrade && !stageAAlreadyDone) {
           const foundationNeed = manifest.byLayer.get(-1) || new Map([['cobblestone', 32], ['dirt', 32]]);
           await restockLayerFromTempChest(foundationNeed, tempChest, signal, { consumedMap });
           await runStageClearingAndFoundation(bp, plan, anchor, completedSet, signal, { tempChest, consumedMap, stats });
+          completedSet.add('stageA:done');
+          store.activeJob.completedKeys = [...completedSet];
+          saveStore();
         }
 
         // Stage B：Pass 1 按楼层 (dy) 逐层渐进施工
@@ -2316,7 +2351,6 @@ export function createMillenaireBuilder({
                 bot.chat(`/minecraft:setblock ${pairTask.wx} ${pairTask.wy} ${pairTask.wz} ${pairTargetStr} replace`);
                 if (stats) stats.setblockFallback = (stats.setblockFallback || 0) + 1;
                 completedSet.add(pairKey);
-                placedTotal += 1;
                 const delayMs = resolveStepDelay(bp);
                 if (delayMs > 0) await sleep(Math.min(delayMs, 90));
               }
@@ -2569,7 +2603,7 @@ export function createMillenaireBuilder({
           }
         }
       }
-    } else {
+    } else if (!matched) {
       matched = store.buildings[store.buildings.length - 1];
     }
 
@@ -2848,8 +2882,29 @@ export function createMillenaireBuilder({
     };
   }
 
-  async function removeBuilding({ buildingId, targetPos } = {}) {
+  function isProtectedNotreDame(building, buildingId = '', blueprintId = '') {
+    const idStr = String(building?.id || buildingId || '').toLowerCase();
+    const bpIdStr = String(building?.blueprintId || blueprintId || '').toLowerCase();
+    if (
+      bpIdStr === 'norman_notre_dame' ||
+      idStr.includes('notre_dame') ||
+      bpIdStr.includes('notre_dame') ||
+      building?.marvel === true ||
+      building?.isMarvel === true
+    ) {
+      return true;
+    }
+    if (building?.blueprintId && findBlueprint(building.blueprintId)?.marvel === true) {
+      return true;
+    }
+    return false;
+  }
+
+  async function removeBuilding({ buildingId, blueprintId, targetPos } = {}) {
     await initialCustomReady;
+    if (isProtectedNotreDame(null, buildingId, blueprintId)) {
+      return { ok: false, reason: 'notre_dame_protected', message: '巴黎圣母院是世界奇观，不可拆除喵~' };
+    }
     if (!store.buildings.length) {
       return { ok: false, reason: 'no_built_buildings' };
     }
@@ -2880,6 +2935,11 @@ export function createMillenaireBuilder({
 
     if (idx < 0) {
       return { ok: false, reason: 'building_not_found' };
+    }
+
+    const candidate = store.buildings[idx];
+    if (isProtectedNotreDame(candidate, buildingId, blueprintId)) {
+      return { ok: false, reason: 'notre_dame_protected', message: '巴黎圣母院是世界奇观，不可拆除喵~' };
     }
 
     const removed = store.buildings.splice(idx, 1)[0];

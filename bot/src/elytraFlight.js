@@ -125,6 +125,7 @@ export function createElytraFlightController(bot, { say, isOpKitEnabled, onPhase
   let activeTarget = null;
   let savedChestplateName = null;
   let internalAbort = null;
+  let activeFlightPromise = null;
 
   const setPhase = (nextPhase) => {
     if (phase === nextPhase) return;
@@ -246,22 +247,30 @@ export function createElytraFlightController(bot, { say, isOpKitEnabled, onPhase
   };
 
   const stop = async () => {
-    if (internalAbort) {
+    const prevAbort = internalAbort;
+    const prevPromise = activeFlightPromise;
+    if (prevAbort) {
       try {
-        internalAbort.abort();
+        prevAbort.abort();
       } catch {
         // ignore
       }
-      internalAbort = null;
     }
     clearFlightControls();
-    active = false;
-    activeTarget = null;
-    if (phase !== ELYTRA_PHASES.IDLE) {
-      setPhase(ELYTRA_PHASES.ABORTED);
+    if (prevPromise) {
+      await prevPromise.catch(() => {});
     }
-    await restoreChestplateAfterLanding();
-    setPhase(ELYTRA_PHASES.IDLE);
+    if (internalAbort === prevAbort) {
+      internalAbort = null;
+      activeFlightPromise = null;
+      active = false;
+      activeTarget = null;
+      if (phase !== ELYTRA_PHASES.IDLE) {
+        setPhase(ELYTRA_PHASES.ABORTED);
+      }
+      await restoreChestplateAfterLanding();
+      setPhase(ELYTRA_PHASES.IDLE);
+    }
     return { ok: true };
   };
 
@@ -283,7 +292,7 @@ export function createElytraFlightController(bot, { say, isOpKitEnabled, onPhase
     if (!Number.isFinite(Number(x)) || !Number.isFinite(Number(z))) {
       return { ok: false, reason: 'invalid_target' };
     }
-    if (active) {
+    if (active || activeFlightPromise) {
       await stop();
     }
 
@@ -297,113 +306,122 @@ export function createElytraFlightController(bot, { say, isOpKitEnabled, onPhase
       ? Number(cruiseAltitude)
       : Math.max(startPos.y + 22, targetPos.y + 18, 96);
 
-    internalAbort = new AbortController();
-    const isAborted = () => Boolean(signal?.aborted || internalAbort?.signal?.aborted);
+    const localAbort = new AbortController();
+    internalAbort = localAbort;
+    const isAborted = () => Boolean(signal?.aborted || localAbort.signal.aborted);
 
     active = true;
     activeTarget = { x: targetPos.x, y: targetPos.y, z: targetPos.z };
     const startedAt = Date.now();
 
-    try {
-      // 1. AUDIT
-      setPhase(ELYTRA_PHASES.AUDIT);
-      let audit = preflightElytraAudit(bot, { minDurability: 15, minRockets: 2 });
-      if (!audit.ok && isOpEnabled()) {
-        await ensureFlightKitIfOp();
-        audit = preflightElytraAudit(bot, { minDurability: 15, minRockets: 2 });
-      }
-      if (!audit.ok) {
-        setPhase(ELYTRA_PHASES.FAILED);
-        return { ok: false, reason: 'preflight_failed', audit };
-      }
-
-      const swapRes = await equipElytraForFlight();
-      if (!swapRes.ok) {
-        setPhase(ELYTRA_PHASES.FAILED);
-        return { ok: false, reason: swapRes.reason };
-      }
-
-      // 2. TAKEOFF
-      setPhase(ELYTRA_PHASES.TAKEOFF);
-      const initialYaw = computeYawToTarget(bot.entity.position, targetPos);
-      await bot.look?.(initialYaw, -0.55, true);
-      bot.setControlState?.('jump', true);
-      await sleep(160);
-      bot.setControlState?.('jump', false);
-      await sleep(120);
-      sendStartFallFlying();
-      await triggerFireworkBoost();
-
-      // 3. CLIMB -> CRUISE -> LAND
-      setPhase(ELYTRA_PHASES.CLIMB);
-      let lastBoostAt = Date.now();
-      let boostsUsed = 1;
-
-      while (!isAborted()) {
-        if (Date.now() - startedAt > timeoutMs) {
-          return { ok: false, reason: 'flight_timeout', boostsUsed };
+    const flightPromise = (async () => {
+      try {
+        // 1. AUDIT
+        setPhase(ELYTRA_PHASES.AUDIT);
+        let audit = preflightElytraAudit(bot, { minDurability: 15, minRockets: 2 });
+        if (!audit.ok && isOpEnabled()) {
+          await ensureFlightKitIfOp();
+          audit = preflightElytraAudit(bot, { minDurability: 15, minRockets: 2 });
         }
-        const cur = bot.entity?.position;
-        if (!cur) return { ok: false, reason: 'entity_lost' };
-
-        const horizDist = Math.hypot(targetPos.x - cur.x, targetPos.z - cur.z);
-        const yaw = computeYawToTarget(cur, targetPos);
-
-        if (horizDist <= arrivalRadius) {
-          setPhase(ELYTRA_PHASES.LAND);
-          await bot.look?.(yaw, 0.35, true);
-          if (bot.entity.onGround || Math.abs(cur.y - targetPos.y) <= 3.5) {
-            return { ok: true, arrived: true, boostsUsed, pos: { x: cur.x, y: cur.y, z: cur.z } };
-          }
-        } else if (horizDist <= 28) {
-          setPhase(ELYTRA_PHASES.LAND);
-          // 柔和减速俯冲降落（Paper 服务端已取消 Bot 摔伤与撞墙伤害）
-          const pitch = cur.y > targetPos.y + 8 ? 0.32 : 0.12;
-          await bot.look?.(yaw, pitch, true);
-          sendStartFallFlying();
-        } else if (phase === ELYTRA_PHASES.CLIMB) {
-          await bot.look?.(yaw, -0.45, true);
-          sendStartFallFlying();
-          if (Date.now() - lastBoostAt >= 1800) {
-            if (await triggerFireworkBoost()) {
-              lastBoostAt = Date.now();
-              boostsUsed += 1;
-            }
-          }
-          if (cur.y >= targetCruiseY - 4) {
-            setPhase(ELYTRA_PHASES.CRUISE);
-          }
-        } else {
-          // CRUISE
-          const obstacleAhead = hasForwardObstacle(bot, yaw, 6);
-          const needLift = obstacleAhead || cur.y < targetCruiseY - 6;
-          const pitch = needLift ? -0.35 : -0.04;
-          await bot.look?.(yaw, pitch, true);
-          sendStartFallFlying();
-
-          const vel = bot.entity.velocity;
-          const speed = vel ? Math.hypot(vel.x, vel.z) : 0;
-          if ((needLift || speed < 0.45) && Date.now() - lastBoostAt >= 2000) {
-            if (await triggerFireworkBoost()) {
-              lastBoostAt = Date.now();
-              boostsUsed += 1;
-            }
-          }
+        if (!audit.ok) {
+          setPhase(ELYTRA_PHASES.FAILED);
+          return { ok: false, reason: 'preflight_failed', audit };
         }
 
-        await sleep(150);
-      }
+        const swapRes = await equipElytraForFlight();
+        if (!swapRes.ok) {
+          setPhase(ELYTRA_PHASES.FAILED);
+          return { ok: false, reason: swapRes.reason };
+        }
 
-      setPhase(ELYTRA_PHASES.ABORTED);
-      return { ok: false, reason: 'aborted', boostsUsed };
-    } finally {
-      clearFlightControls();
-      active = false;
-      activeTarget = null;
-      internalAbort = null;
-      await restoreChestplateAfterLanding();
-      setPhase(ELYTRA_PHASES.IDLE);
-    }
+        // 2. TAKEOFF
+        setPhase(ELYTRA_PHASES.TAKEOFF);
+        const initialYaw = computeYawToTarget(bot.entity.position, targetPos);
+        await bot.look?.(initialYaw, 0.55, true);
+        bot.setControlState?.('jump', true);
+        await sleep(160);
+        bot.setControlState?.('jump', false);
+        await sleep(120);
+        sendStartFallFlying();
+        await triggerFireworkBoost();
+
+        // 3. CLIMB -> CRUISE -> LAND
+        setPhase(ELYTRA_PHASES.CLIMB);
+        let lastBoostAt = Date.now();
+        let boostsUsed = 1;
+
+        while (!isAborted()) {
+          if (Date.now() - startedAt > timeoutMs) {
+            return { ok: false, reason: 'flight_timeout', boostsUsed };
+          }
+          const cur = bot.entity?.position;
+          if (!cur) return { ok: false, reason: 'entity_lost' };
+
+          const horizDist = Math.hypot(targetPos.x - cur.x, targetPos.z - cur.z);
+          const yaw = computeYawToTarget(cur, targetPos);
+
+          if (horizDist <= arrivalRadius) {
+            setPhase(ELYTRA_PHASES.LAND);
+            await bot.look?.(yaw, -0.35, true);
+            if (bot.entity.onGround || Math.abs(cur.y - targetPos.y) <= 3.5) {
+              return { ok: true, arrived: true, boostsUsed, pos: { x: cur.x, y: cur.y, z: cur.z } };
+            }
+          } else if (horizDist <= 28) {
+            setPhase(ELYTRA_PHASES.LAND);
+            // 柔和减速俯冲降落（Paper 服务端已取消 Bot 摔伤与撞墙伤害）
+            const pitch = cur.y > targetPos.y + 8 ? -0.32 : -0.12;
+            await bot.look?.(yaw, pitch, true);
+            sendStartFallFlying();
+          } else if (phase === ELYTRA_PHASES.CLIMB) {
+            await bot.look?.(yaw, 0.45, true);
+            sendStartFallFlying();
+            if (Date.now() - lastBoostAt >= 1800) {
+              if (await triggerFireworkBoost()) {
+                lastBoostAt = Date.now();
+                boostsUsed += 1;
+              }
+            }
+            if (cur.y >= targetCruiseY - 4) {
+              setPhase(ELYTRA_PHASES.CRUISE);
+            }
+          } else {
+            // CRUISE
+            const obstacleAhead = hasForwardObstacle(bot, yaw, 6);
+            const needLift = obstacleAhead || cur.y < targetCruiseY - 6;
+            const pitch = needLift ? 0.35 : 0.04;
+            await bot.look?.(yaw, pitch, true);
+            sendStartFallFlying();
+
+            const vel = bot.entity.velocity;
+            const speed = vel ? Math.hypot(vel.x, vel.z) : 0;
+            if ((needLift || speed < 0.45) && Date.now() - lastBoostAt >= 2000) {
+              if (await triggerFireworkBoost()) {
+                lastBoostAt = Date.now();
+                boostsUsed += 1;
+              }
+            }
+          }
+
+          await sleep(150);
+        }
+
+        setPhase(ELYTRA_PHASES.ABORTED);
+        return { ok: false, reason: 'aborted', boostsUsed };
+      } finally {
+        if (internalAbort === localAbort) {
+          clearFlightControls();
+          active = false;
+          activeTarget = null;
+          internalAbort = null;
+          activeFlightPromise = null;
+          await restoreChestplateAfterLanding();
+          setPhase(ELYTRA_PHASES.IDLE);
+        }
+      }
+    })();
+
+    activeFlightPromise = flightPromise;
+    return await flightPromise;
   };
 
   /** 当主人距离过远时，直接用鞘翅起飞追随主人 */

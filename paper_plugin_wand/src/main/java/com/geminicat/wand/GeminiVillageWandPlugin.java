@@ -5,7 +5,9 @@ import com.google.gson.GsonBuilder;
 import com.google.gson.JsonArray;
 import com.google.gson.JsonElement;
 import com.google.gson.JsonObject;
+import com.destroystokyo.paper.event.player.PlayerArmorChangeEvent;
 import com.google.gson.JsonParser;
+import io.papermc.paper.event.player.PlayerTrackEntityEvent;
 import org.bukkit.Bukkit;
 import org.bukkit.Color;
 import org.bukkit.Instrument;
@@ -17,6 +19,8 @@ import org.bukkit.Particle;
 import org.bukkit.Registry;
 import org.bukkit.Sound;
 import org.bukkit.World;
+import org.bukkit.attribute.Attribute;
+import org.bukkit.attribute.AttributeInstance;
 import org.bukkit.block.Block;
 import org.bukkit.block.BlockState;
 import org.bukkit.block.Container;
@@ -30,6 +34,7 @@ import org.bukkit.entity.BlockDisplay;
 import org.bukkit.entity.Creeper;
 import org.bukkit.entity.Display;
 import org.bukkit.entity.EnderDragon;
+import org.bukkit.entity.Enderman;
 import org.bukkit.entity.Entity;
 import org.bukkit.entity.Item;
 import org.bukkit.entity.Player;
@@ -40,6 +45,7 @@ import org.bukkit.event.EventHandler;
 import org.bukkit.event.EventPriority;
 import org.bukkit.event.Listener;
 import org.bukkit.event.block.Action;
+import org.bukkit.event.block.BlockBurnEvent;
 import org.bukkit.event.block.BlockExplodeEvent;
 import org.bukkit.event.block.BlockPhysicsEvent;
 import org.bukkit.event.block.BlockPlaceEvent;
@@ -50,6 +56,7 @@ import org.bukkit.event.entity.EntityDeathEvent;
 import org.bukkit.event.entity.EntityExplodeEvent;
 import org.bukkit.event.entity.EntityTargetLivingEntityEvent;
 import org.bukkit.event.inventory.InventoryClickEvent;
+import org.bukkit.event.inventory.InventoryDragEvent;
 import org.bukkit.event.player.PlayerAdvancementDoneEvent;
 import org.bukkit.GameMode;
 import org.bukkit.event.player.PlayerInteractEntityEvent;
@@ -57,6 +64,7 @@ import org.bukkit.event.player.PlayerInteractEvent;
 import org.bukkit.event.player.PlayerItemConsumeEvent;
 import org.bukkit.event.player.PlayerJoinEvent;
 import org.bukkit.event.player.PlayerQuitEvent;
+import org.bukkit.event.player.PlayerRespawnEvent;
 import org.bukkit.event.world.TimeSkipEvent;
 import org.bukkit.inventory.DoubleChestInventory;
 import org.bukkit.inventory.EquipmentSlot;
@@ -75,6 +83,7 @@ import org.bukkit.potion.PotionEffect;
 import org.bukkit.potion.PotionEffectType;
 import org.bukkit.scheduler.BukkitRunnable;
 import org.bukkit.scheduler.BukkitTask;
+import org.bukkit.util.BoundingBox;
 import org.bukkit.util.Transformation;
 import org.bukkit.util.Vector;
 import org.joml.AxisAngle4f;
@@ -89,7 +98,10 @@ import java.net.http.HttpClient;
 import java.net.http.HttpRequest;
 import java.net.http.HttpResponse;
 import java.nio.charset.StandardCharsets;
+import java.nio.file.AtomicMoveNotSupportedException;
 import java.nio.file.Files;
+import java.nio.file.Path;
+import java.nio.file.StandardCopyOption;
 import java.time.Duration;
 import java.time.Instant;
 import java.util.ArrayList;
@@ -213,9 +225,11 @@ public final class GeminiVillageWandPlugin extends JavaPlugin implements Listene
     private volatile boolean notreDameConfirmPending = false;
     private BukkitTask creeperRepelTask;
     private BukkitTask shopRestockTask;
+    private final Object fileIoLock = new Object();
     private int sleepSyncTickCounter = 0;
     private int armorHideTickCounter = 0;
     private volatile boolean hideBotArmor = true;
+    private volatile boolean botArmorWasHidden = false;
 
     private volatile List<BlueprintSummary> cachedCatalog = defaultCatalog();
     private volatile long catalogFetchedAtMs = 0L;
@@ -284,9 +298,14 @@ public final class GeminiVillageWandPlugin extends JavaPlugin implements Listene
         demolishModePlayers.clear();
         playerGuiLayouts.clear();
         playerGuiPages.clear();
-        saveProtectedRegions();
-        saveShopBuildings();
-        saveMilestones();
+        maidInteractCooldowns.clear();
+        saveProtectedRegions(true);
+        saveShopBuildings(true);
+        saveMilestones(true);
+        try {
+            httpClient.close();
+        } catch (Exception ignored) {
+        }
     }
 
     @Override
@@ -450,16 +469,7 @@ public final class GeminiVillageWandPlugin extends JavaPlugin implements Listene
         }
 
         // 方案二自动双联动：兼容大小写检测服务端 CustomPlayerModels/CPM 插件或 /cpm 指令，同步触发 CPM 3D 骨骼与表情动画
-        boolean hasCpm = Bukkit.getPluginCommand("cpm") != null;
-        if (!hasCpm) {
-            for (org.bukkit.plugin.Plugin p : Bukkit.getPluginManager().getPlugins()) {
-                String pn = p.getName().toLowerCase(Locale.ROOT);
-                if (pn.contains("customplayermodels") || pn.equals("cpm")) {
-                    hasCpm = true;
-                    break;
-                }
-            }
-        }
+        boolean hasCpm = Bukkit.getPluginCommand("cpm") != null || findCpmPlugin() != null;
         if (hasCpm) {
             try {
                 Bukkit.dispatchCommand(Bukkit.getConsoleSender(), "cpm animate " + target.getName() + " " + emoteId);
@@ -469,6 +479,7 @@ public final class GeminiVillageWandPlugin extends JavaPlugin implements Listene
         }
 
         final int maxSteps = Math.max(1, durationTicks / 2);
+        final BukkitTask[] taskRef = new BukkitTask[1];
         BukkitTask followTask = new BukkitRunnable() {
             int step = 0;
 
@@ -480,7 +491,9 @@ public final class GeminiVillageWandPlugin extends JavaPlugin implements Listene
                         display.remove();
                     }
                     activeEmoteDisplays.remove(uid, display);
-                    activeEmoteTasks.remove(uid);
+                    if (taskRef[0] != null) {
+                        activeEmoteTasks.remove(uid, taskRef[0]);
+                    }
                     cancel();
                     return;
                 }
@@ -488,6 +501,7 @@ public final class GeminiVillageWandPlugin extends JavaPlugin implements Listene
                 display.teleport(target.getLocation().add(0.0, 2.35 + bob, 0.0));
             }
         }.runTaskTimer(this, 2L, 2L);
+        taskRef[0] = followTask;
         activeEmoteTasks.put(uid, followTask);
         return true;
     }
@@ -556,7 +570,7 @@ public final class GeminiVillageWandPlugin extends JavaPlugin implements Listene
             for (java.lang.reflect.Method m : netHandler.getClass().getMethods()) {
                 if (!"setSkin".equals(m.getName())) continue;
                 Class<?>[] pt = m.getParameterTypes();
-                if (pt.length == 4 && pt[1] == String.class && pt[2] == boolean.class && pt[3] == boolean.class) {
+                if (pt.length == 4 && pt[0].isAssignableFrom(target.getClass()) && pt[1] == String.class && pt[2] == boolean.class && pt[3] == boolean.class) {
                     setSkinMethod = m;
                     break;
                 }
@@ -576,8 +590,13 @@ public final class GeminiVillageWandPlugin extends JavaPlugin implements Listene
             String flag = args[0].trim().toLowerCase(Locale.ROOT);
             if ("on".equals(flag) || "true".equals(flag) || "hide".equals(flag)) {
                 hideBotArmor = true;
+                saveProtectedRegions();
             } else if ("off".equals(flag) || "false".equals(flag) || "show".equals(flag)) {
                 hideBotArmor = false;
+                saveProtectedRegions();
+            } else {
+                sender.sendMessage("§e用法: /geminicat_hidearmor <on|off>");
+                return true;
             }
         }
         Player botPlayer = findOnlineBotPlayer();
@@ -586,6 +605,23 @@ public final class GeminiVillageWandPlugin extends JavaPlugin implements Listene
         }
         sender.sendMessage("§d[GeminiCat] 猫猫护甲外观隐藏状态: " + (hideBotArmor ? "§a已隐藏（保留全部真实护甲属性）" : "§e已显示"));
         return true;
+    }
+
+    private static boolean hasNonElytraArmor(Player botPlayer) {
+        ItemStack head = botPlayer.getInventory().getHelmet();
+        if (head != null && !head.getType().isAir()) {
+            return true;
+        }
+        ItemStack chest = botPlayer.getInventory().getChestplate();
+        if (chest != null && !chest.getType().isAir() && chest.getType() != Material.ELYTRA) {
+            return true;
+        }
+        ItemStack legs = botPlayer.getInventory().getLeggings();
+        if (legs != null && !legs.getType().isAir()) {
+            return true;
+        }
+        ItemStack feet = botPlayer.getInventory().getBoots();
+        return feet != null && !feet.getType().isAir();
     }
 
     /**
@@ -599,8 +635,10 @@ public final class GeminiVillageWandPlugin extends JavaPlugin implements Listene
         if (!hideBotArmor && !forceRestoreWhenOff) {
             return;
         }
-        World botWorld = botPlayer.getWorld();
-        Location botLoc = botPlayer.getLocation();
+        boolean hasHiddenArmor = hasNonElytraArmor(botPlayer);
+        if (hideBotArmor && !forceRestoreWhenOff && !hasHiddenArmor && !botArmorWasHidden) {
+            return;
+        }
         ItemStack air = new ItemStack(Material.AIR);
         Map<EquipmentSlot, ItemStack> packetMap = new EnumMap<>(EquipmentSlot.class);
 
@@ -625,12 +663,8 @@ public final class GeminiVillageWandPlugin extends JavaPlugin implements Listene
             packetMap.put(EquipmentSlot.FEET, feet != null ? feet : air);
         }
 
-        double maxRangeSq = 96.0 * 96.0;
-        for (Player viewer : botWorld.getPlayers()) {
+        for (Player viewer : botPlayer.getTrackedBy()) {
             if (!viewer.isOnline() || viewer.getUniqueId().equals(botPlayer.getUniqueId())) {
-                continue;
-            }
-            if (viewer.getLocation().distanceSquared(botLoc) > maxRangeSq) {
                 continue;
             }
             try {
@@ -638,6 +672,7 @@ public final class GeminiVillageWandPlugin extends JavaPlugin implements Listene
             } catch (Exception ignored) {
             }
         }
+        botArmorWasHidden = hideBotArmor && hasHiddenArmor;
     }
 
     private boolean handleGeminiCatSkinCommand(CommandSender sender, String[] args) {
@@ -721,7 +756,15 @@ public final class GeminiVillageWandPlugin extends JavaPlugin implements Listene
 
     @EventHandler(priority = EventPriority.HIGHEST, ignoreCancelled = true)
     public void onEntityChangeBlock(EntityChangeBlockEvent event) {
-        if (event.getEntity() instanceof Wither && isBlockProtectedFromExplosion(event.getBlock())) {
+        if ((event.getEntity() instanceof Wither || event.getEntity() instanceof Enderman)
+                && isBlockProtectedFromExplosion(event.getBlock())) {
+            event.setCancelled(true);
+        }
+    }
+
+    @EventHandler(priority = EventPriority.HIGHEST, ignoreCancelled = true)
+    public void onBlockBurn(BlockBurnEvent event) {
+        if (isBlockProtectedFromExplosion(event.getBlock())) {
             event.setCancelled(true);
         }
     }
@@ -849,6 +892,9 @@ public final class GeminiVillageWandPlugin extends JavaPlugin implements Listene
         if (player.getUniqueId().equals(targetBot.getUniqueId())) {
             return;
         }
+        if (targetBot.isDead() || targetBot.getHealth() <= 0.0) {
+            return;
+        }
 
         ItemStack handItem = player.getInventory().getItemInMainHand();
         long now = System.currentTimeMillis();
@@ -889,6 +935,8 @@ public final class GeminiVillageWandPlugin extends JavaPlugin implements Listene
         maidInteractCooldowns.put(player.getUniqueId(), now);
         event.setCancelled(true);
 
+        AttributeInstance maxHealthAttr = targetBot.getAttribute(Attribute.MAX_HEALTH);
+        double maxHealth = maxHealthAttr != null ? maxHealthAttr.getValue() : 20.0;
         String displayFoodName;
         boolean alcoholic = false;
         if (millDef != null) {
@@ -900,7 +948,7 @@ public final class GeminiVillageWandPlugin extends JavaPlugin implements Listene
                     targetBot.addPotionEffect(new PotionEffect(effType, eff.durationTicks, eff.amplifier));
                 }
             }
-            targetBot.setHealth(Math.min(20.0, targetBot.getHealth() + Math.max(2.0, millDef.nutrition * 0.5)));
+            targetBot.setHealth(Math.min(maxHealth, targetBot.getHealth() + Math.max(2.0, millDef.nutrition * 0.5)));
             targetBot.setFoodLevel(Math.min(20, targetBot.getFoodLevel() + millDef.nutrition));
             targetBot.setSaturation(Math.min(20.0f, targetBot.getSaturation() + millDef.saturation * 0.5f));
 
@@ -942,7 +990,7 @@ public final class GeminiVillageWandPlugin extends JavaPlugin implements Listene
             displayFoodName = (meta != null && meta.hasDisplayName())
                     ? meta.getDisplayName()
                     : handItem.getType().name().toLowerCase(Locale.ROOT).replace('_', ' ');
-            targetBot.setHealth(Math.min(20.0, targetBot.getHealth() + 3.0));
+            targetBot.setHealth(Math.min(maxHealth, targetBot.getHealth() + 3.0));
             targetBot.setFoodLevel(Math.min(20, targetBot.getFoodLevel() + 4));
             targetBot.setSaturation(Math.min(20.0f, targetBot.getSaturation() + 3.0f));
             if (player.getGameMode() != GameMode.CREATIVE) {
@@ -987,6 +1035,17 @@ public final class GeminiVillageWandPlugin extends JavaPlugin implements Listene
     public void onPlayerJoin(PlayerJoinEvent event) {
         Player player = event.getPlayer();
         Bukkit.getScheduler().runTaskLater(this, this::syncBotSleepingIgnored, 5L);
+        if (hideBotArmor) {
+            Bukkit.getScheduler().runTaskLater(this, () -> {
+                if (!isEnabled()) {
+                    return;
+                }
+                Player botPlayer = isGeminiCatBot(player) ? player : findOnlineBotPlayer();
+                if (botPlayer != null && botPlayer.isOnline() && !botPlayer.isDead()) {
+                    syncBotHiddenArmor(botPlayer, false);
+                }
+            }, 1L);
+        }
         if (autoOpLocalPlayers && isLocalPrivateServerOrLoopback(player)) {
             if (!player.isOp()) {
                 player.setOp(true);
@@ -1018,11 +1077,61 @@ public final class GeminiVillageWandPlugin extends JavaPlugin implements Listene
     public void onPlayerQuit(PlayerQuitEvent event) {
         UUID uid = event.getPlayer().getUniqueId();
         clearPreview(uid);
+        BukkitTask emoteTask = activeEmoteTasks.remove(uid);
+        if (emoteTask != null) {
+            emoteTask.cancel();
+        }
+        TextDisplay emoteDisplay = activeEmoteDisplays.remove(uid);
+        if (emoteDisplay != null && emoteDisplay.isValid()) {
+            emoteDisplay.remove();
+        }
         demolishModePlayers.remove(uid);
         playerGuiLayouts.remove(uid);
         playerGuiPages.remove(uid);
         maidInteractCooldowns.remove(uid);
         Bukkit.getScheduler().runTaskLater(this, this::syncBotSleepingIgnored, 5L);
+    }
+
+    @EventHandler(priority = EventPriority.MONITOR)
+    public void onPlayerRespawn(PlayerRespawnEvent event) {
+        if (!hideBotArmor) {
+            return;
+        }
+        Player player = event.getPlayer();
+        Bukkit.getScheduler().runTaskLater(this, () -> {
+            if (!isEnabled()) {
+                return;
+            }
+            Player botPlayer = isGeminiCatBot(player) ? player : findOnlineBotPlayer();
+            if (botPlayer != null && botPlayer.isOnline() && !botPlayer.isDead()) {
+                syncBotHiddenArmor(botPlayer, false);
+            }
+        }, 1L);
+    }
+
+    @EventHandler(priority = EventPriority.MONITOR)
+    public void onPlayerArmorChange(PlayerArmorChangeEvent event) {
+        Player player = event.getPlayer();
+        if (!hideBotArmor || !isGeminiCatBot(player)) {
+            return;
+        }
+        Bukkit.getScheduler().runTaskLater(this, () -> {
+            if (isEnabled() && player.isOnline() && !player.isDead()) {
+                syncBotHiddenArmor(player, false);
+            }
+        }, 1L);
+    }
+
+    @EventHandler(priority = EventPriority.MONITOR, ignoreCancelled = true)
+    public void onPlayerTrackEntity(PlayerTrackEntityEvent event) {
+        if (!hideBotArmor || !(event.getEntity() instanceof Player botPlayer) || !isGeminiCatBot(botPlayer)) {
+            return;
+        }
+        Bukkit.getScheduler().runTaskLater(this, () -> {
+            if (isEnabled() && botPlayer.isOnline() && !botPlayer.isDead()) {
+                syncBotHiddenArmor(botPlayer, false);
+            }
+        }, 1L);
     }
 
     @EventHandler(priority = EventPriority.HIGHEST, ignoreCancelled = true)
@@ -1114,6 +1223,13 @@ public final class GeminiVillageWandPlugin extends JavaPlugin implements Listene
                 player.sendActionBar("§c[拆除模式] 请直接右键已建成的建筑本体（右键空气打开菜单可关闭）");
                 return;
             }
+            if (isNotreDameRegion(demolishRegion)) {
+                clearPreview(player.getUniqueId());
+                player.playSound(player.getLocation(), Sound.ENTITY_VILLAGER_NO, 0.8f, 0.9f);
+                player.sendActionBar("§c巴黎圣母院是世界奇观，不可拆除！");
+                player.sendMessage("§6[营造权杖] §c巴黎圣母院是世界奇观，不可拆除！");
+                return;
+            }
             if (existing != null
                     && demolishRegion.id().equals(existing.demolishRegionId())
                     && (now - existing.timestampMs()) <= CONFIRM_WINDOW_MS) {
@@ -1157,6 +1273,7 @@ public final class GeminiVillageWandPlugin extends JavaPlugin implements Listene
         if (existing != null
                 && existing.upgradeRegionId() == null
                 && existing.demolishRegionId() == null
+                && bp.id.equals(existing.blueprintId())
                 && !NOTRE_DAME_ID.equals(existing.blueprintId())
                 && (now - existing.timestampMs()) <= CONFIRM_WINDOW_MS
                 && existing.anchor().getWorld() != null
@@ -1292,6 +1409,20 @@ public final class GeminiVillageWandPlugin extends JavaPlugin implements Listene
         }
     }
 
+    @EventHandler
+    public void onInventoryDrag(InventoryDragEvent event) {
+        if (!(event.getInventory().getHolder() instanceof WandGuiHolder)) {
+            return;
+        }
+        int topSize = event.getView().getTopInventory().getSize();
+        for (int rawSlot : event.getRawSlots()) {
+            if (rawSlot >= 0 && rawSlot < topSize) {
+                event.setCancelled(true);
+                return;
+            }
+        }
+    }
+
     private void clearPreview(UUID playerId) {
         PreviewState prev = activePreviews.remove(playerId);
         if (prev != null) {
@@ -1381,12 +1512,15 @@ public final class GeminiVillageWandPlugin extends JavaPlugin implements Listene
                     if (err != null || resp == null || resp.statusCode() < 200 || resp.statusCode() >= 300) {
                         return;
                     }
+                    if (!isEnabled()) {
+                        return;
+                    }
                     List<HologramBlockSpec> specs = parseHologramBlocks(resp.body());
-                    if (specs.isEmpty()) {
+                    if (specs.isEmpty() || !isEnabled()) {
                         return;
                     }
                     Bukkit.getScheduler().runTask(this, () -> {
-                        if (!player.isOnline() || activePreviews.get(player.getUniqueId()) != expectedState) {
+                        if (!isEnabled() || !player.isOnline() || activePreviews.get(player.getUniqueId()) != expectedState) {
                             return;
                         }
                         for (HologramBlockSpec spec : specs) {
@@ -1603,7 +1737,29 @@ public final class GeminiVillageWandPlugin extends JavaPlugin implements Listene
         }
     }
 
+    private static boolean isNotreDameRegion(ProtectedRegion region) {
+        if (region == null) {
+            return false;
+        }
+        String bpId = region.blueprintId() != null ? region.blueprintId().toLowerCase(Locale.ROOT) : "";
+        String id = region.id() != null ? region.id().toLowerCase(Locale.ROOT) : "";
+        String name = region.name() != null ? region.name().toLowerCase(Locale.ROOT) : "";
+        return bpId.equals(NOTRE_DAME_ID)
+                || bpId.contains("notre_dame")
+                || id.contains("notre_dame")
+                || name.contains("notre_dame")
+                || name.contains("巴黎圣母院");
+    }
+
     private void sendDemolishBuildingAction(Player player, ProtectedRegion region, Location clickedLoc) {
+        if (isNotreDameRegion(region)) {
+            if (player != null && player.isOnline()) {
+                player.playSound(player.getLocation(), Sound.ENTITY_VILLAGER_NO, 0.8f, 0.9f);
+                player.sendActionBar("§c巴黎圣母院是世界奇观，不可拆除！");
+                player.sendMessage("§6[营造权杖] §c巴黎圣母院是世界奇观，不可拆除！");
+            }
+            return;
+        }
         World targetWorld = clickedLoc != null && clickedLoc.getWorld() != null
                 ? clickedLoc.getWorld()
                 : Bukkit.getWorld(region.world());
@@ -1635,115 +1791,208 @@ public final class GeminiVillageWandPlugin extends JavaPlugin implements Listene
                 .build();
 
         httpClient.sendAsync(req, HttpResponse.BodyHandlers.ofString(StandardCharsets.UTF_8))
-                .whenComplete((resp, err) -> Bukkit.getScheduler().runTask(this, () -> {
-                    int minX = region.minX();
-                    int minY = region.minY();
-                    int minZ = region.minZ();
-                    int maxX = region.maxX();
-                    int maxY = region.maxY();
-                    int maxZ = region.maxZ();
-                    int fallbackOffset = -1;
-                    String regionId = region.id();
-                    int atIdx = regionId != null ? regionId.indexOf('@') : -1;
-                    if (atIdx > 0) {
-                        BlueprintSummary matchedBp = findBlueprint(regionId.substring(0, atIdx));
-                        if (matchedBp != null) {
-                            fallbackOffset = Math.min(0, matchedBp.groundLevel);
-                        }
+                .whenComplete((resp, err) -> {
+                    if (!isEnabled()) {
+                        return;
                     }
-                    int grassY = region.minY() - fallbackOffset - 1;
+                    Bukkit.getScheduler().runTask(this, () -> {
+                        if (!isEnabled()) {
+                            return;
+                        }
+                        if (err != null || resp == null || resp.statusCode() < 200 || resp.statusCode() >= 300) {
+                            if (player.isOnline()) {
+                                String reason = (err != null || resp == null)
+                                        ? ("无法连接猫猫 Bot (" + BOT_BASE_URL + ")")
+                                        : extractMessage(resp.body(), resp.statusCode());
+                                player.sendMessage("§c[营造权杖] 拆除「" + region.name() + "」失败：" + reason + "（已中止拆除，建筑与保护区未修改）。");
+                            }
+                            return;
+                        }
 
-                    if (err == null && resp != null && resp.statusCode() >= 200 && resp.statusCode() < 300) {
+                        int minX = region.minX();
+                        int minY = region.minY();
+                        int minZ = region.minZ();
+                        int maxX = region.maxX();
+                        int maxY = region.maxY();
+                        int maxZ = region.maxZ();
+                        int fallbackOffset = -1;
+                        String regionId = region.id();
+                        int atIdx = regionId != null ? regionId.indexOf('@') : -1;
+                        if (atIdx > 0) {
+                            BlueprintSummary matchedBp = findBlueprint(regionId.substring(0, atIdx));
+                            if (matchedBp != null) {
+                                fallbackOffset = Math.min(0, matchedBp.groundLevel);
+                            }
+                        }
+                        int grassY = region.minY() - fallbackOffset - 1;
+
                         try {
                             JsonElement el = JsonParser.parseString(resp.body());
                             if (el.isJsonObject()) {
                                 JsonObject obj = el.getAsJsonObject();
-                                if (obj.has("bounds") && obj.get("bounds").isJsonObject()) {
+                                if (hasNonNull(obj, "bounds") && obj.get("bounds").isJsonObject()) {
                                     JsonObject b = obj.getAsJsonObject("bounds");
-                                    minX = b.get("minX").getAsInt();
-                                    minY = b.get("minY").getAsInt();
-                                    minZ = b.get("minZ").getAsInt();
-                                    maxX = b.get("maxX").getAsInt();
-                                    maxY = b.get("maxY").getAsInt();
-                                    maxZ = b.get("maxZ").getAsInt();
-                                    if (b.has("grassY")) {
+                                    if (hasNonNull(b, "minX") && hasNonNull(b, "minY") && hasNonNull(b, "minZ")
+                                            && hasNonNull(b, "maxX") && hasNonNull(b, "maxY") && hasNonNull(b, "maxZ")) {
+                                        minX = b.get("minX").getAsInt();
+                                        minY = b.get("minY").getAsInt();
+                                        minZ = b.get("minZ").getAsInt();
+                                        maxX = b.get("maxX").getAsInt();
+                                        maxY = b.get("maxY").getAsInt();
+                                        maxZ = b.get("maxZ").getAsInt();
+                                    }
+                                    if (hasNonNull(b, "grassY")) {
                                         grassY = b.get("grassY").getAsInt();
                                     }
                                 }
                             }
                         } catch (Exception ignored) {
                         }
-                    }
 
-                    protectedRegions.remove(region.id());
-                    saveProtectedRegions();
-                    if (shopBuildings.remove(region.id()) != null) {
-                        saveShopBuildings();
-                    }
+                        protectedRegions.remove(region.id());
+                        saveProtectedRegions();
+                        if (shopBuildings.remove(region.id()) != null) {
+                            saveShopBuildings();
+                        }
 
-                    if (targetWorld != null) {
-                        demolishAreaToGrass(targetWorld, minX, minY, minZ, maxX, maxY, maxZ, grassY);
-                    }
+                        Runnable notifyDone = () -> {
+                            if (player.isOnline()) {
+                                player.playSound(player.getLocation(), Sound.BLOCK_BELL_USE, 0.8f, 0.85f);
+                                player.sendMessage("§6[营造权杖] §a已彻底拆除「" + region.name() + "」并将该区域恢复为草地（已自动关闭拆除模式，保护区已解除）。");
+                            }
+                        };
 
-                    if (player.isOnline()) {
-                        player.playSound(player.getLocation(), Sound.BLOCK_BELL_USE, 0.8f, 0.85f);
-                        player.sendMessage("§6[营造权杖] §a已彻底拆除「" + region.name() + "」并将该区域恢复为草地（已自动关闭拆除模式，保护区已解除）。");
-                    }
-                }));
+                        if (targetWorld != null) {
+                            demolishAreaToGrass(targetWorld, minX, minY, minZ, maxX, maxY, maxZ, grassY, notifyDone);
+                        } else {
+                            notifyDone.run();
+                        }
+                    });
+                });
     }
 
-    private void demolishAreaToGrass(World world, int minX, int minY, int minZ, int maxX, int maxY, int maxZ, int grassY) {
+    private static boolean isPossibleContainer(Material mat) {
+        return switch (mat) {
+            case CHEST, TRAPPED_CHEST, BARREL, FURNACE, BLAST_FURNACE, SMOKER,
+                    HOPPER, DROPPER, DISPENSER, BREWING_STAND, SHULKER_BOX,
+                    WHITE_SHULKER_BOX, ORANGE_SHULKER_BOX, MAGENTA_SHULKER_BOX, LIGHT_BLUE_SHULKER_BOX,
+                    YELLOW_SHULKER_BOX, LIME_SHULKER_BOX, PINK_SHULKER_BOX, GRAY_SHULKER_BOX,
+                    LIGHT_GRAY_SHULKER_BOX, CYAN_SHULKER_BOX, PURPLE_SHULKER_BOX, BLUE_SHULKER_BOX,
+                    BROWN_SHULKER_BOX, GREEN_SHULKER_BOX, RED_SHULKER_BOX, BLACK_SHULKER_BOX,
+                    CHISELED_BOOKSHELF, DECORATED_POT, CRAFTER -> true;
+            default -> false;
+        };
+    }
+
+    private static void clearContainerIfPresent(Block block) {
+        if (!isPossibleContainer(block.getType())) {
+            return;
+        }
+        BlockState state = block.getState(false);
+        if (state instanceof Container container) {
+            container.getInventory().clear();
+        }
+    }
+
+    private void demolishAreaToGrass(World world, int rawMinX, int rawMinY, int rawMinZ, int rawMaxX, int rawMaxY, int rawMaxZ, int grassY, Runnable onComplete) {
+        int minX = Math.min(rawMinX, rawMaxX);
+        int maxX = Math.max(rawMinX, rawMaxX);
+        int minY = Math.min(rawMinY, rawMaxY);
+        int maxY = Math.max(rawMinY, rawMaxY);
+        int minZ = Math.min(rawMinZ, rawMaxZ);
+        int maxZ = Math.max(rawMinZ, rawMaxZ);
+
         int clearTopY = Math.min(world.getMaxHeight() - 1, Math.max(maxY, grassY) + 2);
+        int clearBottomY = grassY + 1;
         int fillBottomY = Math.max(world.getMinHeight(), Math.min(minY, grassY));
+        int fillTopY = Math.min(world.getMaxHeight() - 1, grassY);
 
-        // 1) 从上到下清空建筑本体与上方残留（先清空容器避免掉落满地物品）
-        for (int y = clearTopY; y >= grassY + 1; y--) {
-            for (int x = minX; x <= maxX; x++) {
-                for (int z = minZ; z <= maxZ; z++) {
-                    Block block = world.getBlockAt(x, y, z);
-                    if (block.getType().isAir()) {
-                        continue;
+        final int blocksPerTick = 2500;
+        new BukkitRunnable() {
+            int phase = (clearTopY >= clearBottomY) ? 0 : ((fillBottomY <= fillTopY) ? 1 : 2);
+            int cy = clearTopY;
+            int cx = minX;
+            int cz = minZ;
+            int fx = minX;
+            int fz = minZ;
+            int fy = fillBottomY;
+
+            @Override
+            public void run() {
+                if (!isEnabled()) {
+                    cancel();
+                    return;
+                }
+                int processed = 0;
+
+                // 1) 从上到下分帧清空建筑本体与上方残留（先清空容器避免掉落满地物品）
+                if (phase == 0) {
+                    while (processed < blocksPerTick && cy >= clearBottomY) {
+                        Block block = world.getBlockAt(cx, cy, cz);
+                        if (!block.getType().isAir()) {
+                            clearContainerIfPresent(block);
+                            block.setType(Material.AIR, false);
+                        }
+                        processed++;
+                        cz++;
+                        if (cz > maxZ) {
+                            cz = minZ;
+                            cx++;
+                            if (cx > maxX) {
+                                cx = minX;
+                                cy--;
+                            }
+                        }
                     }
-                    BlockState state = block.getState();
-                    if (state instanceof Container container) {
-                        container.getInventory().clear();
+                    if (cy < clearBottomY) {
+                        phase = (fillBottomY <= fillTopY) ? 1 : 2;
                     }
-                    block.setType(Material.AIR, false);
+                }
+
+                // 2) 分帧回填地下室/地基为泥土，并将地表层恢复为草方块
+                if (phase == 1) {
+                    while (processed < blocksPerTick && fx <= maxX) {
+                        Block block = world.getBlockAt(fx, fy, fz);
+                        clearContainerIfPresent(block);
+                        if (fy < grassY) {
+                            block.setType(Material.DIRT, false);
+                        } else if (fy == grassY) {
+                            block.setType(Material.GRASS_BLOCK, false);
+                        }
+                        processed++;
+                        fy++;
+                        if (fy > fillTopY) {
+                            fy = fillBottomY;
+                            fz++;
+                            if (fz > maxZ) {
+                                fz = minZ;
+                                fx++;
+                            }
+                        }
+                    }
+                    if (fx > maxX) {
+                        phase = 2;
+                    }
+                }
+
+                // 3) 清理区域内因拆除产生的零散掉落物
+                if (phase == 2) {
+                    BoundingBox box = BoundingBox.of(
+                            new Vector(minX - 2, fillBottomY - 2, minZ - 2),
+                            new Vector(maxX + 3, clearTopY + 3, maxZ + 3)
+                    );
+                    for (Entity entity : world.getNearbyEntities(box)) {
+                        if (entity instanceof Item dropped) {
+                            dropped.remove();
+                        }
+                    }
+                    cancel();
+                    if (onComplete != null) {
+                        onComplete.run();
+                    }
                 }
             }
-        }
-
-        // 2) 回填地下室/地基为泥土，并将地表层恢复为草方块
-        for (int x = minX; x <= maxX; x++) {
-            for (int z = minZ; z <= maxZ; z++) {
-                for (int y = fillBottomY; y < grassY; y++) {
-                    Block block = world.getBlockAt(x, y, z);
-                    BlockState state = block.getState();
-                    if (state instanceof Container container) {
-                        container.getInventory().clear();
-                    }
-                    block.setType(Material.DIRT, false);
-                }
-                if (grassY >= world.getMinHeight() && grassY < world.getMaxHeight()) {
-                    Block surface = world.getBlockAt(x, grassY, z);
-                    BlockState state = surface.getState();
-                    if (state instanceof Container container) {
-                        container.getInventory().clear();
-                    }
-                    surface.setType(Material.GRASS_BLOCK, false);
-                }
-            }
-        }
-
-        // 3) 清理区域内因拆除产生的零散掉落物
-        for (Item dropped : world.getEntitiesByClass(Item.class)) {
-            Location loc = dropped.getLocation();
-            if (loc.getX() >= minX - 2 && loc.getX() <= maxX + 3
-                    && loc.getZ() >= minZ - 2 && loc.getZ() <= maxZ + 3
-                    && loc.getY() >= fillBottomY - 2 && loc.getY() <= clearTopY + 3) {
-                dropped.remove();
-            }
-        }
+        }.runTaskTimer(this, 0L, 1L);
     }
 
     private void renderBoundingParticles(Player player, int minX, int maxX, int minY, int maxY, int minZ, int maxZ, int surfaceY, Location entrance) {
@@ -1879,9 +2128,12 @@ public final class GeminiVillageWandPlugin extends JavaPlugin implements Listene
                             resolved = parsed;
                         }
                     }
+                    if (!isEnabled()) {
+                        return;
+                    }
                     final List<BlueprintSummary> finalList = resolved;
                     Bukkit.getScheduler().runTask(this, () -> {
-                        if (player.isOnline()) {
+                        if (isEnabled() && player.isOnline()) {
                             renderGuiOnMainThread(player, finalList);
                         }
                     });
@@ -2053,10 +2305,14 @@ public final class GeminiVillageWandPlugin extends JavaPlugin implements Listene
                 .build();
 
         httpClient.sendAsync(req, HttpResponse.BodyHandlers.ofString(StandardCharsets.UTF_8))
-                .whenComplete((resp, err) -> Bukkit.getScheduler().runTask(this, () -> {
-                    if (!player.isOnline()) {
+                .whenComplete((resp, err) -> {
+                    if (!isEnabled()) {
                         return;
                     }
+                    Bukkit.getScheduler().runTask(this, () -> {
+                        if (!isEnabled() || !player.isOnline()) {
+                            return;
+                        }
                     if (err != null || resp == null) {
                         player.sendMessage("§c[营造权杖] 无法连接猫猫 Bot (" + BOT_BASE_URL + ")，请确认 Bot 正在运行。");
                         return;
@@ -2072,7 +2328,8 @@ public final class GeminiVillageWandPlugin extends JavaPlugin implements Listene
                     } else {
                         player.sendMessage("§6[营造权杖] §c" + message);
                     }
-                }));
+                    });
+                });
     }
 
     private String extractMessage(String body, int statusCode) {
@@ -2162,7 +2419,11 @@ public final class GeminiVillageWandPlugin extends JavaPlugin implements Listene
             mat = Material.BLAZE_ROD;
         }
         ItemStack stack = new ItemStack(mat);
-        applyWandMeta(stack, findBlueprint(selectedBlueprintId));
+        BlueprintSummary bp = findBlueprint(selectedBlueprintId);
+        if (bp == null && !cachedCatalog.isEmpty()) {
+            bp = cachedCatalog.get(0);
+        }
+        applyWandMeta(stack, bp);
         return stack;
     }
 
@@ -2241,12 +2502,15 @@ public final class GeminiVillageWandPlugin extends JavaPlugin implements Listene
     }
 
     private BlueprintSummary findBlueprint(String id) {
+        if (id == null || id.isBlank()) {
+            return null;
+        }
         for (BlueprintSummary bp : cachedCatalog) {
             if (bp.id.equals(id)) {
                 return bp;
             }
         }
-        return cachedCatalog.isEmpty() ? null : cachedCatalog.get(0);
+        return null;
     }
 
     private static String yawToCardinal(float yaw) {
@@ -2367,6 +2631,14 @@ public final class GeminiVillageWandPlugin extends JavaPlugin implements Listene
             int buffer,
             String createdAt
     ) {
+        String blueprintId() {
+            if (id == null) {
+                return "";
+            }
+            int at = id.indexOf('@');
+            return at > 0 ? id.substring(0, at) : id;
+        }
+
         boolean containsStrict(Block b) {
             if (b == null || b.getWorld() == null) {
                 return false;
@@ -2482,7 +2754,7 @@ public final class GeminiVillageWandPlugin extends JavaPlugin implements Listene
         if (botPlayer == null || !botPlayer.isOnline() || botPlayer.isDead()) {
             return;
         }
-        if (hideBotArmor && ++armorHideTickCounter >= 2) {
+        if (hideBotArmor && ++armorHideTickCounter >= 10) {
             armorHideTickCounter = 0;
             syncBotHiddenArmor(botPlayer, false);
         }
@@ -2556,25 +2828,62 @@ public final class GeminiVillageWandPlugin extends JavaPlugin implements Listene
         return false;
     }
 
+    private static boolean hasNonNull(JsonObject obj, String key) {
+        return obj != null && obj.has(key) && !obj.get(key).isJsonNull();
+    }
+
+    private void writeJsonFileAtomically(File targetFile, String jsonContent, String label, boolean forceSync) {
+        if (targetFile == null || jsonContent == null) {
+            return;
+        }
+        Runnable ioTask = () -> {
+            synchronized (fileIoLock) {
+                try {
+                    File parent = targetFile.getParentFile();
+                    if (parent != null && !parent.exists()) {
+                        parent.mkdirs();
+                    }
+                    Path targetPath = targetFile.toPath();
+                    Path tmpPath = targetPath.resolveSibling(targetFile.getName() + ".tmp");
+                    Files.writeString(tmpPath, jsonContent, StandardCharsets.UTF_8);
+                    try {
+                        Files.move(tmpPath, targetPath, StandardCopyOption.REPLACE_EXISTING, StandardCopyOption.ATOMIC_MOVE);
+                    } catch (AtomicMoveNotSupportedException ignored) {
+                        Files.move(tmpPath, targetPath, StandardCopyOption.REPLACE_EXISTING);
+                    }
+                } catch (Exception ex) {
+                    getLogger().warning("Failed to save " + label + ": " + ex.getMessage());
+                }
+            }
+        };
+        if (!forceSync && isEnabled()) {
+            Bukkit.getScheduler().runTaskAsynchronously(this, ioTask);
+        } else {
+            ioTask.run();
+        }
+    }
+
     private ProtectedRegion tryRegisterRegionFromBotResponse(String body, ProtectedRegion fallbackRegion, String defaultWorld) {
         ProtectedRegion chosen = fallbackRegion;
         try {
             JsonElement el = JsonParser.parseString(body);
             if (el.isJsonObject()) {
                 JsonObject obj = el.getAsJsonObject();
-                if (obj.has("protectedRegion") && obj.get("protectedRegion").isJsonObject()) {
+                if (hasNonNull(obj, "protectedRegion") && obj.get("protectedRegion").isJsonObject()) {
                     JsonObject r = obj.getAsJsonObject("protectedRegion");
-                    String id = r.has("id") ? r.get("id").getAsString() : "";
-                    String name = r.has("name") ? r.get("name").getAsString() : id;
-                    String world = r.has("world") ? r.get("world").getAsString() : defaultWorld;
-                    int minX = r.get("minX").getAsInt();
-                    int minY = r.get("minY").getAsInt();
-                    int minZ = r.get("minZ").getAsInt();
-                    int maxX = r.get("maxX").getAsInt();
-                    int maxY = r.get("maxY").getAsInt();
-                    int maxZ = r.get("maxZ").getAsInt();
-                    int buffer = r.has("buffer") ? r.get("buffer").getAsInt() : DEFAULT_BUILDING_BUFFER;
-                    if (!id.isBlank()) {
+                    String id = hasNonNull(r, "id") ? r.get("id").getAsString() : "";
+                    String name = hasNonNull(r, "name") ? r.get("name").getAsString() : id;
+                    String world = hasNonNull(r, "world") ? r.get("world").getAsString() : defaultWorld;
+                    if (!id.isBlank()
+                            && hasNonNull(r, "minX") && hasNonNull(r, "minY") && hasNonNull(r, "minZ")
+                            && hasNonNull(r, "maxX") && hasNonNull(r, "maxY") && hasNonNull(r, "maxZ")) {
+                        int minX = r.get("minX").getAsInt();
+                        int minY = r.get("minY").getAsInt();
+                        int minZ = r.get("minZ").getAsInt();
+                        int maxX = r.get("maxX").getAsInt();
+                        int maxY = r.get("maxY").getAsInt();
+                        int maxZ = r.get("maxZ").getAsInt();
+                        int buffer = hasNonNull(r, "buffer") ? r.get("buffer").getAsInt() : DEFAULT_BUILDING_BUFFER;
                         chosen = new ProtectedRegion(
                                 id, name, world,
                                 Math.min(minX, maxX), Math.min(minY, maxY), Math.min(minZ, maxZ),
@@ -2607,38 +2916,47 @@ public final class GeminiVillageWandPlugin extends JavaPlugin implements Listene
                 return;
             }
             JsonObject root = rootEl.getAsJsonObject();
-            if (root.has("spawnProtectionRadius")) {
+            if (hasNonNull(root, "spawnProtectionRadius")) {
                 spawnProtectionRadius = Math.max(0, root.get("spawnProtectionRadius").getAsInt());
             }
-            if (root.has("botUsername") && !root.get("botUsername").getAsString().isBlank()) {
+            if (hasNonNull(root, "botUsername") && !root.get("botUsername").getAsString().isBlank()) {
                 botUsername = root.get("botUsername").getAsString().trim();
             }
-            if (root.has("autoOpLocalPlayers")) {
+            if (hasNonNull(root, "hideBotArmor")) {
+                hideBotArmor = root.get("hideBotArmor").getAsBoolean();
+            }
+            if (hasNonNull(root, "autoOpLocalPlayers")) {
                 autoOpLocalPlayers = root.get("autoOpLocalPlayers").getAsBoolean();
             } else {
                 autoOpLocalPlayers = true;
             }
-            if (root.has("regions") && root.get("regions").isJsonArray()) {
+            if (hasNonNull(root, "regions") && root.get("regions").isJsonArray()) {
                 for (JsonElement el : root.getAsJsonArray("regions")) {
                     if (!el.isJsonObject()) {
                         continue;
                     }
-                    JsonObject o = el.getAsJsonObject();
-                    String id = o.has("id") ? o.get("id").getAsString() : "";
-                    if (id.isBlank()) {
-                        continue;
+                    try {
+                        JsonObject o = el.getAsJsonObject();
+                        String id = hasNonNull(o, "id") ? o.get("id").getAsString() : "";
+                        if (id.isBlank()
+                                || !hasNonNull(o, "minX") || !hasNonNull(o, "minY") || !hasNonNull(o, "minZ")
+                                || !hasNonNull(o, "maxX") || !hasNonNull(o, "maxY") || !hasNonNull(o, "maxZ")) {
+                            continue;
+                        }
+                        String name = hasNonNull(o, "name") ? o.get("name").getAsString() : id;
+                        String world = hasNonNull(o, "world") ? o.get("world").getAsString() : "world";
+                        int minX = o.get("minX").getAsInt();
+                        int minY = o.get("minY").getAsInt();
+                        int minZ = o.get("minZ").getAsInt();
+                        int maxX = o.get("maxX").getAsInt();
+                        int maxY = o.get("maxY").getAsInt();
+                        int maxZ = o.get("maxZ").getAsInt();
+                        int buffer = hasNonNull(o, "buffer") ? o.get("buffer").getAsInt() : DEFAULT_BUILDING_BUFFER;
+                        String createdAt = hasNonNull(o, "createdAt") ? o.get("createdAt").getAsString() : Instant.now().toString();
+                        protectedRegions.put(id, new ProtectedRegion(id, name, world, minX, minY, minZ, maxX, maxY, maxZ, buffer, createdAt));
+                    } catch (Exception entryEx) {
+                        getLogger().warning("Skipping malformed protected region entry: " + entryEx.getMessage());
                     }
-                    String name = o.has("name") ? o.get("name").getAsString() : id;
-                    String world = o.has("world") ? o.get("world").getAsString() : "world";
-                    int minX = o.get("minX").getAsInt();
-                    int minY = o.get("minY").getAsInt();
-                    int minZ = o.get("minZ").getAsInt();
-                    int maxX = o.get("maxX").getAsInt();
-                    int maxY = o.get("maxY").getAsInt();
-                    int maxZ = o.get("maxZ").getAsInt();
-                    int buffer = o.has("buffer") ? o.get("buffer").getAsInt() : DEFAULT_BUILDING_BUFFER;
-                    String createdAt = o.has("createdAt") ? o.get("createdAt").getAsString() : Instant.now().toString();
-                    protectedRegions.put(id, new ProtectedRegion(id, name, world, minX, minY, minZ, maxX, maxY, maxZ, buffer, createdAt));
                 }
             }
         } catch (Exception ex) {
@@ -2646,40 +2964,37 @@ public final class GeminiVillageWandPlugin extends JavaPlugin implements Listene
         }
     }
 
-    private synchronized void saveProtectedRegions() {
+    private void saveProtectedRegions() {
+        saveProtectedRegions(false);
+    }
+
+    private void saveProtectedRegions(boolean forceSync) {
         if (protectedRegionsFile == null) {
             return;
         }
-        try {
-            File parent = protectedRegionsFile.getParentFile();
-            if (parent != null && !parent.exists()) {
-                parent.mkdirs();
-            }
-            JsonObject root = new JsonObject();
-            root.addProperty("spawnProtectionRadius", spawnProtectionRadius);
-            root.addProperty("botUsername", botUsername);
-            root.addProperty("autoOpLocalPlayers", autoOpLocalPlayers);
-            JsonArray arr = new JsonArray();
-            for (ProtectedRegion r : protectedRegions.values()) {
-                JsonObject o = new JsonObject();
-                o.addProperty("id", r.id());
-                o.addProperty("name", r.name());
-                o.addProperty("world", r.world());
-                o.addProperty("minX", r.minX());
-                o.addProperty("minY", r.minY());
-                o.addProperty("minZ", r.minZ());
-                o.addProperty("maxX", r.maxX());
-                o.addProperty("maxY", r.maxY());
-                o.addProperty("maxZ", r.maxZ());
-                o.addProperty("buffer", r.buffer());
-                o.addProperty("createdAt", r.createdAt());
-                arr.add(o);
-            }
-            root.add("regions", arr);
-            Files.writeString(protectedRegionsFile.toPath(), gson.toJson(root), StandardCharsets.UTF_8);
-        } catch (Exception ex) {
-            getLogger().warning("Failed to save protected_regions.json: " + ex.getMessage());
+        JsonObject root = new JsonObject();
+        root.addProperty("spawnProtectionRadius", spawnProtectionRadius);
+        root.addProperty("botUsername", botUsername);
+        root.addProperty("hideBotArmor", hideBotArmor);
+        root.addProperty("autoOpLocalPlayers", autoOpLocalPlayers);
+        JsonArray arr = new JsonArray();
+        for (ProtectedRegion r : protectedRegions.values()) {
+            JsonObject o = new JsonObject();
+            o.addProperty("id", r.id());
+            o.addProperty("name", r.name());
+            o.addProperty("world", r.world());
+            o.addProperty("minX", r.minX());
+            o.addProperty("minY", r.minY());
+            o.addProperty("minZ", r.minZ());
+            o.addProperty("maxX", r.maxX());
+            o.addProperty("maxY", r.maxY());
+            o.addProperty("maxZ", r.maxZ());
+            o.addProperty("buffer", r.buffer());
+            o.addProperty("createdAt", r.createdAt());
+            arr.add(o);
         }
+        root.add("regions", arr);
+        writeJsonFileAtomically(protectedRegionsFile, gson.toJson(root), "protected_regions.json", forceSync);
     }
 
     private boolean handleMillProtectCommand(CommandSender sender, String[] args) {
@@ -3346,27 +3661,33 @@ public final class GeminiVillageWandPlugin extends JavaPlugin implements Listene
                 return;
             }
             JsonObject root = rootEl.getAsJsonObject();
-            if (root.has("buildings") && root.get("buildings").isJsonArray()) {
+            if (hasNonNull(root, "buildings") && root.get("buildings").isJsonArray()) {
                 for (JsonElement el : root.getAsJsonArray("buildings")) {
                     if (!el.isJsonObject()) {
                         continue;
                     }
-                    JsonObject o = el.getAsJsonObject();
-                    String id = o.has("id") ? o.get("id").getAsString() : "";
-                    String blueprintId = o.has("blueprintId") ? o.get("blueprintId").getAsString() : "";
-                    if (id.isBlank() || blueprintId.isBlank()) {
-                        continue;
+                    try {
+                        JsonObject o = el.getAsJsonObject();
+                        String id = hasNonNull(o, "id") ? o.get("id").getAsString() : "";
+                        String blueprintId = hasNonNull(o, "blueprintId") ? o.get("blueprintId").getAsString() : "";
+                        if (id.isBlank() || blueprintId.isBlank()
+                                || !hasNonNull(o, "minX") || !hasNonNull(o, "minY") || !hasNonNull(o, "minZ")
+                                || !hasNonNull(o, "maxX") || !hasNonNull(o, "maxY") || !hasNonNull(o, "maxZ")) {
+                            continue;
+                        }
+                        String name = hasNonNull(o, "name") ? o.get("name").getAsString() : id;
+                        String world = hasNonNull(o, "world") ? o.get("world").getAsString() : "world";
+                        int minX = o.get("minX").getAsInt();
+                        int minY = o.get("minY").getAsInt();
+                        int minZ = o.get("minZ").getAsInt();
+                        int maxX = o.get("maxX").getAsInt();
+                        int maxY = o.get("maxY").getAsInt();
+                        int maxZ = o.get("maxZ").getAsInt();
+                        long lastRestockAtMs = hasNonNull(o, "lastRestockAtMs") ? o.get("lastRestockAtMs").getAsLong() : 0L;
+                        shopBuildings.put(id, new ShopBuildingRecord(id, blueprintId, name, world, minX, minY, minZ, maxX, maxY, maxZ, lastRestockAtMs));
+                    } catch (Exception entryEx) {
+                        getLogger().warning("Skipping malformed shop building entry: " + entryEx.getMessage());
                     }
-                    String name = o.has("name") ? o.get("name").getAsString() : id;
-                    String world = o.has("world") ? o.get("world").getAsString() : "world";
-                    int minX = o.get("minX").getAsInt();
-                    int minY = o.get("minY").getAsInt();
-                    int minZ = o.get("minZ").getAsInt();
-                    int maxX = o.get("maxX").getAsInt();
-                    int maxY = o.get("maxY").getAsInt();
-                    int maxZ = o.get("maxZ").getAsInt();
-                    long lastRestockAtMs = o.has("lastRestockAtMs") ? o.get("lastRestockAtMs").getAsLong() : 0L;
-                    shopBuildings.put(id, new ShopBuildingRecord(id, blueprintId, name, world, minX, minY, minZ, maxX, maxY, maxZ, lastRestockAtMs));
                 }
             }
         } catch (Exception ex) {
@@ -3374,37 +3695,33 @@ public final class GeminiVillageWandPlugin extends JavaPlugin implements Listene
         }
     }
 
-    private synchronized void saveShopBuildings() {
+    private void saveShopBuildings() {
+        saveShopBuildings(false);
+    }
+
+    private void saveShopBuildings(boolean forceSync) {
         if (shopBuildingsFile == null) {
             return;
         }
-        try {
-            File parent = shopBuildingsFile.getParentFile();
-            if (parent != null && !parent.exists()) {
-                parent.mkdirs();
-            }
-            JsonObject root = new JsonObject();
-            JsonArray arr = new JsonArray();
-            for (ShopBuildingRecord rec : shopBuildings.values()) {
-                JsonObject o = new JsonObject();
-                o.addProperty("id", rec.id());
-                o.addProperty("blueprintId", rec.blueprintId());
-                o.addProperty("name", rec.name());
-                o.addProperty("world", rec.world());
-                o.addProperty("minX", rec.minX());
-                o.addProperty("minY", rec.minY());
-                o.addProperty("minZ", rec.minZ());
-                o.addProperty("maxX", rec.maxX());
-                o.addProperty("maxY", rec.maxY());
-                o.addProperty("maxZ", rec.maxZ());
-                o.addProperty("lastRestockAtMs", rec.lastRestockAtMs());
-                arr.add(o);
-            }
-            root.add("buildings", arr);
-            Files.writeString(shopBuildingsFile.toPath(), gson.toJson(root), StandardCharsets.UTF_8);
-        } catch (Exception ex) {
-            getLogger().warning("Failed to save shop_buildings.json: " + ex.getMessage());
+        JsonObject root = new JsonObject();
+        JsonArray arr = new JsonArray();
+        for (ShopBuildingRecord rec : shopBuildings.values()) {
+            JsonObject o = new JsonObject();
+            o.addProperty("id", rec.id());
+            o.addProperty("blueprintId", rec.blueprintId());
+            o.addProperty("name", rec.name());
+            o.addProperty("world", rec.world());
+            o.addProperty("minX", rec.minX());
+            o.addProperty("minY", rec.minY());
+            o.addProperty("minZ", rec.minZ());
+            o.addProperty("maxX", rec.maxX());
+            o.addProperty("maxY", rec.maxY());
+            o.addProperty("maxZ", rec.maxZ());
+            o.addProperty("lastRestockAtMs", rec.lastRestockAtMs());
+            arr.add(o);
         }
+        root.add("buildings", arr);
+        writeJsonFileAtomically(shopBuildingsFile, gson.toJson(root), "shop_buildings.json", forceSync);
     }
 
     private record MillBlockDef(String id, String zhName, String culture, Instrument instrument, int note) {
@@ -3752,8 +4069,8 @@ public final class GeminiVillageWandPlugin extends JavaPlugin implements Listene
         if (rawType == null || rawType.isBlank()) {
             return null;
         }
-        NamespacedKey key = NamespacedKey.minecraft(rawType.trim().toLowerCase(Locale.ROOT));
-        return Registry.ENCHANTMENT.get(key);
+        NamespacedKey key = NamespacedKey.fromString(rawType.trim().toLowerCase(Locale.ROOT));
+        return key != null ? Registry.ENCHANTMENT.get(key) : null;
     }
 
     private void giveItemOrDrop(Player player, ItemStack stack) {
@@ -3770,10 +4087,12 @@ public final class GeminiVillageWandPlugin extends JavaPlugin implements Listene
         if (rawType == null || rawType.isBlank()) {
             return null;
         }
-        NamespacedKey key = NamespacedKey.minecraft(rawType.trim().toLowerCase(Locale.ROOT));
-        PotionEffectType found = Registry.EFFECT.get(key);
-        if (found != null) {
-            return found;
+        NamespacedKey key = NamespacedKey.fromString(rawType.trim().toLowerCase(Locale.ROOT));
+        if (key != null) {
+            PotionEffectType found = Registry.EFFECT.get(key);
+            if (found != null) {
+                return found;
+            }
         }
         return PotionEffectType.getByName(rawType.trim().toUpperCase(Locale.ROOT));
     }
@@ -3794,19 +4113,23 @@ public final class GeminiVillageWandPlugin extends JavaPlugin implements Listene
                 if (!el.isJsonObject()) {
                     continue;
                 }
-                JsonObject obj = el.getAsJsonObject();
-                String id = obj.has("id") ? obj.get("id").getAsString().trim().toLowerCase(Locale.ROOT) : "";
-                String zhName = obj.has("zhName") ? obj.get("zhName").getAsString().trim() : id;
-                String culture = obj.has("culture") ? obj.get("culture").getAsString().trim() : "norman";
-                String instStr = obj.has("instrument") ? obj.get("instrument").getAsString().trim().toUpperCase(Locale.ROOT) : "BANJO";
-                int note = obj.has("note") ? Math.max(0, Math.min(24, Integer.parseInt(obj.get("note").getAsString().trim()))) : 1;
-                if (id.isEmpty()) {
-                    continue;
+                try {
+                    JsonObject obj = el.getAsJsonObject();
+                    String id = hasNonNull(obj, "id") ? obj.get("id").getAsString().trim().toLowerCase(Locale.ROOT) : "";
+                    String zhName = hasNonNull(obj, "zhName") ? obj.get("zhName").getAsString().trim() : id;
+                    String culture = hasNonNull(obj, "culture") ? obj.get("culture").getAsString().trim() : "norman";
+                    String instStr = hasNonNull(obj, "instrument") ? obj.get("instrument").getAsString().trim().toUpperCase(Locale.ROOT) : "BANJO";
+                    int note = hasNonNull(obj, "note") ? Math.max(0, Math.min(24, Integer.parseInt(obj.get("note").getAsString().trim()))) : 1;
+                    if (id.isEmpty()) {
+                        continue;
+                    }
+                    Instrument instrument = Instrument.valueOf(instStr);
+                    MillBlockDef def = new MillBlockDef(id, zhName, culture, instrument, note);
+                    millBlocksById.put(id, def);
+                    millBlocks.add(def);
+                } catch (Exception entryEx) {
+                    getLogger().warning("Skipping malformed millenaire block entry: " + entryEx.getMessage());
                 }
-                Instrument instrument = Instrument.valueOf(instStr);
-                MillBlockDef def = new MillBlockDef(id, zhName, culture, instrument, note);
-                millBlocksById.put(id, def);
-                millBlocks.add(def);
             }
         } catch (Exception ex) {
             getLogger().warning("Failed to load millenaire_blocks_registry.json: " + ex.getMessage());
@@ -4055,7 +4378,7 @@ public final class GeminiVillageWandPlugin extends JavaPlugin implements Listene
         Player player = event.getPlayer();
 
         String itemToken = getNotreDameWandToken(item);
-        boolean tokenMismatch = !notreDameWandToken.isBlank() && !notreDameWandToken.equals(itemToken);
+        boolean tokenMismatch = !notreDameWandGranted || notreDameWandToken.isBlank() || !notreDameWandToken.equals(itemToken);
         if (notreDameWandConsumed || tokenMismatch) {
             player.getInventory().setItemInMainHand(null);
             player.playSound(player.getLocation(), Sound.ENTITY_ITEM_BREAK, 0.9f, 0.9f);
@@ -4220,9 +4543,16 @@ public final class GeminiVillageWandPlugin extends JavaPlugin implements Listene
                 .build();
 
         httpClient.sendAsync(req, HttpResponse.BodyHandlers.ofString(StandardCharsets.UTF_8))
-                .whenComplete((resp, err) -> Bukkit.getScheduler().runTask(this, () -> {
+                .whenComplete((resp, err) -> {
                     notreDameConfirmPending = false;
-                    if (err != null || resp == null) {
+                    if (!isEnabled()) {
+                        return;
+                    }
+                    Bukkit.getScheduler().runTask(this, () -> {
+                        if (!isEnabled()) {
+                            return;
+                        }
+                        if (err != null || resp == null) {
                         if (player.isOnline()) {
                             player.sendMessage("§c[奇观权杖] 无法连接猫猫 Bot (" + BOT_BASE_URL + ")，请确认 Bot 在线后再试（权杖未消耗）。");
                         }
@@ -4250,7 +4580,8 @@ public final class GeminiVillageWandPlugin extends JavaPlugin implements Listene
                             player.sendMessage("§c[奇观权杖] 启动巴黎圣母院建造失败: " + message + "（权杖未消耗）");
                         }
                     }
-                }));
+                    });
+                });
     }
 
     private void removeAllNotreDameWands(Player player) {
@@ -4313,29 +4644,25 @@ public final class GeminiVillageWandPlugin extends JavaPlugin implements Listene
         }
     }
 
-    private synchronized void saveMilestones() {
+    private void saveMilestones() {
+        saveMilestones(false);
+    }
+
+    private void saveMilestones(boolean forceSync) {
         if (milestonesFile == null) {
             return;
         }
-        try {
-            File parent = milestonesFile.getParentFile();
-            if (parent != null && !parent.exists()) {
-                parent.mkdirs();
-            }
-            JsonObject obj = new JsonObject();
-            obj.addProperty("dragonSlain", dragonSlain);
-            obj.addProperty("dragonSlainAt", dragonSlainAt != null ? dragonSlainAt : "");
-            obj.addProperty("dragonSlainBy", dragonSlainBy != null ? dragonSlainBy : "");
-            obj.addProperty("notreDameWandGranted", notreDameWandGranted);
-            obj.addProperty("notreDameWandGrantedTo", notreDameWandGrantedTo != null ? notreDameWandGrantedTo : "");
-            obj.addProperty("notreDameWandToken", notreDameWandToken != null ? notreDameWandToken : "");
-            obj.addProperty("notreDameWandConsumed", notreDameWandConsumed);
-            obj.addProperty("notreDameBuiltAt", notreDameBuiltAt != null ? notreDameBuiltAt : "");
-            obj.addProperty("notreDameAnchor", notreDameAnchor != null ? notreDameAnchor : "");
-            obj.addProperty("notreDamePendingGrant", notreDamePendingGrant);
-            Files.writeString(milestonesFile.toPath(), gson.toJson(obj), StandardCharsets.UTF_8);
-        } catch (Exception ex) {
-            getLogger().warning("Failed to save milestones.json: " + ex.getMessage());
-        }
+        JsonObject obj = new JsonObject();
+        obj.addProperty("dragonSlain", dragonSlain);
+        obj.addProperty("dragonSlainAt", dragonSlainAt != null ? dragonSlainAt : "");
+        obj.addProperty("dragonSlainBy", dragonSlainBy != null ? dragonSlainBy : "");
+        obj.addProperty("notreDameWandGranted", notreDameWandGranted);
+        obj.addProperty("notreDameWandGrantedTo", notreDameWandGrantedTo != null ? notreDameWandGrantedTo : "");
+        obj.addProperty("notreDameWandToken", notreDameWandToken != null ? notreDameWandToken : "");
+        obj.addProperty("notreDameWandConsumed", notreDameWandConsumed);
+        obj.addProperty("notreDameBuiltAt", notreDameBuiltAt != null ? notreDameBuiltAt : "");
+        obj.addProperty("notreDameAnchor", notreDameAnchor != null ? notreDameAnchor : "");
+        obj.addProperty("notreDamePendingGrant", notreDamePendingGrant);
+        writeJsonFileAtomically(milestonesFile, gson.toJson(obj), "milestones.json", forceSync);
     }
 }

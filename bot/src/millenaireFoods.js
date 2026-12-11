@@ -260,117 +260,144 @@ export async function giftMillenaireFood(
     return bot.entity.position.distanceTo(ent.position);
   };
 
+  const clearDuplicateBotFood = () => {
+    try {
+      let clearedSlots = 0;
+      for (const it of foodItems) {
+        const prevCount = preSlotCounts.get(it.slot) || 0;
+        if (prevCount === 0 && typeof it.slot === 'number') {
+          if (it.slot >= 36 && it.slot <= 44) {
+            bot.chat(`/minecraft:item replace entity ${bot.username} hotbar.${it.slot - 36} with minecraft:air`);
+            clearedSlots += 1;
+          } else if (it.slot >= 9 && it.slot <= 35) {
+            bot.chat(`/minecraft:item replace entity ${bot.username} inventory.${it.slot - 9} with minecraft:air`);
+            clearedSlots += 1;
+          }
+        }
+      }
+      if (clearedSlots === 0) {
+        bot.chat(`/minecraft:clear ${bot.username} minecraft:cooked_beef[minecraft:custom_data={mill_food:1b}] ${count}`);
+      }
+    } catch {
+      // ignore cleanup error
+    }
+  };
+
   let teleported = false;
-  if (getOwnerDist() > 6) {
-    const tpRes = await teleportNearPlayerForGift(bot, owner.name, {
-      nearDistance: 6,
-      signal,
-    });
-    teleported = Boolean(tpRes?.teleported);
-    if (!tpRes?.ok) {
+  let returnedBack = false;
+  try {
+    if (getOwnerDist() > 6) {
+      const tpRes = await teleportNearPlayerForGift(bot, owner.name, {
+        nearDistance: 6,
+        signal,
+      });
+      teleported = Boolean(tpRes?.teleported);
+      if (!tpRes?.ok) {
+        clearDuplicateBotFood();
+        bot.chat(`/millfood ${owner.name} ${food.id} ${count}`);
+        say?.(buildWarmGiftLine(food, { reason, buildingName }));
+        recordFoodMemory(`给 ${owner.name} 送了千年村庄特色料理「${food.zhName}」(${reason})`);
+        return { ok: true, food, count, deliveredMode: 'remote_fallback' };
+      }
+    }
+
+    try {
+      await bot.equip(foodItem, 'hand');
+    } catch {
+      // ignore equip race
+    }
+
+    const ownerEntity = getOwnerEntityFresh();
+    if (ownerEntity?.position) {
+      const dist = bot.entity.position.distanceTo(ownerEntity.position);
+      if (dist > 2.8) {
+        try {
+          await gotoWithAbort(
+            bot,
+            new GoalNear(ownerEntity.position.x, ownerEntity.position.y, ownerEntity.position.z, 2),
+            {
+              allowClearFoliage: true,
+              timeoutMs: 4500,
+              thinkTimeout: 1200,
+              stuckTimeoutMs: 1800,
+              signal,
+            }
+          );
+        } catch (err) {
+          if (err?.name === 'AbortError' || signal?.aborted) throw err;
+        }
+      }
+    }
+
+    // 抛丢前再次确认主人在 6 格内，绝不往空地抛丢
+    if (getOwnerDist() > 6) {
+      clearDuplicateBotFood();
       bot.chat(`/millfood ${owner.name} ${food.id} ${count}`);
       say?.(buildWarmGiftLine(food, { reason, buildingName }));
       recordFoodMemory(`给 ${owner.name} 送了千年村庄特色料理「${food.zhName}」(${reason})`);
-      if (teleported) {
-        await backMacro(bot).catch(() => {});
-      }
       return { ok: true, food, count, deliveredMode: 'remote_fallback' };
     }
-  }
 
-  try {
-    await bot.equip(foodItem, 'hand');
-  } catch {
-    // ignore equip race
-  }
-
-  const ownerEntity = getOwnerEntityFresh();
-  if (ownerEntity?.position) {
-    const dist = bot.entity.position.distanceTo(ownerEntity.position);
-    if (dist > 2.8) {
+    const latestOwner = getOwnerEntityFresh();
+    if (latestOwner?.position) {
+      const eyeTarget = latestOwner.position.offset(0, (latestOwner.height || 1.8) * 0.85, 0);
       try {
-        await gotoWithAbort(
-          bot,
-          new GoalNear(ownerEntity.position.x, ownerEntity.position.y, ownerEntity.position.z, 2),
-          {
-            allowClearFoliage: true,
-            timeoutMs: 4500,
-            thinkTimeout: 1200,
-            stuckTimeoutMs: 1800,
-            signal,
-          }
-        );
-      } catch (err) {
-        if (err?.name === 'AbortError' || signal?.aborted) throw err;
+        await bot.lookAt(eyeTarget, true);
+      } catch {
+        // ignore lookAt race
       }
     }
-  }
 
-  // 抛丢前再次确认主人在 6 格内，绝不往空地抛丢
-  if (getOwnerDist() > 6) {
-    bot.chat(`/millfood ${owner.name} ${food.id} ${count}`);
+    // 车万女仆式双手捧食展示：先在主人面前举起食物摆出卖萌表情展示 1.4 秒，再温柔递出全部份数
+    bodyLanguage?.trigger?.('offer_food');
     say?.(buildWarmGiftLine(food, { reason, buildingName }));
-    recordFoodMemory(`给 ${owner.name} 送了千年村庄特色料理「${food.zhName}」(${reason})`);
+    await sleepWithAbort(1400, signal);
+
+    // 丢出本次发放的全部匹配槽位（兼容多份耐久食物 maxStackSize=1 占用多格的情况）
+    const targetSlots = new Set(foodItems.map((it) => it.slot));
+    const toToss = (bot.inventory?.items?.() ?? []).filter(
+      (it) => it.name === 'cooked_beef' && (targetSlots.has(it.slot) || isMillenaireFoodItem(it, food, preSlotCounts))
+    );
+    const tossList = toToss.length ? toToss : [foodItem];
+    for (const stackToToss of tossList) {
+      try {
+        if (typeof bot.tossStack === 'function') {
+          await bot.tossStack(stackToToss);
+        } else {
+          await bot.toss(stackToToss.type, stackToToss.metadata ?? null, stackToToss.count);
+        }
+        if (tossList.length > 1) {
+          await sleepWithAbort(160, signal);
+        }
+      } catch {
+        // ignore transient toss race
+      }
+    }
+
+    recordFoodMemory(`亲手向 ${owner.name} 投喂了「${food.zhName}」×${count}`);
+
     if (teleported) {
+      console.log(
+        `[MillenaireFoods] 已传送投喂「${food.zhName}」，等待 ${Math.round(waitAfterGiftMs / 1000)} 秒后 /back 返回原位...`
+      );
+      await sleepWithAbort(waitAfterGiftMs, signal);
+      await backMacro(bot);
+      returnedBack = true;
+    }
+
+    return {
+      ok: true,
+      food,
+      count,
+      deliveredMode: teleported ? 'tp_tossed_back' : 'tossed',
+      teleported,
+      returnedBack: teleported,
+    };
+  } finally {
+    if (teleported && !returnedBack) {
       await backMacro(bot).catch(() => {});
     }
-    return { ok: true, food, count, deliveredMode: 'remote_fallback' };
   }
-
-  const latestOwner = getOwnerEntityFresh();
-  if (latestOwner?.position) {
-    const eyeTarget = latestOwner.position.offset(0, (latestOwner.height || 1.8) * 0.85, 0);
-    try {
-      await bot.lookAt(eyeTarget, true);
-    } catch {
-      // ignore lookAt race
-    }
-  }
-
-  // 车万女仆式双手捧食展示：先在主人面前举起食物摆出卖萌表情展示 1.4 秒，再温柔递出全部份数
-  bodyLanguage?.trigger?.('offer_food');
-  say?.(buildWarmGiftLine(food, { reason, buildingName }));
-  await sleepWithAbort(1400, signal);
-
-  // 丢出本次发放的全部匹配槽位（兼容多份耐久食物 maxStackSize=1 占用多格的情况）
-  const targetSlots = new Set(foodItems.map((it) => it.slot));
-  const toToss = (bot.inventory?.items?.() ?? []).filter(
-    (it) => it.name === 'cooked_beef' && (targetSlots.has(it.slot) || isMillenaireFoodItem(it, food, preSlotCounts))
-  );
-  const tossList = toToss.length ? toToss : [foodItem];
-  for (const stackToToss of tossList) {
-    try {
-      if (typeof bot.tossStack === 'function') {
-        await bot.tossStack(stackToToss);
-      } else {
-        await bot.toss(stackToToss.type, stackToToss.metadata ?? null, stackToToss.count);
-      }
-      if (tossList.length > 1) {
-        await sleepWithAbort(160, signal);
-      }
-    } catch {
-      // ignore transient toss race
-    }
-  }
-
-  recordFoodMemory(`亲手向 ${owner.name} 投喂了「${food.zhName}」×${count}`);
-
-  if (teleported) {
-    console.log(
-      `[MillenaireFoods] 已传送投喂「${food.zhName}」，等待 ${Math.round(waitAfterGiftMs / 1000)} 秒后 /back 返回原位...`
-    );
-    await sleepWithAbort(waitAfterGiftMs, signal);
-    await backMacro(bot);
-  }
-
-  return {
-    ok: true,
-    food,
-    count,
-    deliveredMode: teleported ? 'tp_tossed_back' : 'tossed',
-    teleported,
-    returnedBack: teleported,
-  };
 }
 
 /**

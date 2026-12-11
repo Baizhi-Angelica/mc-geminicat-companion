@@ -178,11 +178,42 @@ export function isTtsEnabled(overrides = {}) {
   return getPublicTtsStatus(overrides).ready;
 }
 
-async function fetchWithTimeout(url, options, timeoutMs) {
+const MAX_TTS_RESPONSE_BYTES = 16 * 1024 * 1024;
+
+async function readResponseBufferWithLimit(res, maxBytes = MAX_TTS_RESPONSE_BYTES) {
+  const contentLen = Number(res.headers.get('content-length'));
+  if (Number.isFinite(contentLen) && contentLen > maxBytes) {
+    throw new Error(`TTS response too large (${contentLen} bytes > ${maxBytes})`);
+  }
+  if (!res.body || typeof res.body.getReader !== 'function') {
+    const buf = Buffer.from(await res.arrayBuffer());
+    if (buf.length > maxBytes) {
+      throw new Error(`TTS response too large (${buf.length} bytes > ${maxBytes})`);
+    }
+    return buf;
+  }
+  const reader = res.body.getReader();
+  const chunks = [];
+  let total = 0;
+  while (true) {
+    const { done, value } = await reader.read();
+    if (done) break;
+    total += value.byteLength;
+    if (total > maxBytes) {
+      try { await reader.cancel(); } catch {}
+      throw new Error(`TTS response too large (>${maxBytes} bytes)`);
+    }
+    chunks.push(Buffer.from(value.buffer, value.byteOffset, value.byteLength));
+  }
+  return Buffer.concat(chunks, total);
+}
+
+async function fetchWithTimeout(url, options, timeoutMs, onResponse) {
   const controller = new AbortController();
   const timer = setTimeout(() => controller.abort(), timeoutMs);
   try {
-    return await fetch(url, { ...options, signal: controller.signal });
+    const res = await fetch(url, { ...options, signal: controller.signal });
+    return typeof onResponse === 'function' ? await onResponse(res) : res;
   } finally {
     clearTimeout(timer);
   }
@@ -201,7 +232,7 @@ export async function synthesizeTtsPcm48k(text, { moodStyle, configOverride } = 
     return { ok: false, pcm: null, reason: 'empty_text', provider: cfg.provider };
   }
 
-  const cacheKey = `${cfg.provider}|${cfg.baseUrl}|${cfg.model}|${cfg.voice}|${cfg.format}|${moodStyle || ''}|${cleanText}`;
+  const cacheKey = `${cfg.provider}|${cfg.baseUrl}|${cfg.model}|${cfg.voice}|${cfg.format}|${cfg.sampleRate}|${moodStyle || ''}|${cleanText}`;
   const cached = getLruEntry(cacheKey);
   if (cached) {
     return {
@@ -243,7 +274,7 @@ export async function synthesizeTtsPcm48k(text, { moodStyle, configOverride } = 
         headers.Authorization = `Bearer ${cfg.apiKey}`;
       }
 
-      const res = await fetchWithTimeout(
+      const fetched = await fetchWithTimeout(
         endpoint,
         {
           method: 'POST',
@@ -255,19 +286,26 @@ export async function synthesizeTtsPcm48k(text, { moodStyle, configOverride } = 
             response_format: cfg.format === 'pcm' ? 'pcm' : 'wav',
           }),
         },
-        cfg.timeoutMs
+        cfg.timeoutMs,
+        async (res) => {
+          if (!res.ok) {
+            const errText = await res.text().catch(() => '');
+            return { ok: false, status: res.status, errText };
+          }
+          const rawBuf = await readResponseBufferWithLimit(res);
+          return { ok: true, rawBuf };
+        }
       );
-      if (!res.ok) {
-        const errText = await res.text().catch(() => '');
+      if (!fetched.ok) {
         return {
           ok: false,
           pcm: null,
-          reason: `http_${res.status}${errText ? `: ${errText.slice(0, 160)}` : ''}`,
+          reason: `http_${fetched.status}${fetched.errText ? `: ${fetched.errText.slice(0, 160)}` : ''}`,
           provider: cfg.provider,
         };
       }
 
-      const rawBuf = Buffer.from(await res.arrayBuffer());
+      const rawBuf = fetched.rawBuf;
       const pcm48k = decodeAudioBufferTo48kInt16(rawBuf, {
         format: cfg.format,
         sampleRate: cfg.sampleRate,
@@ -296,7 +334,7 @@ export async function synthesizeTtsPcm48k(text, { moodStyle, configOverride } = 
         headers.Authorization = `Bearer ${cfg.apiKey}`;
       }
 
-      const res = await fetchWithTimeout(
+      const fetched = await fetchWithTimeout(
         cfg.baseUrl,
         {
           method: 'POST',
@@ -309,23 +347,30 @@ export async function synthesizeTtsPcm48k(text, { moodStyle, configOverride } = 
             format: cfg.format,
           }),
         },
-        cfg.timeoutMs
+        cfg.timeoutMs,
+        async (res) => {
+          if (!res.ok) {
+            const errText = await res.text().catch(() => '');
+            return { ok: false, status: res.status, errText };
+          }
+          const contentType = String(res.headers.get('content-type') || '').toLowerCase();
+          const rawBuf = await readResponseBufferWithLimit(res);
+          return { ok: true, contentType, rawBuf };
+        }
       );
-      if (!res.ok) {
-        const errText = await res.text().catch(() => '');
+      if (!fetched.ok) {
         return {
           ok: false,
           pcm: null,
-          reason: `http_${res.status}${errText ? `: ${errText.slice(0, 160)}` : ''}`,
+          reason: `http_${fetched.status}${fetched.errText ? `: ${fetched.errText.slice(0, 160)}` : ''}`,
           provider: cfg.provider,
         };
       }
 
-      const contentType = String(res.headers.get('content-type') || '').toLowerCase();
       let audioBuf;
       let effectiveSampleRate = cfg.sampleRate;
-      if (contentType.includes('application/json')) {
-        const json = await res.json();
+      if (fetched.contentType.includes('application/json')) {
+        const json = JSON.parse(fetched.rawBuf.toString('utf-8'));
         const b64Raw = json?.audio_base64 || json?.audio || json?.data;
         if (!b64Raw || typeof b64Raw !== 'string') {
           return {
@@ -342,7 +387,7 @@ export async function synthesizeTtsPcm48k(text, { moodStyle, configOverride } = 
           effectiveSampleRate = Math.round(jsonRate);
         }
       } else {
-        audioBuf = Buffer.from(await res.arrayBuffer());
+        audioBuf = fetched.rawBuf;
       }
 
       const pcm48k = decodeAudioBufferTo48kInt16(audioBuf, {

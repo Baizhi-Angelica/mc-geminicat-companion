@@ -65,7 +65,7 @@ export function attachEventChatter(bot, opts = {}) {
   let sawFiniteOwnerHealthMeta = false;
   let recentHurtTimes = [];
 
-  let weatherInitialized = false;
+  let weatherInitialized = Boolean(bot.entity);
   let prevRaining = Boolean(bot.isRaining);
   let prevThunder = (bot.thunderState ?? 0) > 0;
 
@@ -265,6 +265,7 @@ export function attachEventChatter(bot, opts = {}) {
     return tryEmitChatter('owner_death', {
       probability: 1.0,
       cooldownMs: 60000,
+      globalCooldownMs: 0,
       ignoreFleeDedup: true,
     });
   }
