@@ -2494,7 +2494,13 @@ export async function depositMacro(bot, { radius = 24, baseState, signal } = {})
   }
 
   console.log(`[Macro:store] 已存入共享箱子 ${depositedTypes} 类共 ${depositedTotal} 件物品`);
-  return { ok: depositedTotal > 0, depositedTypes, deposited: depositedTotal, byCategory: depositedByCategory };
+  return {
+    ok: depositedTotal > 0,
+    ...(depositedTotal > 0 ? {} : { reason: 'nothing_to_store' }),
+    depositedTypes,
+    deposited: depositedTotal,
+    byCategory: depositedByCategory,
+  };
 }
 
 /** 自主设置家 (/sethome) 并持久化记录基地坐标 */
@@ -3209,6 +3215,17 @@ export function followMacro(bot, username, range = 2, opts = {}) {
     }
 
     if (!liveTarget?.position) {
+      const stillOnline =
+        username &&
+        (Boolean(bot.players?.[username]) ||
+          Object.values(bot.players ?? {}).some(
+            (p) => p?.username && p.username.toLowerCase() === String(username).toLowerCase()
+          ));
+      if (stillOnline) {
+        clearFollowControls(bot);
+        bot.pathfinder?.setGoal(null);
+        return;
+      }
       stopFollowMacro(bot);
       bot.pathfinder?.setGoal(null);
       return;

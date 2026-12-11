@@ -48,6 +48,7 @@ export function createRestCycleManager({
   function isResting(now = nowFn()) {
     if (!resting) return false;
     if (now >= restUntil) {
+      finishRest(now);
       return false;
     }
     return true;
@@ -76,7 +77,7 @@ export function createRestCycleManager({
    */
   function shouldTriggerRest({ isFollowing = false, isGuardMode = false, isFlying = false, now = nowFn() } = {}) {
     if (!checkEnabled()) return false;
-    if (resting || restTransitioning) return false;
+    if (isResting(now) || restTransitioning) return false;
     if (isFollowing || isGuardMode || isFlying) return false;
     if (!workStartedAt) {
       workStartedAt = now;
