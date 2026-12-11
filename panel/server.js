@@ -6,7 +6,7 @@ import fs from 'node:fs';
 import http from 'node:http';
 import net from 'node:net';
 import path from 'node:path';
-import { spawn } from 'node:child_process';
+import { spawn, execFile, execFileSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 import { testProviderConnection, getConfiguredBackupProviders } from '../bot/src/plannerBridge.js';
 import { getPublicTtsStatus } from '../bot/src/ttsProvider.js';
@@ -301,6 +301,330 @@ function runPsScriptDetached(scriptPath) {
     ['-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', scriptPath],
     { detached: true, stdio: 'ignore', windowsHide: false }
   ).unref();
+}
+
+function readPaperRconConfig() {
+  const cfg = { host: '127.0.0.1', port: 25575, password: 'mc_local_stop_2026' };
+  const candidates = [
+    path.join(PROJECT_ROOT, 'paper_server_1.21.11', 'server.properties'),
+    path.join(COMPANION_ROOT, 'paper_server_1.21.11', 'server.properties'),
+  ];
+  for (const propPath of candidates) {
+    if (!fs.existsSync(propPath)) continue;
+    try {
+      const text = fs.readFileSync(propPath, 'utf-8');
+      for (const rawLine of text.split(/\r?\n/)) {
+        const line = rawLine.trim();
+        if (line.startsWith('rcon.port=')) {
+          const n = Number(line.slice('rcon.port='.length).trim());
+          if (Number.isInteger(n) && n > 0 && n <= 65535) cfg.port = n;
+        } else if (line.startsWith('rcon.password=')) {
+          const pw = line.slice('rcon.password='.length).trim();
+          if (pw) cfg.password = pw;
+        }
+      }
+      break;
+    } catch {
+      // fallback to defaults
+    }
+  }
+  return cfg;
+}
+
+function buildRconPacket(reqId, reqType, payload) {
+  const payloadBuf = Buffer.from(String(payload || ''), 'utf-8');
+  const bodyLen = 4 + 4 + payloadBuf.length + 2;
+  const buf = Buffer.alloc(4 + bodyLen);
+  buf.writeInt32LE(bodyLen, 0);
+  buf.writeInt32LE(reqId, 4);
+  buf.writeInt32LE(reqType, 8);
+  payloadBuf.copy(buf, 12);
+  buf.writeUInt16LE(0, 12 + payloadBuf.length);
+  return buf;
+}
+
+function sendPaperRconShutdown({ host, port, password, timeoutMs = 4500 } = {}) {
+  return new Promise((resolve) => {
+    const sock = new net.Socket();
+    let settled = false;
+    let stage = 'auth';
+    const finish = (ok, detail = '') => {
+      if (settled) return;
+      settled = true;
+      try { sock.destroy(); } catch {}
+      resolve({ ok, detail });
+    };
+    sock.setTimeout(timeoutMs);
+    sock.once('timeout', () => finish(stage === 'stop', stage === 'stop' ? 'stop_sent_timeout' : 'rcon_timeout'));
+    sock.once('error', (err) => finish(stage === 'stop', err?.message || 'rcon_error'));
+    sock.once('close', () => finish(stage === 'stop', 'rcon_closed'));
+
+    sock.connect(port, host, () => {
+      sock.write(buildRconPacket(1, 3, password));
+    });
+
+    sock.on('data', () => {
+      if (stage === 'auth') {
+        stage = 'save';
+        sock.write(buildRconPacket(2, 2, 'save-all'));
+        setTimeout(() => {
+          if (settled) return;
+          stage = 'stop';
+          try {
+            sock.write(buildRconPacket(3, 2, 'stop'));
+          } catch {}
+          setTimeout(() => finish(true, 'save_all_and_stop_sent'), 700);
+        }, 850);
+      }
+    });
+  });
+}
+
+function killPidBestEffort(pid) {
+  const num = Number(pid);
+  if (!Number.isInteger(num) || num <= 0 || num === process.pid) return Promise.resolve(false);
+  if (process.platform === 'win32') {
+    return new Promise((resolve) => {
+      execFile('taskkill', ['/PID', String(num), '/T', '/F'], { windowsHide: true, timeout: 4000 }, (err) => {
+        resolve(!err);
+      });
+    });
+  }
+  try {
+    process.kill(num, 'SIGTERM');
+    return Promise.resolve(true);
+  } catch {
+    return Promise.resolve(false);
+  }
+}
+
+function runStopPsScriptAwait(scriptPath, timeoutMs = 20000) {
+  if (process.platform !== 'win32' || !fs.existsSync(scriptPath)) {
+    return Promise.resolve({ ran: false });
+  }
+  return new Promise((resolve) => {
+    execFile(
+      'powershell.exe',
+      ['-NoProfile', '-ExecutionPolicy', 'Bypass', '-WindowStyle', 'Hidden', '-File', scriptPath],
+      { cwd: PROJECT_ROOT, windowsHide: true, timeout: timeoutMs },
+      (err) => resolve({ ran: true, ok: !err, error: err?.message || null })
+    );
+  });
+}
+
+async function stopStackSafely() {
+  const rconCfg = readPaperRconConfig();
+  const rconRes = await sendPaperRconShutdown(rconCfg);
+
+  // 清理 running_pids.json 中记录的 Bot / Gatekeeper / Paper 进程
+  const killedPids = [];
+  const pidFile = path.join(PROJECT_ROOT, 'data', 'running_pids.json');
+  const pidsData = readJsonFileSafe(pidFile, null);
+  if (pidsData && typeof pidsData === 'object') {
+    for (const key of ['bot', 'gatekeeper']) {
+      if (pidsData[key]) {
+        const ok = await killPidBestEffort(pidsData[key]);
+        if (ok) killedPids.push(`${key}:${pidsData[key]}`);
+      }
+    }
+  }
+
+  // 在 Windows 上同步等待 stop_everything.ps1 扫尾（若 Paper 尚未停稳则等待 RCON 存档后关闭）
+  const psRes = await runStopPsScriptAwait(path.join(PROJECT_ROOT, 'stop_everything.ps1'), 18000);
+
+  // 兜底检查 Paper PID
+  if (pidsData?.paper) {
+    const paperStillUp = await checkTcpPort('127.0.0.1', 25565, 350);
+    if (paperStillUp) {
+      await killPidBestEffort(pidsData.paper);
+    }
+  }
+  try {
+    if (fs.existsSync(pidFile)) fs.unlinkSync(pidFile);
+  } catch {}
+
+  return {
+    ok: true,
+    rconSent: rconRes.ok,
+    rconDetail: rconRes.detail,
+    killedPids,
+    psRan: psRes.ran,
+  };
+}
+
+let cachedVersionCheck = null;
+let cachedVersionCheckAt = 0;
+
+function readLocalGitInfo() {
+  const runGit = (args) => {
+    try {
+      return execFileSync('git', args, { cwd: PROJECT_ROOT, encoding: 'utf-8', timeout: 3000 }).trim();
+    } catch {
+      return '';
+    }
+  };
+  const localCommit = runGit(['rev-parse', 'HEAD']);
+  const localBranch = runGit(['rev-parse', '--abbrev-ref', 'HEAD']) || 'main';
+  const localDate = runGit(['log', '-1', '--format=%cI']);
+  const localMessage = runGit(['log', '-1', '--format=%s']);
+  const remoteUrlRaw = runGit(['remote', 'get-url', 'origin']);
+  let repoSlug = 'Baizhi-Angelica/mc-geminicat-companion';
+  const slugMatch = remoteUrlRaw.match(/github\.com[:/]([^/]+\/[^/.]+?)(?:\.git)?$/i);
+  if (slugMatch) repoSlug = slugMatch[1];
+
+  return {
+    localCommit,
+    localShort: localCommit ? localCommit.slice(0, 7) : 'unknown',
+    localBranch,
+    localDate,
+    localMessage,
+    repoSlug,
+    repoUrl: `https://github.com/${repoSlug}`,
+  };
+}
+
+function buildAgentUpdatePrompt(info) {
+  const repoPath = PROJECT_ROOT;
+  const changesText = Array.isArray(info.recentCommits) && info.recentCommits.length
+    ? info.recentCommits.map((c, idx) => `   ${idx + 1}. [${c.short}] ${c.message}`).join('\n')
+    : `   - [${info.remoteShort || 'latest'}] ${info.remoteMessage || 'GitHub main 最新更新'}`;
+
+  return [
+    '你是一个严谨的本地项目更新助手。请严格按照下面 7 个步骤，按顺序逐条执行命令，将我的 Minecraft AI 伙伴项目（mc-geminicat-companion）更新到 GitHub 最新版本。',
+    '',
+    '【项目信息】',
+    `- 本地仓库路径：${repoPath}`,
+    `- GitHub 仓库：${info.repoUrl}`,
+    `- 当前本地版本：${info.localShort}（分支：${info.localBranch}）`,
+    `- GitHub 最新版本：${info.remoteShort || 'main 最新'}（落后 ${info.behindBy ?? '未知'} 个提交）`,
+    '- 本次主要更新内容：',
+    changesText,
+    '',
+    '【严禁事项（红线，务必遵守）】',
+    '1. 绝对不要修改、覆盖或删除 `.env`、`data/`、`models/`、`paper_server_1.21.11/world*`、`开玩点这里/`。',
+    '2. 绝对不要自己手动重写或删改源码文件，只允许通过 `git pull` 拉取官方最新代码。',
+    '3. 每一步命令必须等上一步成功后再执行；如果任意一步报错，立刻停止并把完整报错原样发给我，不要盲目重试或强行 `git reset --hard`。',
+    '',
+    '【必须严格按顺序执行的 7 个步骤（Windows PowerShell）】',
+    '',
+    '步骤 1：进入项目目录并确认路径正确',
+    `cd "${repoPath}"`,
+    'pwd',
+    '',
+    '步骤 2：先安全停止正在运行的私服、Gatekeeper 与猫猫 Bot（防止文件占用）',
+    'powershell -NoProfile -ExecutionPolicy Bypass -File .\stop_everything.ps1',
+    '',
+    '步骤 3：检查本地是否有未提交改动；如果有，先暂存备份（绝不丢数据）',
+    'git status --short',
+    '# 如果上面有输出改动文件，先执行下面这句；如果输出为空则跳过：',
+    'git stash push -u -m "auto-backup-before-update"',
+    '',
+    '步骤 4：拉取 GitHub main 分支最新代码',
+    'git fetch origin main',
+    'git checkout main',
+    'git pull --ff-only origin main',
+    'git rev-parse --short HEAD',
+    '# 确认最后一行输出的短提交号与 GitHub 最新版本一致。',
+    '',
+    '步骤 5：更新 Bot 与控制面板所需的 Node.js 依赖（如有新增依赖）',
+    'cd bot',
+    'npm install',
+    'cd ..',
+    '',
+    '步骤 6：重新编译 Paper 服务端插件 GeminiVillageWand.jar（仅当 paper_server_1.21.11 目录存在时执行）',
+    'if (Test-Path ".\paper_server_1.21.11") { powershell -NoProfile -ExecutionPolicy Bypass -File .\paper_plugin_wand\build_plugin.ps1 }',
+    '',
+    '步骤 7：做最基本的语法自检并向我汇报完成',
+    'node --check bot/src/index.js',
+    'node --check panel/server.js',
+    '',
+    '【完成后请按下面格式回复我】',
+    '- 更新前版本 -> 更新后版本（7 位提交号）',
+    '- 依赖与插件编译结果（成功 / 跳过）',
+    '- 提醒我双击 `0_GeminiCat控制面板.bat` 并点击「▶ 一键启动全部」即可体验新版本。',
+  ].join('\n');
+}
+
+async function checkGithubVersion(force = false) {
+  const now = Date.now();
+  if (!force && cachedVersionCheck && now - cachedVersionCheckAt < 5 * 60 * 1000) {
+    return cachedVersionCheck;
+  }
+
+  const local = readLocalGitInfo();
+  const result = {
+    ok: true,
+    checkedAt: new Date(now).toISOString(),
+    ...local,
+    remoteCommit: '',
+    remoteShort: '',
+    remoteDate: '',
+    remoteMessage: '',
+    remoteUrl: `${local.repoUrl}/commits/main`,
+    upToDate: null,
+    updateAvailable: false,
+    behindBy: 0,
+    recentCommits: [],
+    error: '',
+  };
+
+  try {
+    const ghHeaders = {
+      Accept: 'application/vnd.github+json',
+      'User-Agent': 'GeminiCat-ControlPanel',
+    };
+    const latest = await fetchJsonSafe(
+      `https://api.github.com/repos/${local.repoSlug}/commits/main`,
+      { headers: ghHeaders },
+      5500
+    );
+    if (!latest || !latest.sha) {
+      result.error = '暂时无法连接 GitHub API（可稍后重试或检查本机网络/代理）';
+    } else {
+      result.remoteCommit = latest.sha;
+      result.remoteShort = latest.sha.slice(0, 7);
+      result.remoteDate = latest.commit?.committer?.date || latest.commit?.author?.date || '';
+      result.remoteMessage = String(latest.commit?.message || '').split(/\r?\n/)[0].trim();
+      result.remoteUrl = latest.html_url || `${local.repoUrl}/commits/main`;
+
+      if (local.localCommit && local.localCommit === latest.sha) {
+        result.upToDate = true;
+        result.updateAvailable = false;
+        result.behindBy = 0;
+      } else if (local.localCommit) {
+        const cmp = await fetchJsonSafe(
+          `https://api.github.com/repos/${local.repoSlug}/compare/${local.localCommit}...main`,
+          { headers: ghHeaders },
+          5500
+        );
+        if (cmp && typeof cmp.ahead_by === 'number') {
+          result.behindBy = cmp.ahead_by;
+          result.upToDate = cmp.ahead_by === 0;
+          result.updateAvailable = cmp.ahead_by > 0;
+          if (Array.isArray(cmp.commits)) {
+            result.recentCommits = cmp.commits
+              .slice(-6)
+              .reverse()
+              .map((c) => ({
+                short: String(c.sha || '').slice(0, 7),
+                message: String(c.commit?.message || '').split(/\r?\n/)[0].trim(),
+              }));
+          }
+        } else {
+          result.upToDate = false;
+          result.updateAvailable = true;
+          result.behindBy = 1;
+        }
+      }
+    }
+  } catch (err) {
+    result.error = err?.message || '检查更新失败';
+  }
+
+  result.updatePrompt = buildAgentUpdatePrompt(result);
+  cachedVersionCheck = result;
+  cachedVersionCheckAt = now;
+  return result;
 }
 
 function readBody(req) {
@@ -754,6 +1078,14 @@ const server = http.createServer(async (req, res) => {
     return;
   }
 
+  if (req.method === 'GET' && urlPath === '/api/version_check') {
+    const force = parsedUrl.searchParams.get('force') === '1';
+    const info = await checkGithubVersion(force);
+    res.writeHead(200);
+    res.end(JSON.stringify(info));
+    return;
+  }
+
   if (req.method === 'POST' && urlPath === '/api/control') {
     const body = await readBody(req);
 
@@ -765,9 +1097,21 @@ const server = http.createServer(async (req, res) => {
     }
 
     if (body.action === 'stop_stack') {
-      runPsScriptDetached(path.join(PROJECT_ROOT, 'stop_everything.ps1'));
+      const exitPanel = body.exitPanel !== false;
+      const stopRes = await stopStackSafely();
+      const msg = exitPanel
+        ? '已安全存档并关闭私服、Gatekeeper 与猫猫 Bot，控制面板即将退出！'
+        : '已安全存档并关闭私服、Gatekeeper 与猫猫 Bot！';
       res.writeHead(200);
-      res.end(JSON.stringify({ ok: true, message: '已触发安全存档并关闭全部服务！' }));
+      res.end(JSON.stringify({ ok: true, exitingPanel: exitPanel, ...stopRes, message: msg }));
+      if (exitPanel) {
+        setTimeout(() => {
+          try {
+            server.close(() => process.exit(0));
+          } catch {}
+          setTimeout(() => process.exit(0), 600);
+        }, 1200);
+      }
       return;
     }
 

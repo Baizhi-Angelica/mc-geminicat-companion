@@ -93,6 +93,7 @@ import java.nio.file.Files;
 import java.time.Duration;
 import java.time.Instant;
 import java.util.ArrayList;
+import java.util.EnumMap;
 import java.util.HashSet;
 import java.util.LinkedHashMap;
 import java.util.List;
@@ -213,6 +214,8 @@ public final class GeminiVillageWandPlugin extends JavaPlugin implements Listene
     private BukkitTask creeperRepelTask;
     private BukkitTask shopRestockTask;
     private int sleepSyncTickCounter = 0;
+    private int armorHideTickCounter = 0;
+    private volatile boolean hideBotArmor = true;
 
     private volatile List<BlueprintSummary> cachedCatalog = defaultCatalog();
     private volatile long catalogFetchedAtMs = 0L;
@@ -312,6 +315,9 @@ public final class GeminiVillageWandPlugin extends JavaPlugin implements Listene
         }
         if ("geminicat_skin".equals(cmdName)) {
             return handleGeminiCatSkinCommand(sender, args);
+        }
+        if ("geminicat_hidearmor".equals(cmdName)) {
+            return handleGeminiCatHideArmorCommand(sender, args);
         }
         if (!(sender instanceof Player player)) {
             sender.sendMessage("Only players can use /wand.");
@@ -562,6 +568,75 @@ public final class GeminiVillageWandPlugin extends JavaPlugin implements Listene
         } catch (Exception e) {
             getLogger().warning("CPM reflection setSkin failed: " + e.getMessage());
             return false;
+        }
+    }
+
+    private boolean handleGeminiCatHideArmorCommand(CommandSender sender, String[] args) {
+        if (args.length >= 1) {
+            String flag = args[0].trim().toLowerCase(Locale.ROOT);
+            if ("on".equals(flag) || "true".equals(flag) || "hide".equals(flag)) {
+                hideBotArmor = true;
+            } else if ("off".equals(flag) || "false".equals(flag) || "show".equals(flag)) {
+                hideBotArmor = false;
+            }
+        }
+        Player botPlayer = findOnlineBotPlayer();
+        if (botPlayer != null && botPlayer.isOnline()) {
+            syncBotHiddenArmor(botPlayer, true);
+        }
+        sender.sendMessage("§d[GeminiCat] 猫猫护甲外观隐藏状态: " + (hideBotArmor ? "§a已隐藏（保留全部真实护甲属性）" : "§e已显示"));
+        return true;
+    }
+
+    /**
+     * 对其他在线玩家隐藏 GeminiCat 的四件护甲外观渲染（保留全部真实护甲防御与附魔；鞘翅飞行时保留鞘翅可见）。
+     * 使用 Paper 原生 Player#sendEquipmentChange，无需 ProtocolLib。
+     */
+    private void syncBotHiddenArmor(Player botPlayer, boolean forceRestoreWhenOff) {
+        if (botPlayer == null || !botPlayer.isOnline() || botPlayer.isDead()) {
+            return;
+        }
+        if (!hideBotArmor && !forceRestoreWhenOff) {
+            return;
+        }
+        World botWorld = botPlayer.getWorld();
+        Location botLoc = botPlayer.getLocation();
+        ItemStack air = new ItemStack(Material.AIR);
+        Map<EquipmentSlot, ItemStack> packetMap = new EnumMap<>(EquipmentSlot.class);
+
+        if (hideBotArmor) {
+            packetMap.put(EquipmentSlot.HEAD, air);
+            ItemStack chest = botPlayer.getInventory().getChestplate();
+            if (chest != null && chest.getType() == Material.ELYTRA) {
+                packetMap.put(EquipmentSlot.CHEST, chest);
+            } else {
+                packetMap.put(EquipmentSlot.CHEST, air);
+            }
+            packetMap.put(EquipmentSlot.LEGS, air);
+            packetMap.put(EquipmentSlot.FEET, air);
+        } else {
+            ItemStack head = botPlayer.getInventory().getHelmet();
+            ItemStack chest = botPlayer.getInventory().getChestplate();
+            ItemStack legs = botPlayer.getInventory().getLeggings();
+            ItemStack feet = botPlayer.getInventory().getBoots();
+            packetMap.put(EquipmentSlot.HEAD, head != null ? head : air);
+            packetMap.put(EquipmentSlot.CHEST, chest != null ? chest : air);
+            packetMap.put(EquipmentSlot.LEGS, legs != null ? legs : air);
+            packetMap.put(EquipmentSlot.FEET, feet != null ? feet : air);
+        }
+
+        double maxRangeSq = 96.0 * 96.0;
+        for (Player viewer : botWorld.getPlayers()) {
+            if (!viewer.isOnline() || viewer.getUniqueId().equals(botPlayer.getUniqueId())) {
+                continue;
+            }
+            if (viewer.getLocation().distanceSquared(botLoc) > maxRangeSq) {
+                continue;
+            }
+            try {
+                viewer.sendEquipmentChange(botPlayer, packetMap);
+            } catch (Exception ignored) {
+            }
         }
     }
 
@@ -2406,6 +2481,10 @@ public final class GeminiVillageWandPlugin extends JavaPlugin implements Listene
         Player botPlayer = findOnlineBotPlayer();
         if (botPlayer == null || !botPlayer.isOnline() || botPlayer.isDead()) {
             return;
+        }
+        if (hideBotArmor && ++armorHideTickCounter >= 2) {
+            armorHideTickCounter = 0;
+            syncBotHiddenArmor(botPlayer, false);
         }
         Location botLoc = botPlayer.getLocation();
         double maxDistSq = CREEPER_REPEL_RADIUS * CREEPER_REPEL_RADIUS;
