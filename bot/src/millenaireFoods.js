@@ -143,7 +143,7 @@ export function matchFoodByQuery(query = '', culture = '') {
   return pickWeightedRandomFood(catalog);
 }
 
-function isMillenaireFoodItem(item, food, preSlotCounts) {
+function isMillenaireFoodItem(item, food, preSlotCounts = null) {
   if (!item || item.name !== 'cooked_beef') return false;
   if (hasCustomDataFlag(item, 'mill_food') || hasCustomDataFlag(item, food.id)) {
     return true;
@@ -158,8 +158,11 @@ function isMillenaireFoodItem(item, food, preSlotCounts) {
       return true;
     }
   }
-  const prevCount = preSlotCounts.get(item.slot) || 0;
-  return item.count > prevCount;
+  if (preSlotCounts instanceof Map) {
+    const prevCount = preSlotCounts.get(item.slot) || 0;
+    return item.count > prevCount;
+  }
+  return false;
 }
 
 function resolveOwnerTarget(bot, ownerName) {
@@ -263,16 +266,15 @@ export async function giftMillenaireFood(
   const clearDuplicateBotFood = () => {
     try {
       let clearedSlots = 0;
-      for (const it of foodItems) {
-        const prevCount = preSlotCounts.get(it.slot) || 0;
-        if (prevCount === 0 && typeof it.slot === 'number') {
-          if (it.slot >= 36 && it.slot <= 44) {
-            bot.chat(`/minecraft:item replace entity ${bot.username} hotbar.${it.slot - 36} with minecraft:air`);
-            clearedSlots += 1;
-          } else if (it.slot >= 9 && it.slot <= 35) {
-            bot.chat(`/minecraft:item replace entity ${bot.username} inventory.${it.slot - 9} with minecraft:air`);
-            clearedSlots += 1;
-          }
+      const liveFoodItems = (bot.inventory?.items?.() ?? []).filter((it) => isMillenaireFoodItem(it, food));
+      for (const it of liveFoodItems) {
+        if (typeof it.slot !== 'number') continue;
+        if (it.slot >= 36 && it.slot <= 44) {
+          bot.chat(`/minecraft:item replace entity ${bot.username} hotbar.${it.slot - 36} with minecraft:air`);
+          clearedSlots += 1;
+        } else if (it.slot >= 9 && it.slot <= 35) {
+          bot.chat(`/minecraft:item replace entity ${bot.username} inventory.${it.slot - 9} with minecraft:air`);
+          clearedSlots += 1;
         }
       }
       if (clearedSlots === 0) {
@@ -369,7 +371,8 @@ export async function giftMillenaireFood(
         if (tossList.length > 1) {
           await sleepWithAbort(160, signal);
         }
-      } catch {
+      } catch (err) {
+        if (err?.name === 'AbortError' || signal?.aborted) throw err;
         // ignore transient toss race
       }
     }

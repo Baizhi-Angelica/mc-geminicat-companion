@@ -392,7 +392,7 @@ function startBotSession() {
     const id = setTimeout(() => {
       sessionTimeouts.delete(id);
       if (sessionEnded || shuttingDown) return;
-      Promise.resolve(fn()).catch((err) => {
+      Promise.resolve().then(fn).catch((err) => {
         console.warn('[SessionTimer] callback error:', err?.message || err);
       });
     }, delayMs);
@@ -2006,11 +2006,15 @@ function startBotSession() {
     try {
       const reg = bot.registry?.blocksByName;
       if (!reg) return;
-      let chests = [];
-      if (featureFlags.sharedChestEnabled) {
-        const chestIds = ['chest', 'barrel'].map((n) => reg[n]?.id).filter((id) => id !== undefined);
-        chests = chestIds.length ? bot.findBlocks({ matching: chestIds, maxDistance: 18, count: 6 }) : [];
+      const needAutoSethome = Boolean(featureFlags.autoSethome && !baseState.getHome());
+      const chestIds = (featureFlags.sharedChestEnabled || needAutoSethome)
+        ? ['chest', 'barrel'].map((n) => reg[n]?.id).filter((id) => id !== undefined)
+        : [];
+      const chests = chestIds.length
+        ? bot.findBlocks({ matching: chestIds, maxDistance: 18, count: 6 })
+        : [];
 
+      if (featureFlags.sharedChestEnabled) {
         let foundBrandNewChest = false;
         for (const cp of chests) {
           if (millenaireBuilder?.isTempChestPos?.(cp)) continue;
@@ -2027,7 +2031,7 @@ function startBotSession() {
       }
 
       // 如果还没设过家，且周围已经出现了床，或同时出现了箱子 + 工作台/熔炉 -> 自动设家！
-      if (featureFlags.autoSethome && !baseState.getHome()) {
+      if (needAutoSethome) {
         const bedIds = Object.values(reg)
           .filter((b) => b && typeof b.name === 'string' && b.name.endsWith('_bed') && Number.isInteger(b.id))
           .map((b) => b.id);

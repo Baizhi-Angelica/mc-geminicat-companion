@@ -2359,7 +2359,9 @@ public final class GeminiVillageWandPlugin extends JavaPlugin implements Listene
             JsonArray arr = null;
             if (root.isJsonArray()) {
                 arr = root.getAsJsonArray();
-            } else if (root.isJsonObject() && root.getAsJsonObject().has("blueprints")) {
+            } else if (root.isJsonObject()
+                    && hasNonNull(root.getAsJsonObject(), "blueprints")
+                    && root.getAsJsonObject().get("blueprints").isJsonArray()) {
                 arr = root.getAsJsonObject().getAsJsonArray("blueprints");
             }
             if (arr == null) {
@@ -2369,26 +2371,30 @@ public final class GeminiVillageWandPlugin extends JavaPlugin implements Listene
                 if (!el.isJsonObject()) {
                     continue;
                 }
-                JsonObject o = el.getAsJsonObject();
-                String id = o.has("id") ? o.get("id").getAsString() : "";
-                String name = o.has("name") ? o.get("name").getAsString() : id;
-                String culture = o.has("culture") ? o.get("culture").getAsString() : "norman";
-                String icon = o.has("icon") ? o.get("icon").getAsString() : "OAK_PLANKS";
-                int w = o.has("width") ? o.get("width").getAsInt() : 9;
-                int h = o.has("height") ? o.get("height").getAsInt() : 7;
-                int d = o.has("depth") ? o.get("depth").getAsInt() : 9;
-                int ori = o.has("building_orientation")
-                        ? o.get("building_orientation").getAsInt()
-                        : (o.has("orientation") ? o.get("orientation").getAsInt() : 0);
-                int groundLevel = o.has("ground_level") ? o.get("ground_level").getAsInt() : -1;
-                String category = o.has("category") ? o.get("category").getAsString() : "";
-                String shop = o.has("shop") ? o.get("shop").getAsString() : "";
-                String shopSummary = o.has("shopSummary") ? o.get("shopSummary").getAsString() : "";
-                int levels = o.has("levels") && o.get("levels").isJsonArray()
-                        ? o.getAsJsonArray("levels").size()
-                        : (o.has("levelsCount") ? o.get("levelsCount").getAsInt() : 1);
-                if (!id.isEmpty()) {
-                    out.add(new BlueprintSummary(id, name, culture, icon, w, h, d, levels, ori, groundLevel, category, shop, shopSummary));
+                try {
+                    JsonObject o = el.getAsJsonObject();
+                    String id = hasNonNull(o, "id") ? o.get("id").getAsString() : "";
+                    String name = hasNonNull(o, "name") ? o.get("name").getAsString() : id;
+                    String culture = hasNonNull(o, "culture") ? o.get("culture").getAsString() : "norman";
+                    String icon = hasNonNull(o, "icon") ? o.get("icon").getAsString() : "OAK_PLANKS";
+                    int w = hasNonNull(o, "width") ? o.get("width").getAsInt() : 9;
+                    int h = hasNonNull(o, "height") ? o.get("height").getAsInt() : 7;
+                    int d = hasNonNull(o, "depth") ? o.get("depth").getAsInt() : 9;
+                    int ori = hasNonNull(o, "building_orientation")
+                            ? o.get("building_orientation").getAsInt()
+                            : (hasNonNull(o, "orientation") ? o.get("orientation").getAsInt() : 0);
+                    int groundLevel = hasNonNull(o, "ground_level") ? o.get("ground_level").getAsInt() : -1;
+                    String category = hasNonNull(o, "category") ? o.get("category").getAsString() : "";
+                    String shop = hasNonNull(o, "shop") ? o.get("shop").getAsString() : "";
+                    String shopSummary = hasNonNull(o, "shopSummary") ? o.get("shopSummary").getAsString() : "";
+                    int levels = hasNonNull(o, "levels") && o.get("levels").isJsonArray()
+                            ? o.getAsJsonArray("levels").size()
+                            : (hasNonNull(o, "levelsCount") ? o.get("levelsCount").getAsInt() : 1);
+                    if (!id.isEmpty()) {
+                        out.add(new BlueprintSummary(id, name, culture, icon, w, h, d, levels, ori, groundLevel, category, shop, shopSummary));
+                    }
+                } catch (Exception entryEx) {
+                    getLogger().warning("Skipping malformed catalog blueprint entry: " + entryEx.getMessage());
                 }
             }
         } catch (Exception ignored) {
@@ -4152,37 +4158,41 @@ public final class GeminiVillageWandPlugin extends JavaPlugin implements Listene
                 if (!el.isJsonObject()) {
                     continue;
                 }
-                JsonObject obj = el.getAsJsonObject();
-                String id = obj.has("id") ? obj.get("id").getAsString().trim().toLowerCase(Locale.ROOT) : "";
-                if (id.isEmpty()) {
-                    continue;
-                }
-                String zhName = obj.has("zhName") ? obj.get("zhName").getAsString().trim() : id;
-                String culture = obj.has("culture") ? obj.get("culture").getAsString().trim() : "norman";
-                String kind = obj.has("kind") ? obj.get("kind").getAsString().trim() : "food";
-                int nutrition = obj.has("nutrition") ? obj.get("nutrition").getAsInt() : 6;
-                float saturation = obj.has("saturation") ? obj.get("saturation").getAsFloat() : 8.0f;
-                int maxUses = obj.has("maxUses") ? Math.max(1, obj.get("maxUses").getAsInt()) : 1;
-                boolean alcoholic = obj.has("alcoholic") && obj.get("alcoholic").getAsBoolean();
-                String description = obj.has("description") ? obj.get("description").getAsString().trim() : "";
-                List<FoodEffectDef> effects = new ArrayList<>();
-                if (obj.has("effects") && obj.get("effects").isJsonArray()) {
-                    for (JsonElement effEl : obj.getAsJsonArray("effects")) {
-                        if (!effEl.isJsonObject()) {
-                            continue;
-                        }
-                        JsonObject effObj = effEl.getAsJsonObject();
-                        String type = effObj.has("type") ? effObj.get("type").getAsString().trim() : "";
-                        int durationTicks = effObj.has("durationTicks") ? effObj.get("durationTicks").getAsInt() : 200;
-                        int amplifier = effObj.has("amplifier") ? effObj.get("amplifier").getAsInt() : 0;
-                        if (!type.isEmpty()) {
-                            effects.add(new FoodEffectDef(type, durationTicks, amplifier));
+                try {
+                    JsonObject obj = el.getAsJsonObject();
+                    String id = hasNonNull(obj, "id") ? obj.get("id").getAsString().trim().toLowerCase(Locale.ROOT) : "";
+                    if (id.isEmpty()) {
+                        continue;
+                    }
+                    String zhName = hasNonNull(obj, "zhName") ? obj.get("zhName").getAsString().trim() : id;
+                    String culture = hasNonNull(obj, "culture") ? obj.get("culture").getAsString().trim() : "norman";
+                    String kind = hasNonNull(obj, "kind") ? obj.get("kind").getAsString().trim() : "food";
+                    int nutrition = hasNonNull(obj, "nutrition") ? obj.get("nutrition").getAsInt() : 6;
+                    float saturation = hasNonNull(obj, "saturation") ? obj.get("saturation").getAsFloat() : 8.0f;
+                    int maxUses = hasNonNull(obj, "maxUses") ? Math.max(1, obj.get("maxUses").getAsInt()) : 1;
+                    boolean alcoholic = hasNonNull(obj, "alcoholic") && obj.get("alcoholic").getAsBoolean();
+                    String description = hasNonNull(obj, "description") ? obj.get("description").getAsString().trim() : "";
+                    List<FoodEffectDef> effects = new ArrayList<>();
+                    if (hasNonNull(obj, "effects") && obj.get("effects").isJsonArray()) {
+                        for (JsonElement effEl : obj.getAsJsonArray("effects")) {
+                            if (!effEl.isJsonObject()) {
+                                continue;
+                            }
+                            JsonObject effObj = effEl.getAsJsonObject();
+                            String type = hasNonNull(effObj, "type") ? effObj.get("type").getAsString().trim() : "";
+                            int durationTicks = hasNonNull(effObj, "durationTicks") ? effObj.get("durationTicks").getAsInt() : 200;
+                            int amplifier = hasNonNull(effObj, "amplifier") ? effObj.get("amplifier").getAsInt() : 0;
+                            if (!type.isEmpty()) {
+                                effects.add(new FoodEffectDef(type, durationTicks, amplifier));
+                            }
                         }
                     }
+                    MillFoodDef def = new MillFoodDef(id, zhName, culture, kind, nutrition, saturation, maxUses, alcoholic, List.copyOf(effects), description);
+                    millFoodsById.put(id, def);
+                    millFoods.add(def);
+                } catch (Exception entryEx) {
+                    getLogger().warning("Skipping malformed millenaire food entry: " + entryEx.getMessage());
                 }
-                MillFoodDef def = new MillFoodDef(id, zhName, culture, kind, nutrition, saturation, maxUses, alcoholic, List.copyOf(effects), description);
-                millFoodsById.put(id, def);
-                millFoods.add(def);
             }
         } catch (Exception ex) {
             getLogger().warning("Failed to load millenaire_foods_registry.json: " + ex.getMessage());
@@ -4202,48 +4212,52 @@ public final class GeminiVillageWandPlugin extends JavaPlugin implements Listene
                 return;
             }
             JsonObject rootObj = root.getAsJsonObject();
-            if (!rootObj.has("items") || !rootObj.get("items").isJsonArray()) {
+            if (!hasNonNull(rootObj, "items") || !rootObj.get("items").isJsonArray()) {
                 return;
             }
             for (JsonElement el : rootObj.getAsJsonArray("items")) {
                 if (!el.isJsonObject()) {
                     continue;
                 }
-                JsonObject obj = el.getAsJsonObject();
-                String id = obj.has("id") ? obj.get("id").getAsString().trim().toLowerCase(Locale.ROOT) : "";
-                if (id.isEmpty()) {
-                    continue;
-                }
-                String zhName = obj.has("zhName") ? obj.get("zhName").getAsString().trim() : id;
-                String culture = obj.has("culture") ? obj.get("culture").getAsString().trim() : "norman";
-                String category = obj.has("category") ? obj.get("category").getAsString().trim() : "tool";
-                String slot = obj.has("slot") ? obj.get("slot").getAsString().trim() : "";
-                String matName = obj.has("material") ? obj.get("material").getAsString().trim().toUpperCase(Locale.ROOT) : "IRON_SWORD";
-                Material material = Material.matchMaterial(matName);
-                if (material == null) {
-                    material = Material.IRON_SWORD;
-                }
-                String equipmentAsset = obj.has("equipmentAsset") ? obj.get("equipmentAsset").getAsString().trim() : "";
-                String description = obj.has("description") ? obj.get("description").getAsString().trim() : "";
-                List<GearEnchantDef> enchants = new ArrayList<>();
-                if (obj.has("enchants") && obj.get("enchants").isJsonArray()) {
-                    for (JsonElement enchEl : obj.getAsJsonArray("enchants")) {
-                        if (!enchEl.isJsonObject()) {
-                            continue;
-                        }
-                        JsonObject enchObj = enchEl.getAsJsonObject();
-                        String type = enchObj.has("type") ? enchObj.get("type").getAsString().trim() : "";
-                        int level = enchObj.has("level") ? Math.max(1, enchObj.get("level").getAsInt()) : 1;
-                        if (!type.isEmpty()) {
-                            enchants.add(new GearEnchantDef(type, level));
+                try {
+                    JsonObject obj = el.getAsJsonObject();
+                    String id = hasNonNull(obj, "id") ? obj.get("id").getAsString().trim().toLowerCase(Locale.ROOT) : "";
+                    if (id.isEmpty()) {
+                        continue;
+                    }
+                    String zhName = hasNonNull(obj, "zhName") ? obj.get("zhName").getAsString().trim() : id;
+                    String culture = hasNonNull(obj, "culture") ? obj.get("culture").getAsString().trim() : "norman";
+                    String category = hasNonNull(obj, "category") ? obj.get("category").getAsString().trim() : "tool";
+                    String slot = hasNonNull(obj, "slot") ? obj.get("slot").getAsString().trim() : "";
+                    String matName = hasNonNull(obj, "material") ? obj.get("material").getAsString().trim().toUpperCase(Locale.ROOT) : "IRON_SWORD";
+                    Material material = Material.matchMaterial(matName);
+                    if (material == null) {
+                        material = Material.IRON_SWORD;
+                    }
+                    String equipmentAsset = hasNonNull(obj, "equipmentAsset") ? obj.get("equipmentAsset").getAsString().trim() : "";
+                    String description = hasNonNull(obj, "description") ? obj.get("description").getAsString().trim() : "";
+                    List<GearEnchantDef> enchants = new ArrayList<>();
+                    if (hasNonNull(obj, "enchants") && obj.get("enchants").isJsonArray()) {
+                        for (JsonElement enchEl : obj.getAsJsonArray("enchants")) {
+                            if (!enchEl.isJsonObject()) {
+                                continue;
+                            }
+                            JsonObject enchObj = enchEl.getAsJsonObject();
+                            String type = hasNonNull(enchObj, "type") ? enchObj.get("type").getAsString().trim() : "";
+                            int level = hasNonNull(enchObj, "level") ? Math.max(1, enchObj.get("level").getAsInt()) : 1;
+                            if (!type.isEmpty()) {
+                                enchants.add(new GearEnchantDef(type, level));
+                            }
                         }
                     }
+                    MillGearDef def = new MillGearDef(
+                            id, zhName, culture, category, slot, material, equipmentAsset, List.copyOf(enchants), description
+                    );
+                    millGearById.put(id, def);
+                    millGear.add(def);
+                } catch (Exception entryEx) {
+                    getLogger().warning("Skipping malformed millenaire gear entry: " + entryEx.getMessage());
                 }
-                MillGearDef def = new MillGearDef(
-                        id, zhName, culture, category, slot, material, equipmentAsset, List.copyOf(enchants), description
-                );
-                millGearById.put(id, def);
-                millGear.add(def);
             }
         } catch (Exception ex) {
             getLogger().warning("Failed to load millenaire_gear_registry.json: " + ex.getMessage());
@@ -4629,16 +4643,56 @@ public final class GeminiVillageWandPlugin extends JavaPlugin implements Listene
                 return;
             }
             JsonObject obj = rootEl.getAsJsonObject();
-            dragonSlain = obj.has("dragonSlain") && obj.get("dragonSlain").getAsBoolean();
-            dragonSlainAt = obj.has("dragonSlainAt") ? obj.get("dragonSlainAt").getAsString() : "";
-            dragonSlainBy = obj.has("dragonSlainBy") ? obj.get("dragonSlainBy").getAsString() : "";
-            notreDameWandGranted = obj.has("notreDameWandGranted") && obj.get("notreDameWandGranted").getAsBoolean();
-            notreDameWandGrantedTo = obj.has("notreDameWandGrantedTo") ? obj.get("notreDameWandGrantedTo").getAsString() : "";
-            notreDameWandToken = obj.has("notreDameWandToken") ? obj.get("notreDameWandToken").getAsString() : "";
-            notreDameWandConsumed = obj.has("notreDameWandConsumed") && obj.get("notreDameWandConsumed").getAsBoolean();
-            notreDameBuiltAt = obj.has("notreDameBuiltAt") ? obj.get("notreDameBuiltAt").getAsString() : "";
-            notreDameAnchor = obj.has("notreDameAnchor") ? obj.get("notreDameAnchor").getAsString() : "";
-            notreDamePendingGrant = obj.has("notreDamePendingGrant") && obj.get("notreDamePendingGrant").getAsBoolean();
+            try {
+                dragonSlain = hasNonNull(obj, "dragonSlain") && obj.get("dragonSlain").getAsBoolean();
+            } catch (Exception fieldEx) {
+                getLogger().warning("Skipping malformed milestones field 'dragonSlain': " + fieldEx.getMessage());
+            }
+            try {
+                dragonSlainAt = hasNonNull(obj, "dragonSlainAt") ? obj.get("dragonSlainAt").getAsString() : "";
+            } catch (Exception fieldEx) {
+                getLogger().warning("Skipping malformed milestones field 'dragonSlainAt': " + fieldEx.getMessage());
+            }
+            try {
+                dragonSlainBy = hasNonNull(obj, "dragonSlainBy") ? obj.get("dragonSlainBy").getAsString() : "";
+            } catch (Exception fieldEx) {
+                getLogger().warning("Skipping malformed milestones field 'dragonSlainBy': " + fieldEx.getMessage());
+            }
+            try {
+                notreDameWandGranted = hasNonNull(obj, "notreDameWandGranted") && obj.get("notreDameWandGranted").getAsBoolean();
+            } catch (Exception fieldEx) {
+                getLogger().warning("Skipping malformed milestones field 'notreDameWandGranted': " + fieldEx.getMessage());
+            }
+            try {
+                notreDameWandGrantedTo = hasNonNull(obj, "notreDameWandGrantedTo") ? obj.get("notreDameWandGrantedTo").getAsString() : "";
+            } catch (Exception fieldEx) {
+                getLogger().warning("Skipping malformed milestones field 'notreDameWandGrantedTo': " + fieldEx.getMessage());
+            }
+            try {
+                notreDameWandToken = hasNonNull(obj, "notreDameWandToken") ? obj.get("notreDameWandToken").getAsString() : "";
+            } catch (Exception fieldEx) {
+                getLogger().warning("Skipping malformed milestones field 'notreDameWandToken': " + fieldEx.getMessage());
+            }
+            try {
+                notreDameWandConsumed = hasNonNull(obj, "notreDameWandConsumed") && obj.get("notreDameWandConsumed").getAsBoolean();
+            } catch (Exception fieldEx) {
+                getLogger().warning("Skipping malformed milestones field 'notreDameWandConsumed': " + fieldEx.getMessage());
+            }
+            try {
+                notreDameBuiltAt = hasNonNull(obj, "notreDameBuiltAt") ? obj.get("notreDameBuiltAt").getAsString() : "";
+            } catch (Exception fieldEx) {
+                getLogger().warning("Skipping malformed milestones field 'notreDameBuiltAt': " + fieldEx.getMessage());
+            }
+            try {
+                notreDameAnchor = hasNonNull(obj, "notreDameAnchor") ? obj.get("notreDameAnchor").getAsString() : "";
+            } catch (Exception fieldEx) {
+                getLogger().warning("Skipping malformed milestones field 'notreDameAnchor': " + fieldEx.getMessage());
+            }
+            try {
+                notreDamePendingGrant = hasNonNull(obj, "notreDamePendingGrant") && obj.get("notreDamePendingGrant").getAsBoolean();
+            } catch (Exception fieldEx) {
+                getLogger().warning("Skipping malformed milestones field 'notreDamePendingGrant': " + fieldEx.getMessage());
+            }
         } catch (Exception ex) {
             getLogger().warning("Failed to load milestones.json: " + ex.getMessage());
         }

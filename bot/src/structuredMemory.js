@@ -44,6 +44,7 @@ const MOOD_PRESETS = {
 const MOOD_DECAY_MS = 15 * 60 * 1000;
 
 function toFiniteCoord(value, fallback = 0) {
+  if (value === null || value === undefined || value === '') return fallback;
   const num = Number(value);
   return Number.isFinite(num) ? Math.round(num) : fallback;
 }
