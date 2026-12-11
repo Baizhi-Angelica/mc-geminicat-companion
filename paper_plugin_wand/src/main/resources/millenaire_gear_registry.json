@@ -443,7 +443,12 @@
           "level": 2
         }
       ],
-      "description": "竹木复合制成的和风传统非对称长弓。"
+      "description": "竹木复合制成的和风传统非对称长弓。",
+      "pullTextures": [
+        "assets/millenaire/textures/item/yumibow0.png",
+        "assets/millenaire/textures/item/yumibow1.png",
+        "assets/millenaire/textures/item/yumibow2.png"
+      ]
     },
     {
       "id": "japaneseredhelmet",
@@ -835,7 +840,12 @@
           "level": 2
         }
       ],
-      "description": "驯鹿角与筋腱复合制成的极地猎弓。"
+      "description": "驯鹿角与筋腱复合制成的极地猎弓。",
+      "pullTextures": [
+        "assets/millenaire/textures/item/inuitbow0.png",
+        "assets/millenaire/textures/item/inuitbow1.png",
+        "assets/millenaire/textures/item/inuitbow2.png"
+      ]
     },
     {
       "id": "furhelmet",
@@ -959,7 +969,12 @@
           "level": 1
         }
       ],
-      "description": "游牧骑射传承的强力反曲复合弓。"
+      "description": "游牧骑射传承的强力反曲复合弓。",
+      "pullTextures": [
+        "assets/millenaire/textures/item/seljuk_bow_0.png",
+        "assets/millenaire/textures/item/seljuk_bow_1.png",
+        "assets/millenaire/textures/item/seljuk_bow_2.png"
+      ]
     },
     {
       "id": "seljuk_helmet",

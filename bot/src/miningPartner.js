@@ -19,6 +19,46 @@ const TORCH_BLOCK_NAMES = new Set([
 
 const AIR_LIKE = new Set(['air', 'cave_air', 'void_air', 'short_grass', 'tall_grass', 'fern']);
 
+function isInteractiveSupportBlock(name) {
+  const n = String(name || '').toLowerCase();
+  if (!n) return true;
+  if (
+    n.includes('chest') ||
+    n.includes('furnace') ||
+    n.includes('shulker_box') ||
+    n.endsWith('_door') ||
+    n.endsWith('_trapdoor') ||
+    n.endsWith('_gate') ||
+    n.endsWith('_button') ||
+    n.endsWith('_bed') ||
+    n.includes('anvil') ||
+    n.includes('sign')
+  ) {
+    return true;
+  }
+  return (
+    n === 'barrel' ||
+    n === 'crafting_table' ||
+    n === 'smoker' ||
+    n === 'hopper' ||
+    n === 'dropper' ||
+    n === 'dispenser' ||
+    n === 'brewing_stand' ||
+    n === 'enchanting_table' ||
+    n === 'grindstone' ||
+    n === 'stonecutter' ||
+    n === 'loom' ||
+    n === 'cartography_table' ||
+    n === 'smithing_table' ||
+    n === 'lever' ||
+    n === 'note_block' ||
+    n === 'jukebox' ||
+    n === 'bell' ||
+    n === 'campfire' ||
+    n === 'soul_campfire'
+  );
+}
+
 function sleep(ms) {
   return new Promise((resolve) => setTimeout(resolve, ms));
 }
@@ -55,7 +95,8 @@ function findTorchPlacementSpot(bot, feet) {
       AIR_LIKE.has(space.name) &&
       below &&
       below.boundingBox === 'block' &&
-      !TORCH_BLOCK_NAMES.has(below.name)
+      !TORCH_BLOCK_NAMES.has(below.name) &&
+      !isInteractiveSupportBlock(below.name)
     ) {
       return { support: below, face: new Vec3(0, 1, 0) };
     }
@@ -71,7 +112,7 @@ function findTorchPlacementSpot(bot, feet) {
   for (const [dx, dy, dz] of wallDirs) {
     const space = bot.blockAt(feet.offset(0, 1, 0));
     const wall = bot.blockAt(feet.offset(dx, 1 + dy, dz));
-    if (space && AIR_LIKE.has(space.name) && wall && wall.boundingBox === 'block') {
+    if (space && AIR_LIKE.has(space.name) && wall && wall.boundingBox === 'block' && !isInteractiveSupportBlock(wall.name)) {
       return { support: wall, face: new Vec3(-dx, 0, -dz) };
     }
   }

@@ -604,6 +604,7 @@ export function isEssentialBotItem(itemName) {
     itemName === 'fishing_rod' ||
     itemName === 'bow' ||
     itemName === 'crossbow' ||
+    itemName === 'trident' ||
     itemName === 'arrow' ||
     itemName === 'torch' ||
     itemName === 'shears' ||
@@ -891,6 +892,24 @@ export async function equipBestArmor(bot, { preserveElytra = false, requireGoldI
     return idx === -1 ? 99 : idx;
   };
 
+  const scoreArmorItem = (item) => {
+    if (!item?.name) return -Infinity;
+    const rank = tierRank(item.name);
+    if (rank >= 99) return -Infinity;
+    let score = (10 - rank) * 100;
+    for (const e of normalizeItemEnchants(item, bot.registry)) {
+      const en = String(e.name || '').toLowerCase();
+      const lvl = Number(e.lvl || 1);
+      if (en === 'protection') score += lvl * 28;
+      else if (en === 'fire_protection' || en === 'blast_protection' || en === 'projectile_protection') score += lvl * 14;
+      else if (en === 'thorns') score += lvl * 12;
+      else if (en === 'feather_falling' || en === 'frost_walker') score += lvl * 10;
+      else if (en === 'unbreaking') score += lvl * 6;
+      else if (en === 'mending') score += 18;
+    }
+    return score;
+  };
+
   const inNether = requireGoldInNether && getBotDimensionNormalized(bot) === 'the_nether';
   const countWornGoldPieces = () =>
     [5, 6, 7, 8].filter((idx) => String(bot.inventory?.slots?.[idx]?.name || '').startsWith('golden_')).length;
@@ -907,10 +926,10 @@ export async function equipBestArmor(bot, { preserveElytra = false, requireGoldI
       continue;
     }
 
-    const currentRank = tierRank(worn?.name);
+    const currentScore = scoreArmorItem(worn);
     const candidates = items
       .filter((i) => i.name.endsWith(s.suffix) || (s.dest === 'head' && i.name === 'turtle_helmet'))
-      .sort((a, b) => tierRank(a.name) - tierRank(b.name));
+      .sort((a, b) => scoreArmorItem(b) - scoreArmorItem(a));
 
     // 下界中如果当前全身没有任何金甲且脚部有金靴，优先穿金靴保命
     let chosen = candidates[0] || null;
@@ -928,7 +947,7 @@ export async function equipBestArmor(bot, { preserveElytra = false, requireGoldI
       }
     }
 
-    if (chosen && tierRank(chosen.name) < currentRank) {
+    if (chosen && scoreArmorItem(chosen) > currentScore) {
       try {
         await bot.equip(chosen, s.dest);
         equippedAny = true;
@@ -956,23 +975,84 @@ export async function equipBestArmor(bot, { preserveElytra = false, requireGoldI
   return equippedAny;
 }
 
-/** 装备背包中最佳近战武器（优先剑，其次斧） */
-export async function equipBestWeapon(bot) {
-  const items = bot.inventory?.items() ?? [];
-  for (const suffix of ['_sword', '_axe']) {
-    for (const tier of ARMOR_TIERS) {
-      const weapon = items.find((i) => i.name === `${tier}${suffix}`);
-      if (weapon) {
-        try {
-          await bot.equip(weapon, 'hand');
-        } catch {
-          // ignore
-        }
-        return weapon;
-      }
+/** 计算近战武器综合评分（材质等级 + 武器类型 + 附魔加成，支持千年阔剑/太刀/弯刀/因纽特鱼叉） */
+export function scoreMeleeWeapon(item, registry = null) {
+  if (!item?.name) return -Infinity;
+  const name = String(item.name).toLowerCase();
+  let base = -Infinity;
+  if (name === 'trident') {
+    base = 460;
+  } else if (name.endsWith('_sword') || name.endsWith('_axe')) {
+    const isSword = name.endsWith('_sword');
+    const tier = name.slice(0, isSword ? -6 : -4);
+    const tierScore = TOOL_TIER_SCORE[tier] || 0;
+    if (tierScore > 0) {
+      base = tierScore + (isSword ? 40 : 10);
     }
   }
-  return null;
+  if (!Number.isFinite(base)) return -Infinity;
+
+  let score = base;
+  for (const e of normalizeItemEnchants(item, registry)) {
+    const en = String(e.name || '').toLowerCase();
+    const lvl = Number(e.lvl || 1);
+    if (en === 'sharpness') score += lvl * 35;
+    else if (en === 'smite' || en === 'bane_of_arthropods' || en === 'impaling') score += lvl * 20;
+    else if (en === 'fire_aspect') score += lvl * 28;
+    else if (en === 'sweeping_edge') score += lvl * 20;
+    else if (en === 'knockback' || en === 'loyalty') score += lvl * 12;
+    else if (en === 'unbreaking') score += lvl * 5;
+    else if (en === 'mending') score += 15;
+  }
+  return score;
+}
+
+/** 优选背包中附魔最佳的弓 */
+export function selectBestBow(items, registry = null) {
+  if (!Array.isArray(items) || !items.length) return null;
+  let best = null;
+  let bestScore = -Infinity;
+  for (const item of items) {
+    if (!item || item.name !== 'bow') continue;
+    let score = 100;
+    for (const e of normalizeItemEnchants(item, registry)) {
+      const en = String(e.name || '').toLowerCase();
+      const lvl = Number(e.lvl || 1);
+      if (en === 'power') score += lvl * 35;
+      else if (en === 'flame') score += 28;
+      else if (en === 'punch') score += lvl * 15;
+      else if (en === 'infinity') score += 25;
+      else if (en === 'unbreaking') score += lvl * 6;
+      else if (en === 'mending') score += 15;
+    }
+    if (score > bestScore) {
+      bestScore = score;
+      best = item;
+    }
+  }
+  return best;
+}
+
+/** 装备背包中最佳近战武器（综合比较材质与附魔，支持剑/斧/三叉戟） */
+export async function equipBestWeapon(bot) {
+  const items = bot.inventory?.items() ?? [];
+  let best = null;
+  let bestScore = -Infinity;
+  for (const item of items) {
+    const sc = scoreMeleeWeapon(item, bot.registry);
+    if (sc > bestScore) {
+      bestScore = sc;
+      best = item;
+    }
+  }
+  if (best) {
+    try {
+      await bot.equip(best, 'hand');
+    } catch {
+      // ignore
+    }
+  }
+  return best;
 }
 
 const TOOL_TIER_SCORE = {
@@ -1343,13 +1423,27 @@ export function isLikelyBuildingStructureLog(bot, pos) {
   return false;
 }
 
-function hasAdjacentHazard(bot, pos) {
+const FALLING_HAZARD_BLOCKS = new Set(['sand', 'red_sand', 'gravel']);
+
+function hasAdjacentHazard(bot, pos, { checkCollapseAndWater = true } = {}) {
   const dirs = [
     [1, 0, 0], [-1, 0, 0], [0, 1, 0], [0, -1, 0], [0, 0, 1], [0, 0, -1],
   ];
   for (const [dx, dy, dz] of dirs) {
     const b = bot.blockAt(pos.offset(dx, dy, dz));
-    if (b && (b.name === 'lava' || b.name === 'flowing_lava')) return true;
+    if (!b) continue;
+    if (b.name === 'lava' || b.name === 'flowing_lava') return true;
+    if (checkCollapseAndWater && (b.name === 'water' || b.name === 'flowing_water')) {
+      // 仅当水流位于挖掘点上方或同高度侧面时拦截，避免挖穿地下暗河冲走人
+      if (dy >= 0) return true;
+    }
+  }
+  if (checkCollapseAndWater) {
+    // 防头顶 1~2 格落沙/碎石塌方窒息
+    for (const dy of [1, 2]) {
+      const above = bot.blockAt(pos.offset(0, dy, 0));
+      if (above && FALLING_HAZARD_BLOCKS.has(above.name)) return true;
+    }
   }
   return false;
 }
@@ -1529,7 +1623,7 @@ export async function mineMacro(bot, { target = 'log', count = 4, maxDistance, o
     if (typeof bot._isProtectedBuildingBlock === 'function' && bot._isProtectedBuildingBlock(p.x, p.y, p.z)) {
       return false;
     }
-    if (hasAdjacentHazard(bot, p)) return false;
+    if (hasAdjacentHazard(bot, p, { checkCollapseAndWater: !isTreeTarget })) return false;
     if (!isTreeTarget) {
       // 挖矿/采石必须至少有一面暴露在空气中且垂直落差合理，彻底杜绝穿墙锁地下死矿
       if (Math.abs(p.y - botPos.y) > 10) return false;
@@ -1694,7 +1788,7 @@ export async function mineMacro(bot, { target = 'log', count = 4, maxDistance, o
       if (
         !fresh ||
         !targetNames.has(fresh.name) ||
-        hasAdjacentHazard(bot, pos) ||
+        hasAdjacentHazard(bot, pos, { checkCollapseAndWater: !isTreeTarget }) ||
         (typeof bot._isProtectedBuildingBlock === 'function' && bot._isProtectedBuildingBlock(pos.x, pos.y, pos.z)) ||
         (isTreeTarget && isLikelyBuildingStructureLog(bot, pos))
       ) {
@@ -2429,7 +2523,53 @@ export async function sleepMacro(bot, { radius = 20, signal } = {}) {
   }
 }
 
-/** 主动防御/护卫打怪宏（注入安全寻路防拆家；过滤隔墙/地下怪；4 秒追不上自动放弃；严禁贴脸苦力怕） */
+async function fireRangedBowVolley(bot, target, { maxShots = 2, signal } = {}) {
+  const items = bot.inventory?.items?.() ?? [];
+  const bow = selectBestBow(items, bot.registry);
+  const hasArrows = items.some((i) => i.name === 'arrow' || i.name === 'spectral_arrow' || i.name === 'tipped_arrow');
+  if (!bow || !hasArrows) return { ok: false, shots: 0 };
+
+  let shots = 0;
+  try {
+    await bot.equip(bow, 'hand');
+    for (let s = 0; s < maxShots; s++) {
+      checkAborted(signal);
+      const live = bot.entities?.[target.id];
+      if (!live || !live.position || live.isValid === false) break;
+      const dist = live.position.distanceTo(bot.entity.position);
+      if (dist < 4.2 && live.name !== 'creeper') break;
+      if (dist > 20 || !hasLineOfSight(bot, live.position)) break;
+
+      // 苦力怕逼近时边后退边拉弓风筝
+      const kitingCreeper = live.name === 'creeper' && dist < 8.0;
+      const gravityDrop = Math.min(2.2, dist * dist * 0.0055);
+      const aimPos = live.position.offset(0, (live.height || 1.6) * 0.65 + gravityDrop, 0);
+      await bot.lookAt(aimPos, true);
+      if (kitingCreeper) bot.setControlState('back', true);
+      bot.activateItem();
+      await sleepWithAbort(820, signal);
+      const live2 = bot.entities?.[target.id];
+      if (live2?.position) {
+        const d2 = live2.position.distanceTo(bot.entity.position);
+        const g2 = Math.min(2.2, d2 * d2 * 0.0055);
+        await bot.lookAt(live2.position.offset(0, (live2.height || 1.6) * 0.65 + g2, 0), true);
+      }
+      bot.deactivateItem();
+      if (kitingCreeper) bot.setControlState('back', false);
+      shots += 1;
+      await sleepWithAbort(220, signal);
+    }
+  } catch (err) {
+    try { bot.deactivateItem(); } catch {}
+    bot.setControlState('back', false);
+    if (err?.name === 'AbortError') throw err;
+  } finally {
+    bot.setControlState('back', false);
+  }
+  return { ok: shots > 0, shots };
+}
+
+/** 主动防御/护卫打怪宏（车万女仆式近远双修：中远距/苦力怕拉弓风筝，近距切附魔最佳近战武器；防拆家/举盾超时宽限/战后捡战利品） */
 export async function defendNearbyHostiles(bot, { maxRange = 10, protectPlayer, signal } = {}) {
   checkAborted(signal);
   if ((bot.health ?? 20) < 9) {
@@ -2438,13 +2578,20 @@ export async function defendNearbyHostiles(bot, { maxRange = 10, protectPlayer, 
   }
 
   const anchor = (protectPlayer && bot.players[protectPlayer]?.entity?.position) || bot.entity.position;
+  const itemsNow = bot.inventory?.items?.() ?? [];
+  const canUseBow = Boolean(
+    selectBestBow(itemsNow, bot.registry) &&
+    itemsNow.some((i) => i.name === 'arrow' || i.name === 'spectral_arrow' || i.name === 'tipped_arrow')
+  );
+  const scanRange = canUseBow ? Math.max(maxRange, 16) : maxRange;
+
   const hostiles = Object.values(bot.entities ?? {})
     .filter(
       (e) =>
         e !== bot.entity &&
         e.position &&
-        isEngageableHostile(e) &&
-        isEntityReachableForCombat(bot, e, maxRange, anchor)
+        (isEngageableHostile(e) || (canUseBow && e.name === 'creeper')) &&
+        isEntityReachableForCombat(bot, e, scanRange, anchor)
     )
     .sort((a, b) => a.position.distanceTo(anchor) - b.position.distanceTo(anchor));
 
@@ -2453,10 +2600,29 @@ export async function defendNearbyHostiles(bot, { maxRange = 10, protectPlayer, 
   }
 
   await equipBestArmor(bot);
-  await equipBestWeapon(bot);
-
   const target = hostiles[0];
-  console.log(`[Macro:combat] 主动迎击 ${target.name} (距离=${target.position.distanceTo(bot.entity.position).toFixed(1)} 格)`);
+  const initDist = target.position.distanceTo(bot.entity.position);
+
+  // 车万女仆式远程策略：苦力怕（4.8~16格）或中远距离敌怪（>=6.5格）优先拉弓点射
+  if (canUseBow && ((target.name === 'creeper' && initDist >= 4.8) || initDist >= 6.5)) {
+    console.log(`[Macro:combat] 远程拉弓迎击 ${target.name} (距离=${initDist.toFixed(1)} 格)`);
+    const volley = await fireRangedBowVolley(bot, target, { maxShots: target.name === 'creeper' ? 3 : 2, signal });
+    const afterLive = bot.entities?.[target.id];
+    if (!afterLive || afterLive.isValid === false) {
+      await collectNearbyDrops(bot, bot.entity.position.clone(), signal, { radius: 5, maxDrops: 4 }).catch(() => {});
+      return { ok: true, target: target.name, mode: 'ranged_bow', shots: volley.shots };
+    }
+    if (target.name === 'creeper') {
+      // 严禁贴脸近战苦力怕
+      return { ok: volley.ok, target: target.name, mode: 'ranged_kite', shots: volley.shots };
+    }
+  } else if (target.name === 'creeper') {
+    fleeMacro(bot, 14, { threatPos: target.position });
+    return { ok: false, reason: 'retreated_creeper' };
+  }
+
+  await equipBestWeapon(bot);
+  console.log(`[Macro:combat] 近战迎击 ${target.name} (距离=${target.position.distanceTo(bot.entity.position).toFixed(1)} 格)`);
 
   if (!bot.pvp) {
     return { ok: false, reason: 'pvp_plugin_not_loaded' };
@@ -2561,7 +2727,7 @@ export async function defendNearbyHostiles(bot, { maxRange = 10, protectPlayer, 
           lastProgressAt = Date.now();
           stopPvpFast();
           Promise.resolve(bot.pvp.attack(currentTarget)).catch(() => {});
-        } else if (Date.now() - lastProgressAt >= 4000) {
+        } else if (Date.now() - lastProgressAt >= (shieldRaised ? 6500 : 4000)) {
           console.log(`[Macro:combat] 目标 ${currentTarget.name} 连续 4s 无法接近 (距离=${curDist.toFixed(1)})，放弃追击`);
           stopPvpFast();
           return { ok: false, reason: 'target_unreachable' };
@@ -2569,6 +2735,12 @@ export async function defendNearbyHostiles(bot, { maxRange = 10, protectPlayer, 
       }
 
       await sleep(300);
+    }
+    const stillAlive = bot.entities?.[currentTarget.id];
+    if (!stillAlive || stillAlive.isValid === false) {
+      setShield(false);
+      stopPvpFast();
+      await collectNearbyDrops(bot, bot.entity.position.clone(), signal, { radius: 5, maxDrops: 4 }).catch(() => {});
     }
     return { ok: true, target: currentTarget.name };
   } finally {

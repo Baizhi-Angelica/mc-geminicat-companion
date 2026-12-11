@@ -236,15 +236,18 @@ export async function giftMillenaireFood(
 
   bot.chat(`/millfood ${bot.username} ${food.id} ${count}`);
 
-  let foodItem = null;
-  const deadline = Date.now() + 1200;
+  let foodItems = [];
+  const deadline = Date.now() + 1300;
   while (Date.now() < deadline) {
     checkAborted(signal);
     const items = bot.inventory?.items?.() ?? [];
-    foodItem = items.find((it) => isMillenaireFoodItem(it, food, preSlotCounts));
-    if (foodItem) break;
+    foodItems = items.filter((it) => isMillenaireFoodItem(it, food, preSlotCounts));
+    const totalReceived = foodItems.reduce((sum, it) => sum + Math.max(0, it.count - (preSlotCounts.get(it.slot) || 0)), 0);
+    if (totalReceived >= count) break;
+    if (foodItems.length > 0 && Date.now() > deadline - 450) break;
     await sleepWithAbort(60, signal);
   }
+  const foodItem = foodItems[0] || null;
 
   if (!foodItem) {
     // 若背包已满未能收到，直接发到主人背包作为兜底
@@ -328,19 +331,33 @@ export async function giftMillenaireFood(
     }
   }
 
-  // 重新确认物品引用后丢出整组料理
-  const latestItem =
-    (bot.inventory?.items?.() ?? []).find((it) => it.slot === foodItem.slot && it.name === 'cooked_beef') ||
-    foodItem;
-  if (typeof bot.tossStack === 'function') {
-    await bot.tossStack(latestItem);
-  } else {
-    await bot.toss(latestItem.type, latestItem.metadata ?? null, latestItem.count);
+  // 车万女仆式双手捧食展示：先在主人面前举起食物摆出卖萌表情展示 1.4 秒，再温柔递出全部份数
+  bodyLanguage?.trigger?.('offer_food');
+  say?.(buildWarmGiftLine(food, { reason, buildingName }));
+  await sleepWithAbort(1400, signal);
+
+  // 丢出本次发放的全部匹配槽位（兼容多份耐久食物 maxStackSize=1 占用多格的情况）
+  const targetSlots = new Set(foodItems.map((it) => it.slot));
+  const toToss = (bot.inventory?.items?.() ?? []).filter(
+    (it) => it.name === 'cooked_beef' && (targetSlots.has(it.slot) || isMillenaireFoodItem(it, food, preSlotCounts))
+  );
+  const tossList = toToss.length ? toToss : [foodItem];
+  for (const stackToToss of tossList) {
+    try {
+      if (typeof bot.tossStack === 'function') {
+        await bot.tossStack(stackToToss);
+      } else {
+        await bot.toss(stackToToss.type, stackToToss.metadata ?? null, stackToToss.count);
+      }
+      if (tossList.length > 1) {
+        await sleepWithAbort(160, signal);
+      }
+    } catch {
+      // ignore transient toss race
+    }
   }
 
-  bodyLanguage?.trigger?.('offer');
   recordFoodMemory(`亲手向 ${owner.name} 投喂了「${food.zhName}」×${count}`);
-  say?.(buildWarmGiftLine(food, { reason, buildingName }));
 
   if (teleported) {
     console.log(

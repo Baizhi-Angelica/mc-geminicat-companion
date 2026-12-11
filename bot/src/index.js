@@ -3283,6 +3283,54 @@ function startBotControlServer() {
       return;
     }
 
+    if (req.method === 'POST' && urlPath === '/maid/interaction') {
+      try {
+        const payload = await readJsonBody(req);
+        const kind = String(payload?.kind || '').trim().toLowerCase();
+        const playerName = String(payload?.player || OWNER_USERNAME || '主人').trim();
+        const itemName = String(payload?.itemName || '好吃的').trim();
+        const alcoholic = Boolean(payload?.alcoholic);
+
+        if (currentBot && currentBot.entity) {
+          const targetPlayer = currentBot.players?.[playerName]?.entity;
+          if (targetPlayer?.position) {
+            currentBot.lookAt(targetPlayer.position.offset(0, (targetPlayer.height || 1.8) * 0.85, 0), true).catch(() => {});
+          }
+          if (kind === 'feed') {
+            activeSessionApi?.triggerEmote?.(alcoholic ? 'shy' : 'happy');
+            const line = alcoholic
+              ? `哇呜~ 谢谢${playerName}喂我喝「${itemName}」，猫猫脸有点热乎乎微醺啦喵~`
+              : `啊呜~ 谢谢${playerName}亲手喂的「${itemName}」，超级好吃元气满满喵！`;
+            try {
+              currentBot.chat(line);
+            } catch {}
+            structuredMemory?.addEpisode?.(`${playerName} 亲手右键喂了我「${itemName}」，超开心`, {
+              title: '亲手投喂',
+              mood: 'happy',
+              persistToLongTerm: false,
+            });
+          } else if (kind === 'pet') {
+            activeSessionApi?.triggerEmote?.('shy');
+            const petLines = [
+              `呼噜呼噜~ ${playerName}摸摸头好舒服喵 (=^･ω･^=)`,
+              `呜咪~ 被${playerName}顺毛啦，尾巴都要摇成小风扇了喵~`,
+              `嘿嘿，最喜欢${playerName}摸猫猫头了，能量+100%喵！`,
+            ];
+            const line = petLines[Math.floor(Math.random() * petLines.length)];
+            try {
+              currentBot.chat(line);
+            } catch {}
+          }
+        }
+        res.writeHead(200);
+        res.end(JSON.stringify({ ok: true }));
+      } catch (err) {
+        res.writeHead(400);
+        res.end(JSON.stringify({ ok: false, error: err.message }));
+      }
+      return;
+    }
+
     if (req.method === 'POST' && urlPath === '/skin/mode') {
       try {
         const payload = await readJsonBody(req);
