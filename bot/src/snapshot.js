@@ -366,8 +366,28 @@ export function buildWorldSnapshot(
     nearby: nearbyEntities,
   };
 
+  const unreachableSet = new Set();
+  const unreachableMap = bot?._unreachableMineTargets;
+  if (unreachableMap instanceof Map && unreachableMap.size > 0) {
+    const now = Date.now();
+    const curDim = bot.game?.dimension || null;
+    for (const [targetKey, info] of unreachableMap.entries()) {
+      const expired = !info || now - (info.ts || 0) > 15 * 60 * 1000;
+      const dimChanged = Boolean(info?.dim && curDim && info.dim !== curDim);
+      const movedFar = Boolean(pos && info?.pos && pos.distanceTo(info.pos) > 48);
+      if (expired || dimChanged || movedFar) {
+        unreachableMap.delete(targetKey);
+      } else {
+        unreachableSet.add(targetKey);
+      }
+    }
+  }
+
   if (includeEnv) {
     snap.env = scanEnvironment(bot, false, baseState, millenaireBuilder);
+    if (snap.env?.hasLogs === false) {
+      unreachableSet.add('log');
+    }
     if (baseState) {
       const home = baseState.getHome();
       const nearHome = Boolean(
@@ -390,6 +410,10 @@ export function buildWorldSnapshot(
         introducedIds: baseState.getIntroducedTips(),
       });
     }
+  }
+
+  if (unreachableSet.size > 0) {
+    snap.unreachableTargets = [...unreachableSet];
   }
 
   return snap;

@@ -19,19 +19,24 @@ function randRange(min, max) {
  * - 同时在 Mineflayer 端执行对应头部关键帧与身体节奏
  */
 export const EMOTE_PRESETS = Object.freeze({
-  happy: { durationTicks: 50, kind: 'nod_happy', source: 'watchtheletter:got_complimented' },
+  happy: { durationTicks: 64, kind: 'nod_happy', source: 'foxdream:daily/laugh_adult' },
+  fed_happy: { durationTicks: 45, kind: 'fed_happy', source: 'foxdream:feed/喂食反馈-成年' },
   starry: { durationTicks: 55, kind: 'celebrate_jump', source: 'original_concept:starry' },
-  shy: { durationTicks: 55, kind: 'shy_lookdown', source: 'original_concept:shy' },
+  shy: { durationTicks: 55, kind: 'shy_lookdown', source: 'jiuhu:daliy_action:see_nothing_beginning' },
   sing: { durationTicks: 65, kind: 'sway_sing', source: 'original_concept:sing' },
-  question: { durationTicks: 55, kind: 'tilt_question', source: 'qusetion:啊_问号' },
-  beg: { durationTicks: 50, kind: 'beg_hop', source: 'plsdtlmg:beg' },
-  offer: { durationTicks: 50, kind: 'offer_swing', source: '交易:这个呢' },
-  offer_food: { durationTicks: 200, kind: 'offer_swing', source: 'touhou_maid:two_hand_offer_food' },
-  clean_ears: { durationTicks: 55, kind: 'clean_ears', source: 'daliy_action:cleaning_right_ears' },
-  cry: { durationTicks: 65, kind: 'crouch_cry', source: 'diu_diao_le:cry' },
-  angry: { durationTicks: 50, kind: 'angry_shake', source: 'daliy_action:angry' },
-  illness: { durationTicks: 60, kind: 'dizzy_illness', source: 'illness:illness' },
-  sleepy: { durationTicks: 70, kind: 'sleepy_nod', source: 'restScheduler:sleepy' },
+  question: { durationTicks: 55, kind: 'tilt_question', source: 'jiuhu:qusetion:啊_问号' },
+  beg: { durationTicks: 50, kind: 'beg_hop', source: 'foxdream:daily/beg_adult' },
+  offer: { durationTicks: 50, kind: 'offer_swing', source: 'jiuhu:交易:这个呢' },
+  offer_food: { durationTicks: 200, kind: 'offer_food_hold', source: 'foxdream:daily/vault_gift_adult:beg3' },
+  clean_ears: { durationTicks: 55, kind: 'clean_ears', source: 'foxdream:daily/clean_ear_adult' },
+  cry: { durationTicks: 65, kind: 'crouch_cry', source: 'foxdream:daily/sad_adult' },
+  angry: { durationTicks: 50, kind: 'angry_shake', source: 'jiuhu:daliy_action:angry' },
+  illness: { durationTicks: 60, kind: 'dizzy_illness', source: 'jiuhu:illness:illness' },
+  sleepy: { durationTicks: 70, kind: 'sleepy_nod', source: 'foxdream:nap_adult_standing_nod' },
+  request_pet: { durationTicks: 55, kind: 'request_pet', source: 'foxdream:interaction/request_pet' },
+  request_hug: { durationTicks: 55, kind: 'request_hug', source: 'foxdream:interaction/request_hug' },
+  complain: { durationTicks: 50, kind: 'complain_pout', source: 'jiuhu:daliy_action:complaining_arms' },
+  peek: { durationTicks: 55, kind: 'peek_playful', source: 'jiuhu:daliy_action:see_nothing' },
 });
 
 const SUPPORTED_EVENTS = new Set([
@@ -304,6 +309,25 @@ export function attachBodyLanguage(bot, opts = {}) {
           try { bot.swingArm?.('right'); } catch {}
           await lookSeq([[0, -0.12], [0, 0.08], [0, 0]], 150);
           break;
+        case 'offer_food_hold':
+          // 保持双手捧食 CPM 骨骼姿势，不调用 bot.swingArm('right') 以免破坏双手合拢造型
+          await lookSeq([[0, -0.08], [0.06, -0.02], [-0.06, -0.02], [0, 0]], 260);
+          break;
+        case 'fed_happy':
+          await lookSeq([[0, -0.2], [0.1, -0.12], [-0.1, -0.12], [0, 0]], 120);
+          break;
+        case 'request_pet':
+          await lookSeq([[0.12, -0.22], [-0.12, -0.22], [0, -0.15], [0, 0]], 190);
+          break;
+        case 'request_hug':
+          await lookSeq([[0.08, -0.1], [-0.08, -0.1], [0, 0]], 210);
+          break;
+        case 'complain_pout':
+          await lookSeq([[0.28, 0.06], [-0.28, 0.06], [0.18, 0.04], [0, 0]], 125);
+          break;
+        case 'peek_playful':
+          await lookSeq([[0.24, -0.05], [-0.24, -0.05], [0.16, -0.08], [0, 0]], 200);
+          break;
         case 'clean_ears':
           try { bot.swingArm?.('right'); } catch {}
           await lookSeq([[-0.26, 0.18], [-0.32, 0.24], [-0.22, 0.16], [0, 0]], 210);
@@ -510,7 +534,9 @@ export function attachBodyLanguage(bot, opts = {}) {
     if (now >= nextIdleCuteAt && now - lastEyeTrackAt >= 3000) {
       nextIdleCuteAt = now + randRange(45000, 95000);
       const isSunnyDay = Boolean(bot.time?.isDay) && !bot.isRaining;
-      const idlePool = isSunnyDay ? ['clean_ears', 'sing', 'sing', 'question'] : ['clean_ears', 'sing', 'question'];
+      const idlePool = isSunnyDay
+        ? ['clean_ears', 'sing', 'sing', 'question', 'peek']
+        : ['clean_ears', 'sing', 'question', 'peek', 'complain'];
       const pickedEmote = idlePool[Math.floor(Math.random() * idlePool.length)];
       executeEvent(pickedEmote).catch(() => {});
       return;

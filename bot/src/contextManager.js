@@ -71,25 +71,45 @@ export class SandwichContextManager {
     this.latestSnapshot = snapshot;
   }
 
+  _collectUnreachableTargets(snap, nowMs) {
+    const targets = new Set();
+    if (Array.isArray(snap?.unreachableTargets)) {
+      for (const t of snap.unreachableTargets) {
+        const clean = String(t || '').trim().toLowerCase();
+        if (clean) targets.add(clean);
+      }
+    }
+
+    const extractFromText = (text) => {
+      const s = String(text || '').toLowerCase();
+      if (!s.includes('none_reachable')) return;
+      if (/(?:\blog\b|\bwood\b|\btree\b|木头|原木|砍树)/.test(s)) targets.add('log');
+      if (/(?:\bcoal\b|煤矿|煤炭|挖煤|煤)/.test(s)) targets.add('coal');
+      if (/(?:\biron\b|铁矿|挖铁)/.test(s)) targets.add('iron');
+      if (/(?:\bcopper\b|铜矿|挖铜)/.test(s)) targets.add('copper');
+      if (/(?:\bstone\b|\bcobblestone\b|石头|圆石)/.test(s)) targets.add('stone');
+      if (/(?:\bdiamond\b|钻石)/.test(s)) targets.add('diamond');
+    };
+
+    const recentSources = [
+      ...this.recentOutcomes,
+      ...(Array.isArray(snap?.recentPlanResults) ? snap.recentPlanResults : []),
+    ];
+    for (const o of recentSources) {
+      if (typeof o === 'string') {
+        extractFromText(o);
+        continue;
+      }
+      const tsMs = Date.parse(o?.ts || '');
+      if (Number.isFinite(tsMs) && nowMs - tsMs > 15 * 60 * 1000) continue;
+      extractFromText(o?.summary ?? o?.reason ?? '');
+    }
+
+    return [...targets];
+  }
+
   buildPlannerPrompt(triggerEvent) {
-    const memoryLines = this.memories.length
-      ? this.memories.map((m, i) => `${i + 1}. ${m.fact}`).join('\n')
-      : '(暂无长期记忆)';
-
-    const chatLines = this.recentChat.length
-      ? this.recentChat.map((c) => `[${c.sender}]: ${c.message}`).join('\n')
-      : '(无近期对话)';
-
     const nowMs = Date.now();
-    const outcomeLines = this.recentOutcomes.length
-      ? this.recentOutcomes.map((o, i) => {
-          const tsMs = Date.parse(o.ts || '');
-          const agoSec = Number.isFinite(tsMs) ? Math.max(0, Math.round((nowMs - tsMs) / 1000)) : null;
-          const agoLabel = agoSec === null ? '' : agoSec < 60 ? `(${agoSec}秒前) ` : `(${Math.round(agoSec / 60)}分钟前) `;
-          return `${i + 1}. ${agoLabel}${o.summary}`;
-        }).join('\n')
-      : '(暂无近期计划记录)';
-
     const snap = this.latestSnapshot || {};
     const isNight = snap.time === 'night';
     const mode = snap.companionMode || 'by_player';
@@ -97,18 +117,26 @@ export class SandwichContextManager {
     const dynamicHints = [];
     if (isNight) {
       dynamicHints.push(
-        '【夜间安全注意】当前是夜晚野外刷怪危险，优先在基地/玩家附近做安全事项（home 回基地、craft 工具或新道具、smelt 烧矿烤肉、store 存共享箱子、torch 插火把、sleep 睡觉或 defend 护卫），不要独自跑远砍树！'
+        '【夜间安全】夜晚野外危险，优先在基地/玩家附近做安全事项（home/craft/smelt/store/torch/sleep/defend），不要独自跑远砍树。'
       );
     }
     if (mode === 'home_keeping') {
       dynamicHints.push(
-        '【在家看家模式】玩家现在出去远行/挖矿没带你，请安心在基地帮他干杂活！如果 base.home 已设且你离家较远（nearHome=false），可第一步先 home 回基地，再帮忙种田/钓鱼/烧矿/砍附近木头/整理进共享箱子/插火把！'
+        '【看家模式】玩家外出未带你，安心在基地干活；若 base.home 已设且 nearHome=false，先 home 再种田/钓鱼/烧矿/整理/插火把。'
       );
     } else if (mode === 'owner_offline_chore') {
       dynamicHints.push(
-        '【玩家暂离留守模式】玩家刚才玩过但暂时下线了，你在家安静帮他囤木头、种田、钓鱼、烧矿并存进共享箱子，把 say 保持为空字符串 ""（无人在线不用发公屏）！'
+        '【离线留守】玩家暂离，安静囤木头/种田/钓鱼/烧矿并存箱，say 保持空字符串 ""。'
       );
     }
+
+    const unreachableTargets = this._collectUnreachableTargets(snap, nowMs);
+    if (unreachableTargets.length > 0) {
+      dynamicHints.push(
+        `【硬约束】近期不可达资源（禁止再次规划）: ${unreachableTargets.join(', ')}。在未离开当前区域前严禁再次规划采集这些目标！`
+      );
+    }
+
     if (snap.env) {
       const envGuards = [];
       if (snap.env.hasOpenWater === false) {
@@ -121,10 +149,12 @@ export class SandwichContextManager {
         envGuards.push('附近 24 格无露天矿石，勿盲目规划挖矿');
       }
       if (snap.env.hasLogs) {
-        envGuards.push(`附近有可砍伐原木（最近约 ${snap.env.nearestLogDist ?? '?'} 格），砍树建议一次砍够（例如 count:16 或持续砍至一整组）`);
+        envGuards.push(`附近有原木（最近约 ${snap.env.nearestLogDist ?? '?'} 格），砍树建议一次砍够（如 count:16）`);
+      } else if (snap.env.hasLogs === false) {
+        envGuards.push('附近 128 格无原木，严禁规划 mine log');
       }
       if (envGuards.length) {
-        dynamicHints.push(`【当前环境可行性硬约束】${envGuards.join('；')}。请先核对 snapshot.env 和近期计划结果再决策，保持多步计划连贯，绝不重复规划刚失败的动作！`);
+        dynamicHints.push(`【环境可行性硬约束】${envGuards.join('；')}。决策前先核对 snapshot.env 与近期结果，绝不重复规划刚失败的动作。`);
       }
     }
     if (snap.continuousWork) {
@@ -167,23 +197,46 @@ export class SandwichContextManager {
     }
 
     const landmarks = this.structuredMemory?.getLandmarks?.() || [];
-    const landmarkLines = landmarks.length
-      ? landmarks.map((l) => `- ${l.name} (${l.category || 'landmark'} @ ${l.x},${l.y},${l.z})`).join('\n')
-      : '(暂无永久地标)';
-
-    const episodes = this.structuredMemory?.getEpisodes?.(12) || [];
-    const episodeLines = episodes.length
-      ? episodes.map((e, i) => `${i + 1}. [${e.mood || 'cozy'}] ${e.summary}`).join('\n')
-      : '(暂无近期共同经历)';
-
+    const episodes = this.structuredMemory?.getEpisodes?.(8) || [];
     const moodObj = this.structuredMemory?.getMood?.() || null;
     const moodLine = moodObj
       ? `${moodObj.label || moodObj.mood} (mood=${moodObj.mood}, valence=${moodObj.valence}, reason="${moodObj.reason || ''}")`
       : '元气满满 (mood=energetic)';
 
     const villageStatus = this.millenaireBuilder?.getStatus?.() || null;
-    const villageLines = villageStatus
-      ? JSON.stringify({
+    const hasVillageData = Boolean(
+      villageStatus && (villageStatus.building || villageStatus.activeJob || villageStatus.buildings?.length)
+    );
+
+    const sections = [
+      '# 角色与规则',
+      '你是陪伴玩家玩 Minecraft 1.21.11 的紫发猫娘伙伴 Gemini。自然温暖俏皮、懂 1.21.11 玩法，会设家、用共享箱子存取、合成工具/新道具送玩家、建设千年村庄与繁育动物。',
+      '输出 JSON（1~4 步）：{"goal":"简短目标","steps":[{"action":"...","args":{...}}],"say":"可选(<=2句)","memory":"可选","tipId":"可选 guide121 id","landmark":{"name":"可选","category":"home|farm|mine|village_building|landmark"},"mood":"可选(energetic|happy|cozy|focused|shaken)"}',
+      '可用 action：chat|follow|goto|mine|craft|smelt|store|withdraw|torch|sleep|defend|give|fish|farm|flatten|build|upgrade_building|give_wand|gift_food|breed|look_at_scene|mark_landmark|nether_prepare|fly_to|fly_stop|tpa|sethome|home|back|stop|flee|memory|idle',
+      '常用 args：mine:{target:"log|coal|iron|copper|stone",count:4} | craft:{item:"bundle|shield|brush|campfire|lightning_rod|stone_pickaxe|torch|furnace|chest",count:1}(自动借料/放工作台) | smelt:{item:"raw_iron|beef",count:4} | store:{radius:24} | withdraw:{item:"leather",count:1} | sethome/home/back/torch/sleep/give_wand/upgrade_building:{} | give:{item:"bundle|all",count:1,player:"玩家ID"} | fish:{maxCasts:5} | farm:{radius:24} | flatten:{radius:4} | defend:{maxRange:10} | gift_food:{dish:"牛肚|炖肉|随机"} | breed:{radius:20} | look_at_scene:{question:"看看周围"} | mark_landmark:{name:"地标名",category:"landmark"}',
+      '【村庄建造规则】新建建筑(build)必须由玩家手持营造权杖(/wand)右键选址并二次确认，严禁自主巡检触发 build 或拆改玩家建筑；玩家想盖房时调用 give_wand 引导选址。',
+      '# 触发指引',
+      modeHint,
+      ...dynamicHints,
+      `# 情绪: ${moodLine}`,
+    ];
+
+    if (landmarks.length) {
+      sections.push(
+        '# 地标',
+        landmarks.map((l) => `- ${l.name}(${l.category || 'landmark'}@${l.x},${l.y},${l.z})`).join('\n')
+      );
+    }
+    if (episodes.length) {
+      sections.push(
+        '# 近期经历',
+        episodes.map((e, i) => `${i + 1}.[${e.mood || 'cozy'}]${e.summary}`).join('\n')
+      );
+    }
+    if (hasVillageData) {
+      sections.push(
+        '# 村庄状态',
+        JSON.stringify({
           building: Boolean(villageStatus.building),
           paused: Boolean(villageStatus.paused),
           activeJob: villageStatus.activeJob
@@ -204,49 +257,38 @@ export class SandwichContextManager {
             anchor: b.anchor,
           })),
         })
-      : '(暂无村庄建造记录)';
+      );
+    }
+    if (this.memories.length) {
+      sections.push(
+        '# 长期记忆',
+        this.memories.slice(-15).map((m, i) => `${i + 1}.${m.fact}`).join('\n')
+      );
+    }
+    if (this.recentOutcomes.length) {
+      sections.push(
+        '# 近期计划结果',
+        this.recentOutcomes
+          .map((o, i) => {
+            const tsMs = Date.parse(o.ts || '');
+            const agoSec = Number.isFinite(tsMs) ? Math.max(0, Math.round((nowMs - tsMs) / 1000)) : null;
+            const agoLabel =
+              agoSec === null ? '' : agoSec < 60 ? `(${agoSec}s前)` : `(${Math.round(agoSec / 60)}m前)`;
+            return `${i + 1}.${agoLabel}${o.summary}`;
+          })
+          .join('\n')
+      );
+    }
+    sections.push('# 世界快照', JSON.stringify(this.latestSnapshot ?? {}));
+    if (this.recentChat.length) {
+      sections.push('# 近期对话', this.recentChat.map((c) => `[${c.sender}]:${c.message}`).join('\n'));
+    }
+    sections.push(
+      '# 唤醒事件',
+      JSON.stringify(triggerEvent),
+      '请只输出一行合法 JSON 指令对象，不要输出 Markdown 代码块或多余解释。'
+    );
 
-    return [
-      '# 角色与规则（固定头）',
-      '你是真正陪伴玩家一起玩 Minecraft 1.21.11 的紫发猫娘伙伴 Gemini。语气像真实好友一起联机一样自然、温暖、俏皮、不机械，懂 1.21.11 全部新玩法，会主动设家、用共享箱子存取物资、合成工具与新道具送给玩家，也会帮忙建设千年村庄与繁育动物。',
-      '输出 JSON 支持单步或多步（最多 4 步）：',
-      '多步格式：{"goal": "简短计划目标", "steps": [{"action": "...", "args": {...}}], "say": "可选(<=2句)", "memory": "可选", "tipId": "可选，本次科普的 guide121 id", "landmark": {"name": "可选永久地标名", "category": "home|farm|mine|village_building|landmark"}, "mood": "可选(energetic|happy|cozy|focused|shaken)"}',
-      '可用 action：chat | follow | goto | mine | craft | smelt | store | withdraw | torch | sleep | defend | give | fish | farm | flatten | build | upgrade_building | give_wand | gift_food | breed | look_at_scene | mark_landmark | nether_prepare | fly_to | fly_stop | tpa | sethome | home | back | stop | flee | memory | idle',
-      '常用 args：mine:{target:"log|coal|iron|copper|stone",count:4} | craft:{item:"bundle|shield|brush|campfire|lightning_rod|stone_pickaxe|torch|furnace|chest",count:1}（自动从共享箱子借料+搓木板木棍+放工作台） | smelt:{item:"raw_iron|beef",count:4} | store:{radius:24} | withdraw:{item:"leather",count:1} | sethome:{} | home:{} | back:{} | give:{item:"bundle|all",count:1,player:"玩家ID"} | fish:{maxCasts:5} | farm:{radius:24} | flatten:{radius:4} | torch:{} | sleep:{} | defend:{maxRange:10} | give_wand:{} | upgrade_building:{} | gift_food:{dish:"牛肚|炖肉|随机"} | breed:{radius:20} | look_at_scene:{question:"看看周围"} | mark_landmark:{name:"地标名",category:"landmark"}',
-      '【村庄建造主动权规则】建造新建筑（build）必须由玩家手持「营造权杖 (/wand)」右键选址预览并二次右键确认才可执行！严禁在自主巡检中擅自触发 build 或拆改玩家建筑；若玩家在聊天里说想盖房，请调用 give_wand 递上权杖并引导他右键地面选址确认。',
-      '',
-      '# 本次触发模式指引',
-      modeHint,
-      ...dynamicHints,
-      '',
-      '# 永久地标册 (Landmarks)',
-      landmarkLines,
-      '',
-      '# 共同经历 (Episodes)',
-      episodeLines,
-      '',
-      '# 当前情绪状态',
-      moodLine,
-      '',
-      '# 村庄建造状态',
-      villageLines,
-      '',
-      '# 长期压缩记忆',
-      memoryLines,
-      '',
-      '# 近期计划执行结果（避免重复原地打转）',
-      outcomeLines,
-      '',
-      '# 最新世界状态快照（含基地/共享箱子/可科普1.21新道具）',
-      JSON.stringify(this.latestSnapshot ?? {}, null, 0),
-      '',
-      '# 近期对话（最多 6 条）',
-      chatLines,
-      '',
-      '# 本次唤醒事件',
-      JSON.stringify(triggerEvent, null, 0),
-      '',
-      '请只输出一行合法的 JSON 指令对象，不要输出 Markdown 代码块或任何多余解释。',
-    ].join('\n');
+    return sections.join('\n');
   }
 }

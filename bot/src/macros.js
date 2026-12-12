@@ -17,7 +17,7 @@ import { recursiveCraft } from './recursiveCraft.js';
 import { classifyItemCategory } from './baseState.js';
 
 const { Movements, goals } = pathfinderPkg;
-const { GoalFollow, GoalNear, GoalXZ } = goals;
+const { GoalBlock, GoalCompositeAny, GoalFollow, GoalGetToBlock, GoalNear, GoalXZ } = goals;
 
 function resolveEnchantName(rawIdOrName, registry = null) {
   if (rawIdOrName === null || rawIdOrName === undefined) return '';
@@ -1915,6 +1915,20 @@ export async function mineMacro(bot, { target = 'log', count = 4, maxDistance, o
     }
   }
 
+  const normalizedMineKey = isTreeTarget ? 'log' : String(target || '').trim().toLowerCase();
+  if (!bot._unreachableMineTargets) {
+    bot._unreachableMineTargets = new Map();
+  }
+  if (mined > 0) {
+    bot._unreachableMineTargets.delete(normalizedMineKey);
+  } else if (normalizedMineKey) {
+    bot._unreachableMineTargets.set(normalizedMineKey, {
+      ts: Date.now(),
+      pos: bot.entity?.position ? bot.entity.position.clone() : null,
+      dim: bot.game?.dimension || null,
+    });
+  }
+
   console.log(`[Macro:mine] 完成挖掘 ${target}: ${mined}/${desired}`);
   return { ok: mined > 0, target, mined, reason: mined > 0 ? 'ok' : 'none_reachable' };
 }
@@ -1998,20 +2012,186 @@ async function placeUtilityBlockNearBot(bot, itemName, signal) {
   return null;
 }
 
+function isPassableInteractSpace(block) {
+  if (!block) return false;
+  if (block.name === 'lava' || block.name === 'flowing_lava') return false;
+  return block.boundingBox === 'empty' || EXPOSED_AIR_BLOCKS.has(block.name);
+}
+
+function isSafeInteractFloor(block) {
+  if (!block || block.boundingBox !== 'block') return false;
+  return (
+    block.name !== 'lava' &&
+    block.name !== 'flowing_lava' &&
+    block.name !== 'cactus' &&
+    block.name !== 'magma_block' &&
+    block.name !== 'campfire' &&
+    block.name !== 'soul_campfire' &&
+    block.name !== 'fire' &&
+    block.name !== 'soul_fire'
+  );
+}
+
+function canDirectlySeeBlock(bot, targetBlock) {
+  if (!bot || !targetBlock?.position) return false;
+  if (typeof bot.canSeeBlock === 'function') {
+    try {
+      return Boolean(bot.canSeeBlock(targetBlock));
+    } catch {
+      // fallback to lightweight LOS
+    }
+  }
+  return hasLineOfSight(bot, targetBlock.position);
+}
+
+/**
+ * 导航至可交互方块（箱子/熔炉/工作台）的开阔同侧可站立格：
+ * - 先检查是否已在 3.8 格内且 bot.canSeeBlock(targetBlock) 为真，满足则直接就绪
+ * - 否则筛选目标方块水平 1 格（及必要时同房间 2 格）无墙阻隔的站位，用 GoalCompositeAny(GoalBlock) 引导走门进入室内，避免停在墙外对着墙发呆
+ * - 到达后二次校验 bot.canSeeBlock(targetBlock)，仍被墙阻挡则返回 { ok: false, reason: 'block_obstructed' }
+ */
+export async function navigateToInteractableBlock(
+  bot,
+  targetBlock,
+  { maxReach = 3.8, allowClearFoliage = true, canOpenDoors = true, timeoutMs = 10000, signal } = {}
+) {
+  checkAborted(signal);
+  if (!bot?.entity?.position || !targetBlock?.position) {
+    return { ok: false, reason: 'invalid_target_block' };
+  }
+
+  const freshInitial = bot.blockAt(targetBlock.position) || targetBlock;
+  if (
+    bot.entity.position.distanceTo(freshInitial.position) <= maxReach &&
+    canDirectlySeeBlock(bot, freshInitial)
+  ) {
+    return { ok: true, block: freshInitial, alreadyInRange: true };
+  }
+
+  const tp = freshInitial.position;
+  const origin = bot.entity.position;
+  const isStandTileValid = (sx, sy, sz) => {
+    const sp = new Vec3(sx, sy, sz);
+    const floor = bot.blockAt(sp.offset(0, -1, 0));
+    const feet = bot.blockAt(sp);
+    const head = bot.blockAt(sp.offset(0, 1, 0));
+    if (!isSafeInteractFloor(floor)) return false;
+    if (!isPassableInteractSpace(feet) || !isPassableInteractSpace(head)) return false;
+    // 若站位比目标高 1 格，需确保目标正上方未封顶（避免站在屋顶隔板上方）
+    if (sy > tp.y) {
+      const aboveTarget = bot.blockAt(tp.offset(0, 1, 0));
+      if (aboveTarget && !isPassableInteractSpace(aboveTarget)) return false;
+    }
+    return true;
+  };
+
+  // Pass 1: 4 个水平紧邻格（同侧无墙阻隔）
+  const adjOffsets = [
+    [1, 0],
+    [-1, 0],
+    [0, 1],
+    [0, -1],
+  ];
+  const nearTiles = [];
+  for (const [dx, dz] of adjOffsets) {
+    for (const dy of [0, -1, 1]) {
+      const sx = tp.x + dx;
+      const sy = tp.y + dy;
+      const sz = tp.z + dz;
+      if (isStandTileValid(sx, sy, sz)) {
+        nearTiles.push(new Vec3(sx, sy, sz));
+      }
+    }
+  }
+
+  // Pass 2: 若紧邻格全被占用（如箱子前有地毯/矮障碍），扩展至同房间 2 格内且中间无实心墙阻隔的站位
+  let candidateTiles = nearTiles;
+  if (!candidateTiles.length) {
+    const roomTiles = [];
+    const ring2Offsets = [
+      [2, 0],
+      [-2, 0],
+      [0, 2],
+      [0, -2],
+      [1, 1],
+      [1, -1],
+      [-1, 1],
+      [-1, -1],
+    ];
+    for (const [dx, dz] of ring2Offsets) {
+      for (const dy of [0, -1, 1]) {
+        const sx = tp.x + dx;
+        const sy = tp.y + dy;
+        const sz = tp.z + dz;
+        if (!isStandTileValid(sx, sy, sz)) continue;
+        if (Math.abs(dx) === 2 || Math.abs(dz) === 2) {
+          const mx = tp.x + dx / 2;
+          const mz = tp.z + dz / 2;
+          const midLow = bot.blockAt(new Vec3(mx, tp.y, mz));
+          const midEye = bot.blockAt(new Vec3(mx, sy + 1, mz));
+          if (!isPassableInteractSpace(midLow) || !isPassableInteractSpace(midEye)) continue;
+        } else {
+          const cornerA = bot.blockAt(new Vec3(tp.x + dx, tp.y, tp.z));
+          const cornerB = bot.blockAt(new Vec3(tp.x, tp.y, tp.z + dz));
+          if (!isPassableInteractSpace(cornerA) && !isPassableInteractSpace(cornerB)) continue;
+        }
+        roomTiles.push(new Vec3(sx, sy, sz));
+      }
+    }
+    candidateTiles = roomTiles;
+  }
+
+  candidateTiles.sort((a, b) => a.distanceTo(origin) - b.distanceTo(origin));
+
+  let goal = null;
+  if (candidateTiles.length > 1 && typeof GoalCompositeAny === 'function' && typeof GoalBlock === 'function') {
+    goal = new GoalCompositeAny(candidateTiles.slice(0, 8).map((p) => new GoalBlock(p.x, p.y, p.z)));
+  } else if (candidateTiles.length >= 1 && typeof GoalBlock === 'function') {
+    const best = candidateTiles[0];
+    goal = new GoalBlock(best.x, best.y, best.z);
+  } else if (typeof GoalGetToBlock === 'function') {
+    goal = new GoalGetToBlock(tp.x, tp.y, tp.z);
+  } else {
+    goal = new GoalNear(tp.x, tp.y, tp.z, 1);
+  }
+
+  try {
+    await gotoWithAbort(bot, goal, {
+      allowClearFoliage,
+      canOpenDoors,
+      timeoutMs,
+      signal,
+    });
+  } catch (err) {
+    if (err?.name === 'AbortError' || signal?.aborted) throw err;
+    const afterErrBlock = bot.blockAt(tp) || freshInitial;
+    if (
+      bot.entity.position.distanceTo(tp) <= maxReach &&
+      canDirectlySeeBlock(bot, afterErrBlock)
+    ) {
+      return { ok: true, block: afterErrBlock };
+    }
+    return { ok: false, reason: 'path_failed', error: err };
+  }
+
+  const freshFinal = bot.blockAt(tp) || freshInitial;
+  if (bot.entity.position.distanceTo(tp) > 4.5 || !canDirectlySeeBlock(bot, freshFinal)) {
+    return { ok: false, reason: 'block_obstructed', block: freshFinal };
+  }
+  return { ok: true, block: freshFinal };
+}
+
 /** 寻找附近工作台；若没有则自动合成并安全放置在脚边平地上 */
 export async function ensureCraftingTable(bot, mcData, signal) {
   const tableId = bot.registry?.blocksByName?.crafting_table?.id;
   const tableBlock = tableId ? bot.findBlock({ matching: tableId, maxDistance: 24 }) : null;
 
   if (tableBlock) {
-    if (bot.entity.position.distanceTo(tableBlock.position) > 3.5) {
-      await gotoWithAbort(
-        bot,
-        new GoalNear(tableBlock.position.x, tableBlock.position.y, tableBlock.position.z, 2),
-        { allowClearFoliage: true, signal }
-      );
+    const nav = await navigateToInteractableBlock(bot, tableBlock, { allowClearFoliage: true, signal });
+    if (nav.ok) {
+      return nav.block || bot.blockAt(tableBlock.position);
     }
-    return bot.blockAt(tableBlock.position);
+    console.log(`[Macro:craft] 无法走到附近工作台开阔侧 (${nav.reason})，改在脚边放置`);
   }
 
   let tableItem = bot.inventory.items().find((i) => i.name === 'crafting_table');
@@ -2073,6 +2253,86 @@ function findNearbyChestBlocks(bot, radius = 24) {
   return positions.map((p) => bot.blockAt(p)).filter(Boolean);
 }
 
+/** 带超时保护的容器打开封装，防止 mineflayer 默认 20s windowOpen 卡死并抛出未捕获异常 */
+async function openContainerWithTimeout(
+  bot,
+  block,
+  { timeoutMs = 7000, opener = 'openContainer', signal } = {}
+) {
+  checkAborted(signal);
+  let settled = false;
+  let timer = null;
+  let onAbort = null;
+
+  const openFn = typeof bot?.[opener] === 'function' ? bot[opener].bind(bot) : null;
+  if (!openFn) {
+    return { container: null, timedOut: false, error: new Error(`Missing bot.${opener}`) };
+  }
+
+  const rawPromise = Promise.resolve().then(() => openFn(block));
+  rawPromise.then(
+    (win) => {
+      if (settled && win && typeof win.close === 'function') {
+        try {
+          win.close();
+        } catch {
+          // ignore late close error
+        }
+      }
+    },
+    () => {}
+  );
+
+  try {
+    const container = await Promise.race([
+      rawPromise,
+      new Promise((_, reject) => {
+        if (signal) {
+          onAbort = () => {
+            const err = new Error('Macro aborted');
+            err.name = 'AbortError';
+            reject(err);
+          };
+          if (signal.aborted) {
+            onAbort();
+            return;
+          }
+          signal.addEventListener('abort', onAbort, { once: true });
+        }
+        timer = setTimeout(() => {
+          const err = new Error(`windowOpen timed out after ${timeoutMs}ms`);
+          err.code = 'CHEST_OPEN_TIMEOUT';
+          reject(err);
+        }, timeoutMs);
+      }),
+    ]);
+    settled = true;
+    return { container, timedOut: false, error: null };
+  } catch (err) {
+    settled = true;
+    if (err?.name === 'AbortError' || signal?.aborted) throw err;
+    const msg = String(err?.message || '').toLowerCase();
+    const timedOut = err?.code === 'CHEST_OPEN_TIMEOUT' || msg.includes('windowopen') || msg.includes('timeout');
+    return { container: null, timedOut, error: err };
+  } finally {
+    if (timer) clearTimeout(timer);
+    if (onAbort && signal) signal.removeEventListener('abort', onAbort);
+  }
+}
+
+/** 合成后轮询等待背包物品栏同步（最多 800ms），避免紧接着 give/equip 找不到刚合成的物品 */
+async function waitForCraftedItemSync(bot, itemName, prevCount, signal, { timeoutMs = 800, pollMs = 80 } = {}) {
+  const deadline = Date.now() + timeoutMs;
+  while (Date.now() < deadline) {
+    const curCount = countInventoryItems(bot, (i) => i.name === itemName);
+    if (curCount > prevCount) return true;
+    const remain = deadline - Date.now();
+    if (remain <= 0) break;
+    await sleepWithAbort(Math.min(pollMs, remain), signal);
+  }
+  return countInventoryItems(bot, (i) => i.name === itemName) > prevCount;
+}
+
 /** 从共享箱子取出指定材料或物品（支持 'log' / 'planks' / 'coal' 等通配名） */
 export async function withdrawMacro(bot, { item, count = 1, maxCap = 512, radius = 28, baseState, signal } = {}) {
   checkAborted(signal);
@@ -2092,24 +2352,32 @@ export async function withdrawMacro(bot, { item, count = 1, maxCap = 512, radius
   };
 
   let withdrawn = 0;
+  let openTimeouts = 0;
   for (const chestBlock of chests) {
     checkAborted(signal);
     if (withdrawn >= desired) break;
 
-    if (bot.entity.position.distanceTo(chestBlock.position) > 3.5) {
-      try {
-        await gotoWithAbort(
-          bot,
-          new GoalNear(chestBlock.position.x, chestBlock.position.y, chestBlock.position.z, 2),
-          { allowClearFoliage: true, signal }
-        );
-      } catch (err) {
-        if (err?.name === 'AbortError' || signal?.aborted) throw err;
-        continue;
-      }
+    const nav = await navigateToInteractableBlock(bot, chestBlock, { allowClearFoliage: true, signal });
+    if (!nav.ok) {
+      console.log(`[Macro:withdraw] 无法到达箱子可视开阔侧 (${nav.reason})，跳过该箱子`);
+      continue;
+    }
+    const targetChest = nav.block || chestBlock;
+    if (!canDirectlySeeBlock(bot, targetChest)) {
+      console.log('[Macro:withdraw] 箱子被墙体阻挡不可见，跳过该箱子');
+      continue;
     }
 
-    const container = await bot.openContainer(chestBlock);
+    const { container, timedOut, error: openErr } = await openContainerWithTimeout(bot, targetChest, {
+      timeoutMs: 7000,
+      opener: 'openContainer',
+      signal,
+    });
+    if (!container) {
+      if (timedOut) openTimeouts += 1;
+      console.log(`[Macro:withdraw] 打开箱子超时/失败，跳过该箱子:`, openErr?.message || 'chest_open_timeout');
+      continue;
+    }
     try {
       const candidates = container.containerItems().filter((i) => matcher(i.name));
       for (const c of candidates) {
@@ -2136,7 +2404,15 @@ export async function withdrawMacro(bot, { item, count = 1, maxCap = 512, radius
     }
   }
 
-  return { ok: withdrawn > 0, item: key, withdrawn };
+  if (withdrawn > 0) {
+    return { ok: true, item: key, withdrawn };
+  }
+  return {
+    ok: false,
+    ...(openTimeouts > 0 ? { reason: 'chest_open_timeout' } : {}),
+    item: key,
+    withdrawn: 0,
+  };
 }
 
 /** 若背包缺少合成材料，自动去附近共享箱子借取缺失的原料 */
@@ -2256,6 +2532,8 @@ export async function craftMacro(bot, { item, count = 1, baseState, signal } = {
     }
   }
 
+  const prevCraftCount = countInventoryItems(bot, (i) => i.name === itemName);
+
   if (!recipes.length) {
     const recRes = await recursiveCraft(bot, {
       item: itemName,
@@ -2264,6 +2542,7 @@ export async function craftMacro(bot, { item, count = 1, baseState, signal } = {
       signal,
     });
     if (recRes.ok) {
+      await waitForCraftedItemSync(bot, itemName, prevCraftCount, signal);
       console.log(`[Macro:craft] 通过递归合成成功合成 ${itemName} x${qty}`);
       await equipBestArmor(bot);
       return { ok: true, item: itemName, count: qty, via: 'recursiveCraft', steps: recRes.steps };
@@ -2276,6 +2555,7 @@ export async function craftMacro(bot, { item, count = 1, baseState, signal } = {
     const outPerBatch = Math.max(1, recipes[0]?.result?.count || 1);
     const batches = Math.ceil(qty / outPerBatch);
     await bot.craft(recipes[0], batches, craftingTable);
+    await waitForCraftedItemSync(bot, itemName, prevCraftCount, signal);
     console.log(`[Macro:craft] 成功合成 ${itemName} x${qty} (${batches} 批)`);
     await equipBestArmor(bot);
     return { ok: true, item: itemName, count: qty };
@@ -2349,18 +2629,27 @@ export async function smeltMacro(bot, { item, count = 4, baseState, signal } = {
     }
     furnaceBlock = await placeUtilityBlockNearBot(bot, 'furnace', signal);
     if (!furnaceBlock) return { ok: false, reason: 'cannot_place_furnace' };
-  } else if (bot.entity.position.distanceTo(furnaceBlock.position) > 3.5) {
-    await gotoWithAbort(
-      bot,
-      new GoalNear(furnaceBlock.position.x, furnaceBlock.position.y, furnaceBlock.position.z, 2),
-      { allowClearFoliage: true, signal }
-    );
+  } else {
+    const nav = await navigateToInteractableBlock(bot, furnaceBlock, { allowClearFoliage: true, signal });
+    if (!nav.ok) {
+      console.log(`[Macro:smelt] 无法到达熔炉可视开阔侧 (${nav.reason})`);
+      return { ok: false, reason: nav.reason || 'furnace_obstructed' };
+    }
+    furnaceBlock = nav.block || furnaceBlock;
   }
 
   const qty = Math.min(inputItem.count, Math.max(1, Math.min(8, Number(count) || 4)));
   const fuelNeeded = Math.min(fuelItem.count, Math.max(1, Math.ceil(qty / 4)));
 
-  const furnace = await bot.openFurnace(furnaceBlock);
+  const { container: furnace, timedOut: furnaceTimedOut, error: furnaceOpenErr } = await openContainerWithTimeout(
+    bot,
+    furnaceBlock,
+    { timeoutMs: 7000, opener: 'openFurnace', signal }
+  );
+  if (!furnace) {
+    console.log('[Macro:smelt] 打开熔炉超时/失败:', furnaceOpenErr?.message || 'chest_open_timeout');
+    return { ok: false, reason: furnaceTimedOut ? 'chest_open_timeout' : 'furnace_open_failed' };
+  }
   try {
     await furnace.putFuel(fuelItem.type, null, fuelNeeded);
     await furnace.putInput(inputItem.type, null, qty);
@@ -2430,6 +2719,7 @@ export async function depositMacro(bot, { radius = 24, baseState, signal } = {})
 
   let depositedTypes = 0;
   let depositedTotal = 0;
+  let openTimeouts = 0;
   const depositedByCategory = {};
   const depositState = { keptDirt: false };
 
@@ -2452,20 +2742,27 @@ export async function depositMacro(bot, { radius = 24, baseState, signal } = {})
     });
     if (!candidates.length) return { visited: false, chestFull: false };
 
-    if (bot.entity.position.distanceTo(chestBlock.position) > 3.5) {
-      try {
-        await gotoWithAbort(
-          bot,
-          new GoalNear(chestBlock.position.x, chestBlock.position.y, chestBlock.position.z, 2),
-          { allowClearFoliage: true, signal }
-        );
-      } catch (err) {
-        if (err?.name === 'AbortError' || signal?.aborted) throw err;
-        return { visited: false, chestFull: true };
-      }
+    const nav = await navigateToInteractableBlock(bot, chestBlock, { allowClearFoliage: true, signal });
+    if (!nav.ok) {
+      console.log(`[Macro:store] 无法到达箱子可视开阔侧 (${nav.reason})，跳过该箱子`);
+      return { visited: false, chestFull: true, obstructed: true };
+    }
+    const targetChest = nav.block || chestBlock;
+    if (!canDirectlySeeBlock(bot, targetChest)) {
+      console.log('[Macro:store] 箱子被墙体阻挡不可见，跳过该箱子');
+      return { visited: false, chestFull: true, obstructed: true };
     }
 
-    const container = await bot.openContainer(chestBlock);
+    const { container, timedOut, error: openErr } = await openContainerWithTimeout(bot, targetChest, {
+      timeoutMs: 7000,
+      opener: 'openContainer',
+      signal,
+    });
+    if (!container) {
+      if (timedOut) openTimeouts += 1;
+      console.log('[Macro:store] 打开箱子超时/失败，跳过该箱子:', openErr?.message || 'chest_open_timeout');
+      return { visited: false, chestFull: true, timedOut };
+    }
     let chestFull = false;
     try {
       const allInv = bot.inventory.items();
@@ -2550,7 +2847,7 @@ export async function depositMacro(bot, { radius = 24, baseState, signal } = {})
   console.log(`[Macro:store] 已存入共享箱子 ${depositedTypes} 类共 ${depositedTotal} 件物品`);
   return {
     ok: depositedTotal > 0,
-    ...(depositedTotal > 0 ? {} : { reason: 'nothing_to_store' }),
+    ...(depositedTotal > 0 ? {} : { reason: openTimeouts > 0 ? 'chest_open_timeout' : 'nothing_to_store' }),
     depositedTypes,
     deposited: depositedTotal,
     byCategory: depositedByCategory,
@@ -2999,9 +3296,15 @@ export async function giveMacro(bot, { item, count = 1, player, baseState, waitA
     }
   } else {
     const itemName = resolveItemName(item);
-    const matching = (bot.inventory?.items?.() ?? []).filter(
+    let matching = (bot.inventory?.items?.() ?? []).filter(
       (i) => i.name === itemName || i.name.includes(itemName)
     );
+    if (!matching.length) {
+      await sleepWithAbort(350, signal);
+      matching = (bot.inventory?.items?.() ?? []).filter(
+        (i) => i.name === itemName || i.name.includes(itemName)
+      );
+    }
     if (!matching.length) {
       console.log(`[Macro:give] 背包里没有 ${itemName}`);
       return { ok: false, reason: 'item_not_in_inventory', item: itemName };

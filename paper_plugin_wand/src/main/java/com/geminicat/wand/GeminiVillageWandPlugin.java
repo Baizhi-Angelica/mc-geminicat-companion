@@ -434,6 +434,31 @@ public final class GeminiVillageWandPlugin extends JavaPlugin implements Listene
                 particle = Particle.CAMPFIRE_COSY_SMOKE;
                 particleCount = 4;
             }
+            case "fed_happy" -> {
+                bubbleText = "§d(´▽`ʃ♡ƪ) §e好好吃喵~";
+                particle = Particle.HEART;
+                particleCount = 10;
+            }
+            case "request_pet" -> {
+                bubbleText = "§d(=^･ω･^=) §f求摸头喵~";
+                particle = Particle.HEART;
+                particleCount = 6;
+            }
+            case "request_hug" -> {
+                bubbleText = "§d(つ≧▽≦)つ §f抱抱喵~";
+                particle = Particle.HEART;
+                particleCount = 8;
+            }
+            case "complain" -> {
+                bubbleText = "§e(｡•ˇ‸ˇ•｡) §f哼喵~";
+                particle = Particle.SMOKE;
+                particleCount = 5;
+            }
+            case "peek" -> {
+                bubbleText = "§b|ω･`) §d偷看~";
+                particle = Particle.CHERRY_LEAVES;
+                particleCount = 5;
+            }
             default -> {
                 bubbleText = "§d^ω^";
                 particle = Particle.HEART;

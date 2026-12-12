@@ -2548,6 +2548,9 @@ export function createMillenaireBuilder({
       activeAbortController.abort();
     }
     await waitForActiveJobIdle();
+    if (signal?.aborted || !bot?.entity || bot?._client?.ended) {
+      return { ok: false, reason: 'aborted' };
+    }
 
     // 若存在上一座未清理的脚手架或临时箱，先清理再开工
     if (store.activeJob) {
@@ -2645,6 +2648,9 @@ export function createMillenaireBuilder({
       activeAbortController.abort();
     }
     await waitForActiveJobIdle();
+    if (signal?.aborted || !bot?.entity || bot?._client?.ended) {
+      return { ok: false, reason: 'aborted' };
+    }
 
     if (store.activeJob) {
       await cleanupScaffolds();
@@ -2683,6 +2689,9 @@ export function createMillenaireBuilder({
   async function resumeBuild({ signal } = {}) {
     await initialCustomReady;
     await waitForActiveJobIdle();
+    if (signal?.aborted || !bot?.entity || bot?._client?.ended) {
+      return { ok: false, reason: 'aborted' };
+    }
     const job = store.activeJob;
     if (!job) {
       return { ok: false, reason: 'no_paused_job' };

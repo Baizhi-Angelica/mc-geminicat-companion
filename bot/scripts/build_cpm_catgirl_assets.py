@@ -10,9 +10,13 @@
   * 深邃星空靛蓝 + 纯白百褶 + 金边 + 紫色束腰蝴蝶结服饰
 - 导出官方 CPM v1 兼容 .cpmproject（含 320+ 立体部件 + 13 组动画）与逐像素 UV 光栅化四视角影棚预览图。
 """
+import base64
 import copy
 import json
 import math
+import os
+import re
+import struct
 import zipfile
 from pathlib import Path
 import numpy as np
@@ -22,10 +26,29 @@ REPO_ROOT = Path(__file__).resolve().parents[2]
 CPM_DIR = REPO_ROOT / "assets" / "cpm"
 TEXTURE_OUT = CPM_DIR / "gemini_cat_cpm_texture.png"
 PROJECT_OUT = CPM_DIR / "gemini_cat_model.cpmproject"
+B64_OUT = CPM_DIR / "gemini_cat_model.b64"
 PREVIEW_OUT = CPM_DIR / "gemini_cat_cpm_preview.png"
 
+
+def _resolve_foxdream_dir() -> Path:
+    candidates = []
+    env_dir = os.environ.get("FOXDREAM_DIR", "").strip()
+    if env_dir:
+        candidates.append(Path(env_dir))
+    candidates.extend([
+        Path("/working_dir/c_764156973d0492ce/downloads/foxdream_unpacked"),
+        Path("/working_dir/c_a74955e9f68db836/downloads/foxdream_unpacked"),
+        REPO_ROOT / "assets" / "foxdream_unpacked",
+        Path.cwd() / "foxdream_unpacked",
+    ])
+    for cand in candidates:
+        if (cand / "snow_fox_adult.json").is_file():
+            return cand
+    return candidates[0]
+
+
 # 解包后的《狐梦伴岁》基础模型路径（开源出处：https://www.bilibili.com/video/BV1ax1XzNEHV）
-FOXDREAM_DIR = Path("/working_dir/c_a74955e9f68db836/downloads/foxdream_unpacked")
+FOXDREAM_DIR = _resolve_foxdream_dir()
 BASE_GEO_PATH = FOXDREAM_DIR / "snow_fox_adult.json"
 BASE_TEX_PATH = FOXDREAM_DIR / "snow_fox_adult.png"
 
@@ -701,62 +724,391 @@ def build_cpm_project_from_geo(geo: dict):
         )
     }
 
-    # 12 套与 /geminicat_emote & /cpm animate 精准对齐的 3D 表情/动作
-    # 同步驱动：3D 立体嘴型 + 眼睑开合(眯眼/眨眼/星星眼) + 眉毛情绪 + 头部歪头/点头 + 手臂动作 + 猫耳 + 纤细猫尾！
-    emote_defs = {
-        # name: (mouth, dur, ear_rot, tail_swing, eye_scale_y, brow_z, head_rot1, head_rot2, larm_rot, rarm_rot)
-        "happy":      ("xiao",    2200, (6, 0, 12),    26, 0.28,  6,  (-6, 0, 5),   (4, 0, -5),   (-18, 0, -8),  (-18, 0, 8)),
-        "starry":     ("xiao",    2400, (12, 0, 18),   34, 1.15, 10,  (-8, 0, 4),   (-4, 0, -4),  (-58, 0, -16), (-58, 0, 16)),
-        "shy":        ("weixiao", 2600, (-14, 0, -18), 10, 0.42, -6,  (14, 8, 8),   (16, -8, -8), (-28, 12, 10), (-28, -12, -10)),
-        "sing":       ("xiao",    3000, (8, 0, 14),    28, 0.22,  5,  (-4, 10, 10), (-4, -10,-10),(-24, 0, -10), (-24, 0, 10)),
-        "question":   ("jingya",  2600, (12, 0, -12),   8, 1.12, 12,  (-4, 0, 18),  (-2, 0, 16),  (-12, 0, -4),  (-32, 0, 10)),
-        "beg":        ("xiao",    2400, (10, 0, 16),   34, 1.15,  8,  (-10, 0, 6),  (-10, 0, -6), (-62, 14, 12), (-62, -14, -12)),
-        "offer":      ("weixiao", 2400, (6, 0, 10),    18, 0.85,  4,  (4, 0, 0),    (2, 0, 0),    (-10, 0, 0),   (-72, -10, 4)),
-        "offer_food": ("xiao",    3000, (10, 0, 14),   28, 0.30,  8,  (-4, 0, 6),   (-2, 0, -6),  (-86, 22, 16), (-86, -22, -16)),
-        "clean_ears": ("weixiao", 2600, (-22, 0, -20), 14, 0.34,  0,  (6, -10, -14),(8, -12, -16),(-8, 0, 0),    (-108, -14, 18)),
-        "cry":        ("kongju",  3200, (-24, 0, -30),  4, 0.20,-16,  (18, 4, 4),   (20, -4, -4), (-44, 16, 12), (-44, -16, -12)),
-        "angry":      ("kongju",  2400, (-18, 0, -24), 30, 0.72,-20,  (6, 8, 0),    (6, -8, 0),   (-16, 0, -22), (-16, 0, 22)),
-        "illness":    ("kongju",  3000, (-26, 0, -32),  3, 0.32,-14,  (14, 10, 10), (16, -10,-10),(-14, 0, 0),   (-14, 0, 0)),
-        "sleepy":     ("weixiao", 3500, (-16, 0, -20),  5, 0.14, -8,  (22, 0, 4),   (12, 0, -4),  (-6, 0, 0),    (-6, 0, 0)),
-    }
-    for ename, (mouth_bone, dur, ear_rot, tswing, eye_sy, brow_z, hrot1, hrot2, larm, rarm) in emote_defs.items():
-        ex, ey, ez = ear_rot
+    # 18 套移植自《狐梦伴岁》成年版 JAR & 酒狐素材的多关键帧 3D 骨骼表情/动作
+    # 同步驱动：UpperBody/UpBody/AllHead/Head/LeftArm/LeftForeArm/RightArm/RightForeArm/
+    # 3D 立体嘴型 + 眼睑开合 + 眉毛情绪 + 猫耳 + 5节纤细渐变猫尾！
+    for ename, spec in AUTHENTIC_FOXDREAM_ANIMATIONS.items():
+        mouth_bone = spec["mouth"]
+        dur = int(spec["duration"])
+        raw_frames = spec["frames"]
+        # 收集该动画所有帧涉及的骨骼，确保每帧组件集合对齐（便于 CPM 样条插值与 .b64 二进制编码）
+        active_bones = sorted({b for fr in raw_frames for b in fr if b in name_to_id})
         mouth_toggles = [
             comp("weixiao", show=(mouth_bone == "weixiao")),
             comp("xiao",    show=(mouth_bone == "xiao")),
             comp("jingya",  show=(mouth_bone == "jingya")),
             comp("kongju",  show=(mouth_bone == "kongju")),
         ]
-        face_expr = [
-            comp("LeftEyelid",  scale=(1.0, eye_sy, 1.0)),
-            comp("RightEyelid", scale=(1.0, eye_sy, 1.0)),
-            comp("LeftEyebrow",  rot=(0, 0, brow_z)),
-            comp("RightEyebrow", rot=(0, 0, -brow_z)),
-        ]
-        f1 = mouth_toggles + face_expr + [
-            comp("Head", rot=hrot1),
-            comp("LeftArm", rot=larm),
-            comp("RightArm", rot=rarm),
-            comp("Left_ear", rot=(ex, ey, ez)),
-            comp("Right_ear", rot=(ex, -ey, -ez)),
-            comp("CatTail1", rot=(4, tswing * 0.5, 0)),
-            comp("CatTail2", rot=(4, tswing * 0.7, 0)),
-            comp("CatTail3", rot=(6, tswing, 0)),
-        ]
-        f2 = mouth_toggles + face_expr + [
-            comp("Head", rot=hrot2),
-            comp("LeftArm", rot=(larm[0] * 0.85, larm[1], larm[2])),
-            comp("RightArm", rot=(rarm[0] * 0.85, rarm[1], rarm[2])),
-            comp("Left_ear", rot=(ex * 0.65, ey, ez * 0.65)),
-            comp("Right_ear", rot=(ex * 0.65, -ey, -ez * 0.65)),
-            comp("CatTail1", rot=(2, -tswing * 0.5, 0)),
-            comp("CatTail2", rot=(2, -tswing * 0.7, 0)),
-            comp("CatTail3", rot=(4, -tswing, 0)),
-        ]
-        anims[f"g_{ename}.json"] = make_anim(ename, dur, False, [f1, f2, f1])
+        cpm_frames = []
+        for fr in raw_frames:
+            comps = list(mouth_toggles)
+            for bname in active_bones:
+                bval = fr.get(bname, {})
+                rot = tuple(bval.get("rot", (0.0, 0.0, 0.0)))
+                scale = tuple(bval.get("scale", (1.0, 1.0, 1.0)))
+                comps.append(comp(bname, rot=rot, scale=scale))
+            cpm_frames.append(comps)
+        anims[f"g_{ename}.json"] = make_anim(ename, dur, False, cpm_frames)
 
     refine_cpm_forearm_sleeves(config)
     return config, anims, len(name_to_id)
+
+
+# =============================================================================
+# 2b. 真实 Bedrock -> CPM 多关键帧转换器 + 内嵌采样表 + 原生 CPM .b64 动画编码器
+# =============================================================================
+BEDROCK_DIRECT_BONES = {
+    "AllHead", "Head", "UpperBody", "UpBody",
+    "LeftArm", "LeftForeArm", "LeftHand",
+    "RightArm", "RightForeArm", "RightHand",
+    "Left_ear", "Right_ear",
+    "RightEyebrow", "LeftEyebrow",
+    "RightEyelid", "LeftEyelid",
+}
+BEDROCK_TAIL_MAP = {
+    "Tail": "CatTail1",
+    "Tail2": "CatTail2",
+    "Tail3": "CatTail3",
+    "Tail4": "CatTail4",
+    "Tail5": "CatTail5",
+}
+
+
+def sample_bedrock_animation(anim: dict, n_frames: int = 8, cycles: int = 1, mouth: str = "weixiao", duration: int = 2600, source: str = "") -> dict:
+    """将 Bedrock 1.8.0 animation JSON 线性重采样为 CPM 多关键帧骨骼字典（支持标量/关键帧/Molang 回退与猫尾映射）。"""
+    def parse_num(v):
+        if isinstance(v, (int, float)):
+            return float(v)
+        if isinstance(v, str):
+            if ";" in v:
+                v = v.split(";")[-1].strip()
+            try:
+                return float(v)
+            except ValueError:
+                m = re.findall(r"-?\d+(?:\.\d+)?", v)
+                return float(m[-1]) if m else 0.0
+        return 0.0
+
+    def parse_vec3(v, default=(0.0, 0.0, 0.0)):
+        if v is None:
+            return list(default)
+        if isinstance(v, (int, float)):
+            f = float(v)
+            return [f, f, f]
+        if isinstance(v, list):
+            return [parse_num(x) for x in v[:3]]
+        if isinstance(v, dict):
+            if "post" in v:
+                return parse_vec3(v["post"], default)
+            if "vector" in v:
+                return parse_vec3(v["vector"], default)
+        return list(default)
+
+    def sample_ch(ch_data, t, default=(0.0, 0.0, 0.0)):
+        if ch_data is None:
+            return None
+        if isinstance(ch_data, (list, int, float)):
+            return parse_vec3(ch_data, default)
+        if isinstance(ch_data, dict):
+            pts = []
+            for k, v in ch_data.items():
+                try:
+                    pts.append((float(k), parse_vec3(v, default)))
+                except ValueError:
+                    continue
+            if not pts:
+                return None
+            pts.sort(key=lambda x: x[0])
+            if t <= pts[0][0]:
+                return pts[0][1]
+            if t >= pts[-1][0]:
+                return pts[-1][1]
+            for i in range(len(pts) - 1):
+                t0, v0 = pts[i]
+                t1, v1 = pts[i + 1]
+                if t0 <= t <= t1:
+                    f = (t - t0) / max(1e-6, t1 - t0)
+                    return [v0[j] * (1.0 - f) + v1[j] * f for j in range(3)]
+            return pts[-1][1]
+        return None
+
+    raw_len = anim.get("animation_length")
+    raw_len = float(raw_len) if (raw_len is not None and float(raw_len) > 0) else 1.0
+    bones_data = anim.get("bones", {})
+    frames = []
+    for fi in range(n_frames):
+        u = fi / max(1, n_frames - 1)
+        if cycles > 1 and fi < n_frames - 1:
+            t = (u * cycles * raw_len) % raw_len
+        elif fi == n_frames - 1:
+            t = raw_len
+        else:
+            t = u * raw_len
+        fb = {}
+        for bname, binfo in bones_data.items():
+            if bname in BEDROCK_DIRECT_BONES:
+                rot = sample_ch(binfo.get("rotation"), t)
+                if rot is not None:
+                    r = [round(float(x), 1) for x in rot]
+                    if bname in ("LeftEyebrow", "RightEyebrow") and abs(r[2]) > 90:
+                        r[2] = -20.0 if bname == "LeftEyebrow" else 20.0
+                    if any(abs(x) > 0.05 for x in r):
+                        fb.setdefault(bname, {})["rot"] = r
+                sc = sample_ch(binfo.get("scale"), t, (1.0, 1.0, 1.0))
+                if sc is not None and bname in ("LeftEyelid", "RightEyelid"):
+                    s = [round(max(0.08, min(1.5, float(x))), 2) for x in sc]
+                    if any(abs(s[j] - 1.0) > 0.02 for j in range(3)):
+                        fb.setdefault(bname, {})["scale"] = s
+            elif bname == "Eyelid":
+                sc = sample_ch(binfo.get("scale"), t, (1.0, 1.0, 1.0))
+                if sc is not None:
+                    s = [round(max(0.08, min(1.5, float(x))), 2) for x in sc]
+                    if any(abs(s[j] - 1.0) > 0.02 for j in range(3)):
+                        fb.setdefault("LeftEyelid", {})["scale"] = s
+                        fb.setdefault("RightEyelid", {})["scale"] = s
+            elif bname in BEDROCK_TAIL_MAP:
+                rot = sample_ch(binfo.get("rotation"), t)
+                if rot is not None:
+                    r = [round(rot[0] * 0.35, 1), round(rot[1] * 0.85, 1), round(rot[2] * 0.35, 1)]
+                    if any(abs(x) > 0.05 for x in r):
+                        fb.setdefault(BEDROCK_TAIL_MAP[bname], {})["rot"] = r
+        frames.append(fb)
+    return {"source": source, "duration": duration, "mouth": mouth, "frames": frames}
+
+
+# 预采样自 foxdream-0.9.0-r328 JAR (vault_gift_adult / laugh_adult / 喂食反馈-成年 / clean_ear_adult /
+# beg_adult / sad_adult / request_pet / request_hug) 与 酒狐素材 (交易 / qusetion / daliy_action / illness)
+# 直接内嵌以确保脚本在无外部素材目录时仍可 100% 独立复现！
+AUTHENTIC_FOXDREAM_ANIMATIONS = json.loads(
+    r'''{"offer_food":{"source":"foxdream:daily/vault_gift_adult:beg3","duration":3000,"mouth":"xiao","frames":[{"CatTail1":{"rot":[0.0,-25.5,0.0]},"CatTail2":{"rot":[0.3,-5.6,-1.5]},"CatTail4":{"rot":[-6.5,8.5,-2.6]},"CatTail5":{"rot":[0.0,4.4,0.0]},"Head":{"rot":[-27.5,0.0,-15.0]},"LeftArm":{"rot":[-91.6,22.0,-70.6]},"LeftForeArm":{"rot":[-13.5,21.5,-32.5]},"RightArm":{"rot":[-83.7,-14.9,41.9]},"RightForeArm":{"rot":[-20.8,-33.9,21.0]},"AllHead":{"rot":[20.0,0.0,0.0]},"Left_ear":{"rot":[0.0,0.0,70.0]},"Right_ear":{"rot":[0.0,0.0,-75.0]},"UpperBody":{"rot":[2.0,0.0,0.0]},"LeftEyelid":{"scale":[1.0,0.35,1.0]},"RightEyelid":{"scale":[1.0,0.35,1.0]}},{"CatTail1":{"rot":[0.0,5.7,0.0]},"CatTail2":{"rot":[0.3,-7.8,-2.1]},"CatTail3":{"rot":[0.0,0.7,3.3]},"CatTail4":{"rot":[-6.5,-15.1,4.6]},"CatTail5":{"rot":[0.0,-7.9,0.0]},"Head":{"rot":[-27.5,0.0,-15.0]},"LeftArm":{"rot":[-91.6,22.0,-70.6]},"LeftForeArm":{"rot":[-13.5,21.5,-32.5]},"RightArm":{"rot":[-83.7,-14.9,41.9]},"RightForeArm":{"rot":[-20.8,-33.9,21.0]},"AllHead":{"rot":[20.0,0.0,0.0]},"Left_ear":{"rot":[0.0,0.0,30.0]},"Right_ear":{"rot":[0.0,0.0,-32.1]},"UpperBody":{"rot":[2.0,0.0,1.2]},"LeftEyelid":{"scale":[1.0,0.35,1.0]},"RightEyelid":{"scale":[1.0,0.35,1.0]}},{"CatTail1":{"rot":[0.0,22.9,0.0]},"CatTail2":{"rot":[0.3,8.9,2.4]},"CatTail3":{"rot":[0.0,-0.3,-1.6]},"CatTail4":{"rot":[-6.5,-1.2,0.4]},"CatTail5":{"rot":[0.0,-0.6,0.0]},"Head":{"rot":[-27.5,0.0,-15.0]},"LeftArm":{"rot":[-91.6,22.0,-70.6]},"LeftForeArm":{"rot":[-13.5,21.5,-32.5]},"RightArm":{"rot":[-83.7,-14.9,41.9]},"RightForeArm":{"rot":[-20.8,-33.9,21.0]},"AllHead":{"rot":[20.0,0.0,0.0]},"Left_ear":{"rot":[0.0,0.0,10.0]},"Right_ear":{"rot":[0.0,0.0,-10.7]},"UpperBody":{"rot":[2.0,0.0,1.5]},"LeftEyelid":{"scale":[1.0,0.35,1.0]},"RightEyelid":{"scale":[1.0,0.35,1.0]}},{"CatTail1":{"rot":[0.0,-15.9,0.0]},"CatTail2":{"rot":[0.3,4.0,1.1]},"CatTail3":{"rot":[0.0,-0.6,-2.7]},"CatTail4":{"rot":[-6.5,15.6,-4.8]},"CatTail5":{"rot":[0.0,8.2,0.0]},"Head":{"rot":[-27.5,0.0,-15.0]},"LeftArm":{"rot":[-91.6,22.0,-70.6]},"LeftForeArm":{"rot":[-13.5,21.5,-32.5]},"RightArm":{"rot":[-83.7,-14.9,41.9]},"RightForeArm":{"rot":[-20.8,-33.9,21.0]},"AllHead":{"rot":[20.0,0.0,0.0]},"Left_ear":{"rot":[0.0,0.0,50.0]},"Right_ear":{"rot":[0.0,0.0,-53.6]},"UpperBody":{"rot":[2.0,0.0,0.7]},"LeftEyelid":{"scale":[1.0,0.35,1.0]},"RightEyelid":{"scale":[1.0,0.35,1.0]}},{"CatTail1":{"rot":[0.0,-15.9,0.0]},"CatTail2":{"rot":[0.3,-10.4,-2.8]},"CatTail3":{"rot":[0.0,0.6,2.7]},"CatTail4":{"rot":[-6.5,-6.1,1.9]},"CatTail5":{"rot":[0.0,-3.2,0.0]},"Head":{"rot":[-27.5,0.0,-15.0]},"LeftArm":{"rot":[-91.6,22.0,-70.6]},"LeftForeArm":{"rot":[-13.5,21.5,-32.5]},"RightArm":{"rot":[-83.7,-14.9,41.9]},"RightForeArm":{"rot":[-20.8,-33.9,21.0]},"AllHead":{"rot":[20.0,0.0,0.0]},"Left_ear":{"rot":[0.0,0.0,50.0]},"Right_ear":{"rot":[0.0,0.0,-53.6]},"UpperBody":{"rot":[2.0,0.0,-0.7]},"LeftEyelid":{"scale":[1.0,0.35,1.0]},"RightEyelid":{"scale":[1.0,0.35,1.0]}},{"CatTail1":{"rot":[0.0,22.9,0.0]},"CatTail2":{"rot":[0.3,0.8,0.2]},"CatTail3":{"rot":[0.0,0.3,1.6]},"CatTail4":{"rot":[-6.5,-13.4,4.1]},"CatTail5":{"rot":[0.0,-7.0,0.0]},"Head":{"rot":[-27.5,0.0,-15.0]},"LeftArm":{"rot":[-91.6,22.0,-70.6]},"LeftForeArm":{"rot":[-13.5,21.5,-32.5]},"RightArm":{"rot":[-83.7,-14.9,41.9]},"RightForeArm":{"rot":[-20.8,-33.9,21.0]},"AllHead":{"rot":[20.0,0.0,0.0]},"Left_ear":{"rot":[0.0,0.0,10.0]},"Right_ear":{"rot":[0.0,0.0,-10.7]},"UpperBody":{"rot":[2.0,0.0,-1.5]},"LeftEyelid":{"scale":[1.0,0.35,1.0]},"RightEyelid":{"scale":[1.0,0.35,1.0]}},{"CatTail1":{"rot":[0.0,5.7,0.0]},"CatTail2":{"rot":[0.3,10.0,2.7]},"CatTail3":{"rot":[0.0,-0.7,-3.3]},"CatTail4":{"rot":[-6.5,11.8,-3.6]},"CatTail5":{"rot":[0.0,6.2,0.0]},"Head":{"rot":[-27.5,0.0,-15.0]},"LeftArm":{"rot":[-91.6,22.0,-70.6]},"LeftForeArm":{"rot":[-13.5,21.5,-32.5]},"RightArm":{"rot":[-83.7,-14.9,41.9]},"RightForeArm":{"rot":[-20.8,-33.9,21.0]},"AllHead":{"rot":[20.0,0.0,0.0]},"Left_ear":{"rot":[0.0,0.0,30.0]},"Right_ear":{"rot":[0.0,0.0,-32.1]},"UpperBody":{"rot":[2.0,0.0,-1.2]},"LeftEyelid":{"scale":[1.0,0.35,1.0]},"RightEyelid":{"scale":[1.0,0.35,1.0]}},{"CatTail1":{"rot":[0.0,-25.5,0.0]},"CatTail2":{"rot":[0.3,-5.6,-1.5]},"CatTail4":{"rot":[-6.5,8.5,-2.6]},"CatTail5":{"rot":[0.0,4.4,0.0]},"Head":{"rot":[-27.5,0.0,-15.0]},"LeftArm":{"rot":[-91.6,22.0,-70.6]},"LeftForeArm":{"rot":[-13.5,21.5,-32.5]},"RightArm":{"rot":[-83.7,-14.9,41.9]},"RightForeArm":{"rot":[-20.8,-33.9,21.0]},"AllHead":{"rot":[20.0,0.0,0.0]},"Left_ear":{"rot":[0.0,0.0,70.0]},"Right_ear":{"rot":[0.0,0.0,-75.0]},"UpperBody":{"rot":[2.0,0.0,-0.0]},"LeftEyelid":{"scale":[1.0,0.35,1.0]},"RightEyelid":{"scale":[1.0,0.35,1.0]}}]},"offer":{"source":"jiuhu:交易:这个呢","duration":2200,"mouth":"weixiao","frames":[{"UpperBody":{"rot":[27.5,0.0,0.0]},"Head":{"rot":[-5.0,0.0,0.0]},"RightArm":{"rot":[-57.5,0.0,0.0]},"RightForeArm":{"rot":[-142.2,-14.2,17.6]}},{"UpperBody":{"rot":[29.2,0.0,0.0]},"Head":{"rot":[-5.0,0.0,0.0]},"RightArm":{"rot":[-59.2,0.0,0.0]},"RightForeArm":{"rot":[-94.8,-9.5,11.7]}},{"UpperBody":{"rot":[30.8,0.0,0.0]},"Head":{"rot":[-5.0,0.0,0.0]},"RightArm":{"rot":[-60.8,0.0,0.0]},"RightForeArm":{"rot":[-47.4,-4.7,5.9]}},{"UpperBody":{"rot":[32.5,0.0,0.0]},"Head":{"rot":[-5.0,0.0,0.0]},"RightArm":{"rot":[-62.5,0.0,0.0]}},{"UpperBody":{"rot":[21.7,0.0,0.0]},"Head":{"rot":[-5.0,0.0,0.0]},"RightArm":{"rot":[-65.8,0.0,0.0]}},{"UpperBody":{"rot":[10.8,0.0,0.0]},"Head":{"rot":[-5.0,0.0,0.0]},"RightArm":{"rot":[-69.2,0.0,0.0]}},{"Head":{"rot":[-5.0,0.0,0.0]},"RightArm":{"rot":[-72.5,0.0,0.0]}}]},"happy":{"source":"foxdream:daily/laugh_adult:animation.unknown.new2","duration":3200,"mouth":"xiao","frames":[{"RightEyebrow":{"rot":[0.0,0.0,-7.5]},"LeftEyebrow":{"rot":[0.0,0.0,7.5]}},{"RightEyebrow":{"rot":[0.0,0.0,-7.5]},"LeftEyebrow":{"rot":[0.0,0.0,7.5]},"RightArm":{"rot":[-79.5,-14.5,-4.0]},"RightForeArm":{"rot":[0.0,-97.5,0.0]},"LeftArm":{"rot":[-51.1,11.7,-21.0]},"LeftForeArm":{"rot":[-73.7,-20.6,-120.7]}},{"UpperBody":{"rot":[3.8,0.0,0.0]},"RightEyebrow":{"rot":[0.0,0.0,-7.5]},"LeftEyebrow":{"rot":[0.0,0.0,7.5]},"RightArm":{"rot":[-73.2,-14.5,-4.0]},"RightForeArm":{"rot":[0.0,-97.5,0.0]},"LeftArm":{"rot":[-51.1,11.7,-21.0]},"LeftForeArm":{"rot":[-73.7,-20.6,-120.7]}},{"UpperBody":{"rot":[35.0,0.0,0.0]},"RightEyebrow":{"rot":[0.0,0.0,-7.5]},"LeftEyebrow":{"rot":[0.0,0.0,7.5]},"RightArm":{"rot":[-100.7,-14.5,-4.0]},"RightForeArm":{"rot":[0.0,-97.5,0.0]},"LeftArm":{"rot":[-51.1,11.7,-21.0]},"LeftForeArm":{"rot":[-73.7,-20.6,-120.7]}},{"UpperBody":{"rot":[50.0,0.0,0.0]},"RightEyebrow":{"rot":[0.0,0.0,-7.5]},"LeftEyebrow":{"rot":[0.0,0.0,7.5]},"RightArm":{"rot":[-93.3,-12.2,-6.4]},"RightForeArm":{"rot":[0.0,-97.5,0.0]},"LeftArm":{"rot":[-51.1,11.7,-21.0]},"LeftForeArm":{"rot":[-73.7,-20.6,-120.7]}},{"UpperBody":{"rot":[50.0,0.0,0.0]},"RightEyebrow":{"rot":[0.0,0.0,-7.5]},"LeftEyebrow":{"rot":[0.0,0.0,7.5]},"RightArm":{"rot":[-63.2,-11.1,-7.9]},"RightForeArm":{"rot":[0.0,-97.5,0.0]},"LeftArm":{"rot":[-51.1,11.7,-21.0]},"LeftForeArm":{"rot":[-73.7,-20.6,-120.7]},"Left_ear":{"rot":[0.0,0.0,-17.5]},"Right_ear":{"rot":[0.0,0.0,17.5]}},{"UpperBody":{"rot":[50.0,0.0,0.0]},"RightEyebrow":{"rot":[0.0,0.0,-7.5]},"LeftEyebrow":{"rot":[0.0,0.0,7.5]},"RightArm":{"rot":[-63.2,-11.1,-7.9]},"RightForeArm":{"rot":[0.0,-97.5,0.0]},"LeftArm":{"rot":[-51.1,11.7,-21.0]},"LeftForeArm":{"rot":[-73.7,-20.6,-120.7]},"Left_ear":{"rot":[0.0,0.0,-17.5]},"Right_ear":{"rot":[0.0,0.0,17.5]}},{"UpperBody":{"rot":[50.0,0.0,0.0]},"RightEyebrow":{"rot":[0.0,0.0,-7.5]},"LeftEyebrow":{"rot":[0.0,0.0,7.5]},"RightArm":{"rot":[-63.2,-11.1,-7.9]},"RightForeArm":{"rot":[0.0,-97.5,0.0]},"LeftArm":{"rot":[-51.1,11.7,-21.0]},"LeftForeArm":{"rot":[-73.7,-20.6,-120.7]}}]},"fed_happy":{"source":"foxdream:feed/喂食反馈-成年:animation.unknown.new2","duration":2000,"mouth":"xiao","frames":[{"RightArm":{"rot":[-44.0,9.1,12.0]},"RightForeArm":{"rot":[-118.3,-18.8,-2.5]}},{"RightEyebrow":{"rot":[0.0,0.0,8.9]},"LeftEyebrow":{"rot":[0.0,0.0,-8.9]},"LeftEyelid":{"scale":[1.0,0.31,1.0]},"RightEyelid":{"scale":[1.0,0.31,1.0]},"Left_ear":{"rot":[0.0,0.0,-14.3]},"Right_ear":{"rot":[0.0,0.0,14.3]},"CatTail1":{"rot":[0.0,-13.7,0.0]},"RightArm":{"rot":[-44.0,9.1,12.0]},"RightForeArm":{"rot":[-118.3,-18.8,-2.5]}},{"RightEyebrow":{"rot":[0.0,0.0,12.5]},"LeftEyebrow":{"rot":[0.0,0.0,-12.5]},"LeftEyelid":{"scale":[1.0,0.08,1.0]},"RightEyelid":{"scale":[1.0,0.08,1.0]},"Left_ear":{"rot":[0.0,0.0,8.6]},"Right_ear":{"rot":[0.0,0.0,-8.6]},"CatTail1":{"rot":[0.6,9.0,1.7]},"RightArm":{"rot":[-44.0,9.1,12.0]},"RightForeArm":{"rot":[-118.3,-18.8,-2.5]}},{"RightEyebrow":{"rot":[0.0,0.0,12.5]},"LeftEyebrow":{"rot":[0.0,0.0,-12.5]},"LeftEyelid":{"scale":[1.0,0.08,1.0]},"RightEyelid":{"scale":[1.0,0.08,1.0]},"Left_ear":{"rot":[0.0,0.0,2.9]},"Right_ear":{"rot":[0.0,0.0,-2.9]},"CatTail1":{"rot":[0.5,3.4,1.4]},"RightArm":{"rot":[-44.0,9.1,12.0]},"RightForeArm":{"rot":[-118.3,-18.8,-2.5]}},{"RightEyebrow":{"rot":[0.0,0.0,12.5]},"LeftEyebrow":{"rot":[0.0,0.0,-12.5]},"LeftEyelid":{"scale":[1.0,0.08,1.0]},"RightEyelid":{"scale":[1.0,0.08,1.0]},"Left_ear":{"rot":[0.0,0.0,-2.9]},"Right_ear":{"rot":[0.0,0.0,2.9]},"CatTail1":{"rot":[0.4,-2.2,1.0]},"RightArm":{"rot":[-44.0,9.1,12.0]},"RightForeArm":{"rot":[-118.3,-18.8,-2.5]}},{"RightEyebrow":{"rot":[0.0,0.0,12.5]},"LeftEyebrow":{"rot":[0.0,0.0,-12.5]},"LeftEyelid":{"scale":[1.0,0.08,1.0]},"RightEyelid":{"scale":[1.0,0.08,1.0]},"Left_ear":{"rot":[0.0,0.0,-8.6]},"Right_ear":{"rot":[0.0,0.0,8.6]},"CatTail1":{"rot":[0.3,-7.9,0.7]},"RightArm":{"rot":[-44.0,9.1,12.0]},"RightForeArm":{"rot":[-118.3,-18.8,-2.5]}},{"RightEyebrow":{"rot":[0.0,0.0,8.9]},"LeftEyebrow":{"rot":[0.0,0.0,-8.9]},"LeftEyelid":{"scale":[1.0,0.31,1.0]},"RightEyelid":{"scale":[1.0,0.31,1.0]},"Left_ear":{"rot":[0.0,0.0,20.0]},"Right_ear":{"rot":[0.0,0.0,-20.0]},"CatTail1":{"rot":[0.9,20.3,2.4]},"RightArm":{"rot":[-44.0,9.1,12.0]},"RightForeArm":{"rot":[-118.3,-18.8,-2.5]}},{"Left_ear":{"rot":[0.0,0.0,20.0]},"Right_ear":{"rot":[0.0,0.0,-20.0]},"CatTail1":{"rot":[0.9,20.3,2.4]},"RightArm":{"rot":[-44.0,9.1,12.0]},"RightForeArm":{"rot":[-118.3,-18.8,-2.5]}}]},"clean_ears":{"source":"foxdream:daily/clean_ear_adult:cleaning_right_ears","duration":2500,"mouth":"weixiao","frames":[{},{"Head":{"rot":[14.3,0.0,-10.7]},"Right_ear":{"rot":[-0.1,7.5,-6.0]},"RightArm":{"rot":[-132.8,73.1,-20.0]},"RightForeArm":{"rot":[-49.1,-11.4,-9.8]},"UpperBody":{"rot":[0.0,0.0,1.2]}},{"Head":{"rot":[22.1,0.7,-17.0]},"RightEyebrow":{"rot":[0.0,0.0,-6.4]},"RightEyelid":{"scale":[1.0,0.57,1.0]},"LeftEyelid":{"scale":[1.0,0.66,1.0]},"Right_ear":{"rot":[-6.6,14.3,-31.4]},"RightArm":{"rot":[-99.7,79.1,5.9]},"RightForeArm":{"rot":[-43.2,-17.8,-17.9]},"UpperBody":{"rot":[0.9,0.0,-0.4]}},{"CatTail1":{"rot":[0.6,0.0,0.0]},"CatTail2":{"rot":[0.7,0.0,0.0]},"CatTail3":{"rot":[2.2,0.0,0.0]},"CatTail4":{"rot":[2.2,0.0,0.0]},"Head":{"rot":[22.7,1.0,-17.6]},"RightEyebrow":{"rot":[0.0,0.0,-2.7]},"RightEyelid":{"scale":[1.0,0.82,1.0]},"LeftEyelid":{"scale":[1.0,0.71,1.0]},"Right_ear":{"rot":[-8.1,32.2,-33.4]},"RightArm":{"rot":[-98.7,60.6,-8.2]},"RightForeArm":{"rot":[-47.8,-3.9,-3.1]},"UpperBody":{"rot":[1.7,0.0,-2.5]}},{"CatTail1":{"rot":[0.1,0.0,0.0]},"CatTail2":{"rot":[0.1,0.0,0.0]},"CatTail3":{"rot":[0.4,0.0,0.0]},"CatTail4":{"rot":[0.4,0.0,0.0]},"Head":{"rot":[23.0,1.1,-17.9]},"Right_ear":{"rot":[-0.3,17.4,-13.9]},"RightArm":{"rot":[-129.0,72.9,-25.8]},"RightForeArm":{"rot":[-52.1,-19.3,-15.5]},"UpperBody":{"rot":[0.3,0.0,1.0]}},{"Head":{"rot":[23.3,1.2,-18.1]},"RightEyebrow":{"rot":[0.0,0.0,-7.5]},"RightEyelid":{"scale":[1.0,0.08,1.0]},"Right_ear":{"rot":[-8.1,17.2,-35.3]},"RightArm":{"rot":[-94.2,76.4,8.0]},"RightForeArm":{"rot":[-44.8,-15.6,-15.0]},"UpperBody":{"rot":[1.1,0.0,-1.1]}},{"Head":{"rot":[16.8,0.9,-13.1]},"RightEyebrow":{"rot":[0.0,0.0,-3.2]},"RightEyelid":{"scale":[1.0,0.57,1.0]},"Right_ear":{"rot":[-3.2,10.9,-11.8]},"RightArm":{"rot":[-37.0,23.6,0.2]},"RightForeArm":{"rot":[-19.5,0.0,0.0]},"UpperBody":{"rot":[1.4,0.0,-2.3]}},{}]},"beg":{"source":"foxdream:daily/beg_adult:beg","duration":2200,"mouth":"xiao","frames":[{"CatTail1":{"rot":[0.0,-25.5,0.0]},"CatTail2":{"rot":[0.3,-5.6,-1.5]},"CatTail4":{"rot":[-6.5,8.5,-2.6]},"CatTail5":{"rot":[0.0,4.4,0.0]},"Head":{"rot":[0.0,0.0,-15.0]},"LeftArm":{"rot":[-27.8,18.2,-17.5]},"LeftForeArm":{"rot":[-135.1,-3.5,3.5]},"RightArm":{"rot":[-27.8,-18.2,17.5]},"RightForeArm":{"rot":[-135.1,3.5,-3.5]}},{"CatTail1":{"rot":[0.0,5.7,0.0]},"CatTail2":{"rot":[0.3,-7.8,-2.1]},"CatTail3":{"rot":[0.0,0.7,3.3]},"CatTail4":{"rot":[-6.5,-15.1,4.6]},"CatTail5":{"rot":[0.0,-7.9,0.0]},"Head":{"rot":[0.0,0.0,-15.0]},"LeftArm":{"rot":[-27.8,18.2,-17.5]},"LeftForeArm":{"rot":[-135.1,-3.5,3.5]},"RightArm":{"rot":[-27.8,-18.2,17.5]},"RightForeArm":{"rot":[-135.1,3.5,-3.5]}},{"CatTail1":{"rot":[0.0,22.9,0.0]},"CatTail2":{"rot":[0.3,8.9,2.4]},"CatTail3":{"rot":[0.0,-0.3,-1.6]},"CatTail4":{"rot":[-6.5,-1.2,0.4]},"CatTail5":{"rot":[0.0,-0.6,0.0]},"Head":{"rot":[0.0,0.0,-15.0]},"LeftArm":{"rot":[-27.8,18.2,-17.5]},"LeftForeArm":{"rot":[-135.1,-3.5,3.5]},"RightArm":{"rot":[-27.8,-18.2,17.5]},"RightForeArm":{"rot":[-135.1,3.5,-3.5]}},{"CatTail1":{"rot":[0.0,-15.9,0.0]},"CatTail2":{"rot":[0.3,4.0,1.1]},"CatTail3":{"rot":[0.0,-0.6,-2.7]},"CatTail4":{"rot":[-6.5,15.6,-4.8]},"CatTail5":{"rot":[0.0,8.2,0.0]},"Head":{"rot":[0.0,0.0,-15.0]},"LeftArm":{"rot":[-27.8,18.2,-17.5]},"LeftForeArm":{"rot":[-135.1,-3.5,3.5]},"RightArm":{"rot":[-27.8,-18.2,17.5]},"RightForeArm":{"rot":[-135.1,3.5,-3.5]}},{"CatTail1":{"rot":[0.0,-15.9,0.0]},"CatTail2":{"rot":[0.3,-10.4,-2.8]},"CatTail3":{"rot":[0.0,0.6,2.7]},"CatTail4":{"rot":[-6.5,-6.1,1.9]},"CatTail5":{"rot":[0.0,-3.2,0.0]},"Head":{"rot":[0.0,0.0,-15.0]},"LeftArm":{"rot":[-27.8,18.2,-17.5]},"LeftForeArm":{"rot":[-135.1,-3.5,3.5]},"RightArm":{"rot":[-27.8,-18.2,17.5]},"RightForeArm":{"rot":[-135.1,3.5,-3.5]}},{"CatTail1":{"rot":[0.0,22.9,0.0]},"CatTail2":{"rot":[0.3,0.8,0.2]},"CatTail3":{"rot":[0.0,0.3,1.6]},"CatTail4":{"rot":[-6.5,-13.4,4.1]},"CatTail5":{"rot":[0.0,-7.0,0.0]},"Head":{"rot":[0.0,0.0,-15.0]},"LeftArm":{"rot":[-27.8,18.2,-17.5]},"LeftForeArm":{"rot":[-135.1,-3.5,3.5]},"RightArm":{"rot":[-27.8,-18.2,17.5]},"RightForeArm":{"rot":[-135.1,3.5,-3.5]}},{"CatTail1":{"rot":[0.0,5.7,0.0]},"CatTail2":{"rot":[0.3,10.0,2.7]},"CatTail3":{"rot":[0.0,-0.7,-3.3]},"CatTail4":{"rot":[-6.5,11.8,-3.6]},"CatTail5":{"rot":[0.0,6.2,0.0]},"Head":{"rot":[0.0,0.0,-15.0]},"LeftArm":{"rot":[-27.8,18.2,-17.5]},"LeftForeArm":{"rot":[-135.1,-3.5,3.5]},"RightArm":{"rot":[-27.8,-18.2,17.5]},"RightForeArm":{"rot":[-135.1,3.5,-3.5]}},{"CatTail1":{"rot":[0.0,-25.5,0.0]},"CatTail2":{"rot":[0.3,-5.6,-1.5]},"CatTail4":{"rot":[-6.5,8.5,-2.6]},"CatTail5":{"rot":[0.0,4.4,0.0]},"Head":{"rot":[0.0,0.0,-15.0]},"LeftArm":{"rot":[-27.8,18.2,-17.5]},"LeftForeArm":{"rot":[-135.1,-3.5,3.5]},"RightArm":{"rot":[-27.8,-18.2,17.5]},"RightForeArm":{"rot":[-135.1,3.5,-3.5]}}]},"question":{"source":"jiuhu:qusetion:啊_问号","duration":2600,"mouth":"jingya","frames":[{"Head":{"rot":[-0.0,0.0,0.0]},"Left_ear":{"rot":[0.0,0.0,-0.0]},"Right_ear":{"rot":[0.0,0.0,0.0]}},{"Head":{"rot":[-1.7,0.0,6.5]},"Left_ear":{"rot":[3.5,0.0,-4.3]},"Right_ear":{"rot":[3.5,0.0,4.3]}},{"RightArm":{"rot":[-55.8,-1.8,-8.4]},"RightForeArm":{"rot":[-78.6,-18.2,39.6]},"Head":{"rot":[-3.1,0.0,11.7]},"Left_ear":{"rot":[6.3,0.0,-7.8]},"Right_ear":{"rot":[6.3,0.0,7.8]}},{"RightArm":{"rot":[-132.4,15.3,-36.7]},"RightForeArm":{"rot":[-178.2,-41.7,75.1]},"Head":{"rot":[-3.9,0.0,14.6]},"Left_ear":{"rot":[7.8,0.0,-9.7]},"Right_ear":{"rot":[7.8,0.0,9.7]}},{"RightArm":{"rot":[-132.4,15.3,-36.7]},"RightForeArm":{"rot":[-178.2,-41.7,75.1]},"Head":{"rot":[-3.9,0.0,14.6]},"Left_ear":{"rot":[7.8,0.0,-9.7]},"Right_ear":{"rot":[7.8,0.0,9.7]}},{"RightArm":{"rot":[-55.8,-1.8,-8.4]},"RightForeArm":{"rot":[-78.6,-18.2,39.6]},"Head":{"rot":[-3.1,0.0,11.7]},"Left_ear":{"rot":[6.3,0.0,-7.8]},"Right_ear":{"rot":[6.3,0.0,7.8]}},{"Head":{"rot":[-1.7,0.0,6.5]},"Left_ear":{"rot":[3.5,0.0,-4.3]},"Right_ear":{"rot":[3.5,0.0,4.3]}},{"Head":{"rot":[-0.0,0.0,0.0]},"Left_ear":{"rot":[0.0,0.0,-0.0]},"Right_ear":{"rot":[0.0,0.0,0.0]}}]},"cry":{"source":"foxdream:daily/sad_adult:game_lost2","duration":3000,"mouth":"kongju","frames":[{"LeftEyelid":{"scale":[1.0,0.78,1.0]},"RightEyelid":{"scale":[1.0,0.78,1.0]},"Left_ear":{"rot":[14.7,-45.9,14.0]},"Right_ear":{"rot":[29.3,-19.4,-19.7]},"LeftArm":{"rot":[-154.3,-3.7,26.4]},"LeftForeArm":{"rot":[0.0,0.0,7.5]},"RightArm":{"rot":[-145.0,-15.5,-43.6]},"RightForeArm":{"rot":[0.0,0.0,-22.5]},"CatTail2":{"rot":[-13.1,0.0,0.0]},"CatTail3":{"rot":[-6.1,0.0,0.0]},"CatTail4":{"rot":[-6.1,0.0,0.0]},"CatTail5":{"rot":[-8.8,0.0,0.0]},"RightEyebrow":{"rot":[0.0,0.0,-7.5]},"LeftEyebrow":{"rot":[0.0,0.0,10.0]},"Head":{"rot":[14.0,0.0,0.0]},"UpperBody":{"rot":[6.0,0.0,0.0]}},{"LeftEyelid":{"scale":[1.0,0.78,1.0]},"RightEyelid":{"scale":[1.0,0.78,1.0]},"Left_ear":{"rot":[14.7,-45.9,14.0]},"Right_ear":{"rot":[29.3,-19.4,-19.7]},"LeftArm":{"rot":[-154.3,-3.7,26.4]},"LeftForeArm":{"rot":[0.0,0.0,7.5]},"RightArm":{"rot":[-145.0,-15.5,-43.6]},"RightForeArm":{"rot":[0.0,0.0,-22.5]},"CatTail2":{"rot":[-13.1,0.0,0.0]},"CatTail3":{"rot":[-6.1,0.0,0.0]},"CatTail4":{"rot":[-6.1,0.0,0.0]},"CatTail5":{"rot":[-8.8,0.0,0.0]},"RightEyebrow":{"rot":[0.0,0.0,-7.5]},"LeftEyebrow":{"rot":[0.0,0.0,10.0]},"Head":{"rot":[17.0,0.0,2.2]},"UpperBody":{"rot":[7.2,0.0,0.0]}},{"LeftEyelid":{"scale":[1.0,0.78,1.0]},"RightEyelid":{"scale":[1.0,0.78,1.0]},"Left_ear":{"rot":[14.7,-45.9,14.0]},"Right_ear":{"rot":[29.3,-19.4,-19.7]},"LeftArm":{"rot":[-154.3,-3.7,26.4]},"LeftForeArm":{"rot":[0.0,0.0,7.5]},"RightArm":{"rot":[-145.0,-15.5,-43.6]},"RightForeArm":{"rot":[0.0,0.0,-22.5]},"CatTail2":{"rot":[-13.1,0.0,0.0]},"CatTail3":{"rot":[-6.1,0.0,0.0]},"CatTail4":{"rot":[-6.1,0.0,0.0]},"CatTail5":{"rot":[-8.8,0.0,0.0]},"RightEyebrow":{"rot":[0.0,0.0,-7.5]},"LeftEyebrow":{"rot":[0.0,0.0,10.0]},"Head":{"rot":[17.0,0.0,2.2]},"UpperBody":{"rot":[7.2,0.0,0.0]}},{"LeftEyelid":{"scale":[1.0,0.78,1.0]},"RightEyelid":{"scale":[1.0,0.78,1.0]},"Left_ear":{"rot":[14.7,-45.9,14.0]},"Right_ear":{"rot":[29.3,-19.4,-19.7]},"LeftArm":{"rot":[-154.3,-3.7,26.4]},"LeftForeArm":{"rot":[0.0,0.0,7.5]},"RightArm":{"rot":[-145.0,-15.5,-43.6]},"RightForeArm":{"rot":[0.0,0.0,-22.5]},"CatTail2":{"rot":[-13.1,0.0,0.0]},"CatTail3":{"rot":[-6.1,0.0,0.0]},"CatTail4":{"rot":[-6.1,0.0,0.0]},"CatTail5":{"rot":[-8.8,0.0,0.0]},"RightEyebrow":{"rot":[0.0,0.0,-7.5]},"LeftEyebrow":{"rot":[0.0,0.0,10.0]},"Head":{"rot":[14.0,0.0,0.0]},"UpperBody":{"rot":[6.0,0.0,0.0]}},{"LeftEyelid":{"scale":[1.0,0.78,1.0]},"RightEyelid":{"scale":[1.0,0.78,1.0]},"Left_ear":{"rot":[14.7,-45.9,14.0]},"Right_ear":{"rot":[29.3,-19.4,-19.7]},"LeftArm":{"rot":[-154.3,-3.7,26.4]},"LeftForeArm":{"rot":[0.0,0.0,7.5]},"RightArm":{"rot":[-145.0,-15.5,-43.6]},"RightForeArm":{"rot":[0.0,0.0,-22.5]},"CatTail2":{"rot":[-13.1,0.0,0.0]},"CatTail3":{"rot":[-6.1,0.0,0.0]},"CatTail4":{"rot":[-6.1,0.0,0.0]},"CatTail5":{"rot":[-8.8,0.0,0.0]},"RightEyebrow":{"rot":[0.0,0.0,-7.5]},"LeftEyebrow":{"rot":[0.0,0.0,10.0]},"Head":{"rot":[11.0,0.0,-2.2]},"UpperBody":{"rot":[4.8,0.0,0.0]}},{"LeftEyelid":{"scale":[1.0,0.78,1.0]},"RightEyelid":{"scale":[1.0,0.78,1.0]},"Left_ear":{"rot":[14.7,-45.9,14.0]},"Right_ear":{"rot":[29.3,-19.4,-19.7]},"LeftArm":{"rot":[-154.3,-3.7,26.4]},"LeftForeArm":{"rot":[0.0,0.0,7.5]},"RightArm":{"rot":[-145.0,-15.5,-43.6]},"RightForeArm":{"rot":[0.0,0.0,-22.5]},"CatTail2":{"rot":[-13.1,0.0,0.0]},"CatTail3":{"rot":[-6.1,0.0,0.0]},"CatTail4":{"rot":[-6.1,0.0,0.0]},"CatTail5":{"rot":[-8.8,0.0,0.0]},"RightEyebrow":{"rot":[0.0,0.0,-7.5]},"LeftEyebrow":{"rot":[0.0,0.0,10.0]},"Head":{"rot":[11.0,0.0,-2.2]},"UpperBody":{"rot":[4.8,0.0,0.0]}},{"LeftEyelid":{"scale":[1.0,0.78,1.0]},"RightEyelid":{"scale":[1.0,0.78,1.0]},"Left_ear":{"rot":[14.7,-45.9,14.0]},"Right_ear":{"rot":[29.3,-19.4,-19.7]},"LeftArm":{"rot":[-154.3,-3.7,26.4]},"LeftForeArm":{"rot":[0.0,0.0,7.5]},"RightArm":{"rot":[-145.0,-15.5,-43.6]},"RightForeArm":{"rot":[0.0,0.0,-22.5]},"CatTail2":{"rot":[-13.1,0.0,0.0]},"CatTail3":{"rot":[-6.1,0.0,0.0]},"CatTail4":{"rot":[-6.1,0.0,0.0]},"CatTail5":{"rot":[-8.8,0.0,0.0]},"RightEyebrow":{"rot":[0.0,0.0,-7.5]},"LeftEyebrow":{"rot":[0.0,0.0,10.0]},"Head":{"rot":[14.0,0.0,-0.0]},"UpperBody":{"rot":[6.0,0.0,0.0]}}]},"angry":{"source":"jiuhu:daliy_action:angry","duration":2400,"mouth":"kongju","frames":[{"RightEyebrow":{"rot":[0.0,0.0,20.0]},"LeftEyebrow":{"rot":[0.0,0.0,-20.0]},"LeftArm":{"rot":[-55.0,0.0,0.0]},"LeftForeArm":{"rot":[0.0,0.0,112.5]},"RightArm":{"rot":[-57.5,0.0,0.0]},"RightForeArm":{"rot":[0.0,0.0,-95.0]}},{"UpBody":{"rot":[-0.8,0.0,0.0]},"UpperBody":{"rot":[-1.0,0.0,0.0]},"RightEyebrow":{"rot":[0.0,0.0,20.0]},"LeftEyebrow":{"rot":[0.0,0.0,-20.0]},"RightEyelid":{"scale":[1.0,0.08,1.0]},"LeftEyelid":{"scale":[1.0,0.08,1.0]},"LeftArm":{"rot":[-66.7,0.0,0.0]},"LeftForeArm":{"rot":[0.0,0.0,112.5]},"RightArm":{"rot":[-71.7,0.0,0.0]},"RightForeArm":{"rot":[0.0,0.0,-95.0]}},{"UpBody":{"rot":[-1.6,0.0,0.0]},"UpperBody":{"rot":[-2.0,0.0,0.0]},"RightEyebrow":{"rot":[0.0,0.0,20.0]},"LeftEyebrow":{"rot":[0.0,0.0,-20.0]},"RightEyelid":{"scale":[1.0,0.08,1.0]},"LeftEyelid":{"scale":[1.0,0.08,1.0]},"LeftArm":{"rot":[-68.8,0.0,0.0]},"LeftForeArm":{"rot":[0.0,0.0,112.5]},"RightArm":{"rot":[-73.5,0.0,0.0]},"RightForeArm":{"rot":[0.0,0.0,-95.0]}},{"UpBody":{"rot":[-4.0,0.0,0.0]},"UpperBody":{"rot":[-2.5,0.0,0.0]},"RightEyebrow":{"rot":[0.0,0.0,20.0]},"LeftEyebrow":{"rot":[0.0,0.0,-20.0]},"RightEyelid":{"scale":[1.0,0.08,1.0]},"LeftEyelid":{"scale":[1.0,0.08,1.0]},"LeftArm":{"rot":[-68.8,0.0,0.0]},"LeftForeArm":{"rot":[0.0,0.0,112.5]},"RightArm":{"rot":[-73.5,0.0,0.0]},"RightForeArm":{"rot":[0.0,0.0,-95.0]}},{"RightEyebrow":{"rot":[0.0,0.0,20.0]},"LeftEyebrow":{"rot":[0.0,0.0,-20.0]},"LeftArm":{"rot":[0.0,0.0,-5.0]},"RightArm":{"rot":[0.0,0.0,5.0]}},{"RightEyebrow":{"rot":[0.0,0.0,20.0]},"LeftEyebrow":{"rot":[0.0,0.0,-20.0]},"LeftArm":{"rot":[0.0,0.0,-5.0]},"RightArm":{"rot":[0.0,0.0,5.0]}},{"RightEyebrow":{"rot":[0.0,0.0,20.0]},"LeftEyebrow":{"rot":[0.0,0.0,-20.0]},"LeftArm":{"rot":[0.0,0.0,-5.0]},"RightArm":{"rot":[0.0,0.0,5.0]}}]},"illness":{"source":"jiuhu:illness:illness","duration":2800,"mouth":"kongju","frames":[{"RightEyebrow":{"rot":[0.0,0.0,-10.0]},"LeftEyebrow":{"rot":[0.0,0.0,10.0]},"LeftArm":{"rot":[-16.0,-3.5,2.5]},"LeftForeArm":{"rot":[-8.0,18.0,22.0]},"RightArm":{"rot":[8.0,-4.5,14.0]},"Left_ear":{"rot":[-18.0,0.0,-24.0]},"Right_ear":{"rot":[-18.0,0.0,24.0]}},{"Head":{"rot":[2.1,0.0,0.9]},"RightEyebrow":{"rot":[0.0,0.0,-10.0]},"LeftEyebrow":{"rot":[0.0,0.0,10.0]},"LeftArm":{"rot":[-16.0,-3.5,4.1]},"LeftForeArm":{"rot":[-8.0,18.0,22.0]},"RightArm":{"rot":[9.6,-4.5,14.0]},"Left_ear":{"rot":[-18.0,0.0,-24.0]},"Right_ear":{"rot":[-18.0,0.0,24.0]}},{"Head":{"rot":[4.3,0.0,1.7]},"RightEyebrow":{"rot":[0.0,0.0,-10.0]},"LeftEyebrow":{"rot":[0.0,0.0,10.0]},"LeftArm":{"rot":[-16.0,-3.5,4.4]},"LeftForeArm":{"rot":[-8.0,18.0,22.0]},"RightArm":{"rot":[9.9,-4.5,14.0]},"Left_ear":{"rot":[-18.0,0.0,-24.0]},"Right_ear":{"rot":[-18.0,0.0,24.0]}},{"Head":{"rot":[-33.6,0.0,2.0]},"RightEyebrow":{"rot":[0.0,0.0,-10.0]},"LeftEyebrow":{"rot":[0.0,0.0,10.0]},"RightEyelid":{"scale":[1.0,0.14,1.0]},"LeftEyelid":{"scale":[1.0,0.14,1.0]},"LeftArm":{"rot":[-16.0,-3.5,3.4]},"LeftForeArm":{"rot":[-8.0,18.0,22.0]},"RightArm":{"rot":[8.9,-4.5,14.0]},"Left_ear":{"rot":[-18.0,0.0,-24.0]},"Right_ear":{"rot":[-18.0,0.0,24.0]}},{"Head":{"rot":[-4.3,0.0,1.7]},"RightEyebrow":{"rot":[0.0,0.0,-10.0]},"LeftEyebrow":{"rot":[0.0,0.0,10.0]},"LeftArm":{"rot":[-16.0,-3.5,1.6]},"LeftForeArm":{"rot":[-8.0,18.0,22.0]},"RightArm":{"rot":[7.1,-4.5,14.0]},"Left_ear":{"rot":[-18.0,0.0,-24.0]},"Right_ear":{"rot":[-18.0,0.0,24.0]}},{"Head":{"rot":[-2.9,0.0,1.1]},"RightEyebrow":{"rot":[0.0,0.0,-10.0]},"LeftEyebrow":{"rot":[0.0,0.0,10.0]},"LeftArm":{"rot":[-16.0,-3.5,0.6]},"LeftForeArm":{"rot":[-8.0,18.0,22.0]},"RightArm":{"rot":[6.1,-4.5,14.0]},"Left_ear":{"rot":[-18.0,0.0,-24.0]},"Right_ear":{"rot":[-18.0,0.0,24.0]}},{"Head":{"rot":[-1.4,0.0,0.6]},"RightEyebrow":{"rot":[0.0,0.0,-10.0]},"LeftEyebrow":{"rot":[0.0,0.0,10.0]},"LeftArm":{"rot":[-16.0,-3.5,0.9]},"LeftForeArm":{"rot":[-8.0,18.0,22.0]},"RightArm":{"rot":[6.4,-4.5,14.0]},"Left_ear":{"rot":[-18.0,0.0,-24.0]},"Right_ear":{"rot":[-18.0,0.0,24.0]}},{"RightEyebrow":{"rot":[0.0,0.0,-10.0]},"LeftEyebrow":{"rot":[0.0,0.0,10.0]},"LeftArm":{"rot":[-16.0,-3.5,2.5]},"LeftForeArm":{"rot":[-8.0,18.0,22.0]},"RightArm":{"rot":[8.0,-4.5,14.0]},"Left_ear":{"rot":[-18.0,0.0,-24.0]},"Right_ear":{"rot":[-18.0,0.0,24.0]}}]},"shy":{"source":"jiuhu:daliy_action:see_nothing_beginning","duration":2400,"mouth":"weixiao","frames":[{"RightEyelid":{"scale":[1.0,0.08,1.0]},"LeftEyelid":{"scale":[1.0,0.08,1.0]}},{"RightEyelid":{"scale":[1.0,0.08,1.0]},"LeftEyelid":{"scale":[1.0,0.08,1.0]},"Left_ear":{"rot":[0.0,0.0,-13.0]},"Right_ear":{"rot":[0.0,0.0,13.0]},"LeftArm":{"rot":[-43.1,0.0,0.0]},"LeftForeArm":{"rot":[-71.9,0.0,0.0]},"RightArm":{"rot":[-43.1,0.0,0.0]},"RightForeArm":{"rot":[-71.9,0.0,0.0]}},{"RightEyelid":{"scale":[1.0,0.08,1.0]},"LeftEyelid":{"scale":[1.0,0.08,1.0]},"Left_ear":{"rot":[0.0,0.0,-13.0]},"Right_ear":{"rot":[0.0,0.0,13.0]},"LeftArm":{"rot":[-67.5,0.0,0.0]},"LeftForeArm":{"rot":[-111.1,0.0,0.0]},"RightArm":{"rot":[-67.5,0.0,0.0]},"RightForeArm":{"rot":[-109.7,0.0,0.0]}},{"RightEyelid":{"scale":[1.0,0.08,1.0]},"LeftEyelid":{"scale":[1.0,0.08,1.0]},"Left_ear":{"rot":[0.0,0.0,-13.0]},"Right_ear":{"rot":[0.0,0.0,13.0]},"LeftArm":{"rot":[-67.5,0.0,0.0]},"LeftForeArm":{"rot":[-112.1,0.0,0.0]},"RightArm":{"rot":[-67.5,0.0,0.0]},"RightForeArm":{"rot":[-111.7,0.0,0.0]}},{"RightEyelid":{"scale":[1.0,0.08,1.0]},"LeftEyelid":{"scale":[1.0,0.08,1.0]},"Left_ear":{"rot":[0.0,0.0,-13.0]},"Right_ear":{"rot":[0.0,0.0,13.0]},"LeftArm":{"rot":[-71.7,0.0,0.0]},"LeftForeArm":{"rot":[-50.0,0.0,0.0]},"RightArm":{"rot":[-71.7,0.0,0.0]},"RightForeArm":{"rot":[-50.0,0.0,0.0]}},{"RightEyelid":{"scale":[1.0,0.08,1.0]},"LeftEyelid":{"scale":[1.0,0.08,1.0]},"Left_ear":{"rot":[0.0,0.0,-13.0]},"Right_ear":{"rot":[0.0,0.0,13.0]},"LeftArm":{"rot":[-75.0,0.0,0.0]},"RightArm":{"rot":[-75.0,0.0,0.0]}},{"RightEyelid":{"scale":[1.0,0.08,1.0]},"LeftEyelid":{"scale":[1.0,0.08,1.0]},"Left_ear":{"rot":[0.0,0.0,-13.0]},"Right_ear":{"rot":[0.0,0.0,13.0]},"LeftArm":{"rot":[-75.0,0.0,0.0]},"RightArm":{"rot":[-75.0,0.0,0.0]}}]},"request_pet":{"source":"foxdream:interaction/request_pet:extra8","duration":2400,"mouth":"xiao","frames":[{"Head":{"rot":[-25.0,0.5,-12.6]},"LeftArm":{"rot":[33.6,7.6,-0.0]},"LeftForeArm":{"rot":[-2.2,-3.7,68.7]},"RightArm":{"rot":[26.3,-15.0,2.0]},"RightForeArm":{"rot":[-1.4,4.0,-56.2]},"CatTail1":{"rot":[0.0,-25.5,0.0]},"CatTail2":{"rot":[0.3,-5.6,-1.5]},"CatTail4":{"rot":[-6.5,8.5,-2.6]},"CatTail5":{"rot":[0.0,4.4,0.0]},"UpperBody":{"rot":[24.9,1.7,-4.7]},"Left_ear":{"rot":[0.0,0.0,-12.5]},"Right_ear":{"rot":[0.0,0.0,-47.5]}},{"Head":{"rot":[-25.0,0.5,-12.6]},"LeftArm":{"rot":[33.6,7.6,-0.0]},"LeftForeArm":{"rot":[-2.2,-3.7,68.7]},"RightArm":{"rot":[26.3,-15.0,2.0]},"RightForeArm":{"rot":[-1.4,4.0,-56.2]},"CatTail1":{"rot":[0.0,7.6,0.0]},"CatTail2":{"rot":[0.3,-7.3,-1.9]},"CatTail3":{"rot":[0.0,0.7,3.2]},"CatTail4":{"rot":[-6.5,-15.3,4.7]},"CatTail5":{"rot":[0.0,-8.1,0.0]},"UpperBody":{"rot":[24.9,1.7,-4.7]},"Left_ear":{"rot":[0.0,0.0,6.1]},"Right_ear":{"rot":[0.0,0.0,-33.4]}},{"Head":{"rot":[-25.0,0.5,-12.6]},"LeftArm":{"rot":[33.6,7.6,-0.0]},"LeftForeArm":{"rot":[-2.2,-3.7,68.7]},"RightArm":{"rot":[26.3,-15.0,2.0]},"RightForeArm":{"rot":[-1.4,4.0,-56.2]},"CatTail1":{"rot":[0.0,21.1,0.0]},"CatTail2":{"rot":[0.3,9.6,2.6]},"CatTail3":{"rot":[0.0,-0.4,-2.0]},"CatTail4":{"rot":[-6.5,1.2,-0.4]},"CatTail5":{"rot":[0.0,0.6,0.0]},"UpperBody":{"rot":[24.9,1.7,-4.7]},"Left_ear":{"rot":[0.0,0.0,24.7]},"Right_ear":{"rot":[0.0,0.0,-19.2]}},{"Head":{"rot":[-25.0,0.5,-12.6]},"LeftArm":{"rot":[33.6,7.6,-0.0]},"LeftForeArm":{"rot":[-2.2,-3.7,68.7]},"RightArm":{"rot":[26.3,-15.0,2.0]},"RightForeArm":{"rot":[-1.4,4.0,-56.2]},"CatTail1":{"rot":[0.0,-19.9,0.0]},"CatTail2":{"rot":[0.3,1.6,0.4]},"CatTail3":{"rot":[0.0,-0.5,-2.2]},"CatTail4":{"rot":[-6.5,14.8,-4.6]},"CatTail5":{"rot":[0.0,7.8,0.0]},"UpperBody":{"rot":[24.9,1.7,-4.7]},"Left_ear":{"rot":[0.0,0.0,43.3]},"Right_ear":{"rot":[0.0,0.0,-5.1]}},{"Head":{"rot":[-25.0,0.5,-12.6]},"LeftArm":{"rot":[33.6,7.6,-0.0]},"LeftForeArm":{"rot":[-2.2,-3.7,68.7]},"RightArm":{"rot":[26.3,-15.0,2.0]},"RightForeArm":{"rot":[-1.4,4.0,-56.2]},"CatTail1":{"rot":[0.0,-19.8,0.0]},"CatTail2":{"rot":[0.3,-9.8,-2.6]},"CatTail3":{"rot":[0.0,0.5,2.2]},"CatTail4":{"rot":[-6.5,-2.4,0.7]},"CatTail5":{"rot":[0.0,-1.3,0.0]},"UpperBody":{"rot":[24.9,1.7,-4.7]},"Left_ear":{"rot":[0.0,0.0,37.6]},"Right_ear":{"rot":[0.0,0.0,-9.0]}},{"Head":{"rot":[-25.0,0.5,-12.6]},"LeftArm":{"rot":[33.6,7.6,-0.0]},"LeftForeArm":{"rot":[-2.2,-3.7,68.7]},"RightArm":{"rot":[26.3,-15.0,2.0]},"RightForeArm":{"rot":[-1.4,4.0,-56.2]},"CatTail1":{"rot":[0.0,21.2,0.0]},"CatTail2":{"rot":[0.3,-0.8,-0.2]},"CatTail3":{"rot":[0.0,0.4,2.0]},"CatTail4":{"rot":[-6.5,-14.5,4.5]},"CatTail5":{"rot":[0.0,-7.6,0.0]},"UpperBody":{"rot":[24.9,1.7,-4.7]},"Left_ear":{"rot":[0.0,0.0,18.3]},"Right_ear":{"rot":[0.0,0.0,-23.2]}},{"Head":{"rot":[-25.0,0.5,-12.6]},"LeftArm":{"rot":[33.6,7.6,-0.0]},"LeftForeArm":{"rot":[-2.2,-3.7,68.7]},"RightArm":{"rot":[26.3,-15.0,2.0]},"RightForeArm":{"rot":[-1.4,4.0,-56.2]},"CatTail1":{"rot":[0.0,7.6,0.0]},"CatTail2":{"rot":[0.3,10.2,2.7]},"CatTail3":{"rot":[0.0,-0.7,-3.2]},"CatTail4":{"rot":[-6.5,10.9,-3.4]},"CatTail5":{"rot":[0.0,5.7,0.0]},"UpperBody":{"rot":[24.9,1.7,-4.7]},"Left_ear":{"rot":[0.0,0.0,-1.1]},"Right_ear":{"rot":[0.0,0.0,-37.3]}},{"Head":{"rot":[-25.0,0.5,-12.6]},"LeftArm":{"rot":[33.6,7.6,-0.0]},"LeftForeArm":{"rot":[-2.2,-3.7,68.7]},"RightArm":{"rot":[26.3,-15.0,2.0]},"RightForeArm":{"rot":[-1.4,4.0,-56.2]},"CatTail1":{"rot":[0.0,-25.5,0.0]},"CatTail2":{"rot":[0.3,-5.6,-1.5]},"CatTail4":{"rot":[-6.5,8.5,-2.6]},"CatTail5":{"rot":[0.0,4.4,0.0]},"UpperBody":{"rot":[24.9,1.7,-4.7]},"Left_ear":{"rot":[0.0,0.0,-15.0]},"Right_ear":{"rot":[0.0,0.0,-47.5]}}]},"request_hug":{"source":"foxdream:interaction/request_hug:animation.unknown.new","duration":2400,"mouth":"xiao","frames":[{"CatTail2":{"rot":[0.0,6.4,0.0]},"CatTail3":{"rot":[0.0,17.0,0.0]},"LeftArm":{"rot":[-20.0,0.0,-52.5]},"LeftForeArm":{"rot":[-25.0,0.0,0.0]},"RightArm":{"rot":[-15.0,0.0,55.0]},"RightForeArm":{"rot":[-27.5,0.0,0.0]}},{"CatTail2":{"rot":[0.0,6.4,0.0]},"CatTail3":{"rot":[0.0,-1.4,0.0]},"LeftArm":{"rot":[-20.0,0.0,-52.5]},"LeftForeArm":{"rot":[-25.0,0.0,0.0]},"RightArm":{"rot":[-15.0,0.0,55.0]},"RightForeArm":{"rot":[-27.5,0.0,0.0]}},{"CatTail2":{"rot":[0.0,6.4,0.0]},"CatTail3":{"rot":[0.0,-1.4,0.0]},"LeftArm":{"rot":[-20.0,0.0,-52.5]},"LeftForeArm":{"rot":[-25.0,0.0,0.0]},"RightArm":{"rot":[-15.0,0.0,55.0]},"RightForeArm":{"rot":[-27.5,0.0,0.0]}},{"CatTail2":{"rot":[0.0,6.4,0.0]},"CatTail3":{"rot":[0.0,17.0,0.0]},"LeftArm":{"rot":[-20.0,0.0,-52.5]},"LeftForeArm":{"rot":[-25.0,0.0,0.0]},"RightArm":{"rot":[-15.0,0.0,55.0]},"RightForeArm":{"rot":[-27.5,0.0,0.0]}},{"CatTail2":{"rot":[0.0,6.4,0.0]},"CatTail3":{"rot":[0.0,-1.4,0.0]},"LeftArm":{"rot":[-20.0,0.0,-52.5]},"LeftForeArm":{"rot":[-25.0,0.0,0.0]},"RightArm":{"rot":[-15.0,0.0,55.0]},"RightForeArm":{"rot":[-27.5,0.0,0.0]}},{"CatTail2":{"rot":[0.0,6.4,0.0]},"CatTail3":{"rot":[0.0,-1.4,0.0]},"LeftArm":{"rot":[-20.0,0.0,-52.5]},"LeftForeArm":{"rot":[-25.0,0.0,0.0]},"RightArm":{"rot":[-15.0,0.0,55.0]},"RightForeArm":{"rot":[-27.5,0.0,0.0]}},{"CatTail2":{"rot":[0.0,6.4,0.0]},"CatTail3":{"rot":[0.0,17.0,0.0]},"LeftArm":{"rot":[-20.0,0.0,-52.5]},"LeftForeArm":{"rot":[-25.0,0.0,0.0]},"RightArm":{"rot":[-15.0,0.0,55.0]},"RightForeArm":{"rot":[-27.5,0.0,0.0]}}]},"complain":{"source":"jiuhu:daliy_action:complaining_arms","duration":2400,"mouth":"kongju","frames":[{"RightEyebrow":{"rot":[0.0,0.0,20.0]},"LeftEyebrow":{"rot":[0.0,0.0,-20.0]}},{"RightEyebrow":{"rot":[0.0,0.0,20.0]},"LeftEyebrow":{"rot":[0.0,0.0,-20.0]},"RightEyelid":{"scale":[1.0,0.08,1.0]},"LeftEyelid":{"scale":[1.0,0.08,1.0]},"LeftArm":{"rot":[-60.0,0.0,0.0]},"LeftForeArm":{"rot":[0.0,0.0,96.4]},"RightArm":{"rot":[-60.0,0.0,0.0]},"RightForeArm":{"rot":[0.0,0.0,-81.4]}},{"RightEyebrow":{"rot":[0.0,0.0,20.0]},"LeftEyebrow":{"rot":[0.0,0.0,-20.0]},"RightEyelid":{"scale":[1.0,0.08,1.0]},"LeftEyelid":{"scale":[1.0,0.08,1.0]},"LeftArm":{"rot":[-72.5,0.0,0.0]},"LeftForeArm":{"rot":[0.0,0.0,112.5]},"RightArm":{"rot":[-72.5,0.0,0.0]},"RightForeArm":{"rot":[0.0,0.0,-95.0]}},{"RightEyebrow":{"rot":[0.0,0.0,20.0]},"LeftEyebrow":{"rot":[0.0,0.0,-20.0]},"LeftArm":{"rot":[-55.0,0.0,0.0]},"LeftForeArm":{"rot":[0.0,0.0,112.5]},"RightArm":{"rot":[-57.5,0.0,0.0]},"RightForeArm":{"rot":[0.0,0.0,-95.0]}},{"RightEyebrow":{"rot":[0.0,0.0,20.0]},"LeftEyebrow":{"rot":[0.0,0.0,-20.0]},"LeftArm":{"rot":[-55.0,0.0,0.0]},"LeftForeArm":{"rot":[0.0,0.0,112.5]},"RightArm":{"rot":[-57.5,0.0,0.0]},"RightForeArm":{"rot":[0.0,0.0,-95.0]}},{"RightEyebrow":{"rot":[0.0,0.0,20.0]},"LeftEyebrow":{"rot":[0.0,0.0,-20.0]},"LeftArm":{"rot":[-55.0,0.0,0.0]},"LeftForeArm":{"rot":[0.0,0.0,112.5]},"RightArm":{"rot":[-57.5,0.0,0.0]},"RightForeArm":{"rot":[0.0,0.0,-95.0]}},{"RightEyebrow":{"rot":[0.0,0.0,20.0]},"LeftEyebrow":{"rot":[0.0,0.0,-20.0]},"LeftArm":{"rot":[-55.0,0.0,0.0]},"LeftForeArm":{"rot":[0.0,0.0,112.5]},"RightArm":{"rot":[-57.5,0.0,0.0]},"RightForeArm":{"rot":[0.0,0.0,-95.0]}}]},"peek":{"source":"jiuhu:daliy_action:see_nothing","duration":2400,"mouth":"jingya","frames":[{"RightEyelid":{"scale":[1.0,0.08,1.0]},"LeftEyelid":{"scale":[1.0,0.08,1.0]},"LeftArm":{"rot":[-80.0,0.0,0.0]},"RightArm":{"rot":[-80.0,0.0,0.0]}},{"RightEyelid":{"scale":[1.0,0.08,1.0]},"LeftEyelid":{"scale":[1.0,0.08,1.0]},"LeftArm":{"rot":[-101.4,-1.7,0.4]},"RightArm":{"rot":[-74.8,3.0,1.3]}},{"RightEyelid":{"scale":[1.0,0.08,1.0]},"LeftEyelid":{"scale":[1.0,0.08,1.0]},"LeftArm":{"rot":[-87.4,1.8,-0.2]},"RightArm":{"rot":[-93.6,-5.4,-0.1]}},{"RightEyelid":{"scale":[1.0,0.08,1.0]},"LeftEyelid":{"scale":[1.0,0.08,1.0]},"LeftArm":{"rot":[-72.5,-4.2,-0.9]},"RightArm":{"rot":[-102.9,2.1,-0.3]}},{"RightEyelid":{"scale":[1.0,0.08,1.0]},"LeftEyelid":{"scale":[1.0,0.08,1.0]},"LeftArm":{"rot":[-91.1,-1.4,-1.4]},"RightArm":{"rot":[-91.5,-0.7,-0.5]}},{"RightEyelid":{"scale":[1.0,0.08,1.0]},"LeftEyelid":{"scale":[1.0,0.08,1.0]},"LeftArm":{"rot":[-97.2,1.4,-0.3]},"RightArm":{"rot":[-80.8,-1.4,-0.1]}},{"RightEyelid":{"scale":[1.0,0.08,1.0]},"LeftEyelid":{"scale":[1.0,0.08,1.0]},"LeftArm":{"rot":[-62.2,1.8,1.2]},"RightArm":{"rot":[-89.9,-4.3,0.1]}},{"RightEyelid":{"scale":[1.0,0.08,1.0]},"LeftEyelid":{"scale":[1.0,0.08,1.0]},"LeftArm":{"rot":[-80.0,0.0,0.0]},"RightArm":{"rot":[-80.0,0.0,0.0]}}]},"starry":{"source":"original_concept:starry_enhanced","duration":2400,"mouth":"xiao","frames":[{"UpperBody":{"rot":[-0.0,0.0,0.0]},"Head":{"rot":[-0.0,0.0,0.0]},"LeftArm":{"rot":[-42.0,8.0,-18.0]},"LeftForeArm":{"rot":[-68.0,16.0,12.0]},"RightArm":{"rot":[-42.0,-8.0,18.0]},"RightForeArm":{"rot":[-68.0,-16.0,-12.0]},"LeftEyelid":{"scale":[1.0,1.15,1.0]},"RightEyelid":{"scale":[1.0,1.15,1.0]},"LeftEyebrow":{"rot":[0.0,0.0,10.0]},"RightEyebrow":{"rot":[0.0,0.0,-10.0]},"Left_ear":{"rot":[12.0,0.0,16.0]},"Right_ear":{"rot":[12.0,0.0,-16.0]},"CatTail1":{"rot":[4.0,0.0,0.0]},"CatTail2":{"rot":[5.0,-11.5,0.0]},"CatTail3":{"rot":[6.0,-25.2,0.0]}},{"UpperBody":{"rot":[-1.7,0.0,2.3]},"Head":{"rot":[-3.5,0.0,3.9]},"LeftArm":{"rot":[-50.7,8.0,-18.0]},"LeftForeArm":{"rot":[-80.5,16.0,12.0]},"RightArm":{"rot":[-50.7,-8.0,18.0]},"RightForeArm":{"rot":[-55.5,-16.0,-12.0]},"LeftEyelid":{"scale":[1.0,1.15,1.0]},"RightEyelid":{"scale":[1.0,1.15,1.0]},"LeftEyebrow":{"rot":[0.0,0.0,10.0]},"RightEyebrow":{"rot":[0.0,0.0,-10.0]},"Left_ear":{"rot":[12.0,0.0,21.8]},"Right_ear":{"rot":[12.0,0.0,-21.8]},"CatTail1":{"rot":[4.0,17.5,0.0]},"CatTail2":{"rot":[5.0,23.1,0.0]},"CatTail3":{"rot":[6.0,21.4,0.0]}},{"UpperBody":{"rot":[-3.1,0.0,2.9]},"Head":{"rot":[-6.3,0.0,4.9]},"LeftArm":{"rot":[-57.6,8.0,-18.0]},"LeftForeArm":{"rot":[-83.6,16.0,12.0]},"RightArm":{"rot":[-57.6,-8.0,18.0]},"RightForeArm":{"rot":[-52.4,-16.0,-12.0]},"LeftEyelid":{"scale":[1.0,1.15,1.0]},"RightEyelid":{"scale":[1.0,1.15,1.0]},"LeftEyebrow":{"rot":[0.0,0.0,10.0]},"RightEyebrow":{"rot":[0.0,0.0,-10.0]},"Left_ear":{"rot":[12.0,0.0,13.4]},"Right_ear":{"rot":[12.0,0.0,-13.4]},"CatTail1":{"rot":[4.0,-7.8,0.0]},"CatTail2":{"rot":[5.0,1.2,0.0]},"CatTail3":{"rot":[6.0,15.7,0.0]}},{"UpperBody":{"rot":[-3.9,0.0,1.3]},"Head":{"rot":[-7.8,0.0,2.2]},"LeftArm":{"rot":[-61.5,8.0,-18.0]},"LeftForeArm":{"rot":[-74.9,16.0,12.0]},"RightArm":{"rot":[-61.5,-8.0,18.0]},"RightForeArm":{"rot":[-61.1,-16.0,-12.0]},"LeftEyelid":{"scale":[1.0,1.15,1.0]},"RightEyelid":{"scale":[1.0,1.15,1.0]},"LeftEyebrow":{"rot":[0.0,0.0,10.0]},"RightEyebrow":{"rot":[0.0,0.0,-10.0]},"Left_ear":{"rot":[12.0,0.0,11.3]},"Right_ear":{"rot":[12.0,0.0,-11.3]},"CatTail1":{"rot":[4.0,-14.1,0.0]},"CatTail2":{"rot":[5.0,-23.6,0.0]},"CatTail3":{"rot":[6.0,-28.4,0.0]}},{"UpperBody":{"rot":[-3.9,0.0,-1.3]},"Head":{"rot":[-7.8,0.0,-2.2]},"LeftArm":{"rot":[-61.5,8.0,-18.0]},"LeftForeArm":{"rot":[-61.1,16.0,12.0]},"RightArm":{"rot":[-61.5,-8.0,18.0]},"RightForeArm":{"rot":[-74.9,-16.0,-12.0]},"LeftEyelid":{"scale":[1.0,1.15,1.0]},"RightEyelid":{"scale":[1.0,1.15,1.0]},"LeftEyebrow":{"rot":[0.0,0.0,10.0]},"RightEyebrow":{"rot":[0.0,0.0,-10.0]},"Left_ear":{"rot":[12.0,0.0,20.7]},"Right_ear":{"rot":[12.0,0.0,-20.7]},"CatTail1":{"rot":[4.0,14.1,0.0]},"CatTail2":{"rot":[5.0,9.3,0.0]},"CatTail3":{"rot":[6.0,-3.1,0.0]}},{"UpperBody":{"rot":[-3.1,0.0,-2.9]},"Head":{"rot":[-6.3,0.0,-4.9]},"LeftArm":{"rot":[-57.6,8.0,-18.0]},"LeftForeArm":{"rot":[-52.4,16.0,12.0]},"RightArm":{"rot":[-57.6,-8.0,18.0]},"RightForeArm":{"rot":[-83.6,-16.0,-12.0]},"LeftEyelid":{"scale":[1.0,1.15,1.0]},"RightEyelid":{"scale":[1.0,1.15,1.0]},"LeftEyebrow":{"rot":[0.0,0.0,10.0]},"RightEyebrow":{"rot":[0.0,0.0,-10.0]},"Left_ear":{"rot":[12.0,0.0,18.6]},"Right_ear":{"rot":[12.0,0.0,-18.6]},"CatTail1":{"rot":[4.0,7.8,0.0]},"CatTail2":{"rot":[5.0,19.5,0.0]},"CatTail3":{"rot":[6.0,29.8,0.0]}},{"UpperBody":{"rot":[-1.7,0.0,-2.3]},"Head":{"rot":[-3.5,0.0,-3.9]},"LeftArm":{"rot":[-50.7,8.0,-18.0]},"LeftForeArm":{"rot":[-55.5,16.0,12.0]},"RightArm":{"rot":[-50.7,-8.0,18.0]},"RightForeArm":{"rot":[-80.5,-16.0,-12.0]},"LeftEyelid":{"scale":[1.0,1.15,1.0]},"RightEyelid":{"scale":[1.0,1.15,1.0]},"LeftEyebrow":{"rot":[0.0,0.0,10.0]},"RightEyebrow":{"rot":[0.0,0.0,-10.0]},"Left_ear":{"rot":[12.0,0.0,10.2]},"Right_ear":{"rot":[12.0,0.0,-10.2]},"CatTail1":{"rot":[4.0,-17.5,0.0]},"CatTail2":{"rot":[5.0,-18.0,0.0]},"CatTail3":{"rot":[6.0,-10.2,0.0]}},{"UpperBody":{"rot":[-0.0,0.0,-0.0]},"Head":{"rot":[-0.0,0.0,-0.0]},"LeftArm":{"rot":[-42.0,8.0,-18.0]},"LeftForeArm":{"rot":[-68.0,16.0,12.0]},"RightArm":{"rot":[-42.0,-8.0,18.0]},"RightForeArm":{"rot":[-68.0,-16.0,-12.0]},"LeftEyelid":{"scale":[1.0,1.15,1.0]},"RightEyelid":{"scale":[1.0,1.15,1.0]},"LeftEyebrow":{"rot":[0.0,0.0,10.0]},"RightEyebrow":{"rot":[0.0,0.0,-10.0]},"Left_ear":{"rot":[12.0,0.0,16.0]},"Right_ear":{"rot":[12.0,0.0,-16.0]},"CatTail1":{"rot":[4.0,-0.0,0.0]},"CatTail2":{"rot":[5.0,-11.5,0.0]},"CatTail3":{"rot":[6.0,-25.2,0.0]}}]},"sing":{"source":"original_concept:sing_enhanced","duration":3000,"mouth":"xiao","frames":[{"UpperBody":{"rot":[-2.0,0.0,0.0]},"Head":{"rot":[-4.0,0.0,0.0]},"LeftArm":{"rot":[-26.0,6.0,-12.0]},"LeftForeArm":{"rot":[-72.0,22.0,8.0]},"RightArm":{"rot":[-26.0,-6.0,12.0]},"RightForeArm":{"rot":[-72.0,-22.0,-8.0]},"LeftEyelid":{"scale":[1.0,0.22,1.0]},"RightEyelid":{"scale":[1.0,0.22,1.0]},"LeftEyebrow":{"rot":[0.0,0.0,6.0]},"RightEyebrow":{"rot":[0.0,0.0,-6.0]},"Left_ear":{"rot":[8.0,0.0,4.7]},"Right_ear":{"rot":[8.0,0.0,-4.7]},"CatTail1":{"rot":[3.0,0.0,0.0]},"CatTail2":{"rot":[4.0,-9.6,0.0]},"CatTail3":{"rot":[5.0,-21.9,0.0]}},{"UpperBody":{"rot":[-2.0,3.9,3.5]},"Head":{"rot":[-4.0,7.8,7.0]},"LeftArm":{"rot":[-32.3,6.0,-12.0]},"LeftForeArm":{"rot":[-81.4,22.0,8.0]},"RightArm":{"rot":[-19.7,-6.0,12.0]},"RightForeArm":{"rot":[-62.6,-22.0,-8.0]},"LeftEyelid":{"scale":[1.0,0.22,1.0]},"RightEyelid":{"scale":[1.0,0.22,1.0]},"LeftEyebrow":{"rot":[0.0,0.0,6.0]},"RightEyebrow":{"rot":[0.0,0.0,-6.0]},"Left_ear":{"rot":[8.0,0.0,11.6]},"Right_ear":{"rot":[8.0,0.0,-11.6]},"CatTail1":{"rot":[3.0,10.9,0.0]},"CatTail2":{"rot":[4.0,7.7,0.0]},"CatTail3":{"rot":[5.0,-2.7,0.0]}},{"UpperBody":{"rot":[-2.0,4.9,4.4]},"Head":{"rot":[-4.0,9.7,8.8]},"LeftArm":{"rot":[-33.8,6.0,-12.0]},"LeftForeArm":{"rot":[-83.7,22.0,8.0]},"RightArm":{"rot":[-18.2,-6.0,12.0]},"RightForeArm":{"rot":[-60.3,-22.0,-8.0]},"LeftEyelid":{"scale":[1.0,0.22,1.0]},"RightEyelid":{"scale":[1.0,0.22,1.0]},"LeftEyebrow":{"rot":[0.0,0.0,6.0]},"RightEyebrow":{"rot":[0.0,0.0,-6.0]},"Left_ear":{"rot":[8.0,0.0,9.7]},"Right_ear":{"rot":[8.0,0.0,-9.7]},"CatTail1":{"rot":[3.0,13.6,0.0]},"CatTail2":{"rot":[4.0,19.2,0.0]},"CatTail3":{"rot":[5.0,18.6,0.0]}},{"UpperBody":{"rot":[-2.0,2.2,2.0]},"Head":{"rot":[-4.0,4.3,3.9]},"LeftArm":{"rot":[-29.5,6.0,-12.0]},"LeftForeArm":{"rot":[-77.2,22.0,8.0]},"RightArm":{"rot":[-22.5,-6.0,12.0]},"RightForeArm":{"rot":[-66.8,-22.0,-8.0]},"LeftEyelid":{"scale":[1.0,0.22,1.0]},"RightEyelid":{"scale":[1.0,0.22,1.0]},"LeftEyebrow":{"rot":[0.0,0.0,6.0]},"RightEyebrow":{"rot":[0.0,0.0,-6.0]},"Left_ear":{"rot":[8.0,0.0,0.6]},"Right_ear":{"rot":[8.0,0.0,-0.6]},"CatTail1":{"rot":[3.0,6.1,0.0]},"CatTail2":{"rot":[4.0,16.3,0.0]},"CatTail3":{"rot":[5.0,25.8,0.0]}},{"UpperBody":{"rot":[-2.0,-2.2,-2.0]},"Head":{"rot":[-4.0,-4.3,-3.9]},"LeftArm":{"rot":[-22.5,6.0,-12.0]},"LeftForeArm":{"rot":[-66.8,22.0,8.0]},"RightArm":{"rot":[-29.5,-6.0,12.0]},"RightForeArm":{"rot":[-77.2,-22.0,-8.0]},"LeftEyelid":{"scale":[1.0,0.22,1.0]},"RightEyelid":{"scale":[1.0,0.22,1.0]},"LeftEyebrow":{"rot":[0.0,0.0,6.0]},"RightEyebrow":{"rot":[0.0,0.0,-6.0]},"Left_ear":{"rot":[8.0,0.0,-9.0]},"Right_ear":{"rot":[8.0,0.0,9.0]},"CatTail1":{"rot":[3.0,-6.1,0.0]},"CatTail2":{"rot":[4.0,1.0,0.0]},"CatTail3":{"rot":[5.0,13.6,0.0]}},{"UpperBody":{"rot":[-2.0,-4.9,-4.4]},"Head":{"rot":[-4.0,-9.7,-8.8]},"LeftArm":{"rot":[-18.2,6.0,-12.0]},"LeftForeArm":{"rot":[-60.3,22.0,8.0]},"RightArm":{"rot":[-33.8,-6.0,12.0]},"RightForeArm":{"rot":[-83.7,-22.0,-8.0]},"LeftEyelid":{"scale":[1.0,0.22,1.0]},"RightEyelid":{"scale":[1.0,0.22,1.0]},"LeftEyebrow":{"rot":[0.0,0.0,6.0]},"RightEyebrow":{"rot":[0.0,0.0,-6.0]},"Left_ear":{"rot":[8.0,0.0,-11.8]},"Right_ear":{"rot":[8.0,0.0,11.8]},"CatTail1":{"rot":[3.0,-13.6,0.0]},"CatTail2":{"rot":[4.0,-15.0,0.0]},"CatTail3":{"rot":[5.0,-8.8,0.0]}},{"UpperBody":{"rot":[-2.0,-3.9,-3.5]},"Head":{"rot":[-4.0,-7.8,-7.0]},"LeftArm":{"rot":[-19.7,6.0,-12.0]},"LeftForeArm":{"rot":[-62.6,22.0,8.0]},"RightArm":{"rot":[-32.3,-6.0,12.0]},"RightForeArm":{"rot":[-81.4,-22.0,-8.0]},"LeftEyelid":{"scale":[1.0,0.22,1.0]},"RightEyelid":{"scale":[1.0,0.22,1.0]},"LeftEyebrow":{"rot":[0.0,0.0,6.0]},"RightEyebrow":{"rot":[0.0,0.0,-6.0]},"Left_ear":{"rot":[8.0,0.0,-5.7]},"Right_ear":{"rot":[8.0,0.0,5.7]},"CatTail1":{"rot":[3.0,-10.9,0.0]},"CatTail2":{"rot":[4.0,-19.7,0.0]},"CatTail3":{"rot":[5.0,-24.6,0.0]}},{"UpperBody":{"rot":[-2.0,-0.0,-0.0]},"Head":{"rot":[-4.0,-0.0,-0.0]},"LeftArm":{"rot":[-26.0,6.0,-12.0]},"LeftForeArm":{"rot":[-72.0,22.0,8.0]},"RightArm":{"rot":[-26.0,-6.0,12.0]},"RightForeArm":{"rot":[-72.0,-22.0,-8.0]},"LeftEyelid":{"scale":[1.0,0.22,1.0]},"RightEyelid":{"scale":[1.0,0.22,1.0]},"LeftEyebrow":{"rot":[0.0,0.0,6.0]},"RightEyebrow":{"rot":[0.0,0.0,-6.0]},"Left_ear":{"rot":[8.0,0.0,4.7]},"Right_ear":{"rot":[8.0,0.0,-4.7]},"CatTail1":{"rot":[3.0,-0.0,0.0]},"CatTail2":{"rot":[4.0,-9.6,0.0]},"CatTail3":{"rot":[5.0,-21.9,0.0]}}]},"sleepy":{"source":"foxdream:nap_adult_standing_nod","duration":3400,"mouth":"weixiao","frames":[{"UpperBody":{"rot":[4.0,0.0,0.0]},"Head":{"rot":[4.1,0.0,0.0]},"LeftArm":{"rot":[-12.0,0.0,-4.0]},"LeftForeArm":{"rot":[-28.0,14.0,6.0]},"RightArm":{"rot":[-12.0,0.0,4.0]},"RightForeArm":{"rot":[-28.0,-14.0,-6.0]},"LeftEyelid":{"scale":[1.0,0.28,1.0]},"RightEyelid":{"scale":[1.0,0.28,1.0]},"LeftEyebrow":{"rot":[0.0,0.0,-8.0]},"RightEyebrow":{"rot":[0.0,0.0,8.0]},"Left_ear":{"rot":[-18.0,0.0,-22.0]},"Right_ear":{"rot":[-18.0,0.0,22.0]},"CatTail1":{"rot":[-4.0,0.0,0.0]},"CatTail2":{"rot":[-4.0,-2.9,0.0]}},{"UpperBody":{"rot":[5.7,0.0,1.6]},"Head":{"rot":[16.1,0.0,2.2]},"LeftArm":{"rot":[-12.0,0.0,-4.0]},"LeftForeArm":{"rot":[-28.0,14.0,6.0]},"RightArm":{"rot":[-12.0,0.0,4.0]},"RightForeArm":{"rot":[-28.0,-14.0,-6.0]},"LeftEyelid":{"scale":[1.0,0.22,1.0]},"RightEyelid":{"scale":[1.0,0.22,1.0]},"LeftEyebrow":{"rot":[0.0,0.0,-8.0]},"RightEyebrow":{"rot":[0.0,0.0,8.0]},"Left_ear":{"rot":[-18.0,0.0,-22.0]},"Right_ear":{"rot":[-18.0,0.0,22.0]},"CatTail1":{"rot":[-4.0,3.9,0.0]},"CatTail2":{"rot":[-4.0,2.3,0.0]}},{"UpperBody":{"rot":[7.1,0.0,1.9]},"Head":{"rot":[25.0,0.0,3.9]},"LeftArm":{"rot":[-12.0,0.0,-4.0]},"LeftForeArm":{"rot":[-28.0,14.0,6.0]},"RightArm":{"rot":[-12.0,0.0,4.0]},"RightForeArm":{"rot":[-28.0,-14.0,-6.0]},"LeftEyelid":{"scale":[1.0,0.12,1.0]},"RightEyelid":{"scale":[1.0,0.12,1.0]},"LeftEyebrow":{"rot":[0.0,0.0,-8.0]},"RightEyebrow":{"rot":[0.0,0.0,8.0]},"Left_ear":{"rot":[-18.0,0.0,-22.0]},"Right_ear":{"rot":[-18.0,0.0,22.0]},"CatTail1":{"rot":[-4.0,4.9,0.0]},"CatTail2":{"rot":[-4.0,5.8,0.0]}},{"UpperBody":{"rot":[7.9,0.0,0.9]},"Head":{"rot":[24.1,0.0,4.9]},"LeftArm":{"rot":[-12.0,0.0,-4.0]},"LeftForeArm":{"rot":[-28.0,14.0,6.0]},"RightArm":{"rot":[-12.0,0.0,4.0]},"RightForeArm":{"rot":[-28.0,-14.0,-6.0]},"LeftEyelid":{"scale":[1.0,0.12,1.0]},"RightEyelid":{"scale":[1.0,0.12,1.0]},"LeftEyebrow":{"rot":[0.0,0.0,-8.0]},"RightEyebrow":{"rot":[0.0,0.0,8.0]},"Left_ear":{"rot":[-18.0,0.0,-22.0]},"Right_ear":{"rot":[-18.0,0.0,22.0]},"CatTail1":{"rot":[-4.0,2.2,0.0]},"CatTail2":{"rot":[-4.0,4.9,0.0]}},{"UpperBody":{"rot":[7.9,0.0,-0.9]},"Head":{"rot":[14.1,0.0,4.9]},"LeftArm":{"rot":[-12.0,0.0,-4.0]},"LeftForeArm":{"rot":[-28.0,14.0,6.0]},"RightArm":{"rot":[-12.0,0.0,4.0]},"RightForeArm":{"rot":[-28.0,-14.0,-6.0]},"LeftEyelid":{"scale":[1.0,0.12,1.0]},"RightEyelid":{"scale":[1.0,0.12,1.0]},"LeftEyebrow":{"rot":[0.0,0.0,-8.0]},"RightEyebrow":{"rot":[0.0,0.0,8.0]},"Left_ear":{"rot":[-18.0,0.0,-22.0]},"Right_ear":{"rot":[-18.0,0.0,22.0]},"CatTail1":{"rot":[-4.0,-2.2,0.0]},"CatTail2":{"rot":[-4.0,0.3,0.0]}},{"UpperBody":{"rot":[7.1,0.0,-1.9]},"Head":{"rot":[2.5,0.0,3.9]},"LeftArm":{"rot":[-12.0,0.0,-4.0]},"LeftForeArm":{"rot":[-28.0,14.0,6.0]},"RightArm":{"rot":[-12.0,0.0,4.0]},"RightForeArm":{"rot":[-28.0,-14.0,-6.0]},"LeftEyelid":{"scale":[1.0,0.12,1.0]},"RightEyelid":{"scale":[1.0,0.12,1.0]},"LeftEyebrow":{"rot":[0.0,0.0,-8.0]},"RightEyebrow":{"rot":[0.0,0.0,8.0]},"Left_ear":{"rot":[-18.0,0.0,-22.0]},"Right_ear":{"rot":[-18.0,0.0,22.0]},"CatTail1":{"rot":[-4.0,-4.9,0.0]},"CatTail2":{"rot":[-4.0,-4.5,0.0]}},{"UpperBody":{"rot":[5.7,0.0,-1.6]},"Head":{"rot":[-2.0,0.0,2.2]},"LeftArm":{"rot":[-12.0,0.0,-4.0]},"LeftForeArm":{"rot":[-28.0,14.0,6.0]},"RightArm":{"rot":[-12.0,0.0,4.0]},"RightForeArm":{"rot":[-28.0,-14.0,-6.0]},"LeftEyelid":{"scale":[1.0,0.22,1.0]},"RightEyelid":{"scale":[1.0,0.22,1.0]},"LeftEyebrow":{"rot":[0.0,0.0,-8.0]},"RightEyebrow":{"rot":[0.0,0.0,8.0]},"Left_ear":{"rot":[-18.0,0.0,-22.0]},"Right_ear":{"rot":[-18.0,0.0,22.0]},"CatTail1":{"rot":[-4.0,-3.9,0.0]},"CatTail2":{"rot":[-4.0,-5.9,0.0]}},{"UpperBody":{"rot":[4.0,0.0,-0.0]},"Head":{"rot":[4.1,0.0,0.0]},"LeftArm":{"rot":[-12.0,0.0,-4.0]},"LeftForeArm":{"rot":[-28.0,14.0,6.0]},"RightArm":{"rot":[-12.0,0.0,4.0]},"RightForeArm":{"rot":[-28.0,-14.0,-6.0]},"LeftEyelid":{"scale":[1.0,0.28,1.0]},"RightEyelid":{"scale":[1.0,0.28,1.0]},"LeftEyebrow":{"rot":[0.0,0.0,-8.0]},"RightEyebrow":{"rot":[0.0,0.0,8.0]},"Left_ear":{"rot":[-18.0,0.0,-22.0]},"Right_ear":{"rot":[-18.0,0.0,22.0]},"CatTail1":{"rot":[-4.0,-0.0,0.0]},"CatTail2":{"rot":[-4.0,-2.9,0.0]}}]}}'''
+)
+
+
+def _cpm_read_varint(buf: bytes, pos: int):
+    val = 0
+    shift = 0
+    while True:
+        b = buf[pos]
+        pos += 1
+        val |= (b & 0x7F) << shift
+        if not (b & 0x80):
+            break
+        shift += 7
+    return val, pos
+
+
+def _cpm_write_varint(val: int) -> bytes:
+    out = bytearray()
+    val = int(val)
+    while True:
+        b = val & 0x7F
+        val >>= 7
+        if val:
+            out.append(b | 0x80)
+        else:
+            out.append(b)
+            break
+    return bytes(out)
+
+
+def _cpm_write_signed_varint(val: int) -> bytes:
+    out = bytearray()
+    val = int(val)
+    neg = val < 0
+    mag = -val if neg else val
+    b0 = (mag & 0x3F) | (0x40 if neg else 0)
+    mag >>= 6
+    if mag:
+        out.append(b0 | 0x80)
+        while mag:
+            b = mag & 0x7F
+            mag >>= 7
+            out.append(b | (0x80 if mag else 0))
+    else:
+        out.append(b0)
+    return bytes(out)
+
+
+def _cpm_block(btype: int, payload: bytes) -> bytes:
+    return bytes([btype]) + _cpm_write_varint(len(payload)) + payload
+
+
+def encode_cpm_animation_block(config: dict, anims: dict) -> bytes:
+    """将 config + anims 编码为 CPM 原生二进制 Block 23 (ANIMATION_NEW)，与 CPM 客户端完全兼容。"""
+    # CPM 导出顺序：自定义节点按 DFS 前序编号 10, 11, 12...
+    sid_to_b21 = {}
+    sid_default_show = {}
+    counter = [10]
+
+    def walk(node, is_root=False):
+        if not is_root:
+            sid = node.get("storeID")
+            if sid is not None:
+                sid_to_b21[sid] = counter[0]
+                sid_default_show[sid] = not bool(node.get("hidden", False))
+            counter[0] += 1
+        for ch in node.get("children", []):
+            walk(ch, False)
+
+    for el in config.get("elements", []):
+        walk(el, True)
+
+    out = bytearray()
+    # Sub-block 10 (0x0a): modelId
+    mid = config.get("modelId", "geminicat_foxdream_catgirl_3d").encode("utf-8")
+    out += _cpm_block(10, b"\x00\x00" + _cpm_write_varint(len(mid)) + mid)
+
+    # 整理动画列表：先手势 (g_*.json)，再站立待机 (v_standing_idle.json)
+    anim_entries = []
+    gestures = []
+    gid = 1
+    for fname, adef in anims.items():
+        if fname.startswith("g_"):
+            anim_entries.append(("gesture", gid, fname, adef))
+            gestures.append((adef["name"], gid))
+            gid += 1
+        else:
+            anim_entries.append(("pose", 0, fname, adef))
+
+    # 1) 声明每个动画槽位 (type 2 + type 4/3)
+    for kind, g_id, _fn, _adef in anim_entries:
+        out += _cpm_block(2, b"")
+        if kind == "gesture":
+            out += _cpm_block(4, b"\x02\x00" + _cpm_write_varint(g_id))
+        else:
+            out += _cpm_block(3, b"\x01\x00")
+
+    # 2) 写入每个动画的头、组件列表、显隐位掩码、浮点关键帧通道
+    for anim_idx, (_kind, _g_id, _fn, adef) in enumerate(anim_entries):
+        duration = int(adef.get("duration", 2400))
+        priority = int(adef.get("priority", 1))
+        out += _cpm_block(1, _cpm_write_varint(anim_idx) + bytes([priority & 0xFF]) + _cpm_write_varint(duration))
+
+        frames = adef.get("frames", [])
+        nframes = len(frames)
+        # 收集本动画所有涉及且有实际变化（show/rot/scale）的 storeID
+        ordered_sids = []
+        seen_sids = set()
+        for fr in frames:
+            for c in fr.get("components", []):
+                sid = c.get("storeID")
+                if sid in sid_to_b21 and sid not in seen_sids:
+                    seen_sids.add(sid)
+                    ordered_sids.append(sid)
+
+        # 按 storeID 建立每帧查找表
+        frame_maps = []
+        for fr in frames:
+            frame_maps.append({c["storeID"]: c for c in fr.get("components", []) if "storeID" in c})
+
+        # 过滤掉完全无变化的组件（如默认 hidden 且所有帧 show=False、rot=0、scale=1 的嘴型）
+        active_sids = []
+        for sid in ordered_sids:
+            def_show = sid_default_show[sid]
+            has_show_change = any(bool(fm.get(sid, {}).get("show", def_show)) != def_show for fm in frame_maps)
+            has_rot = any(
+                abs(fm.get(sid, {}).get("rotation", {}).get(ax, 0.0)) > 1e-4
+                for fm in frame_maps for ax in ("x", "y", "z")
+            )
+            has_scale = any(
+                abs(fm.get(sid, {}).get("scale", {}).get(ax, 1.0) - 1.0) > 1e-4
+                for fm in frame_maps for ax in ("x", "y", "z")
+            )
+            if has_show_change or has_rot or has_scale:
+                active_sids.append((sid, has_show_change, has_rot, has_scale))
+
+        # Sub-block 9: component exported IDs
+        b9 = bytearray(_cpm_write_varint(len(active_sids)) + b"\x0c\x01")
+        for sid, _, _, _ in active_sids:
+            b9 += _cpm_write_varint(sid_to_b21[sid])
+        out += _cpm_block(9, bytes(b9))
+
+        # Sub-block 8: show bitmasks (仅对显隐发生变化的组件输出)
+        bool_chans = []
+        nbytes_mask = (nframes + 7) // 8
+        for comp_idx, (sid, has_show_change, _, _) in enumerate(active_sids):
+            if not has_show_change:
+                continue
+            def_show = sid_default_show[sid]
+            mask = 0
+            for fi, fm in enumerate(frame_maps):
+                if bool(fm.get(sid, {}).get("show", def_show)):
+                    mask |= (1 << fi)
+            mask_bytes = bytes((mask >> (8 * bi)) & 0xFF for bi in range(nbytes_mask))
+            bool_chans.append((comp_idx * 13 + 12, mask_bytes))
+        if bool_chans:
+            b8 = bytearray(_cpm_write_varint(nframes) + _cpm_write_varint(len(bool_chans)))
+            for code, mbytes in bool_chans:
+                b8 += _cpm_write_varint(code) + mbytes
+            out += _cpm_block(8, bytes(b8))
+
+        # Sub-block 7: float channels (rot: fields 3,4,5 in rad*682; scale: fields 9,10,11 in val*682)
+        float_chans = []
+        for comp_idx, (sid, _, has_rot, has_scale) in enumerate(active_sids):
+            if has_rot:
+                for ax_i, ax in enumerate(("x", "y", "z")):
+                    vals = [int(math.radians(float(fm.get(sid, {}).get("rotation", {}).get(ax, 0.0))) * 682.0) for fm in frame_maps]
+                    float_chans.append((comp_idx * 13 + 3 + ax_i, vals))
+            if has_scale:
+                for ax_i, ax in enumerate(("x", "y", "z")):
+                    vals = [int(float(fm.get(sid, {}).get("scale", {}).get(ax, 1.0)) * 682.0) for fm in frame_maps]
+                    float_chans.append((comp_idx * 13 + 9 + ax_i, vals))
+
+        interp_byte = 0 if adef.get("interpolator") == "poly_loop" else 1
+        b7 = bytearray([interp_byte]) + _cpm_write_varint(nframes) + _cpm_write_varint(len(float_chans))
+        for code, vals in float_chans:
+            b7 += _cpm_write_varint(code)
+            for v in vals:
+                b7 += _cpm_write_signed_varint(v)
+        out += _cpm_block(7, bytes(b7))
+
+    # 3) 注册手势名称与 ID (type 11)
+    for gname, g_id in gestures:
+        nb = gname.encode("utf-8")
+        out += _cpm_block(11, b"\x01" + _cpm_write_varint(len(nb)) + nb + b"\x02" + _cpm_write_varint(g_id) + b"\x4b")
+
+    # 4) 结束标记 (type 0, len 0)
+    out += b"\x00\x00"
+    return bytes(out)
+
+
+def update_cpm_b64_animations(b64_path: Path, config: dict, anims: dict) -> bool:
+    """保留现有 .b64 中的几何/贴图/发光块，原位替换为最新动画块 (Block 23) 并重算 4 字节 CPM ChecksumOutputStream 校验尾。"""
+    if not b64_path.is_file():
+        return False
+    raw = base64.b64decode(b64_path.read_text(encoding="utf-8").strip())
+    if not raw or raw[0] != 0x53:
+        raise ValueError(f"{b64_path} does not start with CPM magic 0x53")
+
+    pos = 1
+    blocks = []
+    while pos < len(raw) - 4:
+        bt = raw[pos]
+        pos += 1
+        ln, pos = _cpm_read_varint(raw, pos)
+        payload = raw[pos:pos + ln]
+        pos += ln
+        if bt == 0 and ln == 0:
+            break
+        blocks.append((bt, payload))
+
+    new_b23 = encode_cpm_animation_block(config, anims)
+    replaced = False
+    out = bytearray([0x53])
+    for bt, payload in blocks:
+        if bt == 23:
+            out += _cpm_block(23, new_b23)
+            replaced = True
+        else:
+            out += _cpm_block(bt, payload)
+    if not replaced:
+        out += _cpm_block(23, new_b23)
+    out += b"\x00\x00"
+
+    csum = sum(out[1:]) & 0xFFFF
+    out += struct.pack(">HH", csum, csum)
+    b64_path.write_text(base64.b64encode(bytes(out)).decode("ascii") + "\n", encoding="utf-8")
+    return True
 
 
 # =============================================================================
@@ -977,10 +1329,13 @@ def main():
         zf.write(TEXTURE_OUT, "skin.png")
         for fname, adef in anims.items():
             zf.writestr(f"animations/{fname}", json.dumps(adef, ensure_ascii=False, indent=2))
+    b64_updated = update_cpm_b64_animations(B64_OUT, config, anims)
     render_studio_preview(geo, tex_img)
-    print(f"Generated pro-grade GeminiCat CPM model ({n_nodes} CPM nodes, {len(anims)} animations):")
+    print(f"Generated pro-grade GeminiCat CPM model ({n_nodes} CPM nodes, {len(anims)} animations, b64_updated={b64_updated}):")
     print(f"  - {TEXTURE_OUT}")
     print(f"  - {PROJECT_OUT}")
+    if b64_updated:
+        print(f"  - {B64_OUT}")
     print(f"  - {PREVIEW_OUT}")
 
 
