@@ -1,6 +1,6 @@
 <div align="center">
 
-# 🐱 MC GeminiCat Companion
+# MC GeminiCat Companion
 
 **常驻 Minecraft 1.21.11 的紫发猫娘 AI 生存伙伴 —— 零 API 成本本地跑通、多步自主规划、千年村庄建造、3D 立体皮肤与桌面控制面板**
 
@@ -19,26 +19,26 @@
   <img src="assets/skins/gemini_mc_skin_preview.png" width="760" alt="GeminiCat 原版 2D Slim 紫发猫娘皮肤预览" />
 </p>
 <p>
-  <sub>✨ 控制面板支持 <b>3D 设定星空裙</b> / <b>3D 星空和服</b> / <b>原版 2D Slim 皮肤</b> 一键三态切换 · 3D 骨骼拓扑与手绘质感参考自开源资源包 <a href="https://www.bilibili.com/video/BV1ax1XzNEHV">车万女仆·狐梦伴岁 (BV1ax1XzNEHV)</a></sub>
+  <sub>控制面板支持 <b>3D 设定星空裙</b> / <b>3D 星空和服</b> / <b>原版 2D Slim 皮肤</b> 一键三态切换 · 3D 骨骼拓扑与手绘质感参考自开源资源包 <a href="https://www.bilibili.com/video/BV1ax1XzNEHV">车万女仆·狐梦伴岁 (BV1ax1XzNEHV)</a></sub>
 </p>
 
 </div>
 
 ---
 
-## ✨ 这是什么？
+## 这是什么？
 
 **MC GeminiCat Companion** 是一个专为 **Minecraft 1.21.11** 打造的常驻 AI 伴玩 Bot（紫发异色瞳猫娘 `GeminiCat`）。她不是机械回话的聊天机器人，而是真正和你住在同一座基地、共用箱子、会自己砍树挖矿搓工具、烧矿钓鱼、建造千年村庄、陪你探索下界与鞘翅飞行，并带着回归老玩家一路体验 1.21 新玩法的生存伙伴。
 
-- **⚡ 三层架构，零 API 成本起步**：0ms 快捷指令直通 + ~46ms 纯 CPU 本地门控（MediaPipe + EmbeddingGemma 2，不占显存）+ 官方 `agy` / `pi` 慢规划引擎（内置 DeepSeek / 智谱 GLM / Gemini / 小米 MiMo / 自定义 OpenAI 备用回退链）。
-- **🧠 像真伙伴一样的陪伴体验**：智能在/离线生命周期、持续工作模式（满一整组自动回家整理）、双向分类共享箱、1.21.11 玩法向导与现场合成送礼、拟人化 1 小时工作/10 分钟休息节律、车万女仆灵感喂食/摸头互动。
-- **🖥️ 零依赖桌面控制面板**：实时 3D 皮肤预览与三态切换、背包/共享箱/计划时间轴、村庄营造与语音/记忆专页、模型测速与热调参数、GitHub 自动版本检测，以及一键安全存档关服。
+- **三层架构，零 API 成本起步**：0ms 快捷指令直通 + ~46ms 纯 CPU 本地门控（MediaPipe + EmbeddingGemma 2，不占显存）+ 官方 `agy` / `pi` 慢规划引擎（内置 DeepSeek / 智谱 GLM / Gemini / 小米 MiMo / 自定义 OpenAI 备用回退链）。
+- **像真伙伴一样的陪伴体验**：智能在/离线生命周期、持续工作模式（满一整组自动回家整理）、双向分类共享箱、1.21.11 玩法向导与现场合成送礼、拟人化 1 小时工作/10 分钟休息节律、车万女仆灵感喂食/摸头互动。
+- **零依赖桌面控制面板**：实时 3D 皮肤预览与三态切换、背包/共享箱/计划时间轴、村庄营造与语音/记忆专页、模型测速与热调参数、GitHub 自动版本检测，以及一键安全存档关服。
 
 ---
 
-## 🚀 自动安装与一键更新
+## 自动安装与一键更新
 
-### 🤖 自动安装：让 AI Agent 一句话全自动部署（强烈推荐！）
+### 自动安装：让 AI Agent 一句话全自动部署（推荐）
 
 本项目内置了完整的全自动部署手册 **[AGENTS.md](AGENTS.md)**。如果你正在使用 **Antigravity / Claude Code / Codex / Cursor** 等 AI Coding Agent，不需要自己手动折腾 Java 21、Paper 私服、Mod、光影、皮肤或启动器——**直接把下面这句话发给你的 Agent 即可**：
 
@@ -53,7 +53,7 @@
 
 ---
 
-### 🔄 如何更新到最新版本
+### 如何更新到最新版本
 
 控制面板顶部已内置 **GitHub 版本检查**，检测到仓库有新提交时会自动提示。个人配置 `.env`、运行数据 `data/`、私服存档 `paper_server_1.21.11/` 与启动目录 `开玩点这里/` 均在 `.gitignore` 中，**更新不会覆盖你的存档与个人设置**。
 
@@ -82,9 +82,9 @@ powershell -ExecutionPolicy Bypass -File paper_plugin_wand/build_plugin.ps1
 ---
 
 <details>
-<summary>🔻 <b>手动部署步骤、环境要求与 .env 参数详解（点击展开）</b></summary>
+<summary><b>手动部署步骤、环境要求与 .env 参数详解</b></summary>
 
-### 📦 环境要求
+### 环境要求
 
 - **操作系统**：Windows 10 / 11（推荐，自带一键 `.ps1` 启动脚本；Bot 与 Gatekeeper 核心代码本身跨平台）
 - **Node.js**：`>= 22.19`（推荐 `v24+`）
@@ -94,7 +94,7 @@ powershell -ExecutionPolicy Bypass -File paper_plugin_wand/build_plugin.ps1
   - 官方 [Antigravity CLI (`agy`)](https://antigravity.google/)（登录一次即可，支持官方条款许可的 `agy -p` 无头模式与 `agy acp`）
   - 或在 `.env` / 控制面板中填写 **DeepSeek / 智谱 GLM / Google Gemini / 小米 MiMo / 本地 Ollama** API Key
 
-### 🛠️ 手动部署（仅部署 Bot + Gatekeeper + 控制面板）
+### 手动部署（仅部署 Bot + Gatekeeper + 控制面板）
 
 #### 1. 克隆并初始化依赖
 
@@ -144,7 +144,7 @@ cd mc-geminicat-companion
 
 ---
 
-## 💬 常用 0ms 快捷指令（公屏直接发送）
+## 常用 0ms 快捷指令（公屏直接发送）
 
 | 公屏消息 | 效果 |
 | --- | --- |
@@ -162,21 +162,21 @@ cd mc-geminicat-companion
 
 ---
 
-## 🎮 核心玩法系统
+## 核心玩法系统
 
-- **🏰 千年村庄营造权杖（`/wand`）**：内置 **41 套多文化多级蓝图**（诺曼 / 和风 / 拜占庭 / 玛雅 / 因纽特 / 印度 / 塞尔柱 / 共享仓库）及 49 件真实文化装备、7 套 3D 盔甲、多口耐久美食与酒类眩晕效果。右键空地自动让大门朝向玩家并展示 **3D 全息幽灵预览**，支持升级（Lv.0 → Lv.3）、断点续建、分批拆迁还原草地、建筑防爆/防火/防末影人搬砖与驱离苦力怕，以及屠龙唯一单次 **「巴黎圣母院」奇观权杖（48×53×112，世界奇观不可拆除）**。
-- **🎀 双 3D 立体猫娘皮肤（CPM）+ 12 套互动表情 + 视觉隐藏护甲**：控制面板一键切换 **3D 设定星空裙 / 3D 星空和服 / 原版 2D Slim 皮肤**；Paper 端 `/geminicat_emote` 与 CPM 12 套表情动画联动；支持**直接右键食物喂给猫猫**与**潜行右键摸头互动**；默认对玩家视觉隐藏 Bot 护甲（`/geminicat_hidearmor`），穿全套防具也不遮挡皮肤外观。
-- **🔥 下界守护 & 🪽 鞘翅飞行**：下界自动穿戴金装防猪灵、落岩浆/着火 OP 自动抗火保命与传送门记忆；鞘翅自动穿戴起飞、烟花加速、胸甲热切与飞行零摔落保护。
-- **⛏️ 生存搭档 & 通用递归合成**：下矿自动补插火把、岩浆深坑预警与农场繁殖；通用配方树递归合成并联动分类共享箱借料；持续工作模式攒满一整组自动汇报回家整理。
-- **🎙️ 3D 近距离语音 & 👁️ 按需第一人称视觉**：原生接入 Simple Voice Chat 2.6.27 UDP 加密语音（可热切 OpenAI 兼容 / 自定义 HTTP / 小米 MiMo TTS，默认关闭外发 TTS 仅开 ASR）；支持「看看这个」按需第一人称体素渲染与场景点评，以及三分仓结构化记忆（永久地标 / 共同经历 / 情绪）。
-- **🍵 拟人化劳逸结合**：连续工作 1 小时且空闲时温馨提醒喝水护眼，自动保存建造进度、`/home` 后真·离线休息 10 分钟再上线恢复陪伴。
+- **千年村庄营造权杖（`/wand`）**：内置 **41 套多文化多级蓝图**（诺曼 / 和风 / 拜占庭 / 玛雅 / 因纽特 / 印度 / 塞尔柱 / 共享仓库）及 49 件真实文化装备、7 套 3D 盔甲、多口耐久美食与酒类眩晕效果。右键空地自动让大门朝向玩家并展示 **3D 全息幽灵预览**，支持升级（Lv.0 → Lv.3）、断点续建、分批拆迁还原草地、建筑防爆/防火/防末影人搬砖与驱离苦力怕，以及屠龙唯一单次 **「巴黎圣母院」奇观权杖（48×53×112，世界奇观不可拆除）**。
+- **双 3D 立体猫娘皮肤（CPM）+ 12 套互动表情 + 视觉隐藏护甲**：控制面板一键切换 **3D 设定星空裙 / 3D 星空和服 / 原版 2D Slim 皮肤**；Paper 端 `/geminicat_emote` 与 CPM 12 套表情动画联动；支持**直接右键食物喂给猫猫**与**潜行右键摸头互动**；默认对玩家视觉隐藏 Bot 护甲（`/geminicat_hidearmor`），穿全套防具也不遮挡皮肤外观。
+- **下界守护与鞘翅飞行**：下界自动穿戴金装防猪灵、落岩浆/着火 OP 自动抗火保命与传送门记忆；鞘翅自动穿戴起飞、烟花加速、胸甲热切与飞行零摔落保护。
+- **生存搭档与通用递归合成**：下矿自动补插火把、岩浆深坑预警与农场繁殖；通用配方树递归合成并联动分类共享箱借料；持续工作模式攒满一整组自动汇报回家整理。
+- **3D 近距离语音与按需第一人称视觉**：原生接入 Simple Voice Chat 2.6.27 UDP 加密语音（可热切 OpenAI 兼容 / 自定义 HTTP / 小米 MiMo TTS，默认关闭外发 TTS 仅开 ASR）；支持「看看这个」按需第一人称体素渲染与场景点评，以及三分仓结构化记忆（永久地标 / 共同经历 / 情绪）。
+- **拟人化劳逸结合**：连续工作 1 小时且空闲时温馨提醒喝水护眼，自动保存建造进度、`/home` 后真·离线休息 10 分钟再上线恢复陪伴。
 
 ---
 
 <details>
-<summary>🔻 <b>技术架构图、详细模块机制与目录结构（点击展开）</b></summary>
+<summary><b>技术架构图、详细模块机制与目录结构</b></summary>
 
-### 🏗️ 系统架构
+### 系统架构
 
 ```mermaid
 flowchart TD
@@ -190,7 +190,7 @@ flowchart TD
     Bot <-->|127.0.0.1:8766 热控制| Panel["GeminiCat 桌面控制面板 (127.0.0.1:8780)<br/>3D 皮肤渲染 / 背包规划 / 备用 API / 版本检测 / 一键关服"]
 ```
 
-### ⚙️ 进阶子系统技术细节
+### 进阶子系统技术细节
 
 - **OP 随身装备库与 64 铁自动晋级（`opKitManager.js`）**：开启 `OP_SELF_KIT=true` 后自带基础工具/弓箭/钓竿，个人装备均附带 `vanishing_curse` 与 `geminicat_personal` 标记（不爆装、不误存共享箱、不误丢）；共享箱与背包铁储量满 `IRON_UPGRADE_THRESHOLD=64` 自动解锁全套铁装备。
 - **Simple Voice Chat 与可替换 TTS（`voiceChatClient.js` + `ttsProvider.js`）**：UDP AES-128-GCM 加密与 48kHz Opus 编解码，20 格 3D 空间听觉门限（低语 8 格），内置扬声器回声防护与 Barge-in 打断；默认 `TTS_ENABLED=false`、`TTS_PROVIDER=disabled`，可热切 `openai_compatible`（FishSpeech / CosyVoice / GPT-SoVITS / OpenAI）、`http_custom` 或 `mimo`。
@@ -198,7 +198,7 @@ flowchart TD
 - **三分结构化记忆 & 按需视觉（`structuredMemory.js` + `visionVlm.js`）**：`data/structured_memory.json` 分别持久化永久地标册、最近 40 条共同经历与 15 分钟自然回落的情绪状态；按需触发纯 JS 3D DDA 异步光线投射渲染 640×360 PNG 到 `data/last_vision.png`（原子落盘）并交由 VLM 点评。
 - **1.21.11 回归向导（`guide121.js`）**：按发育阶段科普收纳袋、盾牌、营火、烟熏炉/高炉、避雷针、考古刷、狼铠、望远镜、自动合成器、试炼密室、苍白花园、快乐恶魂等，材料足够时现场合成送礼。
 
-### 📁 目录结构
+### 目录结构
 
 ```text
 mc-geminicat-companion/
@@ -258,14 +258,14 @@ mc-geminicat-companion/
 
 ---
 
-## 🛡️ 合规与安全说明
+## 合规与安全说明
 
 - 本项目仅调用官方未修改的本地 `agy` CLI 接口（符合 `antigravity.google/terms` 第 6 节关于单人自用 `agy -p` / `agy acp` 的使用边界），**绝不提取、转发或共享任何 OAuth 凭证**，并内置离线留守上限与多路官方 API 备用回退。
 - `.env`、`data/`、`paper_server_1.21.11/` 与 `开玩点这里/` 已加入 `.gitignore`，请勿将个人 API Key 或私服配置提交到公共仓库。
 
 ---
 
-## 📄 开源协议与致谢
+## 开源协议与致谢
 
 - 本项目基于 [MIT License](LICENSE) 开源，欢迎自由定制属于你的 Minecraft AI 伙伴！
 - **3D 猫娘模型开源致谢**：项目内置的两套 3D CPM 猫娘模型（星空和服 & 设定星空裙）的骨骼拓扑与手绘像素质感参考改编自车万女仆开源资源包《狐梦伴岁》——[B站原视频 BV1ax1XzNEHV](https://www.bilibili.com/video/BV1ax1XzNEHV)，特此感谢原作者的开源分享。
