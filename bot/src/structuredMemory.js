@@ -65,6 +65,83 @@ function normalizePos(pos) {
   };
 }
 
+function parseOptionalPos(pos) {
+  if (!pos) return null;
+  if (Array.isArray(pos)) {
+    const x = Number(pos[0]);
+    const y = pos.length > 1 && pos[1] !== null && pos[1] !== undefined && pos[1] !== '' ? Number(pos[1]) : null;
+    const z = Number(pos[2]);
+    if (!Number.isFinite(x) || !Number.isFinite(z)) return null;
+    return {
+      x: Math.round(x),
+      y: Number.isFinite(y) ? Math.round(y) : null,
+      z: Math.round(z),
+    };
+  }
+  if (typeof pos === 'object') {
+    const x = Number(pos.x);
+    const y = pos.y !== null && pos.y !== undefined && pos.y !== '' ? Number(pos.y) : null;
+    const z = Number(pos.z);
+    if (!Number.isFinite(x) || !Number.isFinite(z)) return null;
+    return {
+      x: Math.round(x),
+      y: Number.isFinite(y) ? Math.round(y) : null,
+      z: Math.round(z),
+    };
+  }
+  return null;
+}
+
+function parseOptionalBounds(bounds) {
+  if (!bounds || typeof bounds !== 'object') return null;
+  const minX = Number(bounds.minX);
+  const maxX = Number(bounds.maxX);
+  const minZ = Number(bounds.minZ);
+  const maxZ = Number(bounds.maxZ);
+  if (!Number.isFinite(minX) || !Number.isFinite(maxX) || !Number.isFinite(minZ) || !Number.isFinite(maxZ)) {
+    return null;
+  }
+  const hasY = Number.isFinite(Number(bounds.minY)) && Number.isFinite(Number(bounds.maxY));
+  return {
+    minX: Math.min(minX, maxX),
+    maxX: Math.max(minX, maxX),
+    minY: hasY ? Math.min(Number(bounds.minY), Number(bounds.maxY)) : null,
+    maxY: hasY ? Math.max(Number(bounds.minY), Number(bounds.maxY)) : null,
+    minZ: Math.min(minZ, maxZ),
+    maxZ: Math.max(minZ, maxZ),
+  };
+}
+
+function isLandmarkInBounds(lm, b, padXZ = 2, padY = 4) {
+  if (!lm || !b) return false;
+  const lx = Number(lm.x);
+  const ly = Number(lm.y);
+  const lz = Number(lm.z);
+  if (!Number.isFinite(lx) || !Number.isFinite(lz)) return false;
+  if (lx < b.minX - padXZ || lx > b.maxX + padXZ) return false;
+  if (lz < b.minZ - padXZ || lz > b.maxZ + padXZ) return false;
+  if (b.minY !== null && b.maxY !== null && Number.isFinite(ly)) {
+    if (ly < b.minY - padY || ly > b.maxY + padY) return false;
+  }
+  return true;
+}
+
+function isLandmarkNearPos(lm, p, radius = 6) {
+  if (!lm || !p) return false;
+  const lx = Number(lm.x);
+  const ly = Number(lm.y);
+  const lz = Number(lm.z);
+  if (!Number.isFinite(lx) || !Number.isFinite(lz)) return false;
+  const dx = lx - p.x;
+  const dz = lz - p.z;
+  const dy = p.y !== null && Number.isFinite(ly) ? ly - p.y : 0;
+  if (Math.hypot(dx, dy, dz) <= radius) return true;
+  if (Math.hypot(dx, dz) <= radius && (p.y === null || !Number.isFinite(ly) || Math.abs(dy) <= 8)) {
+    return true;
+  }
+  return false;
+}
+
 function buildDefaultMood(moodKey = 'energetic', reason = '') {
   const preset = MOOD_PRESETS[moodKey] || MOOD_PRESETS.energetic;
   return {
@@ -221,6 +298,172 @@ export class StructuredMemoryManager {
 
   getLandmarks() {
     return [...this.data.landmarks];
+  }
+
+  /**
+   * 移除匹配的地标（支持按名称、坐标范围 bounds、邻近坐标 pos、类别 category 与维度 dimension 过滤）
+   */
+  removeLandmark({
+    name = '',
+    names = [],
+    pos = null,
+    bounds = null,
+    category = null,
+    radius = 6,
+    dimension = null,
+  } = {}) {
+    const nameSet = new Set(
+      [name, ...(Array.isArray(names) ? names : [])]
+        .map((n) => String(n || '').trim().toLowerCase())
+        .filter(Boolean)
+    );
+    const parsedPos = parseOptionalPos(pos);
+    const parsedBounds = parseOptionalBounds(bounds);
+    const cleanCat = category ? String(category).trim() : null;
+    const cleanDim = dimension ? String(dimension).trim().toLowerCase() : null;
+    const r = Number.isFinite(Number(radius)) && Number(radius) > 0 ? Number(radius) : 6;
+
+    if (!nameSet.size && !parsedPos && !parsedBounds) {
+      return { removedCount: 0, removed: [] };
+    }
+
+    const isEligible = (lm) => {
+      if (!lm) return false;
+      if (cleanDim && String(lm.dimension || 'overworld').trim().toLowerCase() !== cleanDim) {
+        return false;
+      }
+      if (cleanCat && String(lm.category || '').trim() !== cleanCat) {
+        return false;
+      }
+      return true;
+    };
+
+    const eligible = this.data.landmarks.filter(isEligible);
+    const hasSpatialHint = Boolean(parsedPos || parsedBounds);
+    const nameCounts = new Map();
+    const nameHasSpatialMatch = new Map();
+
+    if (nameSet.size && hasSpatialHint) {
+      for (const lm of eligible) {
+        const lower = String(lm.name || '').trim().toLowerCase();
+        if (!nameSet.has(lower)) continue;
+        nameCounts.set(lower, (nameCounts.get(lower) || 0) + 1);
+        const nearHint =
+          (parsedBounds && isLandmarkInBounds(lm, parsedBounds, 2, 4)) ||
+          (parsedPos && isLandmarkNearPos(lm, parsedPos, r * 2));
+        if (nearHint) {
+          nameHasSpatialMatch.set(lower, true);
+        }
+      }
+    }
+
+    const removed = [];
+    const kept = [];
+
+    for (const lm of this.data.landmarks) {
+      if (!isEligible(lm)) {
+        kept.push(lm);
+        continue;
+      }
+
+      const lower = String(lm.name || '').trim().toLowerCase();
+      let matchesName = nameSet.size > 0 && nameSet.has(lower);
+      if (matchesName && hasSpatialHint && (nameCounts.get(lower) || 0) > 1) {
+        if (nameHasSpatialMatch.get(lower)) {
+          matchesName =
+            Boolean(parsedBounds && isLandmarkInBounds(lm, parsedBounds, 2, 4)) ||
+            Boolean(parsedPos && isLandmarkNearPos(lm, parsedPos, r * 2));
+        } else {
+          matchesName = String(lm.category || '').trim() === 'village_building';
+        }
+      }
+
+      const matchesBounds = Boolean(parsedBounds && isLandmarkInBounds(lm, parsedBounds, 2, 4));
+      const matchesPos = Boolean(parsedPos && isLandmarkNearPos(lm, parsedPos, r));
+
+      if (matchesName || matchesBounds || matchesPos) {
+        removed.push(lm);
+      } else {
+        kept.push(lm);
+      }
+    }
+
+    if (removed.length > 0) {
+      this.data.landmarks = kept;
+      this._save();
+    }
+
+    return { removedCount: removed.length, removed };
+  }
+
+  /**
+   * 仅对 category === 'village_building' 的地标进行村庄名册对账，清理历史上已被拆除的残留建筑地标
+   */
+  reconcileVillageBuildingLandmarks(activeBuildings = []) {
+    if (!Array.isArray(activeBuildings)) {
+      return { removedCount: 0, removed: [] };
+    }
+
+    const removed = [];
+    const kept = [];
+
+    for (const lm of this.data.landmarks) {
+      if (!lm || String(lm.category || '').trim() !== 'village_building') {
+        kept.push(lm);
+        continue;
+      }
+
+      const lmName = String(lm.name || '').trim().toLowerCase();
+      const lmX = Number(lm.x);
+      const lmY = Number(lm.y);
+      const lmZ = Number(lm.z);
+
+      const matched = activeBuildings.some((b) => {
+        if (!b || typeof b !== 'object') return false;
+        const a = parseOptionalPos(b.anchor);
+        const w = Math.max(1, Number(b.width || 10));
+        const h = Math.max(1, Number(b.height || 8));
+        const d = Math.max(1, Number(b.depth || 10));
+        const bNames = [b.name, b.blueprintName]
+          .map((n) => String(n || '').trim().toLowerCase())
+          .filter(Boolean);
+
+        const nameMatches = Boolean(lmName && bNames.includes(lmName));
+        if (nameMatches) {
+          if (!a || !Number.isFinite(lmX) || !Number.isFinite(lmZ)) return true;
+          const horizDist = Math.hypot(lmX - a.x, lmZ - a.z);
+          if (horizDist <= Math.max(24, w + d)) return true;
+        }
+
+        if (a) {
+          if (isLandmarkNearPos(lm, a, 6)) return true;
+          const bBounds = {
+            minX: a.x,
+            maxX: a.x + w,
+            minY: a.y !== null ? a.y : null,
+            maxY: a.y !== null ? a.y + h : null,
+            minZ: a.z,
+            maxZ: a.z + d,
+          };
+          if (isLandmarkInBounds(lm, bBounds, 2, 4)) return true;
+        }
+
+        return false;
+      });
+
+      if (matched) {
+        kept.push(lm);
+      } else {
+        removed.push(lm);
+      }
+    }
+
+    if (removed.length > 0) {
+      this.data.landmarks = kept;
+      this._save();
+    }
+
+    return { removedCount: removed.length, removed };
   }
 
   /** 记录短期共同经历事件（保留最近 40 条，默认仅写入 structured_memory.json，不写入长期 memory.json） */

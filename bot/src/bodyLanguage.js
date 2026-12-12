@@ -26,7 +26,7 @@ export const EMOTE_PRESETS = Object.freeze({
   question: { durationTicks: 55, kind: 'tilt_question', source: 'qusetion:啊_问号' },
   beg: { durationTicks: 50, kind: 'beg_hop', source: 'plsdtlmg:beg' },
   offer: { durationTicks: 50, kind: 'offer_swing', source: '交易:这个呢' },
-  offer_food: { durationTicks: 60, kind: 'offer_swing', source: 'touhou_maid:two_hand_offer_food' },
+  offer_food: { durationTicks: 200, kind: 'offer_swing', source: 'touhou_maid:two_hand_offer_food' },
   clean_ears: { durationTicks: 55, kind: 'clean_ears', source: 'daliy_action:cleaning_right_ears' },
   cry: { durationTicks: 65, kind: 'crouch_cry', source: 'diu_diao_le:cry' },
   angry: { durationTicks: 50, kind: 'angry_shake', source: 'daliy_action:angry' },
@@ -233,23 +233,26 @@ export function attachBodyLanguage(bot, opts = {}) {
     });
   }
 
-  function dispatchServerEmote(emoteId, durationTicks = 55) {
+  function dispatchServerEmote(emoteId, durationTicks = 55, { force = false } = {}) {
     if (!bot?.username || typeof bot.chat !== 'function') return;
     const now = Date.now();
-    if (now - lastEmoteCmdAt < 1000) return;
+    if (!force && now - lastEmoteCmdAt < 1000) return;
     lastEmoteCmdAt = now;
+    const safeTicks = Number.isFinite(Number(durationTicks))
+      ? Math.max(20, Math.round(Number(durationTicks)))
+      : 55;
     try {
-      bot.chat(`/geminicat_emote ${bot.username} ${emoteId} ${durationTicks}`);
+      bot.chat(`/geminicat_emote ${bot.username} ${emoteId} ${safeTicks}`);
     } catch {
       // ignore if disconnected
     }
   }
 
-  async function performEmotePreset(emoteId, { skipServerEmote = false } = {}) {
+  async function performEmotePreset(emoteId, { skipServerEmote = false, force = false, durationTicks } = {}) {
     const preset = EMOTE_PRESETS[emoteId];
     if (!preset) return false;
     if (!skipServerEmote) {
-      dispatchServerEmote(emoteId, preset.durationTicks);
+      dispatchServerEmote(emoteId, durationTicks ?? preset.durationTicks, { force });
     }
 
     return await runGesture(async (canContinue) => {
@@ -345,17 +348,25 @@ export function attachBodyLanguage(bot, opts = {}) {
     }
   }
 
-  function trigger(eventName) {
+  function trigger(eventName, { force = false, durationTicks } = {}) {
     if (stopped || !isEnabled()) return false;
     if (!SUPPORTED_EVENTS.has(eventName)) return false;
 
+    const customDurationTicks = Number.isFinite(Number(durationTicks))
+      ? Math.max(20, Math.round(Number(durationTicks)))
+      : null;
+
     // Paper 头顶表情气泡 + CPM 3D 骨骼表情动画绝不抢占行走/战斗/挖掘控制，因此无论是否空闲都立刻触发！
     if (EMOTE_PRESETS[eventName]) {
-      dispatchServerEmote(eventName, EMOTE_PRESETS[eventName].durationTicks);
+      dispatchServerEmote(
+        eventName,
+        customDurationTicks ?? EMOTE_PRESETS[eventName].durationTicks,
+        { force: Boolean(force) }
+      );
     } else if (eventName === 'celebrate') {
-      dispatchServerEmote('starry', 55);
+      dispatchServerEmote('starry', customDurationTicks ?? 55, { force: Boolean(force) });
     } else if (eventName === 'sneak_greet') {
-      dispatchServerEmote('happy', 45);
+      dispatchServerEmote('happy', customDurationTicks ?? 45, { force: Boolean(force) });
     }
 
     if (isStrictlyIdle() && !performingGesture) {
