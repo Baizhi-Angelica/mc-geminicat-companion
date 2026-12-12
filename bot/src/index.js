@@ -16,7 +16,7 @@ import { runFishingChore, runFarmingChore, runFlattenChore, breedAnimalsMacro, e
 import { attachBodyLanguage } from './bodyLanguage.js';
 import { attachEventChatter } from './eventChatter.js';
 import { createMillenaireBuilder, computeGroundYOffset } from './millenaireBuilder.js';
-import { attachFoodGifter, giftMillenaireFood, matchFoodByQuery } from './millenaireFoods.js';
+import { attachFoodGifter, giftMillenaireFood, matchFoodByQuery, claimActiveFoodOffer } from './millenaireFoods.js';
 import { giftMillenaireGear, matchGearByQuery } from './millenaireGear.js';
 import {
   syncPersonalKit,
@@ -188,6 +188,7 @@ function getLiveTtsConfig() {
 
 let activeSessionApi = null;
 let lastVisionAt = null;
+let lastVisionDesc = null;
 
 const structuredMemory = new StructuredMemoryManager(
   path.join(PROJECT_ROOT, 'data', 'structured_memory.json'),
@@ -1326,7 +1327,10 @@ function startBotSession() {
           outPath: path.join(PROJECT_ROOT, 'data', 'last_vision.png'),
           snapshot: ctx.latestSnapshot,
         });
-        if (vis.ok) lastVisionAt = new Date().toISOString();
+        if (vis.ok) {
+          lastVisionAt = new Date().toISOString();
+          if (vis.description) lastVisionDesc = vis.description;
+        }
         safeChat(vis.description);
         return { ok: vis.ok };
       }
@@ -1752,7 +1756,10 @@ function startBotSession() {
         outPath: path.join(PROJECT_ROOT, 'data', 'last_vision.png'),
         snapshot: ctx.latestSnapshot,
       });
-      if (vis.ok) lastVisionAt = new Date().toISOString();
+      if (vis.ok) {
+          lastVisionAt = new Date().toISOString();
+          if (vis.description) lastVisionDesc = vis.description;
+        }
       safeChat(vis.description);
     } else if (intent === 'mark_landmark') {
       const lmPos =
@@ -2232,6 +2239,7 @@ function startBotSession() {
       },
       structuredMemory: structuredMemory.getStateForPanel(),
       lastVisionAt,
+      lastVisionDesc,
       runtimeConfig: {
         ...runtimeConfig,
         tts: getPublicTtsStatus(getLiveTtsConfig()),
@@ -2399,6 +2407,23 @@ function startBotSession() {
           targetPos: payload.clickedPos || anchor,
         });
         if (!res?.ok) {
+          if (res?.reason === 'building_not_found' || res?.reason === 'no_built_buildings') {
+            try {
+              const staleRes = structuredMemory?.removeLandmark?.({
+                name: payload.name || payload.buildingName || '',
+                pos: payload.clickedPos || anchor,
+                category: 'village_building',
+                radius: 12,
+              });
+              if (staleRes?.removedCount > 0) {
+                console.log(
+                  `[Wand] 清理了 ${staleRes.removedCount} 个未登记建筑的残留地标: ${staleRes.removed.map((lm) => lm.name).join('、')}`
+                );
+              }
+            } catch {
+              // ignore stale landmark cleanup error
+            }
+          }
           return {
             ok: false,
             reason: res?.reason || 'building_not_found',
@@ -2655,7 +2680,10 @@ function startBotSession() {
         outPath,
         snapshot: ctx.latestSnapshot,
       });
-      if (vis.ok) lastVisionAt = new Date().toISOString();
+      if (vis.ok) {
+          lastVisionAt = new Date().toISOString();
+          if (vis.description) lastVisionDesc = vis.description;
+        }
       return vis;
     },
     pauseAtHome: async () => {
@@ -3751,6 +3779,7 @@ function startBotControlServer() {
         const playerName = String(payload?.player || OWNER_USERNAME || '主人').replace(/[\r\n]+/g, ' ').trim();
         const itemName = String(payload?.itemName || '好吃的').replace(/[\r\n]+/g, ' ').trim();
         const alcoholic = Boolean(payload?.alcoholic);
+        let claimed = false;
 
         if (currentBot && currentBot.entity) {
           const targetPlayer = currentBot.players?.[playerName]?.entity;
@@ -3786,10 +3815,12 @@ function startBotControlServer() {
             try {
               if (line) currentBot.chat(line);
             } catch {}
+          } else if (kind === 'claim_offer') {
+            claimed = Boolean(claimActiveFoodOffer(playerName));
           }
         }
         res.writeHead(200);
-        res.end(JSON.stringify({ ok: true }));
+        res.end(JSON.stringify(kind === 'claim_offer' ? { ok: true, claimed: Boolean(claimed) } : { ok: true }));
       } catch (err) {
         res.writeHead(400);
         res.end(JSON.stringify({ ok: false, error: err.message }));

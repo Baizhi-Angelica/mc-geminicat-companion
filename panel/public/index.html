@@ -1603,6 +1603,10 @@ function renderVillageVoiceMemory(data, b, config) {
       ? `最近拍摄：${new Date(b.lastVisionAt).toLocaleTimeString()}`
       : '尚未拍摄第一人称视角';
   }
+  const visionDescEl = document.getElementById('vision-vlm-desc');
+  if (visionDescEl && b.lastVisionDesc) {
+    visionDescEl.textContent = `👁️ ${b.lastVisionDesc}`;
+  }
   if (b.lastVisionAt && b.lastVisionAt !== lastVisionStamp) {
     lastVisionStamp = b.lastVisionAt;
     reloadVisionPreview();

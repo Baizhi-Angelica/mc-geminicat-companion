@@ -984,7 +984,20 @@ export function createMillenaireBuilder({
   let paused = false;
   let activeAbortController = null;
   let activeJobPromise = null;
+  let storeLoadedOk = false;
   let store = loadStore();
+  if (storeLoadedOk && typeof structuredMemory?.reconcileVillageBuildingLandmarks === 'function') {
+    try {
+      const rec = structuredMemory.reconcileVillageBuildingLandmarks(store.buildings);
+      if (rec?.removedCount > 0) {
+        console.log(
+          `[MillenaireBuilder] 启动对账清理了 ${rec.removedCount} 个已拆除建筑的残留地标: ${rec.removed.map((lm) => lm.name).join('、')}`
+        );
+      }
+    } catch (err) {
+      console.warn('[MillenaireBuilder] 建筑地标启动对账失败:', err.message);
+    }
+  }
 
   async function waitForActiveJobIdle() {
     if (activeJobPromise) {
@@ -999,15 +1012,21 @@ export function createMillenaireBuilder({
   function loadStore() {
     fs.mkdirSync(path.dirname(buildingsPath), { recursive: true });
     if (!fs.existsSync(buildingsPath)) {
+      storeLoadedOk = true;
       return { buildings: [], activeJob: null };
     }
     try {
       const parsed = JSON.parse(fs.readFileSync(buildingsPath, 'utf-8'));
+      if (parsed && typeof parsed === 'object') {
+        storeLoadedOk = true;
+      }
       return {
         buildings: Array.isArray(parsed?.buildings) ? parsed.buildings : [],
         activeJob: parsed?.activeJob || null,
       };
-    } catch {
+    } catch (err) {
+      storeLoadedOk = false;
+      console.warn('[MillenaireBuilder] 读取 village_buildings.json 失败，跳过地标对账:', err.message);
       return { buildings: [], activeJob: null };
     }
   }
@@ -2975,6 +2994,67 @@ export function createMillenaireBuilder({
       maxZ: removed.anchor.z + Math.max(1, Number(removed.depth || 8)) - 1,
       grassY,
     };
+
+    try {
+      const lmRes = structuredMemory?.removeLandmark?.({
+        name: removed.name,
+        names: [removed.name, removed.blueprintName, bp?.name].filter(Boolean),
+        pos: removed.anchor,
+        bounds,
+        category: 'village_building',
+        radius: 8,
+      });
+      if (lmRes?.removedCount > 0) {
+        console.log(
+          `[MillenaireBuilder] 已同步清理 ${lmRes.removedCount} 个已拆除建筑地标: ${lmRes.removed.map((lm) => lm.name).join('、')}`
+        );
+      }
+    } catch (err) {
+      console.warn('[MillenaireBuilder] 清理拆除建筑地标失败:', err.message);
+    }
+
+    try {
+      const a = removed.anchor || { x: 0, y: 0, z: 0 };
+      structuredMemory?.addEpisode?.(
+        `拆除了「${removed.name}」@ (${a.x},${a.y},${a.z})`,
+        { title: '拆除建筑', mood: 'cozy' }
+      );
+    } catch {
+      // ignore episode hook error
+    }
+
+    try {
+      if (
+        typeof baseState?.getSharedChests === 'function' &&
+        typeof baseState?.removeSharedChest === 'function'
+      ) {
+        const chests = [...(baseState.getSharedChests() || [])];
+        let removedChests = 0;
+        for (const chest of chests) {
+          if (!chest) continue;
+          const cx = Number(chest.x);
+          const cy = Number(chest.y);
+          const cz = Number(chest.z);
+          if (!Number.isFinite(cx) || !Number.isFinite(cy) || !Number.isFinite(cz)) continue;
+          if (
+            cx >= bounds.minX - 1 &&
+            cx <= bounds.maxX + 1 &&
+            cy >= bounds.minY - 1 &&
+            cy <= bounds.maxY + 1 &&
+            cz >= bounds.minZ - 1 &&
+            cz <= bounds.maxZ + 1
+          ) {
+            baseState.removeSharedChest({ x: cx, y: cy, z: cz });
+            removedChests++;
+          }
+        }
+        if (removedChests > 0) {
+          console.log(`[MillenaireBuilder] 已同步移除已拆除建筑内的 ${removedChests} 个共享箱子坐标`);
+        }
+      }
+    } catch (err) {
+      console.warn('[MillenaireBuilder] 清理拆除建筑内共享箱子失败:', err.message);
+    }
 
     console.log(`[MillenaireBuilder] 已从村庄名册移除建筑「${removed.name}」(${removed.id})，还原地表高度 grassY=${grassY}`);
     return { ok: true, building: removed, bounds };

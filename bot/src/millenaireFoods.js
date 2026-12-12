@@ -57,6 +57,22 @@ const KEYWORD_MATCHERS = [
 ];
 
 let cachedFoods = null;
+let activeFoodOffer = null;
+
+/**
+ * 玩家右键猫猫领取当前正在双手奉上的食物
+ */
+export function claimActiveFoodOffer(claimerName = '') {
+  const pending = activeFoodOffer;
+  if (!pending || pending.settled) return false;
+  pending.settled = true;
+  activeFoodOffer = null;
+  pending.resolve({
+    claimed: true,
+    claimerName: String(claimerName || '').trim(),
+  });
+  return true;
+}
 
 function loadFoodsRegistry() {
   if (cachedFoods) return cachedFoods;
@@ -199,7 +215,7 @@ function buildWarmGiftLine(food, { reason, buildingName } = {}) {
  */
 export async function giftMillenaireFood(
   bot,
-  { query = '', culture = '', reason = 'cozy', buildingName = '', ownerName = '', say, bodyLanguage, structuredMemory, waitAfterGiftMs = 5000, signal } = {}
+  { query = '', culture = '', reason = 'cozy', buildingName = '', ownerName = '', say, bodyLanguage, structuredMemory, waitAfterGiftMs = 5000, offerDurationMs = 10000, signal } = {}
 ) {
   checkAborted(signal);
   if (!bot?.entity || !bot.username) {
@@ -350,12 +366,117 @@ export async function giftMillenaireFood(
       }
     }
 
-    // 车万女仆式双手捧食展示：先在主人面前举起食物摆出卖萌表情展示 1.4 秒，再温柔递出全部份数
-    bodyLanguage?.trigger?.('offer_food');
-    say?.(buildWarmGiftLine(food, { reason, buildingName }));
-    await sleepWithAbort(1400, signal);
+    // 车万女仆式 10 秒双手捧食互动窗口：在主人面前举起食物等待右键领取，超时则温柔抛丢到地上
+    const safeOfferMs = Math.max(1500, Number(offerDurationMs) || 10000);
+    const offerTicks = Math.max(20, Math.round(safeOfferMs / 50));
+    bodyLanguage?.trigger?.('offer_food', { force: true, durationTicks: offerTicks });
+    say?.(`${buildWarmGiftLine(food, { reason, buildingName })}（右键猫猫就能直接接走哦~）`);
 
-    // 丢出本次发放的全部匹配槽位（兼容多份耐久食物 maxStackSize=1 占用多格的情况）
+    let claimResult = { claimed: false, claimerName: '' };
+    let pendingOffer = null;
+    try {
+      const claimPromise = new Promise((resolve) => {
+        pendingOffer = { settled: false, resolve };
+        if (activeFoodOffer && !activeFoodOffer.settled) {
+          activeFoodOffer.settled = true;
+          activeFoodOffer.resolve({ claimed: false, claimerName: '' });
+        }
+        activeFoodOffer = pendingOffer;
+      });
+
+      const offerDeadline = Date.now() + safeOfferMs;
+      while (!pendingOffer.settled) {
+        checkAborted(signal);
+        const remainingMs = offerDeadline - Date.now();
+        if (remainingMs <= 0) break;
+
+        // 持续轻轻面向主人，保证双手捧食正面朝向玩家
+        const curOwner = getOwnerEntityFresh();
+        if (curOwner?.position) {
+          const curEyeTarget = curOwner.position.offset(0, (curOwner.height || 1.8) * 0.85, 0);
+          try {
+            await bot.lookAt(curEyeTarget, true);
+          } catch {
+            // ignore lookAt race
+          }
+        }
+
+        if (pendingOffer.settled) {
+          claimResult = await claimPromise;
+          break;
+        }
+
+        const stepMs = Math.min(400, remainingMs);
+        let timer = null;
+        let onAbort = null;
+        const stepResult = await Promise.race([
+          claimPromise,
+          new Promise((resolve, reject) => {
+            if (signal?.aborted) {
+              const err = new Error('Food gift aborted');
+              err.name = 'AbortError';
+              reject(err);
+              return;
+            }
+            onAbort = () => {
+              if (timer) clearTimeout(timer);
+              const err = new Error('Food gift aborted');
+              err.name = 'AbortError';
+              reject(err);
+            };
+            signal?.addEventListener?.('abort', onAbort, { once: true });
+            timer = setTimeout(() => {
+              signal?.removeEventListener?.('abort', onAbort);
+              resolve(null);
+            }, stepMs);
+          }),
+        ]);
+        if (timer) clearTimeout(timer);
+        if (onAbort) signal?.removeEventListener?.('abort', onAbort);
+
+        if (stepResult?.claimed) {
+          claimResult = stepResult;
+          break;
+        }
+      }
+    } finally {
+      if (pendingOffer) {
+        pendingOffer.settled = true;
+        if (activeFoodOffer === pendingOffer) {
+          activeFoodOffer = null;
+        }
+      }
+    }
+
+    if (claimResult.claimed) {
+      const claimer = claimResult.claimerName || owner.name;
+      clearDuplicateBotFood();
+      bot.chat(`/millfood ${claimer} ${food.id} ${count}`);
+      bodyLanguage?.trigger?.('happy', { force: true });
+      say?.(`嘿嘿，被${claimer}亲手接走啦~ 趁热享用「${food.zhName}」喵 ♡`);
+      recordFoodMemory(`亲手双手奉上「${food.zhName}」×${count}，被 ${claimer} 右键领走`);
+
+      if (teleported) {
+        const claimedWaitMs = Math.min(waitAfterGiftMs, 2500);
+        console.log(
+          `[MillenaireFoods] 「${food.zhName}」已被 ${claimer} 右键领取，等待 ${Math.round(claimedWaitMs / 1000)} 秒后 /back 返回原位...`
+        );
+        await sleepWithAbort(claimedWaitMs, signal);
+        await backMacro(bot);
+        returnedBack = true;
+      }
+
+      return {
+        ok: true,
+        food,
+        count,
+        deliveredMode: teleported ? 'tp_claimed_back' : 'claimed_by_right_click',
+        teleported,
+        returnedBack: teleported,
+      };
+    }
+
+    // 10秒内未右键领取 -> 丢出本次发放的全部匹配槽位（兼容多份耐久食物 maxStackSize=1 占用多格的情况）
     const targetSlots = new Set(foodItems.map((it) => it.slot));
     const toToss = (bot.inventory?.items?.() ?? []).filter(
       (it) => it.name === 'cooked_beef' && (targetSlots.has(it.slot) || isMillenaireFoodItem(it, food, preSlotCounts))

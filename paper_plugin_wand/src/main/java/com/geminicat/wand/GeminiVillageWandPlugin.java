@@ -198,6 +198,7 @@ public final class GeminiVillageWandPlugin extends JavaPlugin implements Listene
     private final Map<UUID, PreviewState> activePreviews = new ConcurrentHashMap<>();
     private final Map<UUID, TextDisplay> activeEmoteDisplays = new ConcurrentHashMap<>();
     private final Map<UUID, BukkitTask> activeEmoteTasks = new ConcurrentHashMap<>();
+    private final Map<UUID, Long> activeOfferFoodUntil = new ConcurrentHashMap<>();
     private final Map<UUID, Long> maidInteractCooldowns = new ConcurrentHashMap<>();
     private int creeperPathTickCounter = 0;
     private final Set<UUID> demolishModePlayers = ConcurrentHashMap.newKeySet();
@@ -295,6 +296,7 @@ public final class GeminiVillageWandPlugin extends JavaPlugin implements Listene
             if (td != null && td.isValid()) td.remove();
         }
         activeEmoteDisplays.clear();
+        activeOfferFoodUntil.clear();
         demolishModePlayers.clear();
         playerGuiLayouts.clear();
         playerGuiPages.clear();
@@ -358,7 +360,7 @@ public final class GeminiVillageWandPlugin extends JavaPlugin implements Listene
         int durationTicks = 55;
         if (args.length >= 3) {
             try {
-                durationTicks = Math.max(20, Math.min(140, Integer.parseInt(args[2])));
+                durationTicks = Math.max(20, Math.min(260, Integer.parseInt(args[2])));
             } catch (NumberFormatException ignored) {
                 durationTicks = 55;
             }
@@ -403,7 +405,7 @@ public final class GeminiVillageWandPlugin extends JavaPlugin implements Listene
                 particleCount = 8;
             }
             case "offer_food" -> {
-                bubbleText = "§6🍰 §d快尝尝喵~ ♡";
+                bubbleText = "§6🍰 §d双手奉上~ 右键领取喵 ♡";
                 particle = Particle.HEART;
                 particleCount = 10;
             }
@@ -446,6 +448,11 @@ public final class GeminiVillageWandPlugin extends JavaPlugin implements Listene
         TextDisplay prevDisplay = activeEmoteDisplays.remove(uid);
         if (prevDisplay != null && prevDisplay.isValid()) {
             prevDisplay.remove();
+        }
+        if ("offer_food".equals(emoteId)) {
+            activeOfferFoodUntil.put(uid, System.currentTimeMillis() + durationTicks * 50L);
+        } else {
+            activeOfferFoodUntil.remove(uid);
         }
 
         Location spawnLoc = target.getLocation().add(0.0, 2.35, 0.0);
@@ -494,8 +501,23 @@ public final class GeminiVillageWandPlugin extends JavaPlugin implements Listene
                     if (taskRef[0] != null) {
                         activeEmoteTasks.remove(uid, taskRef[0]);
                     }
+                    if ("offer_food".equals(emoteId)) {
+                        activeOfferFoodUntil.remove(uid);
+                    }
                     cancel();
                     return;
+                }
+                if ("offer_food".equals(emoteId) && hasCpm && step > 0 && step % 28 == 0 && step < maxSteps - 4) {
+                    try {
+                        Bukkit.dispatchCommand(Bukkit.getConsoleSender(), "cpm animate " + target.getName() + " offer_food");
+                    } catch (Exception ignored) {
+                    }
+                    target.getWorld().spawnParticle(
+                            Particle.HEART,
+                            target.getLocation().add(0.0, 1.85, 0.0),
+                            3,
+                            0.35, 0.25, 0.35, 0.02
+                    );
                 }
                 double bob = Math.sin(step * 0.35) * 0.06;
                 display.teleport(target.getLocation().add(0.0, 2.35 + bob, 0.0));
@@ -896,8 +918,28 @@ public final class GeminiVillageWandPlugin extends JavaPlugin implements Listene
             return;
         }
 
-        ItemStack handItem = player.getInventory().getItemInMainHand();
         long now = System.currentTimeMillis();
+        Long offerUntil = activeOfferFoodUntil.get(targetBot.getUniqueId());
+        if (offerUntil != null && now <= offerUntil && !player.isSneaking()) {
+            activeOfferFoodUntil.remove(targetBot.getUniqueId());
+            event.setCancelled(true);
+            maidInteractCooldowns.put(player.getUniqueId(), now);
+            // Cancel active offer_food bubble
+            BukkitTask prevTask = activeEmoteTasks.remove(targetBot.getUniqueId());
+            if (prevTask != null) prevTask.cancel();
+            TextDisplay prevDisplay = activeEmoteDisplays.remove(targetBot.getUniqueId());
+            if (prevDisplay != null && prevDisplay.isValid()) prevDisplay.remove();
+            // Cute feedback
+            Location botLoc = targetBot.getLocation();
+            targetBot.getWorld().spawnParticle(Particle.HEART, botLoc.clone().add(0.0, 2.0, 0.0), 8, 0.4, 0.25, 0.4, 0.02);
+            targetBot.getWorld().playSound(botLoc, Sound.ENTITY_CAT_PURREOW, 0.8f, 1.3f);
+            targetBot.getWorld().playSound(player.getLocation(), Sound.ENTITY_ITEM_PICKUP, 0.7f, 1.15f);
+            player.sendActionBar("§d♡ 接过了 " + targetBot.getName() + " 双手奉上的美味~");
+            notifyBotMaidInteraction("claim_offer", player.getName(), "", false);
+            return;
+        }
+
+        ItemStack handItem = player.getInventory().getItemInMainHand();
         long lastAt = maidInteractCooldowns.getOrDefault(player.getUniqueId(), 0L);
 
         // 1. 空手潜行右键摸头互动（4秒冷却）
@@ -1085,6 +1127,7 @@ public final class GeminiVillageWandPlugin extends JavaPlugin implements Listene
         if (emoteDisplay != null && emoteDisplay.isValid()) {
             emoteDisplay.remove();
         }
+        activeOfferFoodUntil.remove(uid);
         demolishModePlayers.remove(uid);
         playerGuiLayouts.remove(uid);
         playerGuiPages.remove(uid);
