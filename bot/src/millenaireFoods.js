@@ -518,7 +518,7 @@ export async function giftMillenaireFood(
       returnedBack: teleported,
     };
   } finally {
-    if (teleported && !returnedBack) {
+    if (teleported && !returnedBack && bot?._client && !bot._client.ended) {
       await backMacro(bot).catch(() => {});
     }
   }
@@ -533,12 +533,45 @@ export function attachFoodGifter(
 ) {
   let lastGiftAt = 0;
   let giftingInProgress = false;
+  let stopped = false;
+  let activeController = null;
+
+  const isBotOnline = () => !stopped && Boolean(bot?.entity && bot?._client && !bot._client.ended);
+
+  function stop() {
+    stopped = true;
+    if (activeController) {
+      try {
+        activeController.abort();
+      } catch {
+        // ignore
+      }
+      activeController = null;
+    }
+    if (activeFoodOffer && !activeFoodOffer.settled) {
+      activeFoodOffer.settled = true;
+      const pending = activeFoodOffer;
+      activeFoodOffer = null;
+      pending.resolve({ claimed: false, claimerName: '' });
+    }
+  }
 
   async function giftNow({ query = '', culture = '', reason = 'manual', buildingName = '', signal } = {}) {
+    if (!isBotOnline()) {
+      return { ok: false, reason: 'stopped' };
+    }
     if (giftingInProgress) {
       return { ok: false, reason: 'already_gifting' };
     }
     giftingInProgress = true;
+    const controller = new AbortController();
+    activeController = controller;
+    const onExternalAbort = () => controller.abort();
+    if (signal?.aborted) {
+      controller.abort();
+    } else {
+      signal?.addEventListener?.('abort', onExternalAbort, { once: true });
+    }
     try {
       const ownerName = getOwnerName?.() || '';
       const res = await giftMillenaireFood(bot, {
@@ -550,18 +583,28 @@ export function attachFoodGifter(
         say,
         bodyLanguage,
         structuredMemory,
-        signal,
+        signal: controller.signal,
       });
       if (res?.ok) {
         lastGiftAt = Date.now();
       }
       return res;
+    } catch (err) {
+      if (err?.name === 'AbortError' || controller.signal.aborted) {
+        return { ok: false, reason: 'aborted' };
+      }
+      throw err;
     } finally {
+      signal?.removeEventListener?.('abort', onExternalAbort);
+      if (activeController === controller) {
+        activeController = null;
+      }
       giftingInProgress = false;
     }
   }
 
   async function triggerHousewarmingGift(culture = '', buildingName = '') {
+    if (!isBotOnline()) return { ok: false, reason: 'stopped' };
     if (isEnabled && !isEnabled()) return { ok: false, reason: 'disabled' };
     const ownerName = getOwnerName?.() || '';
     if (!ownerName) return { ok: false, reason: 'owner_offline' };
@@ -569,6 +612,7 @@ export function attachFoodGifter(
   }
 
   async function maybeTriggerOccasionalGift() {
+    if (!isBotOnline()) return { ok: false, reason: 'stopped' };
     if (isEnabled && !isEnabled()) return { ok: false, reason: 'disabled' };
     if (isBusy && isBusy()) return { ok: false, reason: 'busy' };
     if (giftingInProgress) return { ok: false, reason: 'already_gifting' };
@@ -613,5 +657,6 @@ export function attachFoodGifter(
     giftNow,
     triggerHousewarmingGift,
     maybeTriggerOccasionalGift,
+    stop,
   };
 }

@@ -24,6 +24,7 @@ REPO_ROOT = Path(__file__).resolve().parents[2]
 CPM_DIR = REPO_ROOT / "assets" / "cpm"
 TEXTURE_OUT = CPM_DIR / "gemini_cat_starry_dress_texture.png"
 PROJECT_OUT = CPM_DIR / "gemini_cat_starry_dress.cpmproject"
+B64_OUT = CPM_DIR / "gemini_cat_starry_dress.b64"
 PREVIEW_OUT = CPM_DIR / "gemini_cat_starry_dress_preview.png"
 
 hex_rgb = base_builder.hex_rgb
@@ -515,10 +516,13 @@ def main():
         for fname, adef in anims.items():
             zf.writestr(f"animations/{fname}", json.dumps(adef, ensure_ascii=False, indent=2))
 
+    b64_updated = base_builder.update_cpm_b64_animations(B64_OUT, config, anims)
     render_starry_dress_preview(geo, tex_img)
-    print(f"Generated GeminiCat Starry Dress CPM model ({n_nodes} CPM nodes, {len(anims)} animations, {missing_refs} missing refs):")
+    print(f"Generated GeminiCat Starry Dress CPM model ({n_nodes} CPM nodes, {len(anims)} animations, {missing_refs} missing refs, b64_updated={b64_updated}):")
     print(f"  - {TEXTURE_OUT}")
     print(f"  - {PROJECT_OUT}")
+    if b64_updated:
+        print(f"  - {B64_OUT}")
     print(f"  - {PREVIEW_OUT}")
 
 

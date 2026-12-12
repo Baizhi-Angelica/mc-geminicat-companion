@@ -33,7 +33,7 @@ export function createRestCycleManager({
 
   /** 上线/恢复工作时调用；若此前是普通短断线则保留累计工作时长，仅首次或休息结束后重置 */
   function markSessionOnline(now = nowFn()) {
-    if (resting && now >= restUntil) {
+    if (resting) {
       resting = false;
       restStartedAt = 0;
       restUntil = 0;
@@ -44,14 +44,18 @@ export function createRestCycleManager({
     restTransitioning = false;
   }
 
-  /** 判断当前是否处于离线休息期（含正在回家下线过渡期） */
+  /** 判断当前是否仍在离线休息倒计时内（无副作用，不会提前清空 resting 标志） */
   function isResting(now = nowFn()) {
     if (!resting) return false;
-    if (now >= restUntil) {
-      finishRest(now);
-      return false;
-    }
-    return true;
+    return now < restUntil;
+  }
+
+  /**
+   * 判断当前是否处于离线休息周期（含过渡期与倒计时已到但尚未成功重连上线的窗口）：
+   * 一旦进入 rest_break，在真正完成重连并上线前始终保持 true，防止任何后台逻辑提前唤醒。
+   */
+  function isRestingOffline() {
+    return Boolean(resting || restTransitioning);
   }
 
   function isTransitioningToRest() {
@@ -77,7 +81,7 @@ export function createRestCycleManager({
    */
   function shouldTriggerRest({ isFollowing = false, isGuardMode = false, isFlying = false, now = nowFn() } = {}) {
     if (!checkEnabled()) return false;
-    if (isResting(now) || restTransitioning) return false;
+    if (isRestingOffline()) return false;
     if (isFollowing || isGuardMode || isFlying) return false;
     if (!workStartedAt) {
       workStartedAt = now;
@@ -110,20 +114,22 @@ export function createRestCycleManager({
     };
   }
 
-  /** 休息结束，重置工作计时器准备重新上线 */
-  function finishRest(now = nowFn()) {
+  /** 休息结束，清理休息状态，等待新会话 spawn 时通过 markSessionOnline 重置工作计时 */
+  function finishRest() {
     resting = false;
     restTransitioning = false;
     restStartedAt = 0;
     restUntil = 0;
-    workStartedAt = now;
+    workStartedAt = 0;
   }
 
   function getStatus(now = nowFn()) {
     const activeRest = isResting(now);
+    const offlineRest = isRestingOffline();
     return {
       enabled: checkEnabled(),
       resting: activeRest,
+      restingOffline: offlineRest,
       transitioning: restTransitioning,
       workDurationMinutes: Math.round((workDurationMs / 60000) * 100) / 100,
       restDurationMinutes: Math.round((restDurationMs / 60000) * 100) / 100,
@@ -137,6 +143,7 @@ export function createRestCycleManager({
   return {
     markSessionOnline,
     isResting,
+    isRestingOffline,
     isTransitioningToRest,
     getRemainingRestMs,
     getWorkedMs,

@@ -113,8 +113,22 @@ function buildChildEnv() {
   };
 }
 
-function spawnCommand(cmd, args, { timeoutMs = 45000, useShell = false, stdinText = null } = {}) {
+function createPlannerAbortError(message = 'Planner request aborted') {
+  const err = new Error(message);
+  err.name = 'AbortError';
+  return err;
+}
+
+function isAbortError(err, signal) {
+  return Boolean(signal?.aborted || err?.name === 'AbortError');
+}
+
+function spawnCommand(cmd, args, { timeoutMs = 45000, useShell = false, stdinText = null, signal = null } = {}) {
   return new Promise((resolve, reject) => {
+    if (signal?.aborted) {
+      reject(createPlannerAbortError());
+      return;
+    }
     const hasStdin = stdinText !== null && stdinText !== undefined;
     const child = spawn(cmd, args, {
       env: buildChildEnv(),
@@ -131,9 +145,32 @@ function spawnCommand(cmd, args, { timeoutMs = 45000, useShell = false, stdinTex
     let stderr = '';
     let settled = false;
 
+    const cleanup = () => {
+      clearTimeout(timer);
+      if (signal && onAbort) {
+        signal.removeEventListener('abort', onAbort);
+      }
+    };
+
+    const onAbort = () => {
+      if (settled) return;
+      settled = true;
+      cleanup();
+      try {
+        child.kill('SIGTERM');
+      } catch {
+        // ignore
+      }
+      reject(createPlannerAbortError());
+    };
+    if (signal) {
+      signal.addEventListener('abort', onAbort, { once: true });
+    }
+
     const timer = setTimeout(() => {
       if (settled) return;
       settled = true;
+      cleanup();
       try {
         child.kill('SIGTERM');
       } catch {
@@ -151,13 +188,17 @@ function spawnCommand(cmd, args, { timeoutMs = 45000, useShell = false, stdinTex
     child.on('error', (err) => {
       if (settled) return;
       settled = true;
-      clearTimeout(timer);
+      cleanup();
       reject(err);
     });
     child.on('close', (code) => {
       if (settled) return;
       settled = true;
-      clearTimeout(timer);
+      cleanup();
+      if (signal?.aborted) {
+        reject(createPlannerAbortError());
+        return;
+      }
       if (code !== 0) {
         reject(new Error(`CLI exited with code ${code}: ${(stderr || stdout).slice(0, 300)}`));
       } else {
@@ -429,14 +470,16 @@ function isLikelyQuotaError(msg) {
   return /quota|rate.?limit|429|exhausted|5.?hour|credit|capacity|too many requests|limit reached/i.test(String(msg || ''));
 }
 
-async function callAgyCli(prompt, { model, effort, timeoutMs }) {
+async function callAgyCli(prompt, { model, effort, timeoutMs, signal = null }) {
+  if (signal?.aborted) throw createPlannerAbortError();
   const agyBin = resolveAgyBin();
   const timeoutSec = Math.max(15, Math.round(timeoutMs / 1000));
   const args = ['-p', prompt, '--output-format', 'json', '--print-timeout', `${timeoutSec}s`];
   if (model) args.push('--model', model);
   if (effort) args.push('--effort', effort);
 
-  const { stdout } = await spawnCommand(agyBin, args, { timeoutMs: timeoutMs + 5000, useShell: false });
+  const { stdout } = await spawnCommand(agyBin, args, { timeoutMs: timeoutMs + 5000, useShell: false, signal });
+  if (signal?.aborted) throw createPlannerAbortError();
   // 检查 agy json 信封里的 ERROR 状态（例如额度用尽）
   const env = extractFirstJsonObject(stdout);
   if (env && env.status === 'ERROR') {
@@ -445,7 +488,8 @@ async function callAgyCli(prompt, { model, effort, timeoutMs }) {
   return { parsed: parsePlannerOutput(stdout), model: model || 'agy-default' };
 }
 
-async function callPiCli(prompt, { provider, model, timeoutMs }) {
+async function callPiCli(prompt, { provider, model, timeoutMs, signal = null }) {
+  if (signal?.aborted) throw createPlannerAbortError();
   const piBin = resolvePiBin();
   const args = ['-p', '--no-session', '--no-tools'];
   if (provider && model) {
@@ -458,7 +502,9 @@ async function callPiCli(prompt, { provider, model, timeoutMs }) {
     timeoutMs: timeoutMs + 5000,
     useShell: process.platform === 'win32',
     stdinText: prompt,
+    signal,
   });
+  if (signal?.aborted) throw createPlannerAbortError();
   return { parsed: parsePlannerOutput(stdout), model: `${provider}/${model}` };
 }
 
@@ -493,10 +539,13 @@ function extractOpenAIMessageText(data) {
 }
 
 /** 通用 OpenAI 兼容备用 API 调用（支持 DeepSeek、智谱 GLM 5.3/5.4、硅基流动、Ollama 等） */
-async function callOpenAICompatApi(prompt, { apiKey, baseUrl, model, timeoutMs, providerId = '' }) {
+async function callOpenAICompatApi(prompt, { apiKey, baseUrl, model, timeoutMs, providerId = '', signal = null }) {
+  if (signal?.aborted) throw createPlannerAbortError();
   if (!baseUrl || !model) throw new Error('Missing baseUrl or model');
   const endpoint = resolveOpenAIChatEndpoint(baseUrl);
   const controller = new AbortController();
+  const onExternalAbort = () => controller.abort();
+  signal?.addEventListener?.('abort', onExternalAbort, { once: true });
   const timer = setTimeout(() => controller.abort(), timeoutMs);
   const useGlmNoThinking = isGlmOpenAICompat(baseUrl, model, providerId);
 
@@ -546,16 +595,20 @@ async function callOpenAICompatApi(prompt, { apiKey, baseUrl, model, timeoutMs, 
     return { parsed, model };
   } finally {
     clearTimeout(timer);
+    signal?.removeEventListener?.('abort', onExternalAbort);
   }
 }
 
 /** Google Gemini 官方 REST API 备用调用（默认 gemini-4-hydrogen） */
-async function callGeminiRestApi(prompt, { apiKey, baseUrl, model, timeoutMs }) {
+async function callGeminiRestApi(prompt, { apiKey, baseUrl, model, timeoutMs, signal = null }) {
+  if (signal?.aborted) throw createPlannerAbortError();
   if (!apiKey) throw new Error('Missing GEMINI_API_KEY');
   const m = String(model || 'gemini-4-hydrogen').trim() || 'gemini-4-hydrogen';
   const root = String(baseUrl || 'https://generativelanguage.googleapis.com/v1beta').trim().replace(/\/+$/, '');
   const url = `${root}/models/${encodeURIComponent(m)}:generateContent`;
   const controller = new AbortController();
+  const onExternalAbort = () => controller.abort();
+  signal?.addEventListener?.('abort', onExternalAbort, { once: true });
   const timer = setTimeout(() => controller.abort(), timeoutMs);
   const useThinkingLevel = /^gemini-4/i.test(m);
 
@@ -605,11 +658,13 @@ async function callGeminiRestApi(prompt, { apiKey, baseUrl, model, timeoutMs }) 
     return { parsed, model: m };
   } finally {
     clearTimeout(timer);
+    signal?.removeEventListener?.('abort', onExternalAbort);
   }
 }
 
 /** 小米 MiMo 备用规划 API 调用 */
-async function callMiMoPlannerApi(prompt, { model, apiKey, baseUrl, timeoutMs }) {
+async function callMiMoPlannerApi(prompt, { model, apiKey, baseUrl, timeoutMs, signal = null }) {
+  if (signal?.aborted) throw createPlannerAbortError();
   const m = model || 'mimo-v2.6-flash';
   const data = await postMiMoChatCompletion(
     {
@@ -623,6 +678,7 @@ async function callMiMoPlannerApi(prompt, { model, apiKey, baseUrl, timeoutMs })
     },
     { apiKey, baseUrl, timeoutMs }
   );
+  if (signal?.aborted) throw createPlannerAbortError();
   const content = data?.choices?.[0]?.message?.content || '';
   const parsed = parsePlannerOutput(content);
   if (!parsed) throw new Error('Empty JSON output from MiMo API');
@@ -791,7 +847,10 @@ export async function testProviderConnection(providerId, overrides = {}) {
 /**
  * 调用慢规划层（主引擎 -> 已配置的备用 API 回退链 -> 本地规则兜底）
  */
-export async function requestSlowPlan(prompt, triggerEvent, snapshot = {}) {
+export async function requestSlowPlan(prompt, triggerEvent, snapshot = {}, { signal = null } = {}) {
+  if (signal?.aborted) {
+    throw createPlannerAbortError();
+  }
   const backend = (process.env.PLANNER_BACKEND || 'agy').trim().toLowerCase();
   const provider = (process.env.PLANNER_MODEL_PROVIDER || 'antigravity-acp').trim();
   const model = (process.env.PLANNER_MODEL || 'gemini-4-hydrogen-low').trim();
@@ -818,11 +877,13 @@ export async function requestSlowPlan(prompt, triggerEvent, snapshot = {}) {
 
   // 1. 尝试主引擎（agy / pi）
   for (const step of primaryChain) {
+    if (signal?.aborted) throw createPlannerAbortError();
     try {
       const res =
         step === 'agy'
-          ? await callAgyCli(prompt, { model, effort, timeoutMs })
-          : await callPiCli(prompt, { provider, model, timeoutMs });
+          ? await callAgyCli(prompt, { model, effort, timeoutMs, signal })
+          : await callPiCli(prompt, { provider, model, timeoutMs, signal });
+      if (signal?.aborted) throw createPlannerAbortError();
       if (res?.parsed) {
         plannerTelemetry.lastBackend = step;
         plannerTelemetry.lastModel = res.model;
@@ -833,6 +894,7 @@ export async function requestSlowPlan(prompt, triggerEvent, snapshot = {}) {
         return { ...res.parsed, backend: step, model: res.model, latencyMs: plannerTelemetry.lastLatencyMs };
       }
     } catch (err) {
+      if (isAbortError(err, signal)) throw createPlannerAbortError();
       sawPrimaryFailure = true;
       lastErrMsg = err.message;
       if (isLikelyQuotaError(err.message)) sawQuotaFailure = true;
@@ -848,6 +910,7 @@ export async function requestSlowPlan(prompt, triggerEvent, snapshot = {}) {
     }
 
     for (const b of backups) {
+      if (signal?.aborted) throw createPlannerAbortError();
       try {
         const res =
           b.kind === 'gemini'
@@ -856,6 +919,7 @@ export async function requestSlowPlan(prompt, triggerEvent, snapshot = {}) {
                 baseUrl: b.baseUrl,
                 model: b.model,
                 timeoutMs: Math.min(timeoutMs, 30000),
+                signal,
               })
             : b.kind === 'mimo'
               ? await callMiMoPlannerApi(prompt, {
@@ -863,6 +927,7 @@ export async function requestSlowPlan(prompt, triggerEvent, snapshot = {}) {
                   apiKey: b.apiKey,
                   baseUrl: b.baseUrl,
                   timeoutMs: Math.min(timeoutMs, 30000),
+                  signal,
                 })
               : await callOpenAICompatApi(prompt, {
                   apiKey: b.apiKey,
@@ -870,7 +935,9 @@ export async function requestSlowPlan(prompt, triggerEvent, snapshot = {}) {
                   model: b.model,
                   timeoutMs: Math.min(timeoutMs, 30000),
                   providerId: b.id,
+                  signal,
                 });
+        if (signal?.aborted) throw createPlannerAbortError();
         if (res?.parsed) {
           if (sawPrimaryFailure) plannerTelemetry.fallbackCalls += 1;
           plannerTelemetry.lastBackend = `backup:${b.id}`;
@@ -883,11 +950,14 @@ export async function requestSlowPlan(prompt, triggerEvent, snapshot = {}) {
           return { ...res.parsed, backend: `backup:${b.id}`, model: res.model, latencyMs: plannerTelemetry.lastLatencyMs };
         }
       } catch (err) {
+        if (isAbortError(err, signal)) throw createPlannerAbortError();
         lastErrMsg = err.message;
         console.warn(`[Planner:backup:${b.id}] 备用接口失败，尝试下一级:`, err.message);
       }
     }
   }
+
+  if (signal?.aborted) throw createPlannerAbortError();
 
   // 3. 最终本地规则兜底
   plannerTelemetry.fallbackCalls += 1;

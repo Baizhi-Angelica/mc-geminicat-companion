@@ -60,12 +60,22 @@ const CROP_CONFIG = {
   beetroots: { maxAge: 3, seed: 'beetroot_seeds' },
 };
 
+// 严格可种植种子白名单，避免副手/错槽位的 bundle 等非种子物品误右键耕地
+const PLANTABLE_SEEDS = new Set([
+  'wheat_seeds',
+  'carrot',
+  'potato',
+  'beetroot_seeds',
+  'torchflower_seeds',
+  'pitcher_pod',
+]);
+
 function sleep(ms) {
   return new Promise((resolve) => setTimeout(resolve, ms));
 }
 
-function checkAborted(signal) {
-  if (signal?.aborted) {
+function checkAborted(signal, bot = null) {
+  if (signal?.aborted || bot?._client?.ended) {
     const err = new Error('Chore aborted');
     err.name = 'AbortError';
     throw err;
@@ -306,7 +316,7 @@ export function findDryShoreSpot(bot, openWaterPositions, precomputedScores = nu
  * 若钓到附魔书、附魔弓/钓竿、命名牌、鹦鹉螺壳或鞍，立即触发 onRareLoot 回调唤醒模型报喜！
  */
 export async function runFishingChore(bot, { maxCasts = 5, onRareLoot, signal } = {}) {
-  checkAborted(signal);
+  checkAborted(signal, bot);
   const rod = selectBestFishingRod(bot.inventory.items());
   if (!rod) {
     console.log('[Chore:fish] 背包里没有钓竿，跳过钓鱼');
@@ -507,7 +517,7 @@ function getCropAge(block) {
  * 种田杂活：收割附近成熟小麦/胡萝卜/土豆/甜菜，并自动用对应种子在原耕地补种
  */
 export async function runFarmingChore(bot, { radius = 24, maxCrops = 16, signal } = {}) {
-  checkAborted(signal);
+  checkAborted(signal, bot);
   const maturePositions = bot.findBlocks({
     matching: (b) => {
       if (!b || !b.name) return false;
@@ -558,20 +568,31 @@ export async function runFarmingChore(bot, { radius = 24, maxCrops = 16, signal 
       await bot.dig(cropBlock);
       harvested += 1;
 
-      // 背包已有对应种子则直接秒补种，仅缺种时短等 280ms 吸附掉落物
-      let seedItem = bot.inventory.items().find((i) => i.name === cfg.seed);
+      // 背包已有对应种子则直接秒补种，仅缺种时短等 280ms 吸附掉落物（严格校验可种植白名单）
+      const findPlantableSeed = () =>
+        bot.inventory.items().find((i) => i.name === cfg.seed && PLANTABLE_SEEDS.has(i.name));
+      let seedItem = findPlantableSeed();
       if (!seedItem) {
         await sleep(280);
-        seedItem = bot.inventory.items().find((i) => i.name === cfg.seed);
+        seedItem = findPlantableSeed();
       }
 
-      // 检查下方耕地是否完好，补种
+      // 检查下方耕地是否完好，补种前二次确认主手确为种子（严禁拿 bundle 等杂物右键耕地）
       const soil = bot.blockAt(pos.offset(0, -1, 0));
       const space = bot.blockAt(pos);
       if (soil && soil.name === 'farmland' && space && (space.name === 'air' || space.name === 'cave_air') && seedItem) {
         await bot.equip(seedItem, 'hand');
-        await bot.placeBlock(soil, new Vec3(0, 1, 0));
-        replanted += 1;
+        if (!bot.heldItem || !PLANTABLE_SEEDS.has(bot.heldItem.name)) {
+          await sleep(80);
+          const refreshedSeed = findPlantableSeed();
+          if (refreshedSeed) {
+            await bot.equip(refreshedSeed, 'hand');
+          }
+        }
+        if (bot.heldItem && PLANTABLE_SEEDS.has(bot.heldItem.name)) {
+          await bot.placeBlock(soil, new Vec3(0, 1, 0));
+          replanted += 1;
+        }
       }
     } catch (err) {
       if (err.name === 'AbortError') throw err;
@@ -610,7 +631,7 @@ export function hasNearbyPlayerStructure(bot, pos) {
  * 2. 用背包里的泥土填平半径内 1 格深的小土坑
  */
 export async function runFlattenChore(bot, { radius = 4, maxOps = 24, signal } = {}) {
-  checkAborted(signal);
+  checkAborted(signal, bot);
   const clampedRadius = Math.max(2, Math.min(8, Number(radius) || 4));
   const anchor = bot.entity.position.floored();
   const groundY = anchor.y;
@@ -749,7 +770,7 @@ const ANIMAL_BREED_FOODS = {
  * 动物繁殖杂活：用背包里的对应食物喂食附近牛/羊(wheat)、猪(carrot/potato/beetroot)、鸡(wheat_seeds)
  */
 export async function breedAnimalsMacro(bot, { radius = 20, signal } = {}) {
-  checkAborted(signal);
+  checkAborted(signal, bot);
   const pos = bot.entity?.position;
   if (!pos) {
     return { ok: false, reason: 'no_position', fed: 0 };
@@ -780,6 +801,8 @@ export async function breedAnimalsMacro(bot, { radius = 20, signal } = {}) {
   }
 
   let fed = 0;
+  let consecutiveUnreachable = 0;
+  let hadUnreachable = false;
   const fedIds = new Set();
   const fedSpecies = {};
 
@@ -807,14 +830,32 @@ export async function breedAnimalsMacro(bot, { radius = 20, signal } = {}) {
       await bot.activateEntity(live);
       fedIds.add(live.id);
       fed += 1;
+      consecutiveUnreachable = 0;
       fedSpecies[species] = (fedSpecies[species] || 0) + 1;
       await sleep(250);
     } catch (err) {
       if (err.name === 'AbortError') throw err;
       console.log(`[Chore:breed] 喂食 ${species} 跳过:`, err.message);
+      const msg = String(err?.message || '').toLowerCase();
+      if (msg.includes('no path') || msg.includes('timed out') || msg.includes('timeout') || msg.includes('stuck')) {
+        consecutiveUnreachable += 1;
+        hadUnreachable = true;
+        if (consecutiveUnreachable >= 3) {
+          console.log('[Chore:breed] 连续 3 只动物不可达，提前结束繁殖');
+          if (fed === 0) {
+            return { ok: false, reason: 'no_reachable_animals', fed: 0, animals: fedSpecies };
+          }
+          break;
+        }
+      } else {
+        consecutiveUnreachable = 0;
+      }
     }
   }
 
   console.log(`[Chore:breed] 完成动物繁殖喂食：共 ${fed} 只`);
+  if (fed === 0 && hadUnreachable) {
+    return { ok: false, reason: 'no_reachable_animals', fed: 0, animals: fedSpecies };
+  }
   return { ok: fed > 0, fed, animals: fedSpecies };
 }
