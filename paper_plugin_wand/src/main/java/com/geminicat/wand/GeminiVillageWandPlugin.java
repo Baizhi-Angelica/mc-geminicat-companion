@@ -899,32 +899,50 @@ public final class GeminiVillageWandPlugin extends JavaPlugin implements Listene
             remainingUses = storedUses;
         }
         if (def.maxUses > 1 && remainingUses > 1) {
-            int nextUses = remainingUses - 1;
-            ItemStack updated = item.clone();
-            updated.setAmount(1);
-            ItemMeta updatedMeta = updated.getItemMeta();
-            if (updatedMeta != null) {
-                updatedMeta.getPersistentDataContainer().set(millFoodUsesKey, PersistentDataType.INTEGER, nextUses);
-                if (updatedMeta instanceof Damageable dmg) {
-                    dmg.setMaxDamage(def.maxUses);
-                    dmg.setDamage(Math.max(0, def.maxUses - nextUses));
+            // Cancel vanilla consume and update the hand slot in-place so client-side
+            // auto-refill/IPN mods never see an empty slot transition or tool durability bar.
+            event.setCancelled(true);
+            int newFoodLevel = Math.min(20, player.getFoodLevel() + def.nutrition);
+            player.setFoodLevel(newFoodLevel);
+            player.setSaturation(Math.min((float) newFoodLevel, player.getSaturation() + def.saturation));
+            int displayUses = remainingUses;
+            if (player.getGameMode() != GameMode.CREATIVE) {
+                int nextUses = remainingUses - 1;
+                displayUses = nextUses;
+                ItemStack updated = item.clone();
+                updated.setAmount(1);
+                ItemMeta updatedMeta = updated.getItemMeta();
+                if (updatedMeta != null) {
+                    updatedMeta.getPersistentDataContainer().set(millFoodUsesKey, PersistentDataType.INTEGER, nextUses);
+                    if (updatedMeta instanceof Damageable dmg && (dmg.hasMaxDamage() || dmg.hasDamage())) {
+                        dmg.setDamage(0);
+                        dmg.setMaxDamage(null);
+                    }
+                    updatedMeta.setLore(buildMillFoodLore(def, nextUses));
+                    updated.setItemMeta(updatedMeta);
                 }
-                updatedMeta.setLore(buildMillFoodLore(def, nextUses));
-                updated.setItemMeta(updatedMeta);
-            }
-            if (item.getAmount() > 1) {
-                ItemStack rest = item.clone();
-                rest.setAmount(item.getAmount() - 1);
-                event.setReplacement(rest);
-                giveItemOrDrop(player, updated);
-            } else {
-                event.setReplacement(updated);
+                if (item.getAmount() > 1) {
+                    ItemStack rest = item.clone();
+                    rest.setAmount(item.getAmount() - 1);
+                    if (event.getHand() == EquipmentSlot.OFF_HAND) {
+                        player.getInventory().setItemInOffHand(rest);
+                    } else {
+                        player.getInventory().setItemInMainHand(rest);
+                    }
+                    giveItemOrDrop(player, updated);
+                } else {
+                    if (event.getHand() == EquipmentSlot.OFF_HAND) {
+                        player.getInventory().setItemInOffHand(updated);
+                    } else {
+                        player.getInventory().setItemInMainHand(updated);
+                    }
+                }
             }
             player.playSound(player.getLocation(), Sound.ENTITY_GENERIC_EAT, 0.7f, 1.15f);
             if (def.alcoholic) {
-                player.sendActionBar("§d🍺 浅酌一口「" + def.zhName + "」，微醺上头～ §7(剩余 " + nextUses + "/" + def.maxUses + " 份)");
+                player.sendActionBar("§d🍺 浅酌一口「" + def.zhName + "」，微醺上头～ §7(剩余 " + displayUses + "/" + def.maxUses + " 份)");
             } else {
-                player.sendActionBar("§6🍽 享用了「" + def.zhName + "」 §7(剩余 " + nextUses + "/" + def.maxUses + " 份)");
+                player.sendActionBar("§6🍽 享用了「" + def.zhName + "」 §7(剩余 " + displayUses + "/" + def.maxUses + " 份)");
             }
         } else {
             player.playSound(player.getLocation(), Sound.ENTITY_PLAYER_LEVELUP, 0.5f, 1.4f);
@@ -1040,9 +1058,9 @@ public final class GeminiVillageWandPlugin extends JavaPlugin implements Listene
                     ItemMeta uMeta = updated.getItemMeta();
                     if (uMeta != null) {
                         uMeta.getPersistentDataContainer().set(millFoodUsesKey, PersistentDataType.INTEGER, nextUses);
-                        if (uMeta instanceof Damageable dmg) {
-                            dmg.setMaxDamage(millDef.maxUses);
-                            dmg.setDamage(Math.max(0, millDef.maxUses - nextUses));
+                        if (uMeta instanceof Damageable dmg && (dmg.hasMaxDamage() || dmg.hasDamage())) {
+                            dmg.setDamage(0);
+                            dmg.setMaxDamage(null);
                         }
                         uMeta.setLore(buildMillFoodLore(millDef, nextUses));
                         updated.setItemMeta(uMeta);
@@ -4379,10 +4397,6 @@ public final class GeminiVillageWandPlugin extends JavaPlugin implements Listene
             if (def.maxUses > 1) {
                 meta.setMaxStackSize(1);
                 meta.getPersistentDataContainer().set(millFoodUsesKey, PersistentDataType.INTEGER, def.maxUses);
-                if (meta instanceof Damageable dmg) {
-                    dmg.setMaxDamage(def.maxUses);
-                    dmg.setDamage(0);
-                }
             }
             FoodComponent food = meta.getFood();
             food.setNutrition(def.nutrition);
