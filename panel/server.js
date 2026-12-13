@@ -1,6 +1,6 @@
 /**
  * GeminiCat 控制面板本地后端（仅监听 127.0.0.1:8780）
- * 汇总 Paper 私服、Gatekeeper 门控、GeminiCat Bot 实时状态、皮肤资源、.env 配置热修改与备用 API 连通性探测
+ * 汇总 Paper 私服、Gatekeeper 门控、GeminiCat Bot 实时状态、皮肤资源、.env 配置热修改、备用 API 连通性探测与 SSE 实时事件流
  */
 import fs from 'node:fs';
 import http from 'node:http';
@@ -48,7 +48,7 @@ let cachedEnvMap = {};
 function loadFreshEnv(force = false) {
   if (!fs.existsSync(ENV_PATH)) {
     cachedEnvMtimeMs = -1;
-    cachedEnvMap = runtimeOverrides;
+    cachedEnvMap = { ...runtimeOverrides };
     return cachedEnvMap;
   }
   try {
@@ -72,8 +72,12 @@ loadFreshEnv();
 
 const DATA_DIR = path.resolve(PROJECT_ROOT, process.env.DATA_DIR || 'data');
 const PANEL_PORT = Number(process.env.PANEL_PORT || 8780);
-const BOT_CONTROL_URL = `http://127.0.0.1:${process.env.BOT_CONTROL_PORT || 8766}`;
-const GATEKEEPER_URL = `http://${process.env.GATEKEEPER_HOST || '127.0.0.1'}:${process.env.GATEKEEPER_PORT || 8765}`;
+function getBotControlUrl() {
+  return process.env.BOT_CONTROL_URL || `http://127.0.0.1:${process.env.BOT_CONTROL_PORT || 8766}`;
+}
+function getGatekeeperUrl() {
+  return process.env.GATEKEEPER_URL || `http://${process.env.GATEKEEPER_HOST || '127.0.0.1'}:${process.env.GATEKEEPER_PORT || 8765}`;
+}
 
 function maskSecret(val) {
   const s = String(val || '').trim();
@@ -208,7 +212,7 @@ async function forwardBotPost(endpointPath, payload, timeoutMs = 15000) {
   const controller = new AbortController();
   const timer = setTimeout(() => controller.abort(), timeoutMs);
   try {
-    const res = await fetch(`${BOT_CONTROL_URL}${endpointPath}`, {
+    const res = await fetch(`${getBotControlUrl()}${endpointPath}`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify(payload || {}),
@@ -221,12 +225,76 @@ async function forwardBotPost(endpointPath, payload, timeoutMs = 15000) {
     } catch {
       data = { ok: res.ok, error: text || `HTTP ${res.status}` };
     }
-    return { reachable: true, status: res.status, data };
-  } catch {
-    return { reachable: false, status: 503, data: null };
+    return { reachable: true, timeout: false, status: res.status, error: null, data };
+  } catch (err) {
+    const isTimeout = err?.name === 'AbortError' || err?.code === 'ABORT_ERR';
+    return {
+      reachable: false,
+      timeout: isTimeout,
+      status: isTimeout ? 504 : 503,
+      error: isTimeout
+        ? `控制桥请求超时（>${timeoutMs}ms）`
+        : (err?.cause?.code || err?.code || err?.message || '无法连接 Bot 控制桥'),
+      data: null,
+    };
   } finally {
     clearTimeout(timer);
   }
+}
+
+function inferErrorCode(data, fallbackStatus = 400) {
+  if (data && typeof data.code === 'string' && data.code.trim()) return data.code.trim();
+  const raw = String(data?.reason || data?.error || data?.message || '').toLowerCase();
+  if (raw.includes('timeout')) return 'BRIDGE_TIMEOUT';
+  if (raw.includes('not ready') || raw.includes('离线') || raw.includes('休息') || raw.includes('未上线')) return 'BOT_OFFLINE';
+  if (raw.includes('tts_disabled') || raw.includes('tts')) return 'TTS_UNAVAILABLE';
+  if (raw.includes('invalid') || raw.includes('unknown') || raw.includes('empty') || raw.includes('有效')) return 'INVALID_REQUEST';
+  if (fallbackStatus >= 500) return 'BRIDGE_ERROR';
+  return 'ACTION_REJECTED';
+}
+
+function inferErrorHttpStatus(data, currentStatus) {
+  if (Number.isInteger(currentStatus) && currentStatus >= 400) return currentStatus;
+  const code = inferErrorCode(data, currentStatus);
+  if (code === 'BOT_OFFLINE' || code === 'BRIDGE_UNREACHABLE') return 503;
+  if (code === 'BRIDGE_TIMEOUT') return 504;
+  if (code === 'INVALID_REQUEST') return 400;
+  return 409;
+}
+
+function normalizeBridgeFailure(fwd, fallbackError = '操作执行失败') {
+  if (!fwd.reachable) {
+    const code = fwd.timeout ? 'BRIDGE_TIMEOUT' : 'BRIDGE_UNREACHABLE';
+    const error = fwd.timeout
+      ? `猫猫 Bot 控制桥响应超时（${fwd.error || 'timeout'}）`
+      : '猫猫 Bot 当前未在线或控制桥不可达，请先点击「一键启动全部」';
+    return {
+      status: fwd.timeout ? 504 : 503,
+      body: {
+        ok: false,
+        error,
+        reason: fwd.error || (fwd.timeout ? 'bridge_timeout' : 'bridge_unreachable'),
+        code,
+        state: null,
+      },
+    };
+  }
+  const data = fwd.data && typeof fwd.data === 'object' ? fwd.data : {};
+  const error = String(data.error || data.message || data.reason || fallbackError).trim() || fallbackError;
+  const reason = String(data.reason || data.error || data.message || 'action_rejected').trim();
+  const code = inferErrorCode(data, fwd.status);
+  const status = inferErrorHttpStatus(data, fwd.status);
+  return {
+    status,
+    body: {
+      ...data,
+      ok: false,
+      error,
+      reason,
+      code,
+      state: data.state ?? null,
+    },
+  };
 }
 
 function readRecentLogs(limit = 22) {
@@ -298,6 +366,424 @@ function buildPublicConfig(env) {
     backupOrder: env.BACKUP_API_ORDER || 'deepseek,glm,gemini,custom',
     backups,
     ttsConfig: buildPublicTtsConfig(env),
+  };
+}
+
+// ===== SSE Security Sanitization & Event Stream Hub (AUD-29 / Issue #75) =====
+const SENSITIVE_KEY_RE = /(?:^|_|-)(?:bot_?token|api_?key|rcon_?pass(?:word)?|access_?token|refresh_?token|auth_?token|secret|password|passwd|credential|authorization|cookie|private_?key|token)(?:$|_|-)/i;
+const SAFE_METADATA_KEYS = new Set([
+  'hasKey',
+  'maskedKey',
+  'apiKeyConfigured',
+  'passwordProtected',
+]);
+
+function collectActiveSecretValues(envMap = {}) {
+  const secrets = new Set();
+  const sources = [envMap, process.env];
+  for (const src of sources) {
+    if (!src || typeof src !== 'object') continue;
+    for (const [k, v] of Object.entries(src)) {
+      if (!SENSITIVE_KEY_RE.test(k)) continue;
+      const s = String(v || '').trim();
+      if (s.length >= 6) secrets.add(s);
+    }
+  }
+  return Array.from(secrets);
+}
+
+function scrubSecretStrings(str, secretValues) {
+  let out = String(str);
+  for (const secret of secretValues) {
+    if (secret && out.includes(secret)) {
+      out = out.split(secret).join('[REDACTED]');
+    }
+  }
+  return out;
+}
+
+export function sanitizeSsePayload(value, extraSecrets = []) {
+  const secretValues = [
+    ...collectActiveSecretValues(cachedEnvMap),
+    ...(Array.isArray(extraSecrets) ? extraSecrets.filter((s) => typeof s === 'string' && s.length >= 4) : []),
+  ];
+  const seen = new WeakSet();
+
+  const walk = (node) => {
+    if (node === null || node === undefined) return node;
+    if (typeof node === 'string') return scrubSecretStrings(node, secretValues);
+    if (typeof node !== 'object') return node;
+    if (seen.has(node)) return undefined;
+    seen.add(node);
+
+    if (Array.isArray(node)) {
+      return node.map((item) => walk(item));
+    }
+
+    const out = {};
+    for (const [k, v] of Object.entries(node)) {
+      if (!SAFE_METADATA_KEYS.has(k) && SENSITIVE_KEY_RE.test(k)) {
+        continue;
+      }
+      const cleaned = walk(v);
+      if (cleaned !== undefined) {
+        out[k] = cleaned;
+      }
+    }
+    return out;
+  };
+
+  return walk(value);
+}
+
+const MAX_SSE_CLIENTS = Math.max(1, Number(process.env.PANEL_SSE_MAX_CLIENTS || 20));
+const SSE_HEARTBEAT_MS = Math.max(1000, Number(process.env.PANEL_SSE_HEARTBEAT_MS || 15000));
+const SSE_POLL_MS = Math.max(400, Number(process.env.PANEL_SSE_POLL_MS || 1500));
+
+const sseClients = new Set();
+let sseEventSeq = 0;
+let sseHeartbeatTimer = null;
+let ssePollTimer = null;
+let ssePollInFlight = false;
+let lastSseStateSignatures = null;
+let lastSseTaskSignature = null;
+let lastSseBotReachable = null;
+
+function formatSseMessage(eventName, payload, id) {
+  const safePayload = sanitizeSsePayload(payload);
+  const json = JSON.stringify(safePayload);
+  const lines = [];
+  if (id !== undefined && id !== null) lines.push(`id: ${id}`);
+  if (eventName) lines.push(`event: ${eventName}`);
+  for (const line of json.split(/\r?\n/)) {
+    lines.push(`data: ${line}`);
+  }
+  return `${lines.join('\n')}\n\n`;
+}
+
+function writeSseToClient(res, chunk) {
+  if (!res || res.writableEnded || res.destroyed) {
+    sseClients.delete(res);
+    return false;
+  }
+  try {
+    res.write(chunk);
+    return true;
+  } catch {
+    sseClients.delete(res);
+    try { res.end(); } catch {}
+    return false;
+  }
+}
+
+export function broadcastSseEvent(eventName, payload) {
+  if (sseClients.size === 0) return 0;
+  sseEventSeq += 1;
+  const frame = formatSseMessage(eventName, payload, sseEventSeq);
+  let sent = 0;
+  for (const client of Array.from(sseClients)) {
+    if (writeSseToClient(client, frame)) sent += 1;
+  }
+  if (sseClients.size === 0) stopSseBackgroundLoops();
+  return sent;
+}
+
+function sendSseHeartbeat() {
+  if (sseClients.size === 0) {
+    stopSseBackgroundLoops();
+    return;
+  }
+  for (const client of Array.from(sseClients)) {
+    writeSseToClient(client, ': ping\n\n');
+  }
+  if (sseClients.size === 0) stopSseBackgroundLoops();
+}
+
+function extractTaskPayload(botState, ts) {
+  const b = botState || {};
+  return {
+    ts: ts || Date.now(),
+    isBusy: Boolean(b.isBusy),
+    isPlanning: Boolean(b.isPlanning),
+    activePlan: b.activePlan || null,
+    villageBuilding: Boolean(b.village?.building),
+    villagePaused: Boolean(b.village?.paused),
+    villageJob: b.village?.activeJob || null,
+    recentOutcomes: Array.isArray(b.recentOutcomes) ? b.recentOutcomes : [],
+  };
+}
+
+function computeSectionSignatures(dashboard) {
+  return {
+    services: JSON.stringify(dashboard.services || {}),
+    config: JSON.stringify(dashboard.config || {}),
+    ttsConfig: JSON.stringify(dashboard.ttsConfig || {}),
+    botState: JSON.stringify(dashboard.botState || {}),
+    logs: JSON.stringify(dashboard.logs || []),
+  };
+}
+
+function computeTaskSignature(botState) {
+  const taskCore = extractTaskPayload(botState, 0);
+  delete taskCore.ts;
+  return JSON.stringify(taskCore);
+}
+
+async function pollAndBroadcastSse() {
+  if (ssePollInFlight || sseClients.size === 0) return;
+  ssePollInFlight = true;
+  try {
+    const dashboard = await buildDashboardPayload();
+    const botReachable = Boolean(dashboard.services?.bot);
+    if (lastSseBotReachable === true && !botReachable) {
+      broadcastSseEvent('error', {
+        ts: dashboard.ts,
+        source: 'bridge',
+        action: 'poll',
+        code: 'BRIDGE_UNREACHABLE',
+        reason: 'bot_control_unreachable',
+        error: '猫猫 Bot 控制桥已断开连接',
+        status: 503,
+      });
+    }
+    lastSseBotReachable = botReachable;
+
+    const nextSigs = computeSectionSignatures(dashboard);
+    if (lastSseStateSignatures) {
+      const changedKeys = [];
+      const diff = { ts: dashboard.ts };
+      for (const key of ['services', 'config', 'ttsConfig', 'botState', 'logs']) {
+        if (nextSigs[key] !== lastSseStateSignatures[key]) {
+          changedKeys.push(key);
+          diff[key] = dashboard[key];
+        }
+      }
+      if (changedKeys.length > 0) {
+        diff.changedKeys = changedKeys;
+        broadcastSseEvent('state', diff);
+      }
+    }
+    lastSseStateSignatures = nextSigs;
+
+    const nextTaskSig = computeTaskSignature(dashboard.botState);
+    if (lastSseTaskSignature !== null && nextTaskSig !== lastSseTaskSignature) {
+      broadcastSseEvent('task', extractTaskPayload(dashboard.botState, dashboard.ts));
+    }
+    lastSseTaskSignature = nextTaskSig;
+  } catch (err) {
+    console.warn('[Panel][SSE] 状态轮询广播异常:', err?.message || err);
+  } finally {
+    ssePollInFlight = false;
+  }
+}
+
+function triggerSseSync() {
+  if (sseClients.size === 0) return;
+  setImmediate(() => {
+    pollAndBroadcastSse().catch(() => {});
+  });
+}
+
+function startSseBackgroundLoops() {
+  if (!sseHeartbeatTimer) {
+    sseHeartbeatTimer = setInterval(sendSseHeartbeat, SSE_HEARTBEAT_MS);
+    sseHeartbeatTimer.unref?.();
+  }
+  if (!ssePollTimer) {
+    ssePollTimer = setInterval(() => {
+      pollAndBroadcastSse().catch(() => {});
+    }, SSE_POLL_MS);
+    ssePollTimer.unref?.();
+  }
+}
+
+function stopSseBackgroundLoops() {
+  if (sseHeartbeatTimer) {
+    clearInterval(sseHeartbeatTimer);
+    sseHeartbeatTimer = null;
+  }
+  if (ssePollTimer) {
+    clearInterval(ssePollTimer);
+    ssePollTimer = null;
+  }
+}
+
+export function getSseClientCount() {
+  return sseClients.size;
+}
+
+export function closeAllSseClients() {
+  stopSseBackgroundLoops();
+  for (const client of Array.from(sseClients)) {
+    sseClients.delete(client);
+    try { client.end(); } catch {}
+  }
+  lastSseStateSignatures = null;
+  lastSseTaskSignature = null;
+  lastSseBotReachable = null;
+}
+
+export async function buildDashboardPayload() {
+  const env = loadFreshEnv();
+  const [paperUp, gkHealth, botState] = await Promise.all([
+    checkTcpPort(env.MC_HOST || '127.0.0.1', Number(env.MC_PORT || 25565)),
+    fetchJsonSafe(`${getGatekeeperUrl()}/health`, {}, 1000),
+    fetchJsonSafe(`${getBotControlUrl()}/state`, {}, 1000),
+  ]);
+
+  const wandCatalog = getWandCatalogSummaries();
+  const publicTts = buildPublicTtsConfig(env);
+
+  let effectiveBotState = botState;
+  if (!effectiveBotState) {
+    const offlineBase = readJsonFileSafe(path.join(DATA_DIR, 'base_state.json'), {
+      home: null,
+      sharedChests: [],
+      introducedTips: [],
+      ironKitUnlocked: false,
+    });
+    const offlineMemories = readJsonFileSafe(path.join(DATA_DIR, 'memory.json'), []);
+    const offlineStructured = readJsonFileSafe(path.join(DATA_DIR, 'structured_memory.json'), {
+      landmarks: [],
+      episodes: offlineMemories.slice(-20).map((m) => ({
+        ts: m.ts || null,
+        title: '历史记忆',
+        mood: 'cozy',
+        summary: m.fact || '',
+      })),
+      emotion: {
+        mood: 'energetic',
+        label: '元气满满',
+        ttsStyle: '甜美俏皮、元气满满的二次元猫娘少女',
+        valence: 0.8,
+        reason: '离线待机',
+      },
+    });
+    const offlineVillage = readJsonFileSafe(path.join(DATA_DIR, 'village_buildings.json'), {
+      buildings: [],
+      activeJob: null,
+    });
+    const visionPath = path.join(DATA_DIR, 'last_vision.png');
+    let offlineVisionAt = null;
+    try {
+      if (fs.existsSync(visionPath)) {
+        offlineVisionAt = fs.statSync(visionPath).mtime.toISOString();
+      }
+    } catch {}
+    const offlineHearDist = Number(env.VOICE_HEAR_MAX_DISTANCE || 20);
+    const offlineBuildDelay = Number(env.BUILD_STEP_DELAY_MS || 140);
+    effectiveBotState = {
+      connected: false,
+      username: env.MC_USERNAME || 'GeminiCat',
+      version: env.MC_VERSION || '1.21.11',
+      ownerUsername: env.OWNER_USERNAME || '',
+      ownerOnline: false,
+      hasOwnerJoinedThisSession: false,
+      companionMode: 'offline',
+      proactiveEnabled: true,
+      pausedAtHome: false,
+      guardMode: false,
+      isBusy: false,
+      isPlanning: false,
+      vitals: { hp: 20, food: 20, pos: null, time: 'day', held: 'empty', freeSlots: 36, ownerDist: null },
+      equipment: { head: null, torso: null, legs: null, feet: null, offhand: null, hand: null },
+      inventory: [],
+      activePlan: null,
+      recentOutcomes: [],
+      memories: offlineMemories.slice(-12),
+      recentChat: [],
+      base: {
+        home: offlineBase.home,
+        sharedChests: offlineBase.sharedChests || [],
+        aggregatedChestItems: {},
+        introducedTips: offlineBase.introducedTips || [],
+        next121Tips: [],
+      },
+      planner: { lastBackend: null, lastModel: null, lastLatencyMs: null, quotaFallbackActive: false, totalCalls: 0, fallbackCalls: 0 },
+      voice: {
+        enabled: isEnvFlagEnabled(env.VOICE_ENABLED, true),
+        connected: false,
+        handshakeStage: 'offline',
+        serverPort: null,
+        hearDistance: offlineHearDist,
+        speaking: false,
+        lastTranscript: null,
+        lastTranscriptAt: null,
+        lastSpokenAt: null,
+        recentTranscripts: [],
+        error: null,
+        tts: publicTts,
+      },
+      tts: publicTts,
+      village: {
+        building: false,
+        paused: Boolean(offlineVillage?.activeJob?.paused),
+        activeJob: offlineVillage?.activeJob || null,
+        buildings: Array.isArray(offlineVillage?.buildings) ? offlineVillage.buildings : [],
+      },
+      opKit: {
+        enabled: isEnvFlagEnabled(env.OP_SELF_KIT, true),
+        ironKitUnlocked: Boolean(offlineBase.ironKitUnlocked),
+        warehouseIron: computeOfflineWarehouseIron(offlineBase),
+        threshold: Number(env.IRON_UPGRADE_THRESHOLD || 64),
+        protectedItems: 0,
+      },
+      structuredMemory: {
+        landmarks: Array.isArray(offlineStructured?.landmarks) ? offlineStructured.landmarks : [],
+        episodes: Array.isArray(offlineStructured?.episodes) ? offlineStructured.episodes.slice(-20) : [],
+        emotion: offlineStructured?.emotion || { mood: 'energetic', label: '元气满满', valence: 0.8, reason: '离线待机' },
+      },
+      lastVisionAt: offlineVisionAt,
+      runtimeConfig: {
+        plannerCooldownMs: Number(env.PLANNER_COOLDOWN_MS || 4000),
+        proactiveIntervalMs: Number(env.PROACTIVE_TASK_INTERVAL_MS || 120000),
+        progressCheckinIntervalMs: Number(env.PROGRESS_CHECKIN_INTERVAL_MS || 900000),
+        offlineChoreMaxMinutes: Number(env.OFFLINE_CHORE_MAX_MINUTES ?? 60),
+        voiceHearDistance: offlineHearDist,
+        buildStepDelayMs: offlineBuildDelay,
+        tts: publicTts,
+      },
+      featureFlags: {
+        autoTpOnJoin: true,
+        offlineBaseChores: true,
+        sharedChestEnabled: true,
+        autoSethome: true,
+        autoBackOnDayDeath: true,
+        guide121Enabled: true,
+        advancementCheers: true,
+        autoArmorEquip: true,
+        autoNightHome: isEnvFlagEnabled(env.AUTO_NIGHT_HOME, true),
+        bodyLanguage: isEnvFlagEnabled(env.BODY_LANGUAGE, true),
+        eventChatter: isEnvFlagEnabled(env.EVENT_CHATTER, true),
+        smoothFollow: isEnvFlagEnabled(env.SMOOTH_FOLLOW, true),
+        voiceChat: isEnvFlagEnabled(env.VOICE_ENABLED, true),
+        ttsOutput: isEnvFlagEnabled(env.TTS_ENABLED, false),
+        opSelfKit: isEnvFlagEnabled(env.OP_SELF_KIT, true),
+        miningPartner: isEnvFlagEnabled(env.MINING_PARTNER, true),
+        millenaireFoodGift: isEnvFlagEnabled(env.MILLENAIRE_FOOD_GIFT, true),
+        netherSurvival: isEnvFlagEnabled(env.NETHER_SURVIVAL, true),
+        elytraFlight: isEnvFlagEnabled(env.ELYTRA_FLIGHT, true),
+        autoRestBreak: isEnvFlagEnabled(env.AUTO_REST_BREAK, true),
+      },
+    };
+  }
+
+  return {
+    ts: Date.now(),
+    services: {
+      paper: paperUp,
+      gatekeeper: Boolean(gkHealth?.ok),
+      gatekeeperModelLoaded: Boolean(gkHealth?.model_loaded),
+      bot: Boolean(botState),
+      botConnected: Boolean(botState?.connected),
+    },
+    config: buildPublicConfig(env),
+    ttsConfig: publicTts,
+    wandCatalog,
+    chestCategories: CHEST_CATEGORIES,
+    gearSets: getArmorSetsCatalog(),
+    botState: effectiveBotState,
+    logs: readRecentLogs(24),
   };
 }
 
@@ -399,7 +885,7 @@ function buildAgentUpdatePrompt(info) {
     'pwd',
     '',
     '步骤 2：先安全停止正在运行的私服、Gatekeeper 与猫猫 Bot（防止文件占用）',
-    'powershell -NoProfile -ExecutionPolicy Bypass -File .\stop_everything.ps1',
+    'powershell -NoProfile -ExecutionPolicy Bypass -File .\\stop_everything.ps1',
     '',
     '步骤 3：检查本地是否有未提交改动；如果有，先暂存备份（绝不丢数据）',
     'git status --short',
@@ -419,7 +905,7 @@ function buildAgentUpdatePrompt(info) {
     'cd ..',
     '',
     '步骤 6：重新编译 Paper 服务端插件 GeminiVillageWand.jar（仅当 paper_server_1.21.11 目录存在时执行）',
-    'if (Test-Path ".\paper_server_1.21.11") { powershell -NoProfile -ExecutionPolicy Bypass -File .\paper_plugin_wand\build_plugin.ps1 }',
+    'if (Test-Path ".\\paper_server_1.21.11") { powershell -NoProfile -ExecutionPolicy Bypass -File .\\paper_plugin_wand\\build_plugin.ps1 }',
     '',
     '步骤 7：做最基本的语法自检并向我汇报完成',
     'node --check bot/src/index.js',
@@ -572,383 +1058,319 @@ function streamFileSafe(res, filePath, headers) {
   });
 }
 
-const server = http.createServer(async (req, res) => {
+async function handlePanelRequest(req, res, serverRef) {
   try {
-  const urlObj = new URL(req.url || '/', `http://127.0.0.1:${PANEL_PORT}`);
-  const urlPath = urlObj.pathname;
+    const urlObj = new URL(req.url || '/', `http://127.0.0.1:${PANEL_PORT}`);
+    const urlPath = urlObj.pathname;
 
-  // Static UI & skin assets
-  if (req.method === 'GET' && (urlPath === '/' || urlPath === '/index.html')) {
-    const html = fs.readFileSync(path.join(PUBLIC_DIR, 'index.html'), 'utf-8');
-    res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' });
-    res.end(html);
-    return;
-  }
-
-  if (req.method === 'GET' && urlPath === '/api/skin.png') {
-    const skinPath = [
-      path.join(PROJECT_ROOT, 'skins', 'gemini_mc_skin_slim.png'),
-      path.join(COMPANION_ROOT, 'skins', 'gemini_mc_skin_slim.png'),
-      path.join(PROJECT_ROOT, 'assets', 'skins', 'gemini_mc_skin_slim.png'),
-    ].find((p) => fs.existsSync(p));
-    if (skinPath) {
-      streamFileSafe(res, skinPath, { 'Content-Type': 'image/png', 'Cache-Control': 'no-cache' });
+    // Static UI & skin assets
+    if (req.method === 'GET' && (urlPath === '/' || urlPath === '/index.html')) {
+      const html = fs.readFileSync(path.join(PUBLIC_DIR, 'index.html'), 'utf-8');
+      res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' });
+      res.end(html);
       return;
     }
-    res.writeHead(404);
-    res.end('skin not found');
-    return;
-  }
 
-  if (req.method === 'GET' && urlPath === '/api/skin_preview.png') {
-    const prevPath = [
-      path.join(PROJECT_ROOT, 'skins', 'gemini_mc_skin_preview.png'),
-      path.join(COMPANION_ROOT, 'skins', 'gemini_mc_skin_preview.png'),
-      path.join(PROJECT_ROOT, 'assets', 'skins', 'gemini_mc_skin_preview.png'),
-    ].find((p) => fs.existsSync(p));
-    if (prevPath) {
-      streamFileSafe(res, prevPath, { 'Content-Type': 'image/png', 'Cache-Control': 'no-cache' });
+    if (req.method === 'GET' && urlPath === '/api/skin.png') {
+      const skinPath = [
+        path.join(PROJECT_ROOT, 'skins', 'gemini_mc_skin_slim.png'),
+        path.join(COMPANION_ROOT, 'skins', 'gemini_mc_skin_slim.png'),
+        path.join(PROJECT_ROOT, 'assets', 'skins', 'gemini_mc_skin_slim.png'),
+      ].find((p) => fs.existsSync(p));
+      if (skinPath) {
+        streamFileSafe(res, skinPath, { 'Content-Type': 'image/png', 'Cache-Control': 'no-cache' });
+        return;
+      }
+      res.writeHead(404);
+      res.end('skin not found');
       return;
     }
-    res.writeHead(404);
-    res.end('preview not found');
-    return;
-  }
 
-  if (req.method === 'GET' && urlPath === '/api/cpm_preview.png') {
-    const variant = String(urlObj.searchParams.get('variant') || resolveSkinVariant(loadFreshEnv())).toLowerCase();
-    const fileName = variant === 'starry_dress' ? 'gemini_cat_starry_dress_preview.png' : 'gemini_cat_cpm_preview.png';
-    const cpmPrev = path.join(PROJECT_ROOT, 'assets', 'cpm', fileName);
-    if (fs.existsSync(cpmPrev)) {
-      streamFileSafe(res, cpmPrev, { 'Content-Type': 'image/png', 'Cache-Control': 'no-cache' });
+    if (req.method === 'GET' && urlPath === '/api/skin_preview.png') {
+      const prevPath = [
+        path.join(PROJECT_ROOT, 'skins', 'gemini_mc_skin_preview.png'),
+        path.join(COMPANION_ROOT, 'skins', 'gemini_mc_skin_preview.png'),
+        path.join(PROJECT_ROOT, 'assets', 'skins', 'gemini_mc_skin_preview.png'),
+      ].find((p) => fs.existsSync(p));
+      if (prevPath) {
+        streamFileSafe(res, prevPath, { 'Content-Type': 'image/png', 'Cache-Control': 'no-cache' });
+        return;
+      }
+      res.writeHead(404);
+      res.end('preview not found');
       return;
     }
-    res.writeHead(404);
-    res.end('cpm preview not found');
-    return;
-  }
 
-  if (req.method === 'GET' && urlPath === '/api/cpm_model.cpmproject') {
-    const variant = String(urlObj.searchParams.get('variant') || resolveSkinVariant(loadFreshEnv())).toLowerCase();
-    const fileName = variant === 'starry_dress' ? 'gemini_cat_starry_dress.cpmproject' : 'gemini_cat_model.cpmproject';
-    const cpmProj = path.join(PROJECT_ROOT, 'assets', 'cpm', fileName);
-    if (fs.existsSync(cpmProj)) {
-      streamFileSafe(res, cpmProj, {
-        'Content-Type': 'application/octet-stream',
-        'Content-Disposition': `attachment; filename="${fileName}"`,
-        'Cache-Control': 'no-cache',
-      });
+    if (req.method === 'GET' && urlPath === '/api/cpm_preview.png') {
+      const variant = String(urlObj.searchParams.get('variant') || resolveSkinVariant(loadFreshEnv())).toLowerCase();
+      const fileName = variant === 'starry_dress' ? 'gemini_cat_starry_dress_preview.png' : 'gemini_cat_cpm_preview.png';
+      const cpmPrev = path.join(PROJECT_ROOT, 'assets', 'cpm', fileName);
+      if (fs.existsSync(cpmPrev)) {
+        streamFileSafe(res, cpmPrev, { 'Content-Type': 'image/png', 'Cache-Control': 'no-cache' });
+        return;
+      }
+      res.writeHead(404);
+      res.end('cpm preview not found');
       return;
     }
-    res.writeHead(404);
-    res.end('cpm project not found');
-    return;
-  }
 
-  if (req.method === 'GET' && urlPath === '/api/last_vision.png') {
-    const visionPath = path.join(DATA_DIR, 'last_vision.png');
-    if (fs.existsSync(visionPath)) {
-      streamFileSafe(res, visionPath, { 'Content-Type': 'image/png', 'Cache-Control': 'no-cache' });
+    if (req.method === 'GET' && urlPath === '/api/cpm_model.cpmproject') {
+      const variant = String(urlObj.searchParams.get('variant') || resolveSkinVariant(loadFreshEnv())).toLowerCase();
+      const fileName = variant === 'starry_dress' ? 'gemini_cat_starry_dress.cpmproject' : 'gemini_cat_model.cpmproject';
+      const cpmProj = path.join(PROJECT_ROOT, 'assets', 'cpm', fileName);
+      if (fs.existsSync(cpmProj)) {
+        streamFileSafe(res, cpmProj, {
+          'Content-Type': 'application/octet-stream',
+          'Content-Disposition': `attachment; filename="${fileName}"`,
+          'Cache-Control': 'no-cache',
+        });
+        return;
+      }
+      res.writeHead(404);
+      res.end('cpm project not found');
       return;
     }
-    res.writeHead(404, { 'Cache-Control': 'no-cache' });
-    res.end('last_vision.png not captured yet');
-    return;
-  }
 
-  res.setHeader('Content-Type', 'application/json; charset=utf-8');
-
-  if (req.method === 'GET' && urlPath === '/api/dashboard') {
-    const env = loadFreshEnv();
-    const [paperUp, gkHealth, botState] = await Promise.all([
-      checkTcpPort(env.MC_HOST || '127.0.0.1', Number(env.MC_PORT || 25565)),
-      fetchJsonSafe(`${GATEKEEPER_URL}/health`, {}, 1000),
-      fetchJsonSafe(`${BOT_CONTROL_URL}/state`, {}, 1000),
-    ]);
-
-    const wandCatalog = getWandCatalogSummaries();
-    const publicTts = buildPublicTtsConfig(env);
-
-    let effectiveBotState = botState;
-    if (!effectiveBotState) {
-      const offlineBase = readJsonFileSafe(path.join(DATA_DIR, 'base_state.json'), {
-        home: null,
-        sharedChests: [],
-        introducedTips: [],
-        ironKitUnlocked: false,
-      });
-      const offlineMemories = readJsonFileSafe(path.join(DATA_DIR, 'memory.json'), []);
-      const offlineStructured = readJsonFileSafe(path.join(DATA_DIR, 'structured_memory.json'), {
-        landmarks: [],
-        episodes: offlineMemories.slice(-20).map((m) => ({
-          ts: m.ts || null,
-          title: '历史记忆',
-          mood: 'cozy',
-          summary: m.fact || '',
-        })),
-        emotion: {
-          mood: 'energetic',
-          label: '元气满满',
-          ttsStyle: '甜美俏皮、元气满满的二次元猫娘少女',
-          valence: 0.8,
-          reason: '离线待机',
-        },
-      });
-      const offlineVillage = readJsonFileSafe(path.join(DATA_DIR, 'village_buildings.json'), {
-        buildings: [],
-        activeJob: null,
-      });
+    if (req.method === 'GET' && urlPath === '/api/last_vision.png') {
       const visionPath = path.join(DATA_DIR, 'last_vision.png');
-      let offlineVisionAt = null;
+      if (fs.existsSync(visionPath)) {
+        streamFileSafe(res, visionPath, { 'Content-Type': 'image/png', 'Cache-Control': 'no-cache' });
+        return;
+      }
+      res.writeHead(404, { 'Cache-Control': 'no-cache' });
+      res.end('last_vision.png not captured yet');
+      return;
+    }
+
+    // AUD-29 (Issue #75): Real-time SSE event stream
+    if (req.method === 'GET' && urlPath === '/api/events') {
+      if (sseClients.size >= MAX_SSE_CLIENTS) {
+        res.writeHead(503, { 'Content-Type': 'application/json; charset=utf-8' });
+        res.end(
+          JSON.stringify({
+            ok: false,
+            error: `SSE 实时连接数已达上限（${MAX_SSE_CLIENTS}）`,
+            reason: 'sse_max_clients',
+            code: 'SSE_MAX_CLIENTS',
+            maxClients: MAX_SSE_CLIENTS,
+          })
+        );
+        return;
+      }
+
+      res.writeHead(200, {
+        'Content-Type': 'text/event-stream; charset=utf-8',
+        'Cache-Control': 'no-cache, no-transform',
+        Connection: 'keep-alive',
+        'X-Accel-Buffering': 'no',
+      });
+      res.flushHeaders?.();
+      res.write('retry: 2500\n\n');
+
+      sseClients.add(res);
+      startSseBackgroundLoops();
+
+      let cleaned = false;
+      const cleanup = () => {
+        if (cleaned) return;
+        cleaned = true;
+        sseClients.delete(res);
+        if (sseClients.size === 0) {
+          stopSseBackgroundLoops();
+        }
+      };
+      req.on('close', cleanup);
+      res.on('close', cleanup);
+      res.on('error', cleanup);
+
       try {
-        if (fs.existsSync(visionPath)) {
-          offlineVisionAt = fs.statSync(visionPath).mtime.toISOString();
+        const snapshot = await buildDashboardPayload();
+        if (!cleaned && sseClients.has(res)) {
+          lastSseStateSignatures = computeSectionSignatures(snapshot);
+          lastSseTaskSignature = computeTaskSignature(snapshot.botState);
+          lastSseBotReachable = Boolean(snapshot.services?.bot);
+          sseEventSeq += 1;
+          writeSseToClient(res, formatSseMessage('snapshot', snapshot, sseEventSeq));
         }
-      } catch {}
-      const offlineHearDist = Number(env.VOICE_HEAR_MAX_DISTANCE || 20);
-      const offlineBuildDelay = Number(env.BUILD_STEP_DELAY_MS || 140);
-      effectiveBotState = {
-        connected: false,
-        username: env.MC_USERNAME || 'GeminiCat',
-        version: env.MC_VERSION || '1.21.11',
-        ownerUsername: env.OWNER_USERNAME || '',
-        ownerOnline: false,
-        hasOwnerJoinedThisSession: false,
-        companionMode: 'offline',
-        proactiveEnabled: true,
-        pausedAtHome: false,
-        guardMode: false,
-        isBusy: false,
-        isPlanning: false,
-        vitals: { hp: 20, food: 20, pos: null, time: 'day', held: 'empty', freeSlots: 36, ownerDist: null },
-        equipment: { head: null, torso: null, legs: null, feet: null, offhand: null, hand: null },
-        inventory: [],
-        activePlan: null,
-        recentOutcomes: [],
-        memories: offlineMemories.slice(-12),
-        recentChat: [],
-        base: {
-          home: offlineBase.home,
-          sharedChests: offlineBase.sharedChests || [],
-          aggregatedChestItems: {},
-          introducedTips: offlineBase.introducedTips || [],
-          next121Tips: [],
-        },
-        planner: { lastBackend: null, lastModel: null, lastLatencyMs: null, quotaFallbackActive: false, totalCalls: 0, fallbackCalls: 0 },
-        voice: {
-          enabled: isEnvFlagEnabled(env.VOICE_ENABLED, true),
-          connected: false,
-          handshakeStage: 'offline',
-          serverPort: null,
-          hearDistance: offlineHearDist,
-          speaking: false,
-          lastTranscript: null,
-          lastTranscriptAt: null,
-          lastSpokenAt: null,
-          recentTranscripts: [],
-          error: null,
-          tts: publicTts,
-        },
-        tts: publicTts,
-        village: {
-          building: false,
-          paused: Boolean(offlineVillage?.activeJob?.paused),
-          activeJob: offlineVillage?.activeJob || null,
-          buildings: Array.isArray(offlineVillage?.buildings) ? offlineVillage.buildings : [],
-        },
-        opKit: {
-          enabled: isEnvFlagEnabled(env.OP_SELF_KIT, true),
-          ironKitUnlocked: Boolean(offlineBase.ironKitUnlocked),
-          warehouseIron: computeOfflineWarehouseIron(offlineBase),
-          threshold: Number(env.IRON_UPGRADE_THRESHOLD || 64),
-          protectedItems: 0,
-        },
-        structuredMemory: {
-          landmarks: Array.isArray(offlineStructured?.landmarks) ? offlineStructured.landmarks : [],
-          episodes: Array.isArray(offlineStructured?.episodes) ? offlineStructured.episodes.slice(-20) : [],
-          emotion: offlineStructured?.emotion || { mood: 'energetic', label: '元气满满', valence: 0.8, reason: '离线待机' },
-        },
-        lastVisionAt: offlineVisionAt,
-        runtimeConfig: {
-          plannerCooldownMs: Number(env.PLANNER_COOLDOWN_MS || 4000),
-          proactiveIntervalMs: Number(env.PROACTIVE_TASK_INTERVAL_MS || 120000),
-          progressCheckinIntervalMs: Number(env.PROGRESS_CHECKIN_INTERVAL_MS || 900000),
-          offlineChoreMaxMinutes: Number(env.OFFLINE_CHORE_MAX_MINUTES ?? 60),
-          voiceHearDistance: offlineHearDist,
-          buildStepDelayMs: offlineBuildDelay,
-          tts: publicTts,
-        },
-        featureFlags: {
-          autoTpOnJoin: true,
-          offlineBaseChores: true,
-          sharedChestEnabled: true,
-          autoSethome: true,
-          autoBackOnDayDeath: true,
-          guide121Enabled: true,
-          advancementCheers: true,
-          autoArmorEquip: true,
-          autoNightHome: isEnvFlagEnabled(env.AUTO_NIGHT_HOME, true),
-          bodyLanguage: isEnvFlagEnabled(env.BODY_LANGUAGE, true),
-          eventChatter: isEnvFlagEnabled(env.EVENT_CHATTER, true),
-          smoothFollow: isEnvFlagEnabled(env.SMOOTH_FOLLOW, true),
-          voiceChat: isEnvFlagEnabled(env.VOICE_ENABLED, true),
-          ttsOutput: isEnvFlagEnabled(env.TTS_ENABLED, false),
-          opSelfKit: isEnvFlagEnabled(env.OP_SELF_KIT, true),
-          miningPartner: isEnvFlagEnabled(env.MINING_PARTNER, true),
-          millenaireFoodGift: isEnvFlagEnabled(env.MILLENAIRE_FOOD_GIFT, true),
-          netherSurvival: isEnvFlagEnabled(env.NETHER_SURVIVAL, true),
-          elytraFlight: isEnvFlagEnabled(env.ELYTRA_FLIGHT, true),
-          autoRestBreak: isEnvFlagEnabled(env.AUTO_REST_BREAK, true),
-        },
-      };
-    }
-
-    res.writeHead(200);
-    res.end(
-      JSON.stringify({
-        ts: Date.now(),
-        services: {
-          paper: paperUp,
-          gatekeeper: Boolean(gkHealth?.ok),
-          gatekeeperModelLoaded: Boolean(gkHealth?.model_loaded),
-          bot: Boolean(botState),
-          botConnected: Boolean(botState?.connected),
-        },
-        config: buildPublicConfig(env),
-        ttsConfig: publicTts,
-        wandCatalog,
-        chestCategories: CHEST_CATEGORIES,
-        gearSets: getArmorSetsCatalog(),
-        botState: effectiveBotState,
-        logs: readRecentLogs(24),
-      })
-    );
-    return;
-  }
-
-  if (req.method === 'POST' && urlPath === '/api/settings') {
-    const body = await readBody(req);
-    const envPatch = {};
-
-    const directMap = {
-      plannerBackend: 'PLANNER_BACKEND',
-      plannerProvider: 'PLANNER_MODEL_PROVIDER',
-      plannerModel: 'PLANNER_MODEL',
-      plannerEffort: 'PLANNER_EFFORT',
-      backupOrder: 'BACKUP_API_ORDER',
-      deepseekBaseUrl: 'DEEPSEEK_BASE_URL',
-      deepseekModel: 'DEEPSEEK_MODEL',
-      glmBaseUrl: 'GLM_BASE_URL',
-      glmModel: 'GLM_MODEL',
-      geminiModel: 'GEMINI_MODEL',
-      mimoBaseUrl: 'MIMO_BASE_URL',
-      mimoModel: 'MIMO_PLANNER_MODEL',
-      customBaseUrl: 'CUSTOM_BASE_URL',
-      customModel: 'CUSTOM_MODEL',
-    };
-    for (const [k, envKey] of Object.entries(directMap)) {
-      if (body[k] !== undefined) envPatch[envKey] = String(body[k]).trim();
-    }
-
-    // 密钥仅在用户输入新值或显式要求清空时更新
-    const secretMap = {
-      deepseekApiKey: 'DEEPSEEK_API_KEY',
-      glmApiKey: 'GLM_API_KEY',
-      geminiApiKey: 'GEMINI_API_KEY',
-      customApiKey: 'CUSTOM_API_KEY',
-    };
-    for (const [k, envKey] of Object.entries(secretMap)) {
-      if (typeof body[k] === 'string' && body[k].trim() !== '') {
-        envPatch[envKey] = body[k].trim();
-      } else if (body[`clear_${k}`] === true) {
-        envPatch[envKey] = '';
-      }
-    }
-
-    if (Number.isFinite(Number(body.proactiveIntervalMs))) {
-      envPatch.PROACTIVE_TASK_INTERVAL_MS = String(Math.max(30000, Math.round(Number(body.proactiveIntervalMs))));
-    }
-    if (Number.isFinite(Number(body.progressCheckinIntervalMs))) {
-      envPatch.PROGRESS_CHECKIN_INTERVAL_MS = String(Math.max(60000, Math.round(Number(body.progressCheckinIntervalMs))));
-    }
-    if (Number.isFinite(Number(body.offlineChoreMaxMinutes))) {
-      envPatch.OFFLINE_CHORE_MAX_MINUTES = String(Math.max(0, Math.round(Number(body.offlineChoreMaxMinutes))));
-    }
-    if (Number.isFinite(Number(body.plannerCooldownMs))) {
-      envPatch.PLANNER_COOLDOWN_MS = String(Math.max(1000, Math.round(Number(body.plannerCooldownMs))));
-    }
-    if (Number.isFinite(Number(body.voiceHearDistance))) {
-      envPatch.VOICE_HEAR_MAX_DISTANCE = String(Math.max(2, Math.min(64, Math.round(Number(body.voiceHearDistance)))));
-    }
-    if (Number.isFinite(Number(body.buildStepDelayMs))) {
-      envPatch.BUILD_STEP_DELAY_MS = String(Math.max(0, Math.min(2000, Math.round(Number(body.buildStepDelayMs)))));
-    }
-    if (body.features && typeof body.features === 'object') {
-      const featureEnvMap = {
-        autoNightHome: 'AUTO_NIGHT_HOME',
-        bodyLanguage: 'BODY_LANGUAGE',
-        eventChatter: 'EVENT_CHATTER',
-        smoothFollow: 'SMOOTH_FOLLOW',
-        voiceChat: 'VOICE_ENABLED',
-        ttsOutput: 'TTS_ENABLED',
-        opSelfKit: 'OP_SELF_KIT',
-        miningPartner: 'MINING_PARTNER',
-        millenaireFoodGift: 'MILLENAIRE_FOOD_GIFT',
-        netherSurvival: 'NETHER_SURVIVAL',
-        elytraFlight: 'ELYTRA_FLIGHT',
-        autoRestBreak: 'AUTO_REST_BREAK',
-      };
-      for (const [featKey, envKey] of Object.entries(featureEnvMap)) {
-        if (featKey in body.features) {
-          envPatch[envKey] = body.features[featKey] ? 'true' : 'false';
+      } catch (err) {
+        if (!cleaned && sseClients.has(res)) {
+          sseEventSeq += 1;
+          writeSseToClient(
+            res,
+            formatSseMessage(
+              'error',
+              {
+                ts: Date.now(),
+                source: 'sse',
+                action: 'snapshot',
+                code: 'SNAPSHOT_FAILED',
+                reason: err?.message || 'snapshot_failed',
+                error: err?.message || '初始化状态快照失败',
+                status: 500,
+              },
+              sseEventSeq
+            )
+          );
         }
       }
+      return;
     }
 
-    const ttsCfg = body.ttsConfig && typeof body.ttsConfig === 'object' ? body.ttsConfig : null;
-    if (ttsCfg) {
-      if ('enabled' in ttsCfg) {
-        envPatch.TTS_ENABLED = ttsCfg.enabled ? 'true' : 'false';
-      }
-      if (ttsCfg.provider !== undefined) {
-        envPatch.TTS_PROVIDER = String(ttsCfg.provider || 'disabled').trim().toLowerCase() || 'disabled';
-      }
-      if (ttsCfg.baseUrl !== undefined) {
-        envPatch.TTS_BASE_URL = String(ttsCfg.baseUrl).trim();
-      }
-      if (ttsCfg.model !== undefined) {
-        envPatch.TTS_MODEL = String(ttsCfg.model).trim();
-      }
-      if (ttsCfg.voice !== undefined) {
-        envPatch.TTS_VOICE = String(ttsCfg.voice).trim();
-      }
-      if (ttsCfg.format !== undefined) {
-        envPatch.TTS_FORMAT = String(ttsCfg.format).trim().toLowerCase() === 'pcm' ? 'pcm' : 'wav';
-      }
-      if (Number.isFinite(Number(ttsCfg.sampleRate))) {
-        envPatch.TTS_SAMPLE_RATE = String(Math.max(8000, Math.min(96000, Math.round(Number(ttsCfg.sampleRate)))));
-      }
-      if (ttsCfg.extraHeadersJson !== undefined) {
-        envPatch.TTS_EXTRA_HEADERS_JSON = String(ttsCfg.extraHeadersJson).trim();
-      }
-      if (typeof ttsCfg.apiKey === 'string' && ttsCfg.apiKey.trim() !== '') {
-        envPatch.TTS_API_KEY = ttsCfg.apiKey.trim();
-      } else if (ttsCfg.clearApiKey === true) {
-        envPatch.TTS_API_KEY = '';
-      }
+    res.setHeader('Content-Type', 'application/json; charset=utf-8');
+
+    if (req.method === 'GET' && urlPath === '/api/dashboard') {
+      const payload = await buildDashboardPayload();
+      res.writeHead(200);
+      res.end(JSON.stringify(payload));
+      return;
     }
 
-    if (Object.keys(envPatch).length > 0) {
-      updateEnvFile(envPatch);
-    }
+    if (req.method === 'POST' && urlPath === '/api/settings') {
+      const body = await readBody(req);
+      const envPatch = {};
 
-    // 热推送给运行中的 Bot（无需重启！）
-    const botRes = await fetchJsonSafe(
-      `${BOT_CONTROL_URL}/control`,
-      {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
+      const directMap = {
+        plannerBackend: 'PLANNER_BACKEND',
+        plannerProvider: 'PLANNER_MODEL_PROVIDER',
+        plannerModel: 'PLANNER_MODEL',
+        plannerEffort: 'PLANNER_EFFORT',
+        backupOrder: 'BACKUP_API_ORDER',
+        deepseekBaseUrl: 'DEEPSEEK_BASE_URL',
+        deepseekModel: 'DEEPSEEK_MODEL',
+        glmBaseUrl: 'GLM_BASE_URL',
+        glmModel: 'GLM_MODEL',
+        geminiModel: 'GEMINI_MODEL',
+        mimoBaseUrl: 'MIMO_BASE_URL',
+        mimoModel: 'MIMO_PLANNER_MODEL',
+        customBaseUrl: 'CUSTOM_BASE_URL',
+        customModel: 'CUSTOM_MODEL',
+      };
+      for (const [k, envKey] of Object.entries(directMap)) {
+        if (body[k] !== undefined) envPatch[envKey] = String(body[k]).trim();
+      }
+
+      // 密钥仅在用户输入新值或显式要求清空时更新
+      const secretMap = {
+        deepseekApiKey: 'DEEPSEEK_API_KEY',
+        glmApiKey: 'GLM_API_KEY',
+        geminiApiKey: 'GEMINI_API_KEY',
+        customApiKey: 'CUSTOM_API_KEY',
+      };
+      for (const [k, envKey] of Object.entries(secretMap)) {
+        if (typeof body[k] === 'string' && body[k].trim() !== '') {
+          envPatch[envKey] = body[k].trim();
+        } else if (body[`clear_${k}`] === true) {
+          envPatch[envKey] = '';
+        }
+      }
+
+      if (Number.isFinite(Number(body.proactiveIntervalMs))) {
+        envPatch.PROACTIVE_TASK_INTERVAL_MS = String(Math.max(30000, Math.round(Number(body.proactiveIntervalMs))));
+      }
+      if (Number.isFinite(Number(body.progressCheckinIntervalMs))) {
+        envPatch.PROGRESS_CHECKIN_INTERVAL_MS = String(Math.max(60000, Math.round(Number(body.progressCheckinIntervalMs))));
+      }
+      if (Number.isFinite(Number(body.offlineChoreMaxMinutes))) {
+        envPatch.OFFLINE_CHORE_MAX_MINUTES = String(Math.max(0, Math.round(Number(body.offlineChoreMaxMinutes))));
+      }
+      if (Number.isFinite(Number(body.plannerCooldownMs))) {
+        envPatch.PLANNER_COOLDOWN_MS = String(Math.max(1000, Math.round(Number(body.plannerCooldownMs))));
+      }
+      if (Number.isFinite(Number(body.voiceHearDistance))) {
+        envPatch.VOICE_HEAR_MAX_DISTANCE = String(Math.max(2, Math.min(64, Math.round(Number(body.voiceHearDistance)))));
+      }
+      if (Number.isFinite(Number(body.buildStepDelayMs))) {
+        envPatch.BUILD_STEP_DELAY_MS = String(Math.max(0, Math.min(2000, Math.round(Number(body.buildStepDelayMs)))));
+      }
+      if (body.features && typeof body.features === 'object') {
+        const featureEnvMap = {
+          autoNightHome: 'AUTO_NIGHT_HOME',
+          bodyLanguage: 'BODY_LANGUAGE',
+          eventChatter: 'EVENT_CHATTER',
+          smoothFollow: 'SMOOTH_FOLLOW',
+          voiceChat: 'VOICE_ENABLED',
+          ttsOutput: 'TTS_ENABLED',
+          opSelfKit: 'OP_SELF_KIT',
+          miningPartner: 'MINING_PARTNER',
+          millenaireFoodGift: 'MILLENAIRE_FOOD_GIFT',
+          netherSurvival: 'NETHER_SURVIVAL',
+          elytraFlight: 'ELYTRA_FLIGHT',
+          autoRestBreak: 'AUTO_REST_BREAK',
+        };
+        for (const [featKey, envKey] of Object.entries(featureEnvMap)) {
+          if (featKey in body.features) {
+            envPatch[envKey] = body.features[featKey] ? 'true' : 'false';
+          }
+        }
+      }
+
+      const ttsCfg = body.ttsConfig && typeof body.ttsConfig === 'object' ? body.ttsConfig : null;
+      if (ttsCfg) {
+        if ('enabled' in ttsCfg) {
+          envPatch.TTS_ENABLED = ttsCfg.enabled ? 'true' : 'false';
+        }
+        if (ttsCfg.provider !== undefined) {
+          envPatch.TTS_PROVIDER = String(ttsCfg.provider || 'disabled').trim().toLowerCase() || 'disabled';
+        }
+        if (ttsCfg.baseUrl !== undefined) {
+          envPatch.TTS_BASE_URL = String(ttsCfg.baseUrl).trim();
+        }
+        if (ttsCfg.model !== undefined) {
+          envPatch.TTS_MODEL = String(ttsCfg.model).trim();
+        }
+        if (ttsCfg.voice !== undefined) {
+          envPatch.TTS_VOICE = String(ttsCfg.voice).trim();
+        }
+        if (ttsCfg.format !== undefined) {
+          envPatch.TTS_FORMAT = String(ttsCfg.format).trim().toLowerCase() === 'pcm' ? 'pcm' : 'wav';
+        }
+        if (Number.isFinite(Number(ttsCfg.sampleRate))) {
+          envPatch.TTS_SAMPLE_RATE = String(Math.max(8000, Math.min(96000, Math.round(Number(ttsCfg.sampleRate)))));
+        }
+        if (ttsCfg.extraHeadersJson !== undefined) {
+          envPatch.TTS_EXTRA_HEADERS_JSON = String(ttsCfg.extraHeadersJson).trim();
+        }
+        if (typeof ttsCfg.apiKey === 'string' && ttsCfg.apiKey.trim() !== '') {
+          envPatch.TTS_API_KEY = ttsCfg.apiKey.trim();
+        } else if (ttsCfg.clearApiKey === true) {
+          envPatch.TTS_API_KEY = '';
+        }
+      }
+
+      try {
+        if (Object.keys(envPatch).length > 0) {
+          updateEnvFile(envPatch);
+        }
+      } catch (err) {
+        const errMsg = err?.message || '写入 .env 配置失败';
+        broadcastSseEvent('error', {
+          ts: Date.now(),
+          source: 'settings',
+          action: 'update_settings',
+          code: 'CONFIG_SAVE_FAILED',
+          reason: errMsg,
+          error: errMsg,
+          status: 500,
+        });
+        res.writeHead(500);
+        res.end(
+          JSON.stringify({
+            ok: false,
+            configSaved: false,
+            hotReloaded: false,
+            error: errMsg,
+            reason: errMsg,
+            code: 'CONFIG_SAVE_FAILED',
+            state: null,
+          })
+        );
+        return;
+      }
+
+      // 热推送给运行中的 Bot（无需重启！）
+      const fwd = await forwardBotPost(
+        '/control',
+        {
           action: 'update_settings',
           settings: {
             proactiveIntervalMs: body.proactiveIntervalMs,
@@ -961,157 +1383,415 @@ const server = http.createServer(async (req, res) => {
             ttsConfig: ttsCfg,
             envPatch,
           },
-        }),
-      },
-      2500
-    );
+        },
+        2500
+      );
 
-    res.writeHead(200);
-    res.end(
-      JSON.stringify({
-        ok: true,
-        hotReloaded: Boolean(botRes?.ok),
-        config: buildPublicConfig(loadFreshEnv()),
-      })
-    );
-    return;
-  }
-
-  if (req.method === 'POST' && urlPath === '/api/skin_mode') {
-    const body = await readBody(req);
-    let variant = String(body?.variant || '').trim().toLowerCase();
-    if (!['kimono', 'starry_dress', 'vanilla'].includes(variant)) {
-      variant = body?.enabled ? 'kimono' : 'vanilla';
-    }
-    const enabled = variant !== 'vanilla';
-    updateEnvFile({
-      CPM_3D_SKIN_ENABLED: enabled ? 'true' : 'false',
-      CPM_SKIN_VARIANT: variant,
-    });
-    const fwd = await forwardBotPost('/skin/mode', { enabled, variant }, 6000);
-    const msgMap = {
-      kimono: '已切换为【3D 星空和服】猫娘皮肤（在线时已实时推送至游戏内显示）',
-      starry_dress: '已切换为【3D 设定星空裙】猫娘皮肤（在线时已实时推送至游戏内显示）',
-      vanilla: '已回退为【原版 2D Slim】猫娘皮肤（在线时已实时还原为 2D 皮肤）',
-    };
-    res.writeHead(200);
-    res.end(
-      JSON.stringify({
-        ok: true,
-        cpm3dSkinEnabled: enabled,
-        cpmSkinVariant: variant,
-        appliedLive: Boolean(fwd.reachable && fwd.data?.ok),
-        message: msgMap[variant],
-      })
-    );
-    return;
-  }
-
-  if (req.method === 'GET' && urlPath === '/api/version_check') {
-    const force = urlObj.searchParams.get('force') === '1';
-    const info = await checkGithubVersion(force);
-    res.writeHead(200);
-    res.end(JSON.stringify(info));
-    return;
-  }
-
-  if (req.method === 'POST' && urlPath === '/api/control') {
-    const body = await readBody(req);
-
-    if (body.action === 'start_stack') {
-      runPsScriptDetached(path.join(PROJECT_ROOT, 'launch_everything.ps1'));
-      res.writeHead(200);
-      res.end(JSON.stringify({ ok: true, message: '已触发一键启动私服 + Gatekeeper + 猫猫 Bot！' }));
-      return;
-    }
-
-    if (body.action === 'shutdown_status') {
-      res.writeHead(200);
-      res.end(JSON.stringify({ stage: shutdownStage }));
-      return;
-    }
-    if (body.action === 'stop_stack') {
-      const exitPanel = body.exitPanel !== false;
-      const stopRes = await stopStackSafely();
-      res.writeHead(stopRes.ok ? 200 : 503);
-      res.end(JSON.stringify({ ...stopRes, exitingPanel: stopRes.ok && exitPanel }));
-      if (stopRes.ok && exitPanel) {
-        setTimeout(() => {
-          try {
-            server.close(() => process.exit(0));
-          } catch {}
-          setTimeout(() => process.exit(0), 600);
-        }, 1200);
+      const hotReloaded = Boolean(fwd.reachable && fwd.status < 400 && fwd.data?.ok);
+      let hotReloadReason = null;
+      let hotReloadCode = 'HOT_RELOADED';
+      if (!hotReloaded) {
+        const normalized = normalizeBridgeFailure(fwd, '热推送配置到运行中 Bot 失败');
+        hotReloadReason = normalized.body.error;
+        hotReloadCode = normalized.body.code;
       }
-      return;
-    }
 
-    if (body.action === 'test_provider' && body.provider) {
-      loadFreshEnv();
-      const result = await testProviderConnection(body.provider, body.overrides || {});
+      triggerSseSync();
       res.writeHead(200);
-      res.end(JSON.stringify(result));
+      res.end(
+        JSON.stringify({
+          ok: true,
+          configSaved: true,
+          hotReloaded,
+          reason: hotReloadReason,
+          error: hotReloaded ? null : hotReloadReason,
+          code: hotReloadCode,
+          config: buildPublicConfig(loadFreshEnv()),
+          state: fwd.data?.state ?? null,
+        })
+      );
       return;
     }
 
-    const proxyToBot = async (endpoint, payload, timeoutMs) => {
-      const fwd = await forwardBotPost(endpoint, payload, timeoutMs);
+    // AUD-26: 明确区分配置已保存 (configSaved) 与游戏内已生效 (appliedInGame)
+    if (req.method === 'POST' && urlPath === '/api/skin_mode') {
+      const body = await readBody(req);
+      let variant = String(body?.variant || '').trim().toLowerCase();
+      if (!['kimono', 'starry_dress', 'vanilla'].includes(variant)) {
+        variant = body?.enabled ? 'kimono' : 'vanilla';
+      }
+      const enabled = variant !== 'vanilla';
+      const labelMap = {
+        kimono: '【3D 星空和服】猫娘皮肤',
+        starry_dress: '【3D 设定星空裙】猫娘皮肤',
+        vanilla: '【原版 2D Slim】猫娘皮肤',
+      };
+      const skinLabel = labelMap[variant];
+
+      try {
+        updateEnvFile({
+          CPM_3D_SKIN_ENABLED: enabled ? 'true' : 'false',
+          CPM_SKIN_VARIANT: variant,
+        });
+      } catch (err) {
+        const errMsg = err?.message || '写入 .env 皮肤配置失败';
+        broadcastSseEvent('error', {
+          ts: Date.now(),
+          source: 'skin',
+          action: 'skin_mode',
+          code: 'CONFIG_SAVE_FAILED',
+          reason: errMsg,
+          error: errMsg,
+          status: 500,
+        });
+        res.writeHead(500);
+        res.end(
+          JSON.stringify({
+            ok: false,
+            configSaved: false,
+            appliedInGame: false,
+            appliedLive: false,
+            cpm3dSkinEnabled: enabled,
+            cpmSkinVariant: variant,
+            code: 'CONFIG_SAVE_FAILED',
+            reason: errMsg,
+            error: errMsg,
+            message: `皮肤配置保存失败：${errMsg}`,
+          })
+        );
+        return;
+      }
+
+      const fwd = await forwardBotPost('/skin/mode', { enabled, variant }, 6000);
+      let appliedInGame = false;
+      let code = 'APPLIED_IN_GAME';
+      let reason = null;
+      const liveCommand = fwd.data?.liveCommand ?? null;
+
       if (!fwd.reachable) {
-        res.writeHead(503);
-        res.end(JSON.stringify({ ok: false, error: '猫猫 Bot 当前未在线，请先点击「一键启动全部」' }));
+        appliedInGame = false;
+        code = fwd.timeout ? 'BRIDGE_TIMEOUT' : 'BRIDGE_UNREACHABLE';
+        reason = fwd.timeout
+          ? `Bot 控制桥响应超时（${fwd.error || 'timeout'}）`
+          : '猫猫 Bot 未运行或控制桥不可达';
+      } else if (fwd.status >= 400 || fwd.data?.ok === false) {
+        appliedInGame = false;
+        code = inferErrorCode(fwd.data, fwd.status) || 'CPM_SKIN_SWITCH_FAILED';
+        reason = String(fwd.data?.error || fwd.data?.reason || fwd.data?.message || `CPM 皮肤切换失败 (HTTP ${fwd.status})`);
+      } else if (fwd.data?.appliedInGame === false || (!fwd.data?.appliedInGame && !liveCommand)) {
+        appliedInGame = false;
+        code = fwd.data?.code || 'BOT_NOT_IN_GAME';
+        reason = String(
+          fwd.data?.reason ||
+          fwd.data?.error ||
+          'Bot 当前未连接游戏或处于休息离线状态，尚未发送游戏内换装指令'
+        );
+      } else {
+        appliedInGame = true;
+        code = 'APPLIED_IN_GAME';
+        reason = null;
+      }
+
+      const message = appliedInGame
+        ? `已保存配置并在游戏内实时应用${skinLabel}`
+        : `已将${skinLabel}保存至 .env，但尚未在游戏内生效：${reason}`;
+
+      if (!appliedInGame) {
+        broadcastSseEvent('error', {
+          ts: Date.now(),
+          source: 'skin',
+          action: 'skin_mode',
+          code,
+          reason,
+          error: message,
+          status: fwd.reachable ? (fwd.status >= 400 ? fwd.status : 409) : fwd.status,
+        });
+      }
+      triggerSseSync();
+
+      res.writeHead(200);
+      res.end(
+        JSON.stringify({
+          ok: appliedInGame,
+          configSaved: true,
+          appliedInGame,
+          appliedLive: appliedInGame,
+          cpm3dSkinEnabled: enabled,
+          cpmSkinVariant: variant,
+          liveCommand,
+          code,
+          reason,
+          error: appliedInGame ? null : reason,
+          bridgeReachable: fwd.reachable,
+          bridgeStatus: fwd.status,
+          bridgeResponse: fwd.data,
+          message,
+        })
+      );
+      return;
+    }
+
+    if (req.method === 'GET' && urlPath === '/api/version_check') {
+      const force = urlObj.searchParams.get('force') === '1';
+      const info = await checkGithubVersion(force);
+      res.writeHead(200);
+      res.end(JSON.stringify(info));
+      return;
+    }
+
+    // AUD-27: 准确透传动作结果、业务拒绝与控制桥错误，不把失败伪装为 ok: true
+    if (req.method === 'POST' && urlPath === '/api/control') {
+      const body = await readBody(req);
+
+      if (body.action === 'start_stack') {
+        try {
+          runPsScriptDetached(path.join(PROJECT_ROOT, 'launch_everything.ps1'));
+          res.writeHead(200);
+          res.end(JSON.stringify({ ok: true, message: '已触发一键启动私服 + Gatekeeper + 猫猫 Bot！' }));
+        } catch (err) {
+          const errMsg = err?.message || '启动脚本触发失败';
+          broadcastSseEvent('error', {
+            ts: Date.now(),
+            source: 'control',
+            action: 'start_stack',
+            code: 'START_STACK_FAILED',
+            reason: errMsg,
+            error: errMsg,
+            status: 500,
+          });
+          res.writeHead(500);
+          res.end(JSON.stringify({ ok: false, error: errMsg, reason: errMsg, code: 'START_STACK_FAILED', state: null }));
+        }
         return;
       }
-      res.writeHead(fwd.status);
-      res.end(JSON.stringify(fwd.data));
-    };
 
-    if (body.action === 'wand_action') {
-      const wand = body.wandPayload;
-      if (!['give_wand', 'pause_resume_build', 'cancel_build', 'status', 'gift_food'].includes(wand?.action)) {
-        res.writeHead(400);
-        res.end(JSON.stringify({ ok: false, message: '请在游戏内持权杖预览并确认。' }));
+      if (body.action === 'shutdown_status') {
+        res.writeHead(200);
+        res.end(JSON.stringify({ ok: true, stage: shutdownStage }));
         return;
       }
-      await proxyToBot('/wand/action', wand, 10000);
-      return;
-    }
-    if (body.action === 'voice_test') {
-      await proxyToBot('/voice/test', body.voicePayload || body, 28000);
-      return;
-    }
-    if (body.action === 'vision_capture') {
-      await proxyToBot('/vision/capture', body.visionPayload || body, 28000);
+
+      if (body.action === 'stop_stack') {
+        const exitPanel = body.exitPanel !== false;
+        const stopRes = await stopStackSafely();
+        if (!stopRes.ok) {
+          const reason = stopRes.message || '关服未确认';
+          broadcastSseEvent('error', {
+            ts: Date.now(),
+            source: 'control',
+            action: 'stop_stack',
+            code: 'STOP_STACK_FAILED',
+            reason,
+            error: reason,
+            status: 503,
+          });
+          res.writeHead(503);
+          res.end(
+            JSON.stringify({
+              ...stopRes,
+              ok: false,
+              error: reason,
+              reason,
+              code: 'STOP_STACK_FAILED',
+              state: null,
+              exitingPanel: false,
+            })
+          );
+          return;
+        }
+        res.writeHead(200);
+        res.end(JSON.stringify({ ...stopRes, exitingPanel: exitPanel }));
+        if (exitPanel) {
+          setTimeout(() => {
+            closeAllSseClients();
+            try {
+              serverRef?.close(() => process.exit(0));
+            } catch {}
+            setTimeout(() => process.exit(0), 600);
+          }, 1200);
+        }
+        return;
+      }
+
+      if (body.action === 'test_provider' && body.provider) {
+        loadFreshEnv();
+        const result = await testProviderConnection(body.provider, body.overrides || {});
+        if (!result?.ok) {
+          const errMsg = result?.error || '模型连通性测试失败';
+          const status = 502;
+          broadcastSseEvent('error', {
+            ts: Date.now(),
+            source: 'provider',
+            action: 'test_provider',
+            code: result?.code || 'PROVIDER_TEST_FAILED',
+            reason: result?.reason || errMsg,
+            error: errMsg,
+            status,
+          });
+          res.writeHead(status);
+          res.end(
+            JSON.stringify({
+              ...result,
+              ok: false,
+              error: errMsg,
+              reason: result?.reason || errMsg,
+              code: result?.code || 'PROVIDER_TEST_FAILED',
+              state: null,
+            })
+          );
+          return;
+        }
+        res.writeHead(200);
+        res.end(JSON.stringify(result));
+        return;
+      }
+
+      const proxyToBot = async (endpoint, payload, timeoutMs, actionName) => {
+        const fwd = await forwardBotPost(endpoint, payload, timeoutMs);
+        if (!fwd.reachable || fwd.status >= 400 || fwd.data?.ok === false) {
+          const failed = normalizeBridgeFailure(fwd, '操作未能执行');
+          broadcastSseEvent('error', {
+            ts: Date.now(),
+            source: 'control',
+            action: actionName || body.action || endpoint,
+            code: failed.body.code,
+            reason: failed.body.reason,
+            error: failed.body.error,
+            status: failed.status,
+          });
+          res.writeHead(failed.status);
+          res.end(JSON.stringify(failed.body));
+          return;
+        }
+
+        // bot/src/index.js 的 pause_at_home / resume / quick_cmd 在 Bot 离线时会静默返回 { ok: true, state: { connected: false } }
+        if (
+          endpoint === '/control' &&
+          ['pause_at_home', 'resume', 'quick_cmd'].includes(payload?.action) &&
+          fwd.data?.state &&
+          fwd.data.state.connected === false
+        ) {
+          const errMsg = '猫猫 Bot 当前未连接游戏（离线或休息中），指令未执行';
+          const failBody = {
+            ok: false,
+            error: errMsg,
+            reason: 'bot_disconnected',
+            code: 'BOT_NOT_CONNECTED',
+            state: fwd.data.state,
+          };
+          broadcastSseEvent('error', {
+            ts: Date.now(),
+            source: 'control',
+            action: actionName || payload.action,
+            code: failBody.code,
+            reason: failBody.reason,
+            error: failBody.error,
+            status: 503,
+          });
+          res.writeHead(503);
+          res.end(JSON.stringify(failBody));
+          return;
+        }
+
+        triggerSseSync();
+        res.writeHead(fwd.status || 200);
+        res.end(JSON.stringify(fwd.data));
+      };
+
+      if (body.action === 'wand_action') {
+        const wand = body.wandPayload;
+        if (!['give_wand', 'pause_resume_build', 'cancel_build', 'status', 'gift_food'].includes(wand?.action)) {
+          const errMsg = '请在游戏内持权杖预览并确认。';
+          res.writeHead(400);
+          res.end(
+            JSON.stringify({
+              ok: false,
+              error: errMsg,
+              reason: 'invalid_wand_action',
+              code: 'INVALID_WAND_ACTION',
+              message: errMsg,
+              state: null,
+            })
+          );
+          return;
+        }
+        await proxyToBot('/wand/action', wand, 10000, `wand:${wand.action}`);
+        return;
+      }
+      if (body.action === 'voice_test') {
+        await proxyToBot('/voice/test', body.voicePayload || body, 28000, 'voice_test');
+        return;
+      }
+      if (body.action === 'vision_capture') {
+        await proxyToBot('/vision/capture', body.visionPayload || body, 28000, 'vision_capture');
+        return;
+      }
+
+      const ctrlTimeout = body.action === 'panel_chat' ? 25000 : 8000;
+      const actionLabel = body.action === 'quick_cmd' && body.command ? `quick_cmd:${body.command}` : body.action;
+      await proxyToBot('/control', body, ctrlTimeout, actionLabel);
       return;
     }
 
-    const ctrlTimeout = body.action === 'panel_chat' ? 25000 : 8000;
-    await proxyToBot('/control', body, ctrlTimeout);
-    return;
-  }
-
-  res.writeHead(404);
-  res.end(JSON.stringify({ ok: false, error: 'Not found' }));
+    res.writeHead(404);
+    res.end(JSON.stringify({ ok: false, error: 'Not found', reason: 'not_found', code: 'NOT_FOUND' }));
   } catch (err) {
     console.error('[Panel] 请求处理异常:', err);
     if (!res.headersSent) {
       const status = Number.isInteger(err?.statusCode) ? err.statusCode : 500;
+      const errMsg = err?.message || 'Internal Server Error';
       res.writeHead(status, { 'Content-Type': 'application/json; charset=utf-8' });
-      res.end(JSON.stringify({ ok: false, error: err?.message || 'Internal Server Error' }));
+      res.end(JSON.stringify({ ok: false, error: errMsg, reason: errMsg, code: 'INTERNAL_ERROR', state: null }));
     } else {
       try { res.end(); } catch {}
     }
   }
-});
+}
 
-server.on('error', (err) => {
-  if (err.code === 'EADDRINUSE') {
-    console.log(`[Panel] GeminiCat 控制面板已在运行: http://127.0.0.1:${PANEL_PORT}`);
-    process.exit(0);
+export function createPanelServer() {
+  const srv = http.createServer((req, res) => {
+    handlePanelRequest(req, res, srv);
+  });
+  srv.on('close', () => {
+    closeAllSseClients();
+  });
+  return srv;
+}
+
+export const server = createPanelServer();
+
+const isMainModule = (() => {
+  if (!process.argv[1]) return false;
+  try {
+    return fs.realpathSync(process.argv[1]) === fs.realpathSync(__filename);
+  } catch {
+    return path.resolve(process.argv[1]) === path.resolve(__filename);
   }
-  console.error('[Panel] 启动异常:', err);
-  process.exit(1);
-});
+})();
 
-server.listen(PANEL_PORT, '127.0.0.1', () => {
-  console.log(`[Panel] GeminiCat 控制面板已就绪: http://127.0.0.1:${PANEL_PORT}`);
-});
+if (isMainModule) {
+  server.on('error', (err) => {
+    if (err.code === 'EADDRINUSE') {
+      console.log(`[Panel] GeminiCat 控制面板已在运行: http://127.0.0.1:${PANEL_PORT}`);
+      process.exit(0);
+    }
+    console.error('[Panel] 启动异常:', err);
+    process.exit(1);
+  });
+
+  for (const sig of ['SIGINT', 'SIGTERM']) {
+    process.on(sig, () => {
+      closeAllSseClients();
+      try {
+        server.close(() => process.exit(0));
+      } catch {
+        process.exit(0);
+      }
+      setTimeout(() => process.exit(0), 500).unref?.();
+    });
+  }
+
+  server.listen(PANEL_PORT, '127.0.0.1', () => {
+    console.log(`[Panel] GeminiCat 控制面板已就绪: http://127.0.0.1:${PANEL_PORT}`);
+  });
+}

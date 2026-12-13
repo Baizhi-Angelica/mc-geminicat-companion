@@ -105,6 +105,7 @@ import java.nio.file.StandardCopyOption;
 import java.time.Duration;
 import java.time.Instant;
 import java.util.ArrayList;
+import java.util.Collections;
 import java.util.EnumMap;
 import java.util.HashSet;
 import java.util.LinkedHashMap;
@@ -115,6 +116,7 @@ import java.util.Set;
 import java.util.UUID;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ThreadLocalRandom;
+import java.util.concurrent.atomic.AtomicBoolean;
 
 public final class GeminiVillageWandPlugin extends JavaPlugin implements Listener {
 
@@ -200,7 +202,7 @@ public final class GeminiVillageWandPlugin extends JavaPlugin implements Listene
     private final Map<UUID, TextDisplay> activeEmoteDisplays = new ConcurrentHashMap<>();
     private final Map<UUID, BukkitTask> activeEmoteTasks = new ConcurrentHashMap<>();
     private final Map<UUID, String> activeEmoteIds = new ConcurrentHashMap<>();
-    private final Map<UUID, Long> activeOfferFoodUntil = new ConcurrentHashMap<>();
+    private final Map<UUID, OfferFoodState> activeOfferFoods = new ConcurrentHashMap<>();
     private final Set<UUID> claimOfferInFlight = ConcurrentHashMap.newKeySet();
     private final Map<UUID, Long> maidInteractCooldowns = new ConcurrentHashMap<>();
     private int creeperPathTickCounter = 0;
@@ -322,7 +324,7 @@ public final class GeminiVillageWandPlugin extends JavaPlugin implements Listene
         }
         activeEmoteDisplays.clear();
         activeEmoteIds.clear();
-        activeOfferFoodUntil.clear();
+        activeOfferFoods.clear();
         claimOfferInFlight.clear();
         demolishModePlayers.clear();
         playerGuiLayouts.clear();
@@ -395,12 +397,19 @@ public final class GeminiVillageWandPlugin extends JavaPlugin implements Listene
         }
         String emoteId = args[1].toLowerCase(Locale.ROOT).trim();
         int durationTicks = 55;
+        String intendedRecipient = "";
         if (args.length >= 3) {
             try {
                 durationTicks = Math.max(20, Math.min(260, Integer.parseInt(args[2])));
             } catch (NumberFormatException ignored) {
                 durationTicks = 55;
+                if ("offer_food".equals(emoteId) && args.length == 3) {
+                    intendedRecipient = args[2].trim();
+                }
             }
+        }
+        if ("offer_food".equals(emoteId) && args.length >= 4) {
+            intendedRecipient = args[3].trim();
         }
 
         String bubbleText;
@@ -442,7 +451,9 @@ public final class GeminiVillageWandPlugin extends JavaPlugin implements Listene
                 particleCount = 8;
             }
             case "offer_food" -> {
-                bubbleText = "§6🍰 §d双手奉上~ 右键领取喵 ♡";
+                bubbleText = intendedRecipient.isEmpty()
+                        ? "§6🍰 §d双手奉上~ 右键领取喵 ♡"
+                        : ("§6🍰 §d双手奉上给 §e" + intendedRecipient + " §d~ 右键领取喵 ♡");
                 particle = Particle.HEART;
                 particleCount = 10;
             }
@@ -511,12 +522,21 @@ public final class GeminiVillageWandPlugin extends JavaPlugin implements Listene
         if (prevDisplay != null && prevDisplay.isValid()) {
             prevDisplay.remove();
         }
-        activeEmoteIds.put(uid, emoteId);
-        final long offerUntilMs = "offer_food".equals(emoteId)
-                ? (System.currentTimeMillis() + durationTicks * 50L)
-                : 0L;
-        if ("offer_food".equals(emoteId)) {
-            activeOfferFoodUntil.put(uid, offerUntilMs);
+        String prevEmoteId = activeEmoteIds.put(uid, emoteId);
+        boolean hasCpmPre = Bukkit.getPluginCommand("cpm") != null || findCpmPlugin() != null;
+        if (hasCpmPre && prevEmoteId != null && !prevEmoteId.equals(emoteId)) {
+            try {
+                Bukkit.dispatchCommand(Bukkit.getConsoleSender(), "cpm animate " + target.getName() + " " + prevEmoteId + " 0");
+            } catch (Exception ignored) {
+            }
+        }
+        final OfferFoodState offerState = "offer_food".equals(emoteId)
+                ? new OfferFoodState(System.currentTimeMillis() + durationTicks * 50L, intendedRecipient, new AtomicBoolean(false))
+                : null;
+        if (offerState != null) {
+            activeOfferFoods.put(uid, offerState);
+        } else {
+            activeOfferFoods.remove(uid);
         }
 
         Location spawnLoc = target.getLocation().add(0.0, 2.35, 0.0);
@@ -543,7 +563,7 @@ public final class GeminiVillageWandPlugin extends JavaPlugin implements Listene
         boolean hasCpm = Bukkit.getPluginCommand("cpm") != null || findCpmPlugin() != null;
         if (hasCpm) {
             try {
-                Bukkit.dispatchCommand(Bukkit.getConsoleSender(), "cpm animate " + target.getName() + " " + emoteId);
+                Bukkit.dispatchCommand(Bukkit.getConsoleSender(), "cpm animate " + target.getName() + " " + emoteId + " 1");
             } catch (Exception ignored) {
                 // ignore if CPM animation name not yet loaded
             }
@@ -566,15 +586,21 @@ public final class GeminiVillageWandPlugin extends JavaPlugin implements Listene
                         activeEmoteTasks.remove(uid, taskRef[0]);
                     }
                     activeEmoteIds.remove(uid, emoteId);
-                    if ("offer_food".equals(emoteId)) {
-                        activeOfferFoodUntil.remove(uid, offerUntilMs);
+                    if (offerState != null) {
+                        activeOfferFoods.remove(uid, offerState);
+                    }
+                    if (hasCpm && target.isOnline()) {
+                        try {
+                            Bukkit.dispatchCommand(Bukkit.getConsoleSender(), "cpm animate " + target.getName() + " " + emoteId + " 0");
+                        } catch (Exception ignored) {
+                        }
                     }
                     cancel();
                     return;
                 }
-                if ("offer_food".equals(emoteId) && hasCpm && step > 0 && step % 28 == 0 && step < maxSteps - 4) {
+                if ("offer_food".equals(emoteId) && hasCpm && step > 0 && step % 22 == 0 && step < maxSteps - 4) {
                     try {
-                        Bukkit.dispatchCommand(Bukkit.getConsoleSender(), "cpm animate " + target.getName() + " offer_food");
+                        Bukkit.dispatchCommand(Bukkit.getConsoleSender(), "cpm animate " + target.getName() + " offer_food 1");
                     } catch (Exception ignored) {
                     }
                     target.getWorld().spawnParticle(
@@ -1006,18 +1032,31 @@ public final class GeminiVillageWandPlugin extends JavaPlugin implements Listene
         final UUID playerUid = player.getUniqueId();
         final String playerName = player.getName();
         final String botName = targetBot.getName();
-        Long offerUntil = activeOfferFoodUntil.get(botUid);
-        if (offerUntil != null && now > offerUntil) {
-            activeOfferFoodUntil.remove(botUid, offerUntil);
-            offerUntil = null;
+        OfferFoodState offer = activeOfferFoods.get(botUid);
+        if (offer != null && now > offer.expiresAtMs()) {
+            activeOfferFoods.remove(botUid, offer);
+            offer = null;
         }
-        if (offerUntil != null && now <= offerUntil && !player.isSneaking()) {
+        if (offer != null && now <= offer.expiresAtMs() && !player.isSneaking()) {
             event.setCancelled(true);
-            if (!claimOfferInFlight.add(botUid)) {
+            String reservedFor = offer.intendedRecipient();
+            if (reservedFor != null && !reservedFor.isEmpty() && !reservedFor.equalsIgnoreCase(playerName)) {
+                player.playSound(player.getLocation(), Sound.ENTITY_VILLAGER_NO, 0.7f, 1.0f);
+                player.sendActionBar("§c✖ 这份美食是给 §e" + reservedFor + " §c准备的，不能代领哦~");
+                player.sendMessage("§6[投喂领取] §c领取失败：这份美食是专门给 §e" + reservedFor + " §c准备的，请等待对方领取。");
+                return;
+            }
+            if (offer.claimed().get() || !claimOfferInFlight.add(botUid)) {
+                player.sendActionBar("§e⌛ 这份美食正在领取或已被领走啦~");
+                return;
+            }
+            if (!offer.claimed().compareAndSet(false, true)) {
+                claimOfferInFlight.remove(botUid);
+                player.sendActionBar("§e⌛ 这份美食已经被领走啦~");
                 return;
             }
             maidInteractCooldowns.put(playerUid, now);
-            claimOfferFromBotAsync(playerUid, playerName, botUid, botName);
+            claimOfferFromBotAsync(playerUid, playerName, botUid, botName, offer);
             return;
         }
 
@@ -1155,38 +1194,75 @@ public final class GeminiVillageWandPlugin extends JavaPlugin implements Listene
         });
     }
 
-    private static boolean isClaimedResponse(String body) {
+    private record OfferFoodState(long expiresAtMs, String intendedRecipient, AtomicBoolean claimed) {
+    }
+
+    private record ClaimOfferResponse(boolean claimed, String reason, String intendedRecipient, String message) {
+    }
+
+    private static ClaimOfferResponse parseClaimOfferResponse(String body, int statusCode) {
+        if (statusCode < 200 || statusCode >= 300) {
+            return new ClaimOfferResponse(false, "http_" + statusCode, "", "");
+        }
         if (body == null || body.isBlank()) {
-            return false;
+            return new ClaimOfferResponse(false, "empty_response", "", "");
         }
         try {
             JsonElement el = JsonParser.parseString(body);
             if (el.isJsonObject()) {
                 JsonObject obj = el.getAsJsonObject();
+                boolean claimed = false;
                 if (obj.has("claimed") && !obj.get("claimed").isJsonNull()) {
                     JsonElement claimedEl = obj.get("claimed");
                     if (claimedEl.isJsonPrimitive()) {
-                        if (claimedEl.getAsJsonPrimitive().isBoolean()) {
-                            return claimedEl.getAsBoolean();
-                        }
-                        return "true".equalsIgnoreCase(claimedEl.getAsString().trim());
+                        claimed = claimedEl.getAsJsonPrimitive().isBoolean()
+                                ? claimedEl.getAsBoolean()
+                                : "true".equalsIgnoreCase(claimedEl.getAsString().trim());
                     }
                 }
+                String reason = hasNonNull(obj, "reason") ? obj.get("reason").getAsString().trim() : "";
+                String intended = "";
+                if (hasNonNull(obj, "intendedRecipient")) {
+                    intended = obj.get("intendedRecipient").getAsString().trim();
+                } else if (hasNonNull(obj, "owner")) {
+                    intended = obj.get("owner").getAsString().trim();
+                } else if (hasNonNull(obj, "target")) {
+                    intended = obj.get("target").getAsString().trim();
+                }
+                String msg = hasNonNull(obj, "message")
+                        ? obj.get("message").getAsString().trim()
+                        : (hasNonNull(obj, "error") ? obj.get("error").getAsString().trim() : "");
+                if (!claimed && reason.isEmpty()) {
+                    reason = "not_claimed";
+                }
+                return new ClaimOfferResponse(claimed, reason, intended, msg);
             }
         } catch (Exception ignored) {
         }
         String compact = body.replaceAll("\\s+", "").toLowerCase(Locale.ROOT);
-        return compact.contains("\"claimed\":true");
+        boolean claimed = compact.contains("\"claimed\":true");
+        return new ClaimOfferResponse(claimed, claimed ? "ok" : "invalid_response", "", "");
     }
 
-    private void claimOfferFromBotAsync(UUID playerUid, String playerName, UUID botUid, String botName) {
+    private static boolean isWrongRecipientReason(String reason) {
+        if (reason == null || reason.isBlank()) {
+            return false;
+        }
+        String r = reason.trim().toLowerCase(Locale.ROOT);
+        return "wrong_recipient".equals(r)
+                || "not_recipient".equals(r)
+                || "reserved".equals(r)
+                || "owner_mismatch".equals(r);
+    }
+
+    private void claimOfferFromBotAsync(UUID playerUid, String playerName, UUID botUid, String botName, OfferFoodState offer) {
         JsonObject payload = new JsonObject();
         payload.addProperty("kind", "claim_offer");
         payload.addProperty("player", playerName != null ? playerName : "");
         payload.addProperty("itemName", "");
         payload.addProperty("alcoholic", false);
         Bukkit.getScheduler().runTaskAsynchronously(this, () -> {
-            boolean claimed = false;
+            ClaimOfferResponse result;
             try {
                 HttpRequest req = HttpRequest.newBuilder()
                         .uri(URI.create(botBaseUrl + "/maid/interaction"))
@@ -1195,49 +1271,101 @@ public final class GeminiVillageWandPlugin extends JavaPlugin implements Listene
                         .POST(HttpRequest.BodyPublishers.ofString(gson.toJson(payload), StandardCharsets.UTF_8))
                         .build();
                 HttpResponse<String> resp = httpClient.send(req, HttpResponse.BodyHandlers.ofString(StandardCharsets.UTF_8));
-                if (resp != null && resp.statusCode() >= 200 && resp.statusCode() < 300) {
-                    claimed = isClaimedResponse(resp.body());
-                }
-            } catch (Exception ignored) {
-                claimed = false;
+                result = resp != null
+                        ? parseClaimOfferResponse(resp.body(), resp.statusCode())
+                        : new ClaimOfferResponse(false, "network_error", "", "");
+            } catch (Exception ex) {
+                result = new ClaimOfferResponse(false, "network_error", "", ex.getMessage() != null ? ex.getMessage() : "");
             }
             if (!isEnabled()) {
                 claimOfferInFlight.remove(botUid);
                 return;
             }
-            final boolean wasClaimed = claimed;
+            final ClaimOfferResponse finalResult = result;
             try {
                 Bukkit.getScheduler().runTask(this, () -> {
                     claimOfferInFlight.remove(botUid);
-                    activeOfferFoodUntil.remove(botUid);
-                    if (!isEnabled() || !wasClaimed) {
+                    if (!isEnabled()) {
                         return;
-                    }
-                    if ("offer_food".equals(activeEmoteIds.get(botUid))) {
-                        activeEmoteIds.remove(botUid, "offer_food");
-                        BukkitTask prevTask = activeEmoteTasks.remove(botUid);
-                        if (prevTask != null) {
-                            prevTask.cancel();
-                        }
-                        TextDisplay prevDisplay = activeEmoteDisplays.remove(botUid);
-                        if (prevDisplay != null && prevDisplay.isValid()) {
-                            prevDisplay.remove();
-                        }
                     }
                     Player onlinePlayer = Bukkit.getPlayer(playerUid);
                     Player onlineBot = Bukkit.getPlayer(botUid);
-                    if (onlineBot != null && onlineBot.isOnline()) {
-                        Location botLoc = onlineBot.getLocation();
-                        onlineBot.getWorld().spawnParticle(Particle.HEART, botLoc.clone().add(0.0, 2.0, 0.0), 8, 0.4, 0.25, 0.4, 0.02);
-                        onlineBot.getWorld().playSound(botLoc, Sound.ENTITY_CAT_PURREOW, 0.8f, 1.3f);
+
+                    if (finalResult.claimed()) {
+                        activeOfferFoods.remove(botUid, offer);
+                        if ("offer_food".equals(activeEmoteIds.get(botUid))) {
+                            activeEmoteIds.remove(botUid, "offer_food");
+                            BukkitTask prevTask = activeEmoteTasks.remove(botUid);
+                            if (prevTask != null) {
+                                prevTask.cancel();
+                            }
+                            TextDisplay prevDisplay = activeEmoteDisplays.remove(botUid);
+                            if (prevDisplay != null && prevDisplay.isValid()) {
+                                prevDisplay.remove();
+                            }
+                        }
+                        if (onlineBot != null && onlineBot.isOnline()) {
+                            Location botLoc = onlineBot.getLocation();
+                            onlineBot.getWorld().spawnParticle(Particle.HEART, botLoc.clone().add(0.0, 2.0, 0.0), 8, 0.4, 0.25, 0.4, 0.02);
+                            onlineBot.getWorld().playSound(botLoc, Sound.ENTITY_CAT_PURREOW, 0.8f, 1.3f);
+                        }
+                        if (onlinePlayer != null && onlinePlayer.isOnline()) {
+                            onlinePlayer.getWorld().playSound(onlinePlayer.getLocation(), Sound.ENTITY_ITEM_PICKUP, 0.7f, 1.15f);
+                            onlinePlayer.sendActionBar("§d♡ 接过了 " + botName + " 双手奉上的美味~");
+                        }
+                        return;
                     }
+
+                    // 领取失败分支：按失败原因决定是否保留待领取窗口，并给出明确反馈
+                    if (isWrongRecipientReason(finalResult.reason())) {
+                        // 非目标玩家点击：绝不消耗或清空领取窗口，恢复可领取状态供原目标领取
+                        if (System.currentTimeMillis() <= offer.expiresAtMs()) {
+                            offer.claimed().set(false);
+                        }
+                        String ownerName = !finalResult.intendedRecipient().isEmpty()
+                                ? finalResult.intendedRecipient()
+                                : offer.intendedRecipient();
+                        if (onlinePlayer != null && onlinePlayer.isOnline()) {
+                            onlinePlayer.playSound(onlinePlayer.getLocation(), Sound.ENTITY_VILLAGER_NO, 0.7f, 1.0f);
+                            if (ownerName != null && !ownerName.isEmpty()) {
+                                onlinePlayer.sendActionBar("§c✖ 这份美食是给 §e" + ownerName + " §c准备的，不能代领哦~");
+                                onlinePlayer.sendMessage("§6[投喂领取] §c领取失败：这份美食是专门给 §e" + ownerName + " §c准备的，请等待对方领取。");
+                            } else {
+                                onlinePlayer.sendActionBar("§c✖ 这份美食不是为你准备的，无法领取~");
+                                onlinePlayer.sendMessage("§6[投喂领取] §c领取失败：这份美食已指定给其他玩家。");
+                            }
+                        }
+                        return;
+                    }
+
+                    if ("network_error".equals(finalResult.reason()) || finalResult.reason().startsWith("http_")) {
+                        // 临时通信失败：若窗口未过期则允许目标玩家重试
+                        if (System.currentTimeMillis() <= offer.expiresAtMs()) {
+                            offer.claimed().set(false);
+                        } else {
+                            activeOfferFoods.remove(botUid, offer);
+                        }
+                        if (onlinePlayer != null && onlinePlayer.isOnline()) {
+                            onlinePlayer.playSound(onlinePlayer.getLocation(), Sound.ENTITY_VILLAGER_NO, 0.7f, 0.9f);
+                            onlinePlayer.sendActionBar("§c✖ 领取食物失败（与 " + botName + " 通信超时），请稍后再试~");
+                            onlinePlayer.sendMessage("§6[投喂领取] §c领取失败：与 " + botName + " 通信异常 (" + finalResult.reason() + ")，请稍后重试。");
+                        }
+                        return;
+                    }
+
+                    // 窗口已过期、已被领取或 Bot 端无待领取食物：清理本地状态并提示
+                    activeOfferFoods.remove(botUid, offer);
                     if (onlinePlayer != null && onlinePlayer.isOnline()) {
-                        onlinePlayer.getWorld().playSound(onlinePlayer.getLocation(), Sound.ENTITY_ITEM_PICKUP, 0.7f, 1.15f);
-                        onlinePlayer.sendActionBar("§d♡ 接过了 " + botName + " 双手奉上的美味~");
+                        onlinePlayer.playSound(onlinePlayer.getLocation(), Sound.ENTITY_VILLAGER_NO, 0.6f, 1.0f);
+                        onlinePlayer.sendActionBar("§e⌛ 食物领取窗口已结束或已被领走~");
+                        onlinePlayer.sendMessage("§6[投喂领取] §e领取失败：当前没有可领取的食物（窗口已过期或已被领取）。");
                     }
                 });
             } catch (Exception ignored) {
                 claimOfferInFlight.remove(botUid);
+                if (System.currentTimeMillis() <= offer.expiresAtMs()) {
+                    offer.claimed().set(false);
+                }
             }
         });
     }
@@ -1298,7 +1426,7 @@ public final class GeminiVillageWandPlugin extends JavaPlugin implements Listene
             emoteDisplay.remove();
         }
         activeEmoteIds.remove(uid);
-        activeOfferFoodUntil.remove(uid);
+        activeOfferFoods.remove(uid);
         claimOfferInFlight.remove(uid);
         demolishModePlayers.remove(uid);
         playerGuiLayouts.remove(uid);
@@ -2139,7 +2267,7 @@ public final class GeminiVillageWandPlugin extends JavaPlugin implements Listene
             }
             if (!completedDemolitions.remove(region.id(), operation)) return;
             protectedRegions.remove(region.id());
-            if (shopBuildings.remove(region.id()) != null) saveShopBuildings(true);
+            if (removeShopBuildingsForDemolishedRegion(region) > 0) saveShopBuildings(true);
             saveProtectedRegions(true);
             player.sendMessage("§a已拆除「" + region.name() + "」，名册与保护区已同步。");
         });
@@ -3265,8 +3393,12 @@ public final class GeminiVillageWandPlugin extends JavaPlugin implements Listene
             return true;
         }
         if ("remove".equals(sub) && args.length >= 2) {
-            ProtectedRegion removed = protectedRegions.remove(args[1].trim());
+            String targetId = args[1].trim();
+            ProtectedRegion removed = protectedRegions.remove(targetId);
             saveProtectedRegions();
+            if (shopBuildings.remove(targetId) != null) {
+                saveShopBuildings();
+            }
             sender.sendMessage(removed != null
                     ? "§6[村庄防爆保护] §a已移除保护区 " + args[1]
                     : "§6[村庄防爆保护] §c未找到保护区 " + args[1]);
@@ -3310,31 +3442,600 @@ public final class GeminiVillageWandPlugin extends JavaPlugin implements Listene
         return true;
     }
 
+    private enum ShopGoodKind {
+        MILL_GEAR,
+        MILL_FOOD,
+        MILL_BLOCK,
+        VANILLA,
+        NAMED_VANILLA
+    }
+
+    private enum ShopRestockMode {
+        PICK_EACH_RANDOM,
+        SPLIT_ACROSS_ALL,
+        PICK_ONE_STACK
+    }
+
+    private record ShopGoodSpec(
+            ShopGoodKind kind,
+            String registryId,
+            Material fallbackMaterial,
+            String customDisplayName,
+            List<String> customLore
+    ) {
+        static ShopGoodSpec gear(String gearId, Material fallbackMat, String fallbackName, List<String> fallbackLore) {
+            return new ShopGoodSpec(ShopGoodKind.MILL_GEAR, gearId, fallbackMat, fallbackName, fallbackLore);
+        }
+
+        static ShopGoodSpec food(String foodId, Material fallbackMat) {
+            return new ShopGoodSpec(ShopGoodKind.MILL_FOOD, foodId, fallbackMat, "", List.of());
+        }
+
+        static ShopGoodSpec block(String blockId, Material fallbackMat) {
+            return new ShopGoodSpec(ShopGoodKind.MILL_BLOCK, blockId, fallbackMat, "", List.of());
+        }
+
+        static ShopGoodSpec vanilla(Material mat) {
+            return new ShopGoodSpec(ShopGoodKind.VANILLA, "", mat, "", List.of());
+        }
+
+        static ShopGoodSpec namedVanilla(Material mat, String displayName, List<String> lore) {
+            return new ShopGoodSpec(ShopGoodKind.NAMED_VANILLA, "", mat, displayName, lore);
+        }
+    }
+
+    private record ShopProfile(
+            String blueprintId,
+            String culture,
+            String buildingType,
+            String rateDescription,
+            long restockIntervalMs,
+            int minItems,
+            int maxItems,
+            int maxStackPerSlot,
+            ShopRestockMode mode,
+            List<ShopGoodSpec> goods
+    ) {
+    }
+
+    private static final Map<String, ShopProfile> SHOP_PROFILES = buildShopProfiles();
+
+    private static void registerProfile(Map<String, ShopProfile> map, ShopProfile profile) {
+        map.put(profile.blueprintId().toLowerCase(Locale.ROOT), profile);
+    }
+
+    private static Map<String, ShopProfile> buildShopProfiles() {
+        Map<String, ShopProfile> map = new LinkedHashMap<>();
+        long hourly = SHOP_RESTOCK_INTERVAL_MS;
+
+        // ==================== 诺曼 (Norman) - 完整保留既有 16 座商铺行为 ====================
+        registerProfile(map, new ShopProfile(
+                "norman_forge", "norman", "forge",
+                "工具类 1-2个/小时 (千年村庄诺曼精锻斧/镐/铲/锄)",
+                hourly, 1, 2, 1, ShopRestockMode.PICK_EACH_RANDOM,
+                List.of(
+                        ShopGoodSpec.gear("norman_axe", Material.IRON_AXE, "§b⚒ 诺曼精锻战斧", List.of("§7诺曼铁匠工坊出品")),
+                        ShopGoodSpec.gear("norman_pickaxe", Material.IRON_PICKAXE, "§b⚒ 诺曼精锻矿镐", List.of("§7诺曼铁匠工坊出品")),
+                        ShopGoodSpec.gear("norman_shovel", Material.IRON_SHOVEL, "§b⚒ 诺曼工兵铁铲", List.of("§7诺曼铁匠工坊出品")),
+                        ShopGoodSpec.gear("norman_hoe", Material.IRON_HOE, "§b⚒ 诺曼精锻农锄", List.of("§7诺曼铁匠工坊出品"))
+                )
+        ));
+        registerProfile(map, new ShopProfile(
+                "norman_armoury", "norman", "armoury",
+                "装备类 1-2个/小时 (千年村庄诺曼骑士阔剑/3D锁甲套装)",
+                hourly, 1, 2, 1, ShopRestockMode.PICK_EACH_RANDOM,
+                List.of(
+                        ShopGoodSpec.gear("norman_sword", Material.IRON_SWORD, "§b⚔ 诺曼骑士阔剑", List.of("§7诺曼军械盔甲铺锻造")),
+                        ShopGoodSpec.gear("norman_helmet", Material.IRON_HELMET, "§b🛡 诺曼骑士头盔", List.of("§7诺曼军械盔甲铺锻造")),
+                        ShopGoodSpec.gear("norman_chestplate", Material.IRON_CHESTPLATE, "§b🛡 诺曼锁子胸甲", List.of("§7诺曼军械盔甲铺锻造")),
+                        ShopGoodSpec.gear("norman_leggings", Material.IRON_LEGGINGS, "§b🛡 诺曼骑士护腿", List.of("§7诺曼军械盔甲铺锻造")),
+                        ShopGoodSpec.gear("norman_boots", Material.IRON_BOOTS, "§b🛡 诺曼骑士战靴", List.of("§7诺曼军械盔甲铺锻造"))
+                )
+        ));
+        registerProfile(map, new ShopProfile(
+                "norman_bakery", "norman", "bakery",
+                "食物类 6-10个/小时 (诺曼烘烤面包)",
+                hourly, 6, 10, 64, ShopRestockMode.PICK_ONE_STACK,
+                List.of(ShopGoodSpec.namedVanilla(
+                        Material.BREAD, "§6🥖 诺曼石炉烘烤面包", List.of("§7诺曼面包房石炉现烤香麦面包", "§8每小时商铺补货产出")
+                ))
+        ));
+        registerProfile(map, new ShopProfile(
+                "norman_tavern", "norman", "tavern",
+                "食物类 6-10个/小时 (鲜酿苹果酒/卡尔瓦多斯)",
+                hourly, 6, 10, 16, ShopRestockMode.SPLIT_ACROSS_ALL,
+                List.of(
+                        ShopGoodSpec.food("cider", Material.APPLE),
+                        ShopGoodSpec.food("calva", Material.HONEY_BOTTLE)
+                )
+        ));
+        registerProfile(map, new ShopProfile(
+                "norman_cattlefarm", "norman", "cattlefarm",
+                "食物类 6-10个/小时 (诺曼慢炖牛肚/牛排)",
+                hourly, 6, 10, 32, ShopRestockMode.SPLIT_ACROSS_ALL,
+                List.of(
+                        ShopGoodSpec.food("tripes", Material.COOKED_BEEF),
+                        ShopGoodSpec.vanilla(Material.COOKED_BEEF)
+                )
+        ));
+        registerProfile(map, new ShopProfile(
+                "norman_pigfarm", "norman", "pigfarm",
+                "食物类 6-10个/小时 (诺曼传统煎血肠/猪排)",
+                hourly, 6, 10, 32, ShopRestockMode.SPLIT_ACROSS_ALL,
+                List.of(
+                        ShopGoodSpec.food("boudin", Material.COOKED_PORKCHOP),
+                        ShopGoodSpec.vanilla(Material.COOKED_PORKCHOP)
+                )
+        ));
+        registerProfile(map, new ShopProfile(
+                "norman_orchard", "norman", "orchard",
+                "食物类 6-10个/小时 (鲜酿苹果酒/苹果)",
+                hourly, 6, 10, 32, ShopRestockMode.SPLIT_ACROSS_ALL,
+                List.of(
+                        ShopGoodSpec.food("cider", Material.APPLE),
+                        ShopGoodSpec.vanilla(Material.APPLE)
+                )
+        ));
+        registerProfile(map, new ShopProfile(
+                "norman_farm", "norman", "farm",
+                "食物类 6-10个/小时 (面包/烤马铃薯/胡萝卜)",
+                hourly, 6, 10, 32, ShopRestockMode.SPLIT_ACROSS_ALL,
+                List.of(
+                        ShopGoodSpec.vanilla(Material.BREAD),
+                        ShopGoodSpec.vanilla(Material.BAKED_POTATO),
+                        ShopGoodSpec.vanilla(Material.CARROT)
+                )
+        ));
+        List<ShopGoodSpec> normanInnGoods = List.of(
+                ShopGoodSpec.food("tripes", Material.COOKED_BEEF),
+                ShopGoodSpec.food("boudin", Material.COOKED_PORKCHOP),
+                ShopGoodSpec.food("cider", Material.APPLE),
+                ShopGoodSpec.vanilla(Material.BREAD)
+        );
+        registerProfile(map, new ShopProfile(
+                "norman_inn", "norman", "inn",
+                "食物类 6-10个/小时 (慢炖牛肚/煎血肠/苹果酒)",
+                hourly, 6, 10, 32, ShopRestockMode.SPLIT_ACROSS_ALL, normanInnGoods
+        ));
+        registerProfile(map, new ShopProfile(
+                "norman_guesthouse", "norman", "guesthouse",
+                "食物类 6-10个/小时 (慢炖牛肚/煎血肠/苹果酒)",
+                hourly, 6, 10, 32, ShopRestockMode.SPLIT_ACROSS_ALL, normanInnGoods
+        ));
+        registerProfile(map, new ShopProfile(
+                "norman_manor", "norman", "manor",
+                "装饰方块类 64个/小时 (木筋墙/茅草/夯土墙)",
+                hourly, 64, 64, 64, ShopRestockMode.PICK_ONE_STACK,
+                List.of(
+                        ShopGoodSpec.block("timber_frame_plain", Material.OAK_PLANKS),
+                        ShopGoodSpec.block("timber_frame_cross", Material.OAK_PLANKS),
+                        ShopGoodSpec.block("thatch", Material.HAY_BLOCK),
+                        ShopGoodSpec.block("dirt_wall", Material.DIRT)
+                )
+        ));
+        registerProfile(map, new ShopProfile(
+                "norman_carpenter", "norman", "carpenter",
+                "装饰方块类 64个/小时 (诺曼木筋墙/橡木板)",
+                hourly, 64, 64, 64, ShopRestockMode.PICK_ONE_STACK,
+                List.of(
+                        ShopGoodSpec.block("timber_frame_cross", Material.STRIPPED_OAK_WOOD),
+                        ShopGoodSpec.block("timber_frame_plain", Material.WHITE_TERRACOTTA),
+                        ShopGoodSpec.vanilla(Material.OAK_PLANKS)
+                )
+        ));
+        registerProfile(map, new ShopProfile(
+                "norman_lumberman", "norman", "lumberman",
+                "装饰方块类 64个/小时 (橡木/白桦/云杉原木)",
+                hourly, 64, 64, 64, ShopRestockMode.PICK_ONE_STACK,
+                List.of(
+                        ShopGoodSpec.vanilla(Material.OAK_LOG),
+                        ShopGoodSpec.vanilla(Material.BIRCH_LOG),
+                        ShopGoodSpec.vanilla(Material.SPRUCE_LOG)
+                )
+        ));
+        registerProfile(map, new ShopProfile(
+                "norman_glassblower", "norman", "glassblower",
+                "装饰方块类 64个/小时 (彩绘玻璃/玻璃)",
+                hourly, 64, 64, 64, ShopRestockMode.PICK_ONE_STACK,
+                List.of(
+                        ShopGoodSpec.vanilla(Material.WHITE_STAINED_GLASS),
+                        ShopGoodSpec.vanilla(Material.YELLOW_STAINED_GLASS),
+                        ShopGoodSpec.vanilla(Material.RED_STAINED_GLASS),
+                        ShopGoodSpec.vanilla(Material.BLUE_STAINED_GLASS),
+                        ShopGoodSpec.vanilla(Material.GLASS)
+                )
+        ));
+        registerProfile(map, new ShopProfile(
+                "norman_weaver", "norman", "weaver",
+                "装饰方块类 64个/小时 (彩色地毯/羊毛)",
+                hourly, 64, 64, 64, ShopRestockMode.PICK_ONE_STACK,
+                List.of(
+                        ShopGoodSpec.vanilla(Material.RED_CARPET),
+                        ShopGoodSpec.vanilla(Material.WHITE_CARPET),
+                        ShopGoodSpec.vanilla(Material.YELLOW_CARPET),
+                        ShopGoodSpec.vanilla(Material.WHITE_WOOL)
+                )
+        ));
+        registerProfile(map, new ShopProfile(
+                "norman_guardhouse", "norman", "guardhouse",
+                "装饰方块类 64个/小时 (石砖/圆石)",
+                hourly, 64, 64, 64, ShopRestockMode.PICK_ONE_STACK,
+                List.of(
+                        ShopGoodSpec.vanilla(Material.STONE_BRICKS),
+                        ShopGoodSpec.vanilla(Material.COBBLESTONE)
+                )
+        ));
+
+        // ==================== 拜占庭 (Byzantines) ====================
+        registerProfile(map, new ShopProfile(
+                "byzantine_taverna", "byzantines", "taverna",
+                "食物类 6-10个/小时 (拜占庭烤肉/菲达奶酪/皇室葡萄酒)",
+                hourly, 6, 10, 32, ShopRestockMode.SPLIT_ACROSS_ALL,
+                List.of(
+                        ShopGoodSpec.food("souvlaki", Material.COOKED_BEEF),
+                        ShopGoodSpec.food("feta", Material.BREAD),
+                        ShopGoodSpec.food("winefancy", Material.HONEY_BOTTLE)
+                )
+        ));
+        registerProfile(map, new ShopProfile(
+                "byzantine_architect", "byzantines", "architect",
+                "装饰方块类 64个/小时 (拜占庭陶瓦/红金马赛克/彩绘壁画)",
+                hourly, 64, 64, 64, ShopRestockMode.PICK_ONE_STACK,
+                List.of(
+                        ShopGoodSpec.block("byzantine_tiles", Material.BRICKS),
+                        ShopGoodSpec.block("byzantine_stone_tiles", Material.STONE_BRICKS),
+                        ShopGoodSpec.block("byzantine_sandstone_tiles", Material.SMOOTH_SANDSTONE),
+                        ShopGoodSpec.block("byzantine_mosaic_red", Material.RED_GLAZED_TERRACOTTA),
+                        ShopGoodSpec.block("byzantine_fresco", Material.YELLOW_TERRACOTTA)
+                )
+        ));
+        List<ShopGoodSpec> byzantineTools = List.of(
+                ShopGoodSpec.gear("byzantine_axe", Material.IRON_AXE, "§b⚒ 拜占庭双刃斧", List.of("§7拜占庭工坊锻造")),
+                ShopGoodSpec.gear("byzantine_pickaxe", Material.IRON_PICKAXE, "§b⚒ 拜占庭采石镐", List.of("§7拜占庭工坊锻造")),
+                ShopGoodSpec.gear("byzantine_shovel", Material.IRON_SHOVEL, "§b⚒ 拜占庭工兵铲", List.of("§7拜占庭工坊锻造")),
+                ShopGoodSpec.gear("byzantine_hoe", Material.IRON_HOE, "§b⚒ 拜占庭橄榄农锄", List.of("§7拜占庭工坊锻造"))
+        );
+        registerProfile(map, new ShopProfile(
+                "byzantine_forge", "byzantines", "forge",
+                "工具类 1-2个/小时 (拜占庭双刃斧/采石镐/工兵铲/农锄)",
+                hourly, 1, 2, 1, ShopRestockMode.PICK_EACH_RANDOM, byzantineTools
+        ));
+        registerProfile(map, new ShopProfile(
+                "byzantine_armoury", "byzantines", "armoury",
+                "装备类 1-2个/小时 (拜占庭钉头战锤/重骑鳞甲套装)",
+                hourly, 1, 2, 1, ShopRestockMode.PICK_EACH_RANDOM,
+                List.of(
+                        ShopGoodSpec.gear("byzantine_mace", Material.IRON_SWORD, "§b⚔ 拜占庭钉头战锤", List.of("§7拜占庭军械库锻造")),
+                        ShopGoodSpec.gear("byzantine_helmet", Material.IRON_HELMET, "§b🛡 拜占庭鳞甲头盔", List.of("§7拜占庭军械库锻造")),
+                        ShopGoodSpec.gear("byzantine_chestplate", Material.IRON_CHESTPLATE, "§b🛡 拜占庭鳞甲胸甲", List.of("§7拜占庭军械库锻造")),
+                        ShopGoodSpec.gear("byzantine_leggings", Material.IRON_LEGGINGS, "§b🛡 拜占庭鳞甲护腿", List.of("§7拜占庭军械库锻造")),
+                        ShopGoodSpec.gear("byzantine_boots", Material.IRON_BOOTS, "§b🛡 拜占庭鳞甲战靴", List.of("§7拜占庭军械库锻造"))
+                )
+        ));
+
+        // ==================== 和风 (Japanese) ====================
+        List<ShopGoodSpec> japaneseFoods = List.of(
+                ShopGoodSpec.food("udon", Material.COOKED_BEEF),
+                ShopGoodSpec.food("ikayaki", Material.COOKED_COD),
+                ShopGoodSpec.food("sake", Material.HONEY_BOTTLE)
+        );
+        registerProfile(map, new ShopProfile(
+                "japanese_peasant", "japanese", "peasant",
+                "食物类 6-10个/小时 (和风乌冬面/烤鱿鱼/清酒)",
+                hourly, 6, 10, 32, ShopRestockMode.SPLIT_ACROSS_ALL, japaneseFoods
+        ));
+        registerProfile(map, new ShopProfile(
+                "japanese_inn", "japanese", "inn",
+                "食物类 6-10个/小时 (和风乌冬面/烤鱿鱼/清酒)",
+                hourly, 6, 10, 32, ShopRestockMode.SPLIT_ACROSS_ALL, japaneseFoods
+        ));
+        registerProfile(map, new ShopProfile(
+                "japanese_tavern", "japanese", "tavern",
+                "食物类 6-10个/小时 (和风乌冬面/烤鱿鱼/清酒)",
+                hourly, 6, 10, 32, ShopRestockMode.SPLIT_ACROSS_ALL, japaneseFoods
+        ));
+        registerProfile(map, new ShopProfile(
+                "japanese_kitchen", "japanese", "kitchen",
+                "食物类 6-10个/小时 (和风乌冬面/烤鱿鱼/清酒)",
+                hourly, 6, 10, 32, ShopRestockMode.SPLIT_ACROSS_ALL, japaneseFoods
+        ));
+        registerProfile(map, new ShopProfile(
+                "japanese_lookout", "japanese", "lookout",
+                "装备类 1-2个/小时 (和风太刀/和风大弓/卫队铠甲)",
+                hourly, 1, 2, 1, ShopRestockMode.PICK_EACH_RANDOM,
+                List.of(
+                        ShopGoodSpec.gear("japanese_tachi", Material.IRON_SWORD, "§b⚔ 和风太刀", List.of("§7和风望楼兵备")),
+                        ShopGoodSpec.gear("yumibow", Material.BOW, "§b⚔ 和风大弓", List.of("§7和风望楼兵备")),
+                        ShopGoodSpec.gear("japaneseguardhelmet", Material.IRON_HELMET, "§b🛡 和风卫队头盔", List.of("§7和风望楼兵备")),
+                        ShopGoodSpec.gear("japaneseguardplate", Material.IRON_CHESTPLATE, "§b🛡 和风卫队胸甲", List.of("§7和风望楼兵备")),
+                        ShopGoodSpec.gear("japaneseguardlegs", Material.IRON_LEGGINGS, "§b🛡 和风卫队护腿", List.of("§7和风望楼兵备")),
+                        ShopGoodSpec.gear("japaneseguardboots", Material.IRON_BOOTS, "§b🛡 和风卫队战靴", List.of("§7和风望楼兵备"))
+                )
+        ));
+        List<ShopGoodSpec> japaneseArmouryGoods = List.of(
+                ShopGoodSpec.gear("japanese_tachi", Material.IRON_SWORD, "§b⚔ 和风太刀", List.of("§7和风锻冶屋出品")),
+                ShopGoodSpec.gear("yumibow", Material.BOW, "§b⚔ 和风大弓", List.of("§7和风锻冶屋出品")),
+                ShopGoodSpec.gear("japaneseredhelmet", Material.IRON_HELMET, "§b🛡 和风红大铠头盔", List.of("§7和风锻冶屋出品")),
+                ShopGoodSpec.gear("japaneseredplate", Material.IRON_CHESTPLATE, "§b🛡 和风红大铠胸甲", List.of("§7和风锻冶屋出品")),
+                ShopGoodSpec.gear("japanesebluehelmet", Material.IRON_HELMET, "§b🛡 和风青大铠头盔", List.of("§7和风锻冶屋出品")),
+                ShopGoodSpec.gear("japaneseblueplate", Material.IRON_CHESTPLATE, "§b🛡 和风青大铠胸甲", List.of("§7和风锻冶屋出品"))
+        );
+        registerProfile(map, new ShopProfile(
+                "japanese_forge", "japanese", "forge",
+                "装备类 1-2个/小时 (和风太刀/和风大弓/武士大铠)",
+                hourly, 1, 2, 1, ShopRestockMode.PICK_EACH_RANDOM, japaneseArmouryGoods
+        ));
+        registerProfile(map, new ShopProfile(
+                "japanese_armoury", "japanese", "armoury",
+                "装备类 1-2个/小时 (和风太刀/和风大弓/武士大铠)",
+                hourly, 1, 2, 1, ShopRestockMode.PICK_EACH_RANDOM, japaneseArmouryGoods
+        ));
+        registerProfile(map, new ShopProfile(
+                "japanese_carpenter", "japanese", "carpenter",
+                "装饰方块类 64个/小时 (障子纸墙/和风青灰绿红瓦)",
+                hourly, 64, 64, 64, ShopRestockMode.PICK_ONE_STACK,
+                List.of(
+                        ShopGoodSpec.block("paper_wall", Material.WHITE_WOOL),
+                        ShopGoodSpec.block("gray_tiles", Material.STONE_BRICKS),
+                        ShopGoodSpec.block("green_tiles", Material.PRISMARINE_BRICKS),
+                        ShopGoodSpec.block("red_tiles", Material.BRICKS)
+                )
+        ));
+
+        // ==================== 印度拉杰普特 (Indian) ====================
+        registerProfile(map, new ShopProfile(
+                "indian_sculptor", "indian", "sculptor",
+                "装饰方块类 64个/小时 (拉杰普特雕花白砖/浅蓝彩砖/红赭砂岩)",
+                hourly, 64, 64, 64, ShopRestockMode.PICK_ONE_STACK,
+                List.of(
+                        ShopGoodSpec.block("mud_brick", Material.MUD_BRICKS),
+                        ShopGoodSpec.block("decorated_brick_white", Material.QUARTZ_BRICKS),
+                        ShopGoodSpec.block("decorated_brick_light_blue", Material.LIGHT_BLUE_TERRACOTTA),
+                        ShopGoodSpec.block("painted_brick_white", Material.WHITE_TERRACOTTA),
+                        ShopGoodSpec.block("painted_brick_light_blue", Material.LIGHT_BLUE_CONCRETE),
+                        ShopGoodSpec.block("sandstone_carved", Material.CHISELED_SANDSTONE),
+                        ShopGoodSpec.block("ochre_sandstone_carved", Material.SMOOTH_SANDSTONE),
+                        ShopGoodSpec.block("red_sandstone_carved", Material.CHISELED_RED_SANDSTONE)
+                )
+        ));
+        List<ShopGoodSpec> indianFoods = List.of(
+                ShopGoodSpec.food("chickencurry", Material.COOKED_CHICKEN),
+                ShopGoodSpec.food("vegcurry", Material.MUSHROOM_STEW),
+                ShopGoodSpec.food("rasgulla", Material.COOKIE)
+        );
+        for (String bType : List.of("kitchen", "tavern", "bakery", "farm")) {
+            registerProfile(map, new ShopProfile(
+                    "indian_" + bType, "indian", bType,
+                    "食物类 6-10个/小时 (印度咖喱鸡/素菜咖喱/甜奶球)",
+                    hourly, 6, 10, 32, ShopRestockMode.SPLIT_ACROSS_ALL, indianFoods
+            ));
+        }
+
+        // ==================== 玛雅 (Mayan) ====================
+        List<ShopGoodSpec> mayanBlocks = List.of(
+                ShopGoodSpec.block("banco_dry", Material.SANDSTONE),
+                ShopGoodSpec.block("banco_painted1", Material.TERRACOTTA),
+                ShopGoodSpec.block("banco_painted2", Material.RED_TERRACOTTA),
+                ShopGoodSpec.block("banco_gold_pillar", Material.GOLD_BLOCK),
+                ShopGoodSpec.block("mayan_gold_block", Material.RAW_GOLD_BLOCK)
+        );
+        registerProfile(map, new ShopProfile(
+                "mayan_artisan", "mayan", "artisan",
+                "装饰方块类 64个/小时 (玛雅夯土/彩绘石砖/黄金石柱)",
+                hourly, 64, 64, 64, ShopRestockMode.PICK_ONE_STACK, mayanBlocks
+        ));
+        registerProfile(map, new ShopProfile(
+                "mayan_sculptor", "mayan", "sculptor",
+                "装饰方块类 64个/小时 (玛雅夯土/彩绘石砖/黄金石柱)",
+                hourly, 64, 64, 64, ShopRestockMode.PICK_ONE_STACK, mayanBlocks
+        ));
+        List<ShopGoodSpec> mayanGear = List.of(
+                ShopGoodSpec.gear("mayan_mace", Material.STONE_SWORD, "§b⚔ 玛雅黑曜石战锤", List.of("§7玛雅工坊锻造")),
+                ShopGoodSpec.gear("mayan_axe", Material.STONE_AXE, "§b⚒ 玛雅黑曜石斧", List.of("§7玛雅工坊锻造")),
+                ShopGoodSpec.gear("mayan_pickaxe", Material.STONE_PICKAXE, "§b⚒ 玛雅黑曜石镐", List.of("§7玛雅工坊锻造")),
+                ShopGoodSpec.gear("mayan_shovel", Material.STONE_SHOVEL, "§b⚒ 玛雅黑曜石铲", List.of("§7玛雅工坊锻造")),
+                ShopGoodSpec.gear("mayan_hoe", Material.STONE_HOE, "§b⚒ 玛雅黑曜石锄", List.of("§7玛雅工坊锻造"))
+        );
+        registerProfile(map, new ShopProfile(
+                "mayan_forge", "mayan", "forge",
+                "工具装备类 1-2个/小时 (玛雅黑曜石战锤/斧/镐/铲/锄)",
+                hourly, 1, 2, 1, ShopRestockMode.PICK_EACH_RANDOM, mayanGear
+        ));
+        registerProfile(map, new ShopProfile(
+                "mayan_armoury", "mayan", "armoury",
+                "工具装备类 1-2个/小时 (玛雅黑曜石战锤/斧/镐/铲/锄)",
+                hourly, 1, 2, 1, ShopRestockMode.PICK_EACH_RANDOM, mayanGear
+        ));
+        List<ShopGoodSpec> mayanFoods = List.of(
+                ShopGoodSpec.food("wah", Material.BREAD),
+                ShopGoodSpec.food("cacauhaa", Material.HONEY_BOTTLE)
+        );
+        for (String bType : List.of("kitchen", "tavern", "farm")) {
+            registerProfile(map, new ShopProfile(
+                    "mayan_" + bType, "mayan", bType,
+                    "食物类 6-10个/小时 (玛雅玉米卷饼/秘制热可可)",
+                    hourly, 6, 10, 32, ShopRestockMode.SPLIT_ACROSS_ALL, mayanFoods
+            ));
+        }
+
+        // ==================== 因纽特 (Inuit) ====================
+        List<ShopGoodSpec> inuitGear = List.of(
+                ShopGoodSpec.gear("inuittrident", Material.TRIDENT, "§b⚔ 因纽特极地鱼叉", List.of("§7因纽特猎手出品")),
+                ShopGoodSpec.gear("inuitbow", Material.BOW, "§b⚔ 因纽特猎弓", List.of("§7因纽特猎手出品")),
+                ShopGoodSpec.gear("furhelmet", Material.LEATHER_HELMET, "§b🛡 极地毛皮帽", List.of("§7因纽特猎手出品")),
+                ShopGoodSpec.gear("furplate", Material.LEATHER_CHESTPLATE, "§b🛡 极地毛皮大衣", List.of("§7因纽特猎手出品")),
+                ShopGoodSpec.gear("furlegs", Material.LEATHER_LEGGINGS, "§b🛡 极地毛皮护腿", List.of("§7因纽特猎手出品")),
+                ShopGoodSpec.gear("furboots", Material.LEATHER_BOOTS, "§b🛡 极地毛皮雪靴", List.of("§7因纽特猎手出品"))
+        );
+        for (String bType : List.of("hunter", "forge", "armoury")) {
+            registerProfile(map, new ShopProfile(
+                    "inuit_" + bType, "inuit", bType,
+                    "装备类 1-2个/小时 (因纽特极地鱼叉/猎弓/毛皮防寒套装)",
+                    hourly, 1, 2, 1, ShopRestockMode.PICK_EACH_RANDOM, inuitGear
+            ));
+        }
+        List<ShopGoodSpec> inuitFoods = List.of(
+                ShopGoodSpec.food("inuitmeatystew", Material.COOKED_BEEF),
+                ShopGoodSpec.food("inuitbearstew", Material.COOKED_MUTTON),
+                ShopGoodSpec.food("inuitpotatostew", Material.BAKED_POTATO)
+        );
+        for (String bType : List.of("kitchen", "tavern", "smokehouse")) {
+            registerProfile(map, new ShopProfile(
+                    "inuit_" + bType, "inuit", bType,
+                    "食物类 6-10个/小时 (因纽特浓肉炖菜/熊肉炖锅/极地土豆炖菜)",
+                    hourly, 6, 10, 32, ShopRestockMode.SPLIT_ACROSS_ALL, inuitFoods
+            ));
+        }
+        List<ShopGoodSpec> inuitBlocks = List.of(
+                ShopGoodSpec.block("ice_brick", Material.PACKED_ICE),
+                ShopGoodSpec.block("snow_brick", Material.SNOW_BLOCK),
+                ShopGoodSpec.block("sod_spruce", Material.SPRUCE_PLANKS)
+        );
+        for (String bType : List.of("carver", "builder")) {
+            registerProfile(map, new ShopProfile(
+                    "inuit_" + bType, "inuit", bType,
+                    "装饰方块类 64个/小时 (冰砖/雪砖/极地云杉草皮)",
+                    hourly, 64, 64, 64, ShopRestockMode.PICK_ONE_STACK, inuitBlocks
+            ));
+        }
+
+        // ==================== 塞尔柱 (Seljuk) ====================
+        List<ShopGoodSpec> seljukFoods = List.of(
+                ShopGoodSpec.food("pide", Material.BREAD),
+                ShopGoodSpec.food("lokum", Material.COOKIE)
+        );
+        for (String bType : List.of("bazaar", "bakery", "tavern", "kitchen")) {
+            registerProfile(map, new ShopProfile(
+                    "seljuk_" + bType, "seljuk", bType,
+                    "食物类 6-10个/小时 (塞尔柱烤饼/土耳其软糖)",
+                    hourly, 6, 10, 32, ShopRestockMode.SPLIT_ACROSS_ALL, seljukFoods
+            ));
+        }
+        List<ShopGoodSpec> seljukGear = List.of(
+                ShopGoodSpec.gear("seljuk_scimitar", Material.IRON_SWORD, "§b⚔ 塞尔柱弯刀", List.of("§7塞尔柱军械坊出品")),
+                ShopGoodSpec.gear("seljuk_bow", Material.BOW, "§b⚔ 塞尔柱复合弓", List.of("§7塞尔柱军械坊出品")),
+                ShopGoodSpec.gear("seljuk_helmet", Material.IRON_HELMET, "§b🛡 塞尔柱鳞甲头盔", List.of("§7塞尔柱军械坊出品")),
+                ShopGoodSpec.gear("seljuk_chestplate", Material.IRON_CHESTPLATE, "§b🛡 塞尔柱鳞甲胸甲", List.of("§7塞尔柱军械坊出品")),
+                ShopGoodSpec.gear("seljuk_leggings", Material.IRON_LEGGINGS, "§b🛡 塞尔柱鳞甲护腿", List.of("§7塞尔柱军械坊出品")),
+                ShopGoodSpec.gear("seljuk_boots", Material.IRON_BOOTS, "§b🛡 塞尔柱鳞甲战靴", List.of("§7塞尔柱军械坊出品"))
+        );
+        for (String bType : List.of("forge", "armoury")) {
+            registerProfile(map, new ShopProfile(
+                    "seljuk_" + bType, "seljuk", bType,
+                    "装备类 1-2个/小时 (塞尔柱弯刀/复合弓/重装鳞甲套装)",
+                    hourly, 1, 2, 1, ShopRestockMode.PICK_EACH_RANDOM, seljukGear
+            ));
+        }
+        List<ShopGoodSpec> seljukBlocks = List.of(
+                ShopGoodSpec.block("mud_brick_smooth", Material.MUD_BRICKS),
+                ShopGoodSpec.block("mud_brick_seljuk_decorated", Material.SANDSTONE),
+                ShopGoodSpec.block("mud_brick_seljuk_ornamented", Material.CHISELED_SANDSTONE),
+                ShopGoodSpec.block("chiseled_plaster_light_blue", Material.LIGHT_BLUE_TERRACOTTA),
+                ShopGoodSpec.block("plaster_bricks_light_blue", Material.LIGHT_BLUE_CONCRETE)
+        );
+        for (String bType : List.of("mason", "sculptor")) {
+            registerProfile(map, new ShopProfile(
+                    "seljuk_" + bType, "seljuk", bType,
+                    "装饰方块类 64个/小时 (塞尔柱平滑泥砖/雕花浅蓝灰泥砖)",
+                    hourly, 64, 64, 64, ShopRestockMode.PICK_ONE_STACK, seljukBlocks
+            ));
+        }
+
+        return Collections.unmodifiableMap(map);
+    }
+
+    private static ShopProfile getShopProfile(String blueprintId) {
+        if (blueprintId == null || blueprintId.isBlank()) {
+            return null;
+        }
+        return SHOP_PROFILES.get(blueprintId.trim().toLowerCase(Locale.ROOT));
+    }
+
+    private static boolean hasShopProfile(String blueprintId) {
+        return getShopProfile(blueprintId) != null;
+    }
+
+    private static String getShopRateDescription(String blueprintId) {
+        ShopProfile profile = getShopProfile(blueprintId);
+        return profile != null ? profile.rateDescription() : "";
+    }
+
+    private static boolean isSameShopFootprint(ShopBuildingRecord a, String blueprintId, String world,
+                                               int minX, int minY, int minZ, int maxX, int maxY, int maxZ) {
+        return a != null
+                && a.blueprintId().equalsIgnoreCase(blueprintId)
+                && a.world().equalsIgnoreCase(world)
+                && a.minX() == minX && a.minY() == minY && a.minZ() == minZ
+                && a.maxX() == maxX && a.maxY() == maxY && a.maxZ() == maxZ;
+    }
+
+    private ShopBuildingRecord findDuplicateShopByFootprint(String excludeId, String blueprintId, String world,
+                                                            int minX, int minY, int minZ, int maxX, int maxY, int maxZ) {
+        for (ShopBuildingRecord rec : shopBuildings.values()) {
+            if (excludeId != null && rec.id().equals(excludeId)) {
+                continue;
+            }
+            if (isSameShopFootprint(rec, blueprintId, world, minX, minY, minZ, maxX, maxY, maxZ)) {
+                return rec;
+            }
+        }
+        return null;
+    }
+
+    private int removeShopBuildingsForDemolishedRegion(ProtectedRegion region) {
+        if (region == null) {
+            return 0;
+        }
+        int removed = 0;
+        if (shopBuildings.remove(region.id()) != null) {
+            removed++;
+        }
+        for (ShopBuildingRecord rec : new ArrayList<>(shopBuildings.values())) {
+            if (!rec.world().equalsIgnoreCase(region.world())) {
+                continue;
+            }
+            boolean overlaps = rec.minX() <= region.maxX() && rec.maxX() >= region.minX()
+                    && rec.minY() <= region.maxY() && rec.maxY() >= region.minY()
+                    && rec.minZ() <= region.maxZ() && rec.maxZ() >= region.minZ();
+            if (overlaps && shopBuildings.remove(rec.id(), rec)) {
+                removed++;
+            }
+        }
+        return removed;
+    }
+
     private boolean handleMillShopCommand(CommandSender sender, String[] args) {
         if (!hasPrivilegedSenderAccess(sender, "geminicat.millshop.use")) {
-            sender.sendMessage("§c你没有权限使用 /millshop。");
+            sender.sendMessage("§6[MillShop] §cFAILED: no_permission | 你没有权限使用 /millshop。");
             return true;
         }
         if (args.length == 0 || "list".equalsIgnoreCase(args[0]) || "status".equalsIgnoreCase(args[0])) {
-            sender.sendMessage("§6[诺曼商铺补货] §f已登记商铺/工坊建筑: §a" + shopBuildings.size() + " §7(每 60 分钟自动向屋内箱子补货)");
+            sender.sendMessage("§6[MillShop] §f已登记多文化商铺/工坊建筑: §a" + shopBuildings.size()
+                    + " §7(支持 " + SHOP_PROFILES.size() + " 种多文化商铺蓝图，按配置周期自动向屋内箱子补货)");
             long now = System.currentTimeMillis();
             for (ShopBuildingRecord rec : shopBuildings.values()) {
+                ShopProfile profile = getShopProfile(rec.blueprintId());
                 BlueprintSummary bp = findBlueprint(rec.blueprintId());
                 String rateDesc = (bp != null && bp.id().equals(rec.blueprintId()) && !bp.shopSummary().isBlank())
                         ? bp.shopSummary()
                         : getShopRateDescription(rec.blueprintId());
+                String cultureLabel = profile != null ? profile.culture() : "unsupported";
+                long intervalMs = profile != null ? profile.restockIntervalMs() : SHOP_RESTOCK_INTERVAL_MS;
                 String nextStr;
-                if (rec.lastRestockAtMs() <= 0L) {
+                if (profile == null) {
+                    nextStr = "§c未配置商铺蓝图";
+                } else if (rec.lastRestockAtMs() <= 0L) {
                     nextStr = "§e等待首次补货";
                 } else {
                     long elapsed = Math.max(0L, now - rec.lastRestockAtMs());
-                    long remMs = Math.max(0L, SHOP_RESTOCK_INTERVAL_MS - elapsed);
+                    long remMs = Math.max(0L, intervalMs - elapsed);
                     long remMin = (remMs + 59_999L) / 60_000L;
                     nextStr = remMs == 0L ? "§a即将补货" : ("§b约 " + remMin + " 分钟后");
                 }
-                sender.sendMessage("§7 - §e" + rec.id() + " §f(" + rec.name() + ", " + rec.blueprintId() + ") [" + rec.world() + ": "
-                        + rec.minX() + "," + rec.minY() + "," + rec.minZ() + " ~ " + rec.maxX() + "," + rec.maxY() + "," + rec.maxZ()
-                        + "] | §6" + rateDesc + " §7| 下次补货: " + nextStr);
+                sender.sendMessage("§7 - §e" + rec.id() + " §f(" + rec.name() + ", " + rec.blueprintId() + " / " + cultureLabel
+                        + ") [" + rec.world() + ": " + rec.minX() + "," + rec.minY() + "," + rec.minZ() + " ~ "
+                        + rec.maxX() + "," + rec.maxY() + "," + rec.maxZ()
+                        + "] | §6" + (rateDesc.isBlank() ? "无补货配置" : rateDesc) + " §7| 下次补货: " + nextStr);
             }
             return true;
         }
@@ -3342,12 +4043,17 @@ public final class GeminiVillageWandPlugin extends JavaPlugin implements Listene
         String sub = args[0].toLowerCase(Locale.ROOT);
         if ("register".equals(sub)) {
             if (args.length < 10) {
-                sender.sendMessage("§e用法: /millshop register <id> <blueprintId> <world> <minX> <minY> <minZ> <maxX> <maxY> <maxZ> [name...]");
+                sender.sendMessage("§6[MillShop] §cFAILED: invalid_usage | 用法: /millshop register <id> <blueprintId> <world> <minX> <minY> <minZ> <maxX> <maxY> <maxZ> [name...]");
                 return true;
             }
             try {
                 String id = args[1].trim();
                 String blueprintId = args[2].trim().toLowerCase(Locale.ROOT);
+                ShopProfile profile = getShopProfile(blueprintId);
+                if (profile == null) {
+                    sender.sendMessage("§6[MillShop] §cFAILED: unsupported_shop_building | 蓝图 §e" + blueprintId + " §c不是已配置的商铺/工坊建筑，未登记补货。");
+                    return true;
+                }
                 String world = args[3].trim();
                 int x1 = Integer.parseInt(args[4]);
                 int y1 = Integer.parseInt(args[5]);
@@ -3355,40 +4061,63 @@ public final class GeminiVillageWandPlugin extends JavaPlugin implements Listene
                 int x2 = Integer.parseInt(args[7]);
                 int y2 = Integer.parseInt(args[8]);
                 int z2 = Integer.parseInt(args[9]);
+                int minX = Math.min(x1, x2);
+                int minY = Math.min(y1, y2);
+                int minZ = Math.min(z1, z2);
+                int maxX = Math.max(x1, x2);
+                int maxY = Math.max(y1, y2);
+                int maxZ = Math.max(z1, z2);
                 String name = id;
                 if (args.length >= 11) {
                     name = String.join(" ", java.util.Arrays.copyOfRange(args, 10, args.length)).trim();
                 }
+
+                // 重复登记去重：同 ID 或同位置同蓝图均幂等更新，绝不重复登记或二次补货
                 ShopBuildingRecord existing = shopBuildings.get(id);
+                boolean deduplicated = false;
+                if (existing == null) {
+                    ShopBuildingRecord dup = findDuplicateShopByFootprint(id, blueprintId, world, minX, minY, minZ, maxX, maxY, maxZ);
+                    if (dup != null) {
+                        existing = dup;
+                        id = dup.id();
+                        deduplicated = true;
+                    }
+                }
                 long lastRestock = existing != null ? existing.lastRestockAtMs() : 0L;
                 ShopBuildingRecord rec = new ShopBuildingRecord(
                         id,
                         blueprintId,
                         name,
                         world,
-                        Math.min(x1, x2),
-                        Math.min(y1, y2),
-                        Math.min(z1, z2),
-                        Math.max(x1, x2),
-                        Math.max(y1, y2),
-                        Math.max(z1, z2),
+                        minX,
+                        minY,
+                        minZ,
+                        maxX,
+                        maxY,
+                        maxZ,
                         lastRestock
                 );
                 shopBuildings.put(id, rec);
                 saveShopBuildings();
 
-                if (hasNormanShopProfile(blueprintId) && lastRestock == 0L) {
+                if (existing == null && lastRestock == 0L) {
                     RestockResult res = tryRestockShopBuilding(rec, System.currentTimeMillis());
                     if (res.ok && res.itemsPlaced > 0) {
-                        sender.sendMessage("§6[诺曼商铺补货] §a已登记商铺 §e" + id + " §a并完成首次补货 (" + res.itemsPlaced + " 件物品写入 " + res.containersFound + " 个容器)。");
+                        sender.sendMessage("§6[MillShop] §aOK: 已登记商铺 §e" + id + " §7(" + profile.culture() + "/" + profile.buildingType()
+                                + ") §a并完成首次补货 (" + res.itemsPlaced + " 件物品写入 " + res.containersFound + " 个容器)。");
+                    } else if (res.ok) {
+                        sender.sendMessage("§6[MillShop] §eOK_PENDING: 已登记商铺 §e" + id + " §7(" + profile.culture() + "/" + profile.buildingType()
+                                + ")，容器已满未覆盖玩家物品 (" + res.reason + ")。");
                     } else {
-                        sender.sendMessage("§6[诺曼商铺补货] §a已登记商铺 §e" + id + " §7(待区块加载或箱子就绪后自动首次补货)。");
+                        sender.sendMessage("§6[MillShop] §aOK_PENDING: 已登记商铺 §e" + id + " §7(" + profile.culture() + "/" + profile.buildingType()
+                                + "，待区块或箱子就绪后自动首次补货: " + res.reason + ")。");
                     }
                 } else {
-                    sender.sendMessage("§6[诺曼商铺补货] §a已更新商铺 §e" + id + "§7。");
+                    sender.sendMessage("§6[MillShop] §aOK_UPDATED: 已" + (deduplicated ? "去重并" : "") + "更新商铺 §e" + id
+                            + " §7(" + profile.culture() + "/" + profile.buildingType() + "，保留原补货周期不重复补货)。");
                 }
             } catch (NumberFormatException ex) {
-                sender.sendMessage("§c坐标参数必须是整数。");
+                sender.sendMessage("§6[MillShop] §cFAILED: invalid_coordinates | 坐标参数必须是整数。");
             }
             return true;
         }
@@ -3399,40 +4128,57 @@ public final class GeminiVillageWandPlugin extends JavaPlugin implements Listene
                 String id = args[1].trim();
                 ShopBuildingRecord rec = shopBuildings.get(id);
                 if (rec == null) {
-                    sender.sendMessage("§c未找到已登记商铺: " + id);
+                    sender.sendMessage("§6[MillShop] §cFAILED: not_found | 未找到已登记商铺: " + id);
+                    return true;
+                }
+                ShopProfile profile = getShopProfile(rec.blueprintId());
+                if (profile == null) {
+                    sender.sendMessage("§6[MillShop] §cFAILED: unsupported_shop_building | 建筑 §e" + rec.name()
+                            + " §c(" + rec.blueprintId() + ") 不是已配置的商铺/工坊建筑，无法补货。");
                     return true;
                 }
                 RestockResult res = tryRestockShopBuilding(rec, now);
-                if (res.ok) {
-                    sender.sendMessage("§6[诺曼商铺补货] §a已为 §e" + rec.name() + " §a补货 §e" + res.itemsPlaced + " §a件物品 (容器 " + res.containersFound + " 个)。");
+                if (res.ok && res.itemsPlaced > 0) {
+                    sender.sendMessage("§6[MillShop] §aOK: 已为 §e" + rec.name() + " §7(" + profile.culture() + ") §a补货 §e"
+                            + res.itemsPlaced + " §a件物品 (容器 " + res.containersFound + " 个)。");
+                } else if (res.ok) {
+                    sender.sendMessage("§6[MillShop] §eSKIPPED: " + res.reason + " | 建筑 §e" + rec.name()
+                            + " §e箱子已满或已达上限，本次补充 0 件 (容器 " + res.containersFound + " 个，未覆盖玩家物品)。");
                 } else {
-                    sender.sendMessage("§6[诺曼商铺补货] §e未能为 " + rec.name() + " 补货: " + res.reason);
+                    sender.sendMessage("§6[MillShop] §cFAILED: " + res.reason + " | 未能为 §e" + rec.name() + " §c补货。");
                 }
                 return true;
             }
             int okCount = 0;
+            int skippedCount = 0;
             int totalItems = 0;
             for (ShopBuildingRecord rec : new ArrayList<>(shopBuildings.values())) {
                 RestockResult res = tryRestockShopBuilding(rec, now);
-                if (res.ok) {
+                if (res.ok && res.itemsPlaced > 0) {
                     okCount++;
                     totalItems += res.itemsPlaced;
+                } else if (res.ok) {
+                    skippedCount++;
                 }
             }
-            sender.sendMessage("§6[诺曼商铺补货] §a已完成全部商铺手动补货: §e" + okCount + "/" + shopBuildings.size() + " §a座建筑，共补充 §e" + totalItems + " §a件物品。");
+            sender.sendMessage("§6[MillShop] §aOK: 已完成全部商铺手动补货: §e" + okCount + "/" + shopBuildings.size()
+                    + " §a座建筑补充了 §e" + totalItems + " §a件物品" + (skippedCount > 0 ? " §7(另有 " + skippedCount + " 座箱子已满跳过)" : "") + "。");
             return true;
         }
 
         if ("remove".equals(sub) && args.length >= 2) {
-            ShopBuildingRecord removed = shopBuildings.remove(args[1].trim());
-            saveShopBuildings();
-            sender.sendMessage(removed != null
-                    ? "§6[诺曼商铺补货] §a已移除商铺记录 " + args[1]
-                    : "§6[诺曼商铺补货] §c未找到商铺记录 " + args[1]);
+            String targetId = args[1].trim();
+            ShopBuildingRecord removed = shopBuildings.remove(targetId);
+            if (removed != null) {
+                saveShopBuildings();
+                sender.sendMessage("§6[MillShop] §aOK: 已移除商铺记录 §e" + targetId);
+            } else {
+                sender.sendMessage("§6[MillShop] §cFAILED: not_found | 未找到商铺记录 " + targetId);
+            }
             return true;
         }
 
-        sender.sendMessage("§e用法: /millshop <list|status|register|restock|remove>");
+        sender.sendMessage("§6[MillShop] §cFAILED: invalid_usage | 用法: /millshop <list|status|register|restock|remove>");
         return true;
     }
 
@@ -3443,7 +4189,12 @@ public final class GeminiVillageWandPlugin extends JavaPlugin implements Listene
         long now = System.currentTimeMillis();
         boolean anyUpdated = false;
         for (ShopBuildingRecord rec : new ArrayList<>(shopBuildings.values())) {
-            if (rec.lastRestockAtMs() == 0L || (now - rec.lastRestockAtMs()) >= SHOP_RESTOCK_INTERVAL_MS) {
+            ShopProfile profile = getShopProfile(rec.blueprintId());
+            if (profile == null) {
+                continue;
+            }
+            long intervalMs = Math.max(60_000L, profile.restockIntervalMs());
+            if (rec.lastRestockAtMs() == 0L || (now - rec.lastRestockAtMs()) >= intervalMs) {
                 RestockResult res = tryRestockShopBuilding(rec, now, true);
                 if (res.ok()) {
                     anyUpdated = true;
@@ -3463,8 +4214,9 @@ public final class GeminiVillageWandPlugin extends JavaPlugin implements Listene
     }
 
     private RestockResult tryRestockShopBuilding(ShopBuildingRecord rec, long nowMs, boolean deferSave) {
-        if (rec == null || !hasNormanShopProfile(rec.blueprintId())) {
-            return new RestockResult(false, 0, 0, "no_shop_profile");
+        ShopProfile profile = rec != null ? getShopProfile(rec.blueprintId()) : null;
+        if (rec == null || profile == null) {
+            return new RestockResult(false, 0, 0, "unsupported_shop_building");
         }
         World world = Bukkit.getWorld(rec.world());
         if (world == null) {
@@ -3487,7 +4239,7 @@ public final class GeminiVillageWandPlugin extends JavaPlugin implements Listene
             return new RestockResult(false, 0, 0, "no_containers_in_box");
         }
 
-        List<ItemStack> goods = generateShopRestockItems(rec.blueprintId());
+        List<ItemStack> goods = generateShopRestockItems(profile);
         if (goods.isEmpty()) {
             return new RestockResult(false, containers.size(), 0, "no_goods_generated");
         }
@@ -3498,7 +4250,7 @@ public final class GeminiVillageWandPlugin extends JavaPlugin implements Listene
             if (stack == null || stack.getType() == Material.AIR || stack.getAmount() <= 0) {
                 continue;
             }
-            int added = insertStackSafelyAcrossContainers(containers, stack.clone(), rrIndex);
+            int added = insertStackSafelyAcrossContainers(containers, stack.clone(), rrIndex, profile.maxStackPerSlot());
             placedCount += added;
             rrIndex = (rrIndex + 1) % containers.size();
         }
@@ -3521,7 +4273,8 @@ public final class GeminiVillageWandPlugin extends JavaPlugin implements Listene
             saveShopBuildings();
         }
         if (placedCount > 0) {
-            getLogger().info("[MillShop] Restocked " + rec.id() + " (" + rec.blueprintId() + "): +" + placedCount + " items across " + containers.size() + " container(s).");
+            getLogger().info("[MillShop] Restocked " + rec.id() + " (" + rec.blueprintId() + " / " + profile.culture()
+                    + "): +" + placedCount + " items across " + containers.size() + " container(s).");
         }
         return new RestockResult(true, containers.size(), placedCount, placedCount > 0 ? "ok" : "containers_full_skipped");
     }
@@ -3572,13 +4325,13 @@ public final class GeminiVillageWandPlugin extends JavaPlugin implements Listene
         return empty;
     }
 
-    private static int insertStackSafelyAcrossContainers(List<Inventory> containers, ItemStack stack, int startIndex) {
+    private static int insertStackSafelyAcrossContainers(List<Inventory> containers, ItemStack stack, int startIndex, int maxStackPerSlot) {
         int remaining = stack.getAmount();
-        int maxStack = Math.max(1, stack.getMaxStackSize());
+        int maxStack = Math.max(1, Math.min(stack.getMaxStackSize(), Math.max(1, maxStackPerSlot)));
         int totalInserted = 0;
         int n = containers.size();
 
-        // 1) Merge into existing similar partial stacks without consuming empty slots
+        // 1) 仅向已有的同类商铺堆叠补齐至槽位上限，绝不覆盖任何玩家物品
         for (int offset = 0; offset < n && remaining > 0; offset++) {
             Inventory inv = containers.get((startIndex + offset) % n);
             for (int slot = 0; slot < inv.getSize() && remaining > 0; slot++) {
@@ -3597,7 +4350,7 @@ public final class GeminiVillageWandPlugin extends JavaPlugin implements Listene
             }
         }
 
-        // 2) Place remaining into empty slots ONLY in chests that currently have >= 2 empty slots
+        // 2) 仅在箱子至少保留 2 个空槽时写入空槽，防止把玩家箱子彻底塞满
         for (int offset = 0; offset < n && remaining > 0; offset++) {
             Inventory inv = containers.get((startIndex + offset) % n);
             while (remaining > 0 && countEmptySlots(inv) >= 2) {
@@ -3623,167 +4376,62 @@ public final class GeminiVillageWandPlugin extends JavaPlugin implements Listene
         return totalInserted;
     }
 
-    private static boolean hasNormanShopProfile(String blueprintId) {
-        if (blueprintId == null || blueprintId.isBlank()) {
-            return false;
-        }
-        return switch (blueprintId.trim().toLowerCase(Locale.ROOT)) {
-            case "norman_forge", "norman_armoury",
-                    "norman_bakery", "norman_tavern", "norman_cattlefarm", "norman_pigfarm",
-                    "norman_orchard", "norman_farm", "norman_inn", "norman_guesthouse",
-                    "norman_manor", "norman_carpenter", "norman_lumberman",
-                    "norman_glassblower", "norman_weaver", "norman_guardhouse",
-                    "byzantine_taverna" -> true;
-            default -> false;
-        };
-    }
-
-    private static String getShopRateDescription(String blueprintId) {
-        if (blueprintId == null) {
-            return "";
-        }
-        return switch (blueprintId.trim().toLowerCase(Locale.ROOT)) {
-            case "norman_forge" -> "工具类 1-2个/小时 (千年村庄诺曼精锻斧/镐/铲/锄)";
-            case "norman_armoury" -> "装备类 1-2个/小时 (千年村庄诺曼骑士阔剑/3D锁甲套装)";
-            case "norman_bakery" -> "食物类 6-10个/小时 (诺曼烘烤面包)";
-            case "norman_tavern" -> "食物类 6-10个/小时 (鲜酿苹果酒/卡尔瓦多斯)";
-            case "norman_cattlefarm" -> "食物类 6-10个/小时 (诺曼慢炖牛肚/牛排)";
-            case "norman_pigfarm" -> "食物类 6-10个/小时 (诺曼传统煎血肠/猪排)";
-            case "norman_orchard" -> "食物类 6-10个/小时 (鲜酿苹果酒/苹果)";
-            case "norman_farm" -> "食物类 6-10个/小时 (面包/烤马铃薯/胡萝卜)";
-            case "norman_inn", "norman_guesthouse" -> "食物类 6-10个/小时 (慢炖牛肚/煎血肠/苹果酒)";
-            case "norman_manor" -> "装饰方块类 64个/小时 (木筋墙/茅草/夯土墙)";
-            case "norman_carpenter" -> "装饰方块类 64个/小时 (诺曼木筋墙/橡木板)";
-            case "norman_lumberman" -> "装饰方块类 64个/小时 (橡木/白桦/云杉原木)";
-            case "norman_glassblower" -> "装饰方块类 64个/小时 (彩绘玻璃/玻璃)";
-            case "norman_weaver" -> "装饰方块类 64个/小时 (彩色地毯/羊毛)";
-            case "norman_guardhouse" -> "装饰方块类 64个/小时 (石砖/圆石)";
-            case "byzantine_taverna" -> "食物类 6-10个/小时 (拜占庭烤肉/菲达奶酪/皇室葡萄酒)";
-            default -> "";
-        };
-    }
-
-    private List<ItemStack> generateShopRestockItems(String blueprintId) {
+    private List<ItemStack> generateShopRestockItems(ShopProfile profile) {
         List<ItemStack> items = new ArrayList<>();
-        if (blueprintId == null) {
+        if (profile == null || profile.goods() == null || profile.goods().isEmpty()) {
             return items;
         }
         ThreadLocalRandom rnd = ThreadLocalRandom.current();
-        String id = blueprintId.trim().toLowerCase(Locale.ROOT);
+        int minAmt = Math.max(1, profile.minItems());
+        int maxAmt = Math.max(minAmt, profile.maxItems());
+        int rolledTotal = minAmt == maxAmt ? minAmt : rnd.nextInt(minAmt, maxAmt + 1);
+        List<ShopGoodSpec> goods = profile.goods();
 
-        switch (id) {
-            // 工具类 (1-2 个/小时)
-            case "norman_forge" -> {
-                int count = rnd.nextInt(1, 3);
-                for (int i = 0; i < count; i++) {
-                    items.add(createNormanToolItem(rnd.nextInt(4)));
+        switch (profile.mode()) {
+            case PICK_EACH_RANDOM -> {
+                for (int i = 0; i < rolledTotal; i++) {
+                    ShopGoodSpec spec = goods.get(rnd.nextInt(goods.size()));
+                    addShopGoodSpec(items, spec, 1);
                 }
             }
-            case "norman_armoury" -> {
-                int count = rnd.nextInt(1, 3);
-                for (int i = 0; i < count; i++) {
-                    items.add(createNormanArmouryItem(rnd.nextInt(5)));
+            case SPLIT_ACROSS_ALL -> {
+                int[] parts = splitCountAcross(rolledTotal, goods.size(), rnd);
+                for (int i = 0; i < goods.size(); i++) {
+                    if (parts[i] > 0) {
+                        addShopGoodSpec(items, goods.get(i), parts[i]);
+                    }
                 }
             }
-
-            // 食物类 (6-10 个/小时)
-            case "norman_bakery" -> {
-                int count = rnd.nextInt(6, 11);
-                items.add(createNamedItem(Material.BREAD, count, "§6🥖 诺曼石炉烘烤面包", List.of("§7诺曼面包房石炉现烤香麦面包", "§8每小时商铺补货产出")));
-            }
-            case "norman_tavern" -> {
-                int total = rnd.nextInt(6, 11);
-                int[] parts = splitCountAcross(total, 2, rnd);
-                addMillFoodOrFallback(items, "cider", Material.APPLE, parts[0]);
-                addMillFoodOrFallback(items, "calva", Material.HONEY_BOTTLE, parts[1]);
-            }
-            case "norman_cattlefarm" -> {
-                int total = rnd.nextInt(6, 11);
-                int[] parts = splitCountAcross(total, 2, rnd);
-                addMillFoodOrFallback(items, "tripes", Material.COOKED_BEEF, parts[0]);
-                if (parts[1] > 0) {
-                    items.add(new ItemStack(Material.COOKED_BEEF, parts[1]));
-                }
-            }
-            case "norman_pigfarm" -> {
-                int total = rnd.nextInt(6, 11);
-                int[] parts = splitCountAcross(total, 2, rnd);
-                addMillFoodOrFallback(items, "boudin", Material.COOKED_PORKCHOP, parts[0]);
-                if (parts[1] > 0) {
-                    items.add(new ItemStack(Material.COOKED_PORKCHOP, parts[1]));
-                }
-            }
-            case "norman_orchard" -> {
-                int total = rnd.nextInt(6, 11);
-                int[] parts = splitCountAcross(total, 2, rnd);
-                addMillFoodOrFallback(items, "cider", Material.APPLE, parts[0]);
-                if (parts[1] > 0) {
-                    items.add(new ItemStack(Material.APPLE, parts[1]));
-                }
-            }
-            case "norman_farm" -> {
-                int total = rnd.nextInt(6, 11);
-                int[] parts = splitCountAcross(total, 3, rnd);
-                if (parts[0] > 0) items.add(new ItemStack(Material.BREAD, parts[0]));
-                if (parts[1] > 0) items.add(new ItemStack(Material.BAKED_POTATO, parts[1]));
-                if (parts[2] > 0) items.add(new ItemStack(Material.CARROT, parts[2]));
-            }
-            case "norman_inn", "norman_guesthouse" -> {
-                int total = rnd.nextInt(6, 11);
-                int[] parts = splitCountAcross(total, 4, rnd);
-                addMillFoodOrFallback(items, "tripes", Material.COOKED_BEEF, parts[0]);
-                addMillFoodOrFallback(items, "boudin", Material.COOKED_PORKCHOP, parts[1]);
-                addMillFoodOrFallback(items, "cider", Material.APPLE, parts[2]);
-                if (parts[3] > 0) items.add(new ItemStack(Material.BREAD, parts[3]));
-            }
-
-            // 装饰方块类 (64 个/小时)
-            case "norman_manor" -> {
-                String[] candidates = {"timber_frame_plain", "timber_frame_cross", "thatch", "dirt_wall"};
-                addMillBlockOrFallback(items, candidates[rnd.nextInt(candidates.length)], Material.OAK_PLANKS, 64);
-            }
-            case "norman_carpenter" -> {
-                int pick = rnd.nextInt(3);
-                if (pick == 0) {
-                    addMillBlockOrFallback(items, "timber_frame_cross", Material.STRIPPED_OAK_WOOD, 64);
-                } else if (pick == 1) {
-                    addMillBlockOrFallback(items, "timber_frame_plain", Material.WHITE_TERRACOTTA, 64);
-                } else {
-                    items.add(new ItemStack(Material.OAK_PLANKS, 64));
-                }
-            }
-            case "norman_lumberman" -> {
-                Material[] logs = {Material.OAK_LOG, Material.BIRCH_LOG, Material.SPRUCE_LOG};
-                items.add(new ItemStack(logs[rnd.nextInt(logs.length)], 64));
-            }
-            case "norman_glassblower" -> {
-                Material[] glasses = {
-                        Material.WHITE_STAINED_GLASS,
-                        Material.YELLOW_STAINED_GLASS,
-                        Material.RED_STAINED_GLASS,
-                        Material.BLUE_STAINED_GLASS,
-                        Material.GLASS
-                };
-                items.add(new ItemStack(glasses[rnd.nextInt(glasses.length)], 64));
-            }
-            case "norman_weaver" -> {
-                Material[] textiles = {Material.RED_CARPET, Material.WHITE_CARPET, Material.YELLOW_CARPET, Material.WHITE_WOOL};
-                items.add(new ItemStack(textiles[rnd.nextInt(textiles.length)], 64));
-            }
-            case "norman_guardhouse" -> {
-                items.add(new ItemStack(rnd.nextBoolean() ? Material.STONE_BRICKS : Material.COBBLESTONE, 64));
-            }
-            case "byzantine_taverna" -> {
-                int total = rnd.nextInt(6, 11);
-                int[] parts = splitCountAcross(total, 3, rnd);
-                addMillFoodOrFallback(items, "souvlaki", Material.COOKED_BEEF, parts[0]);
-                addMillFoodOrFallback(items, "feta", Material.BREAD, parts[1]);
-                addMillFoodOrFallback(items, "winefancy", Material.HONEY_BOTTLE, parts[2]);
-            }
-            default -> {
+            case PICK_ONE_STACK -> {
+                ShopGoodSpec spec = goods.get(rnd.nextInt(goods.size()));
+                addShopGoodSpec(items, spec, rolledTotal);
             }
         }
         return items;
+    }
+
+    private void addShopGoodSpec(List<ItemStack> out, ShopGoodSpec spec, int count) {
+        if (spec == null || count <= 0) {
+            return;
+        }
+        switch (spec.kind()) {
+            case MILL_GEAR -> {
+                MillGearDef def = millGearById.get(spec.registryId().toLowerCase(Locale.ROOT));
+                for (int i = 0; i < count; i++) {
+                    if (def != null) {
+                        out.add(createMillGearItem(def, 1));
+                    } else if (spec.customDisplayName() != null && !spec.customDisplayName().isBlank()) {
+                        out.add(createNamedItem(spec.fallbackMaterial(), 1, spec.customDisplayName(), spec.customLore()));
+                    } else {
+                        out.add(new ItemStack(spec.fallbackMaterial(), 1));
+                    }
+                }
+            }
+            case MILL_FOOD -> addMillFoodOrFallback(out, spec.registryId(), spec.fallbackMaterial(), count);
+            case MILL_BLOCK -> addMillBlockOrFallback(out, spec.registryId(), spec.fallbackMaterial(), count);
+            case NAMED_VANILLA -> out.add(createNamedItem(spec.fallbackMaterial(), count, spec.customDisplayName(), spec.customLore()));
+            case VANILLA -> out.add(new ItemStack(spec.fallbackMaterial(), count));
+        }
     }
 
     private static int[] splitCountAcross(int total, int buckets, ThreadLocalRandom rnd) {
@@ -3837,41 +4485,13 @@ public final class GeminiVillageWandPlugin extends JavaPlugin implements Listene
         return stack;
     }
 
-    private ItemStack createNormanToolItem(int kind) {
-        String gearId = switch (kind) {
-            case 0 -> "norman_axe";
-            case 1 -> "norman_pickaxe";
-            case 2 -> "norman_shovel";
-            default -> "norman_hoe";
-        };
-        MillGearDef def = millGearById.get(gearId);
-        if (def != null) {
-            return createMillGearItem(def, 1);
-        }
-        return createNamedItem(Material.IRON_AXE, 1, "§b⚒ 诺曼精锻战斧", List.of("§7诺曼铁匠工坊出品"));
-    }
-
-    private ItemStack createNormanArmouryItem(int kind) {
-        String gearId = switch (kind) {
-            case 0 -> "norman_sword";
-            case 1 -> "norman_helmet";
-            case 2 -> "norman_chestplate";
-            case 3 -> "norman_leggings";
-            default -> "norman_boots";
-        };
-        MillGearDef def = millGearById.get(gearId);
-        if (def != null) {
-            return createMillGearItem(def, 1);
-        }
-        return createNamedItem(Material.IRON_SWORD, 1, "§b⚔ 诺曼骑士阔剑", List.of("§7诺曼军械盔甲铺锻造"));
-    }
-
     private void loadShopBuildings() {
         shopBuildings.clear();
         if (shopBuildingsFile == null || !shopBuildingsFile.exists()) {
             saveShopBuildings();
             return;
         }
+        boolean cleanedDuplicates = false;
         try {
             String raw = Files.readString(shopBuildingsFile.toPath(), StandardCharsets.UTF_8);
             JsonElement rootEl = JsonParser.parseString(raw);
@@ -3886,27 +4506,54 @@ public final class GeminiVillageWandPlugin extends JavaPlugin implements Listene
                     }
                     try {
                         JsonObject o = el.getAsJsonObject();
-                        String id = hasNonNull(o, "id") ? o.get("id").getAsString() : "";
-                        String blueprintId = hasNonNull(o, "blueprintId") ? o.get("blueprintId").getAsString() : "";
+                        String id = hasNonNull(o, "id") ? o.get("id").getAsString().trim() : "";
+                        String blueprintId = hasNonNull(o, "blueprintId") ? o.get("blueprintId").getAsString().trim().toLowerCase(Locale.ROOT) : "";
                         if (id.isBlank() || blueprintId.isBlank()
                                 || !hasNonNull(o, "minX") || !hasNonNull(o, "minY") || !hasNonNull(o, "minZ")
                                 || !hasNonNull(o, "maxX") || !hasNonNull(o, "maxY") || !hasNonNull(o, "maxZ")) {
                             continue;
                         }
+                        if (!hasShopProfile(blueprintId)) {
+                            getLogger().warning("[MillShop] Skipping unsupported shop building on load: " + id + " (" + blueprintId + ")");
+                            cleanedDuplicates = true;
+                            continue;
+                        }
                         String name = hasNonNull(o, "name") ? o.get("name").getAsString() : id;
                         String world = hasNonNull(o, "world") ? o.get("world").getAsString() : "world";
-                        int minX = o.get("minX").getAsInt();
-                        int minY = o.get("minY").getAsInt();
-                        int minZ = o.get("minZ").getAsInt();
-                        int maxX = o.get("maxX").getAsInt();
-                        int maxY = o.get("maxY").getAsInt();
-                        int maxZ = o.get("maxZ").getAsInt();
+                        int minX = Math.min(o.get("minX").getAsInt(), o.get("maxX").getAsInt());
+                        int minY = Math.min(o.get("minY").getAsInt(), o.get("maxY").getAsInt());
+                        int minZ = Math.min(o.get("minZ").getAsInt(), o.get("maxZ").getAsInt());
+                        int maxX = Math.max(o.get("minX").getAsInt(), o.get("maxX").getAsInt());
+                        int maxY = Math.max(o.get("minY").getAsInt(), o.get("maxY").getAsInt());
+                        int maxZ = Math.max(o.get("minZ").getAsInt(), o.get("maxZ").getAsInt());
                         long lastRestockAtMs = hasNonNull(o, "lastRestockAtMs") ? o.get("lastRestockAtMs").getAsLong() : 0L;
-                        shopBuildings.put(id, new ShopBuildingRecord(id, blueprintId, name, world, minX, minY, minZ, maxX, maxY, maxZ, lastRestockAtMs));
+
+                        // 加载期幂等去重：同 ID 或同空间框同蓝图仅保留最新补货记录
+                        ShopBuildingRecord dup = findDuplicateShopByFootprint(id, blueprintId, world, minX, minY, minZ, maxX, maxY, maxZ);
+                        if (dup != null) {
+                            cleanedDuplicates = true;
+                            if (lastRestockAtMs > dup.lastRestockAtMs()) {
+                                shopBuildings.put(dup.id(), new ShopBuildingRecord(
+                                        dup.id(), blueprintId, name, world, minX, minY, minZ, maxX, maxY, maxZ, lastRestockAtMs
+                                ));
+                            }
+                            continue;
+                        }
+                        ShopBuildingRecord existing = shopBuildings.get(id);
+                        if (existing != null) {
+                            cleanedDuplicates = true;
+                            long keepRestock = Math.max(existing.lastRestockAtMs(), lastRestockAtMs);
+                            shopBuildings.put(id, new ShopBuildingRecord(id, blueprintId, name, world, minX, minY, minZ, maxX, maxY, maxZ, keepRestock));
+                        } else {
+                            shopBuildings.put(id, new ShopBuildingRecord(id, blueprintId, name, world, minX, minY, minZ, maxX, maxY, maxZ, lastRestockAtMs));
+                        }
                     } catch (Exception entryEx) {
                         getLogger().warning("Skipping malformed shop building entry: " + entryEx.getMessage());
                     }
                 }
+            }
+            if (cleanedDuplicates) {
+                saveShopBuildings();
             }
         } catch (Exception ex) {
             getLogger().warning("Failed to load shop_buildings.json: " + ex.getMessage());
@@ -4090,72 +4737,205 @@ public final class GeminiVillageWandPlugin extends JavaPlugin implements Listene
         return true;
     }
 
+    private static Player findOnlinePlayerStrict(String rawName) {
+        if (rawName == null || rawName.isBlank()) {
+            return null;
+        }
+        String trimmed = rawName.trim();
+        Player exact = Bukkit.getPlayerExact(trimmed);
+        if (exact != null && exact.isOnline()) {
+            return exact;
+        }
+        for (Player p : Bukkit.getOnlinePlayers()) {
+            if (p != null && p.isOnline() && p.getName().equalsIgnoreCase(trimmed)) {
+                return p;
+            }
+        }
+        return null;
+    }
+
+    private record DeliveryOutcome(int inInventory, int dropped, int failed) {
+        int delivered() {
+            return inInventory + dropped;
+        }
+    }
+
+    private DeliveryOutcome deliverItemsWithFeedback(Player target, List<ItemStack> stacks) {
+        if (target == null || !target.isOnline() || target.isDead()) {
+            int total = 0;
+            if (stacks != null) {
+                for (ItemStack s : stacks) {
+                    if (s != null) total += Math.max(1, s.getAmount());
+                }
+            }
+            return new DeliveryOutcome(0, 0, Math.max(1, total));
+        }
+        int inInv = 0;
+        int dropped = 0;
+        int failed = 0;
+        for (ItemStack stack : stacks) {
+            if (stack == null || stack.getType() == Material.AIR || stack.getAmount() <= 0) {
+                failed++;
+                continue;
+            }
+            int expected = stack.getAmount();
+            try {
+                Map<Integer, ItemStack> leftover = target.getInventory().addItem(stack);
+                int leftoverCount = 0;
+                if (!leftover.isEmpty()) {
+                    World world = target.getWorld();
+                    Location loc = target.getLocation();
+                    for (ItemStack rem : leftover.values()) {
+                        if (rem == null || rem.getType() == Material.AIR || rem.getAmount() <= 0) {
+                            continue;
+                        }
+                        int remAmt = rem.getAmount();
+                        leftoverCount += remAmt;
+                        if (world != null && loc != null) {
+                            Item droppedEntity = world.dropItemNaturally(loc, rem);
+                            if (droppedEntity != null) {
+                                dropped += remAmt;
+                            } else {
+                                failed += remAmt;
+                            }
+                        } else {
+                            failed += remAmt;
+                        }
+                    }
+                }
+                inInv += Math.max(0, expected - leftoverCount);
+            } catch (Exception ex) {
+                failed += expected;
+            }
+        }
+        return new DeliveryOutcome(inInv, dropped, failed);
+    }
+
     private boolean handleMillGearCommand(CommandSender sender, String[] args) {
         if (!hasPrivilegedSenderAccess(sender, "geminicat.millgear.use")) {
-            sender.sendMessage("§c你没有权限使用 /millgear。");
+            sender.sendMessage("§6[MillGear] §cFAILED: no_permission | 你没有权限使用 /millgear。");
             return true;
         }
         if (args.length < 2) {
-            sender.sendMessage("§e用法: /millgear <player> <gearId|culture|armorSet|random> [count]");
+            sender.sendMessage("§6[MillGear] §cFAILED: invalid_usage | 用法: /millgear <player> <gearId|zhName|armorSet|culture|random> [count]");
             return true;
         }
-        Player target = Bukkit.getPlayerExact(args[0]);
-        if (target == null) {
-            target = Bukkit.getPlayer(args[0]);
-        }
-        if (target == null) {
-            sender.sendMessage("§c找不到在线玩家: " + args[0]);
+        Player target = findOnlinePlayerStrict(args[0]);
+        if (target == null || !target.isOnline() || target.isDead()) {
+            sender.sendMessage("§6[MillGear] §cFAILED: target_offline | 找不到在线玩家: " + args[0]);
             return true;
         }
         if (millGear.isEmpty()) {
-            sender.sendMessage("§c千年装备目录未加载。");
+            sender.sendMessage("§6[MillGear] §cFAILED: registry_empty | 千年装备目录未加载。");
             return true;
         }
-        String gearArg = args[1].trim().toLowerCase(Locale.ROOT);
+        String rawGearArg = args[1].trim();
+        String gearArg = rawGearArg.toLowerCase(Locale.ROOT);
         int count = 1;
         if (args.length >= 3) {
             try {
-                count = Math.max(1, Math.min(16, Integer.parseInt(args[2].trim())));
+                int parsed = Integer.parseInt(args[2].trim());
+                if (parsed < 1 || parsed > 16) {
+                    sender.sendMessage("§6[MillGear] §cFAILED: invalid_count | 数量必须是 1~16 的整数。");
+                    return true;
+                }
+                count = parsed;
             } catch (NumberFormatException ex) {
-                sender.sendMessage("§c数量必须是 1~16 的整数。");
+                sender.sendMessage("§6[MillGear] §cFAILED: invalid_count | 数量必须是 1~16 的整数。");
                 return true;
             }
         }
 
-        if ("random".equals(gearArg)) {
-            MillGearDef def = millGear.get(ThreadLocalRandom.current().nextInt(millGear.size()));
-            for (int i = 0; i < count; i++) {
-                giveItemOrDrop(target, createMillGearItem(def, 1));
-            }
-            sender.sendMessage("§6[千年装备] §a已发放 §e" + def.zhName + " §7x" + count + " §a给 " + target.getName() + "。");
-            return true;
-        }
-
-        MillGearDef exact = millGearById.get(gearArg);
-        if (exact != null) {
-            for (int i = 0; i < count; i++) {
-                giveItemOrDrop(target, createMillGearItem(exact, 1));
-            }
-            sender.sendMessage("§6[千年装备] §a已发放 §e" + exact.zhName + " §7x" + count + " §a给 " + target.getName() + "。");
-            return true;
-        }
-
         List<MillGearDef> matched = new ArrayList<>();
-        for (MillGearDef g : millGear) {
-            if (g.equipmentAsset.equalsIgnoreCase(gearArg) || g.culture.equalsIgnoreCase(gearArg)) {
-                matched.add(g);
+        String label;
+
+        if ("random".equals(gearArg)) {
+            MillGearDef picked = millGear.get(ThreadLocalRandom.current().nextInt(millGear.size()));
+            matched.add(picked);
+            label = picked.zhName;
+        } else {
+            // 1. 精确匹配单件装备 ID
+            MillGearDef exactById = millGearById.get(gearArg);
+            if (exactById != null) {
+                matched.add(exactById);
+                label = exactById.zhName;
+            } else {
+                // 2. 精确匹配中文名
+                List<MillGearDef> exactByZh = new ArrayList<>();
+                for (MillGearDef g : millGear) {
+                    if (g.zhName != null && g.zhName.equalsIgnoreCase(rawGearArg)) {
+                        exactByZh.add(g);
+                    }
+                }
+                if (exactByZh.size() == 1) {
+                    matched.add(exactByZh.get(0));
+                    label = exactByZh.get(0).zhName;
+                } else if (exactByZh.size() > 1) {
+                    String preview = exactByZh.stream().limit(5).map(g -> g.id + "(" + g.zhName + ")").reduce((a, b) -> a + ", " + b).orElse("");
+                    sender.sendMessage("§6[MillGear] §cFAILED: ambiguous_gear | 装备名称不明确「" + rawGearArg + "」，匹配到 "
+                            + exactByZh.size() + " 项 (" + preview + ")，请指定精确 ID。");
+                    return true;
+                } else {
+                    // 3. 精确匹配 3D 盔甲套装 (equipmentAsset) 或文明 (culture)
+                    for (MillGearDef g : millGear) {
+                        boolean matchSet = g.equipmentAsset != null && !g.equipmentAsset.isEmpty() && g.equipmentAsset.equalsIgnoreCase(gearArg);
+                        boolean matchCulture = g.culture != null && !g.culture.isEmpty() && g.culture.equalsIgnoreCase(gearArg);
+                        if (matchSet || matchCulture) {
+                            matched.add(g);
+                        }
+                    }
+                    if (!matched.isEmpty()) {
+                        label = gearArg + " 系列 (" + matched.size() + " 件)";
+                    } else {
+                        // 4. 唯一子串匹配（若命中多项则明确拒绝为 ambiguous_gear，绝不随机发放）
+                        List<MillGearDef> partial = new ArrayList<>();
+                        for (MillGearDef g : millGear) {
+                            boolean idHit = g.id != null && g.id.toLowerCase(Locale.ROOT).contains(gearArg);
+                            boolean zhHit = g.zhName != null && g.zhName.toLowerCase(Locale.ROOT).contains(gearArg);
+                            if (idHit || zhHit) {
+                                partial.add(g);
+                            }
+                        }
+                        if (partial.size() == 1) {
+                            matched.add(partial.get(0));
+                            label = partial.get(0).zhName;
+                        } else if (partial.size() > 1) {
+                            String preview = partial.stream().limit(5).map(g -> g.id + "(" + g.zhName + ")").reduce((a, b) -> a + ", " + b).orElse("");
+                            sender.sendMessage("§6[MillGear] §cFAILED: ambiguous_gear | 装备查询「" + rawGearArg + "」不明确，匹配到 "
+                                    + partial.size() + " 项 (" + preview + ")，请指定精确 ID。");
+                            return true;
+                        } else {
+                            sender.sendMessage("§6[MillGear] §cFAILED: unknown_gear | 未知千年装备/文明/套装: " + rawGearArg);
+                            return true;
+                        }
+                    }
+                }
             }
         }
-        if (matched.isEmpty()) {
-            sender.sendMessage("§c未知千年装备/文明/套装 ID: " + args[1]);
-            return true;
-        }
+
+        List<ItemStack> toDeliver = new ArrayList<>();
         for (MillGearDef g : matched) {
             for (int i = 0; i < count; i++) {
-                giveItemOrDrop(target, createMillGearItem(g, 1));
+                toDeliver.add(createMillGearItem(g, 1));
             }
         }
-        sender.sendMessage("§6[千年装备] §a已发放 §e" + gearArg + " §a系列共 §e" + matched.size() + " §a件装备给 " + target.getName() + "。");
+        DeliveryOutcome outcome = deliverItemsWithFeedback(target, toDeliver);
+        int totalExpected = matched.size() * count;
+        if (outcome.delivered() <= 0 || outcome.failed() >= totalExpected) {
+            sender.sendMessage("§6[MillGear] §cFAILED: delivery_failed | 无法向 " + target.getName() + " 交付装备 " + label + "。");
+            return true;
+        }
+        if (outcome.failed() > 0) {
+            sender.sendMessage("§6[MillGear] §cFAILED: partial_delivery | 向 " + target.getName() + " 交付 " + label
+                    + " 未完全成功 (背包 " + outcome.inInventory() + "，掉落 " + outcome.dropped() + "，失败 " + outcome.failed() + ")。");
+            return true;
+        }
+        if (outcome.dropped() > 0) {
+            sender.sendMessage("§6[MillGear] §eOK_DROPPED: §e" + label + " §7x" + count + " §e-> §f" + target.getName()
+                    + " §7(背包已满，放入背包 " + outcome.inInventory() + " 件，掉落于脚下 " + outcome.dropped() + " 件)");
+            return true;
+        }
+        sender.sendMessage("§6[MillGear] §aOK: §e" + label + " §7x" + count + " §a-> §f" + target.getName() + " §7(已放入背包)");
         return true;
     }
 

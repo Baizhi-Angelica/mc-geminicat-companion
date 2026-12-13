@@ -334,6 +334,7 @@ function isProtectedFromEviction(chest) {
 
 const DEFAULT_STATE = {
   home: null, // { x, y, z, setAt }
+  sharedChestsEnabled: true,
   sharedChests: [], // [{ x, y, z, secondary?, pairKey?, isDouble?, facing?, discoveredAt, lastDiscoveredAt, contentSyncedAt, lastSyncedAt, lastSeenAt, category?, autoCategory?, items: { oak_log: 32, ... } }]
   introducedTips: [], // ['bundle', 'shield', ...]
   offlineAccomplishments: [], // ['砍树并存箱子', ...]
@@ -363,6 +364,7 @@ export class BaseStateManager {
       return {
         ...structuredClone(DEFAULT_STATE),
         ...parsed,
+        sharedChestsEnabled: parsed.sharedChestsEnabled !== undefined ? Boolean(parsed.sharedChestsEnabled) : true,
         sharedChests: Array.isArray(parsed.sharedChests) ? parsed.sharedChests : [],
         introducedTips: Array.isArray(parsed.introducedTips) ? parsed.introducedTips : [],
         offlineAccomplishments: Array.isArray(parsed.offlineAccomplishments) ? parsed.offlineAccomplishments : [],
@@ -634,6 +636,7 @@ export class BaseStateManager {
    * 公平挑选一个最久未同步内容的共享箱子（按 contentSyncedAt / lastSyncedAt 排序，空箱同步后也会正常轮转等待 90s）
    */
   pickStaleSharedChest({ botPos = null, maxDistance = 5.0, staleThresholdMs = 90000, now = Date.now() } = {}) {
+    if (!this.isSharedChestsEnabled()) return null;
     let best = null;
     let bestSyncMs = Infinity;
 
@@ -686,6 +689,22 @@ export class BaseStateManager {
     if (!rec) return;
     this.state.sharedChests = this.state.sharedChests.filter((c) => c !== rec);
     this._save();
+  }
+
+  isSharedChestsEnabled() {
+    if (this.state.sharedChestsEnabled === false) return false;
+    const envVal = String(process.env.SHARED_CHESTS_ENABLED ?? '').trim().toLowerCase();
+    if (envVal === 'false' || envVal === '0' || envVal === 'off' || envVal === 'no') {
+      return false;
+    }
+    return true;
+  }
+
+  setSharedChestsEnabled(val = true) {
+    const next = Boolean(val);
+    this.state.sharedChestsEnabled = next;
+    this._save();
+    return next;
   }
 
   getSharedChests() {

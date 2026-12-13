@@ -126,20 +126,24 @@ function isLandmarkInBounds(lm, b, padXZ = 2, padY = 4) {
   return true;
 }
 
-function isLandmarkNearPos(lm, p, radius = 6) {
+function isLandmarkNearPos(lm, p, radius = 0) {
   if (!lm || !p) return false;
   const lx = Number(lm.x);
   const ly = Number(lm.y);
   const lz = Number(lm.z);
   if (!Number.isFinite(lx) || !Number.isFinite(lz)) return false;
+  const r = Number.isFinite(Number(radius)) && Number(radius) >= 0 ? Number(radius) : 0;
   const dx = lx - p.x;
   const dz = lz - p.z;
-  const dy = p.y !== null && Number.isFinite(ly) ? ly - p.y : 0;
-  if (Math.hypot(dx, dy, dz) <= radius) return true;
-  if (Math.hypot(dx, dz) <= radius && (p.y === null || !Number.isFinite(ly) || Math.abs(dy) <= 8)) {
-    return true;
+  const hasY = p.y !== null && Number.isFinite(ly);
+  const dy = hasY ? ly - p.y : 0;
+  if (r === 0) {
+    return dx === 0 && dz === 0 && (!hasY || dy === 0);
   }
-  return false;
+  if (hasY) {
+    return Math.hypot(dx, dy, dz) <= r;
+  }
+  return Math.hypot(dx, dz) <= r;
 }
 
 function buildDefaultMood(moodKey = 'energetic', reason = '') {
@@ -316,16 +320,19 @@ export class StructuredMemoryManager {
 
     let existing = null;
     if (buildingId) {
-      existing = this.data.landmarks.find((lm) => lm && lm.buildingId === buildingId) || null;
+      existing =
+        this.data.landmarks.find(
+          (lm) => lm && lm.buildingId === buildingId && normalizeDim(lm.dimension, 'overworld') === dimension
+        ) || null;
       if (!existing) {
-        // Legacy village_building landmark without buildingId: only upgrade if same dimension and within 16 blocks
+        // Legacy village_building landmark without buildingId: only upgrade on exact/tight coordinate + name + dimension match
         existing =
           this.data.landmarks.find((lm) => {
             if (!lm || lm.buildingId) return false;
             if (normalizeDim(lm.dimension, 'overworld') !== dimension) return false;
             if (String(lm.category || '').trim() !== 'village_building') return false;
             const dist = Math.hypot((lm.x || 0) - coords.x, (lm.y || 0) - coords.y, (lm.z || 0) - coords.z);
-            return dist <= 16 && (String(lm.name || '').toLowerCase() === lowerName || dist <= 4);
+            return dist <= 2 && String(lm.name || '').toLowerCase() === lowerName;
           }) || null;
       }
     } else {
@@ -333,17 +340,16 @@ export class StructuredMemoryManager {
         this.data.landmarks.find((lm) => {
           if (!lm) return false;
           const lmDim = normalizeDim(lm.dimension, 'overworld');
+          if (lmDim !== dimension) return false;
           const lmCat = String(lm.category || '').trim();
           const dist = Math.hypot((lm.x || 0) - coords.x, (lm.y || 0) - coords.y, (lm.z || 0) - coords.z);
           if (isVillageBuilding || lmCat === 'village_building') {
-            if (lmDim !== dimension) return false;
-            // Same-name buildings > 16 blocks apart remain separate landmarks
-            if (String(lm.name || '').toLowerCase() === lowerName && dist <= 16) return true;
-            if (lmCat === cleanCat && dist <= 4) return true;
-            return false;
+            // Never overwrite a tracked buildingId landmark from an un-ID'd call, and never merge separate buildings
+            if (lm.buildingId) return false;
+            return lmCat === cleanCat && String(lm.name || '').toLowerCase() === lowerName && dist <= 2;
           }
-          if (String(lm.name || '').toLowerCase() === lowerName && lmDim === dimension) return true;
-          if (lmCat === cleanCat && lmDim === dimension && dist <= 4) return true;
+          if (String(lm.name || '').toLowerCase() === lowerName) return true;
+          if (lmCat === cleanCat && dist <= 4) return true;
           return false;
         }) || null;
     }
@@ -383,7 +389,8 @@ export class StructuredMemoryManager {
   }
 
   /**
-   * 移除匹配的地标（支持按 buildingId、名称、坐标范围 bounds、邻近坐标 pos、类别 category 与维度 dimension 过滤）
+   * 严格移除匹配的地标：仅按已确认的 buildingId 或精确坐标/边界 + 维度匹配，
+   * 绝不模糊误删同名、邻近或跨维度地标，也不在未确认拆除时修改地标册。
    */
   removeLandmark({
     buildingId = '',
@@ -392,9 +399,14 @@ export class StructuredMemoryManager {
     pos = null,
     bounds = null,
     category = null,
-    radius = 6,
+    radius = 0,
     dimension = null,
+    confirmed = true,
   } = {}) {
+    if (confirmed === false) {
+      return { removedCount: 0, removed: [], skipped: 'unconfirmed' };
+    }
+
     const cleanBuildingId = String(buildingId || '').trim() || null;
     const nameSet = new Set(
       [name, ...(Array.isArray(names) ? names : [])]
@@ -404,8 +416,14 @@ export class StructuredMemoryManager {
     const parsedPos = parseOptionalPos(pos);
     const parsedBounds = parseOptionalBounds(bounds);
     const cleanCat = category ? String(category).trim() : null;
-    const cleanDim = dimension ? normalizeDim(dimension, '') : null;
-    const r = Number.isFinite(Number(radius)) && Number(radius) > 0 ? Number(radius) : 6;
+    const explicitDim = dimension !== null && dimension !== undefined && String(dimension).trim() !== ''
+      ? normalizeDim(dimension, '')
+      : null;
+    // 未显式指定维度时，涉及坐标/边界/村庄建筑的删除默认仅作用于 overworld，避免跨维度误删
+    const effectiveDim = explicitDim || (parsedPos || parsedBounds || cleanCat === 'village_building' ? 'overworld' : null);
+    const hasValidRadius =
+      radius !== null && radius !== undefined && radius !== '' && Number.isFinite(Number(radius)) && Number(radius) >= 0;
+    const r = hasValidRadius ? Number(radius) : 0;
 
     if (!cleanBuildingId && !nameSet.size && !parsedPos && !parsedBounds) {
       return { removedCount: 0, removed: [] };
@@ -413,7 +431,8 @@ export class StructuredMemoryManager {
 
     const isEligible = (lm) => {
       if (!lm) return false;
-      if (cleanDim && normalizeDim(lm.dimension, 'overworld') !== cleanDim) {
+      const lmDim = normalizeDim(lm.dimension, 'overworld');
+      if (effectiveDim && lmDim !== effectiveDim) {
         return false;
       }
       if (cleanCat && String(lm.category || '').trim() !== cleanCat) {
@@ -425,23 +444,20 @@ export class StructuredMemoryManager {
     const eligible = this.data.landmarks.filter(isEligible);
     const hasSpatialHint = Boolean(parsedPos || parsedBounds);
     const nameCounts = new Map();
-    const nameHasSpatialMatch = new Map();
 
     if (nameSet.size) {
       for (const lm of eligible) {
         const lower = String(lm.name || '').trim().toLowerCase();
         if (!nameSet.has(lower)) continue;
         nameCounts.set(lower, (nameCounts.get(lower) || 0) + 1);
-        if (hasSpatialHint) {
-          const nearHint =
-            (parsedBounds && isLandmarkInBounds(lm, parsedBounds, 2, 4)) ||
-            (parsedPos && isLandmarkNearPos(lm, parsedPos, r * 2));
-          if (nearHint) {
-            nameHasSpatialMatch.set(lower, true);
-          }
-        }
       }
     }
+
+    const matchesStrictSpatial = (lm) => {
+      if (parsedPos && isLandmarkNearPos(lm, parsedPos, r)) return true;
+      if (parsedBounds && isLandmarkInBounds(lm, parsedBounds, 0, 0)) return true;
+      return false;
+    };
 
     const removed = [];
     const kept = [];
@@ -452,7 +468,11 @@ export class StructuredMemoryManager {
         continue;
       }
 
-      // 1. Exact buildingId match takes precedence; never delete a landmark with a DIFFERENT buildingId
+      const lower = String(lm.name || '').trim().toLowerCase();
+      const nameMatched = nameSet.size > 0 && nameSet.has(lower);
+      const isVillageLm = String(lm.category || '').trim() === 'village_building';
+
+      // 1. 已提供 buildingId 时：严格按 buildingId + dimension 匹配；绝不误删其它 buildingId
       if (cleanBuildingId) {
         if (lm.buildingId) {
           if (lm.buildingId === cleanBuildingId) {
@@ -462,10 +482,9 @@ export class StructuredMemoryManager {
           }
           continue;
         }
-        // Legacy landmark without buildingId: only remove if spatially verified (preserve on ambiguity)
-        const matchesSpatialLegacy = nameSet.has(String(lm.name || '').trim().toLowerCase()) &&
-          (parsedBounds ? isLandmarkInBounds(lm, parsedBounds, 0, 0) : parsedPos && isLandmarkNearPos(lm, parsedPos, r));
-        if (matchesSpatialLegacy) {
+        // 历史遗留无 buildingId 地标：必须同时满足空间精确匹配（且若提供名称则名称也必须一致）
+        const legacyNameOk = nameSet.size === 0 || nameMatched;
+        if (hasSpatialHint && legacyNameOk && matchesStrictSpatial(lm)) {
           removed.push(lm);
         } else {
           kept.push(lm);
@@ -473,30 +492,45 @@ export class StructuredMemoryManager {
         continue;
       }
 
-      const lower = String(lm.name || '').trim().toLowerCase();
-      const isVillageLm = String(lm.category || '').trim() === 'village_building';
-      let matchesName = nameSet.size > 0 && nameSet.has(lower);
-      if (matchesName && hasSpatialHint) {
-        if (isVillageLm || (nameCounts.get(lower) || 0) > 1) {
-          if (nameHasSpatialMatch.get(lower)) {
-            matchesName =
-              Boolean(parsedBounds && isLandmarkInBounds(lm, parsedBounds, 2, 4)) ||
-              Boolean(parsedPos && isLandmarkNearPos(lm, parsedPos, r * 2));
-          } else {
-            // Preserve on spatial mismatch / ambiguity instead of wiping distant same-name buildings
-            matchesName = false;
-          }
+      // 2. 未提供 buildingId 时：绝不通过模糊匹配误删带 buildingId 的建筑或邻近/同名建筑
+      if (lm.buildingId) {
+        // 仅当提供了精确坐标（且若提供了名称则名称一致）时才允许移除带 buildingId 的地标
+        const exactPosMatch = Boolean(parsedPos && isLandmarkNearPos(lm, parsedPos, 0));
+        const nameOk = nameSet.size === 0 || nameMatched;
+        if (exactPosMatch && nameOk) {
+          removed.push(lm);
+        } else {
+          kept.push(lm);
         }
-      } else if (matchesName && !hasSpatialHint && isVillageLm && (nameCounts.get(lower) || 0) > 1) {
-        // Ambiguous same-name village buildings with no buildingId or coordinates: preserve all
-        matchesName = false;
+        continue;
       }
 
-      const matchesBounds = Boolean(parsedBounds && isLandmarkInBounds(lm, parsedBounds, 2, 4));
-      const matchesPos = Boolean(parsedPos && isLandmarkNearPos(lm, parsedPos, r));
+      if (hasSpatialHint) {
+        // 同时提供了名称与空间信息时必须 AND 匹配，禁止 OR 误删邻近不同名建筑
+        const spatialOk = matchesStrictSpatial(lm);
+        const nameOk = nameSet.size === 0 || nameMatched;
+        if (spatialOk && nameOk) {
+          removed.push(lm);
+        } else {
+          kept.push(lm);
+        }
+        continue;
+      }
 
-      if (matchesName || matchesBounds || matchesPos) {
+      // 3. 仅提供名称、无 buildingId 且无坐标：
+      // 村庄建筑拒绝仅靠名称模糊删除；普通地标仅在当前维度下名称唯一匹配时才删除
+      if (!isVillageLm && nameMatched && (nameCounts.get(lower) || 0) === 1 && explicitDim) {
         removed.push(lm);
+      } else if (!isVillageLm && nameMatched && (nameCounts.get(lower) || 0) === 1 && !explicitDim) {
+        // 普通地标未传 dimension 时，仅在全表该名称唯一时允许删除
+        const globalSameNameCount = this.data.landmarks.filter(
+          (item) => item && String(item.name || '').trim().toLowerCase() === lower
+        ).length;
+        if (globalSameNameCount === 1) {
+          removed.push(lm);
+        } else {
+          kept.push(lm);
+        }
       } else {
         kept.push(lm);
       }
@@ -511,11 +545,15 @@ export class StructuredMemoryManager {
   }
 
   /**
-   * 仅对 category === 'village_building' 的地标进行村庄名册对账，清理历史上已被拆除的残留建筑地标
+   * 仅对 category === 'village_building' 的地标进行村庄名册对账，清理历史上已被拆除的残留建筑地标。
+   * 严格按 buildingId + dimension 或精确锚点/零外扩边界 + dimension 匹配，不因邻近同名建筑误判存活。
    */
-  reconcileVillageBuildingLandmarks(activeBuildings = [], { confirmedEmpty = false } = {}) {
+  reconcileVillageBuildingLandmarks(activeBuildings = [], { confirmedEmpty = false, confirmed = true } = {}) {
     if (this.storeCorrupt || !Array.isArray(activeBuildings)) {
       return { removedCount: 0, removed: [] };
+    }
+    if (confirmed === false) {
+      return { removedCount: 0, removed: [], skipped: 'unconfirmed' };
     }
     const existingVillageCount = this.data.landmarks.filter(
       (lm) => lm && String(lm.category || '').trim() === 'village_building'
@@ -526,6 +564,7 @@ export class StructuredMemoryManager {
 
     const removed = [];
     const kept = [];
+    let mutated = false;
 
     for (const lm of this.data.landmarks) {
       if (!lm || String(lm.category || '').trim() !== 'village_building') {
@@ -535,63 +574,65 @@ export class StructuredMemoryManager {
 
       const lmDim = normalizeDim(lm.dimension, 'overworld');
       const lmName = String(lm.name || '').trim().toLowerCase();
-      const lmX = Number(lm.x);
-      const lmY = Number(lm.y);
-      const lmZ = Number(lm.z);
 
-      let matched = false;
+      let matchedBuilding = null;
       if (lm.buildingId) {
-        matched = activeBuildings.some(
-          (b) =>
-            b &&
-            typeof b === 'object' &&
-            b.id === lm.buildingId &&
-            normalizeDim(b.dimension, 'overworld') === lmDim
-        );
+        matchedBuilding =
+          activeBuildings.find(
+            (b) =>
+              b &&
+              typeof b === 'object' &&
+              b.id === lm.buildingId &&
+              normalizeDim(b.dimension, 'overworld') === lmDim
+          ) || null;
       } else {
-        matched = activeBuildings.some((b) => {
-          if (!b || typeof b !== 'object') return false;
-          if (normalizeDim(b.dimension, 'overworld') !== lmDim) return false;
-          const a = parseOptionalPos(b.anchor);
-          const w = Math.max(1, Number(b.width || 10));
-          const h = Math.max(1, Number(b.height || 8));
-          const d = Math.max(1, Number(b.depth || 10));
-          const bNames = [b.name, b.blueprintName]
-            .map((n) => String(n || '').trim().toLowerCase())
-            .filter(Boolean);
+        matchedBuilding =
+          activeBuildings.find((b) => {
+            if (!b || typeof b !== 'object') return false;
+            if (normalizeDim(b.dimension, 'overworld') !== lmDim) return false;
+            const a = parseOptionalPos(b.anchor);
+            if (!a) return false;
+            const w = Math.max(1, Number(b.width || 1));
+            const h = Math.max(1, Number(b.height || 1));
+            const d = Math.max(1, Number(b.depth || 1));
+            const bNames = [b.name, b.blueprintName]
+              .map((n) => String(n || '').trim().toLowerCase())
+              .filter(Boolean);
+            const nameMatches = !bNames.length || !lmName || bNames.includes(lmName);
 
-          const nameMatches = Boolean(lmName && bNames.includes(lmName));
-          if (nameMatches) {
-            if (!a || !Number.isFinite(lmX) || !Number.isFinite(lmZ)) return true;
-            const horizDist = Math.hypot(lmX - a.x, lmZ - a.z);
-            if (horizDist <= Math.max(24, w + d)) return true;
-          }
-
-          if (a) {
-            if (isLandmarkNearPos(lm, a, 6)) return true;
+            // 精确锚点匹配
+            if (isLandmarkNearPos(lm, a, 0) && nameMatches) {
+              return true;
+            }
+            // 零外扩建筑边界内且名称一致
             const bBounds = {
               minX: a.x,
-              maxX: a.x + w,
+              maxX: a.x + w - 1,
               minY: a.y !== null ? a.y : null,
-              maxY: a.y !== null ? a.y + h : null,
+              maxY: a.y !== null ? a.y + h - 1 : null,
               minZ: a.z,
-              maxZ: a.z + d,
+              maxZ: a.z + d - 1,
             };
-            if (isLandmarkInBounds(lm, bBounds, 2, 4)) return true;
-          }
+            if (nameMatches && isLandmarkInBounds(lm, bBounds, 0, 0)) {
+              return true;
+            }
+            return false;
+          }) || null;
 
-          return false;
-        });
+        if (matchedBuilding?.id && !lm.buildingId) {
+          lm.buildingId = String(matchedBuilding.id);
+          mutated = true;
+        }
       }
 
-      if (matched) {
+      if (matchedBuilding) {
         kept.push(lm);
       } else {
         removed.push(lm);
       }
     }
 
-    if (removed.length > 0) {
+    if (removed.length > 0 || mutated) {
       this.data.landmarks = kept;
       this._save();
     }

@@ -9,27 +9,137 @@ import { equipBestArmor, equipBestWeapon, sleepWithAbort } from './macros.js';
 import { ensureCommandFeedbackDisabled } from './opKitManager.js';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
-const GEAR_REGISTRY_PATH = path.resolve(__dirname, '..', 'blueprints', 'millenaire_gear_registry.json');
+const GEAR_REGISTRY_PATHS = [
+  path.resolve(__dirname, '..', 'blueprints', 'millenaire_gear_registry.json'),
+  path.resolve(__dirname, '..', '..', 'paper_plugin_wand', 'src', 'main', 'resources', 'millenaire_gear_registry.json'),
+];
+
+const ARMOR_SET_LABELS = Object.freeze({
+  norman: '诺曼骑士锁甲套装',
+  byzantine: '拜占庭重骑鳞甲套装',
+  japanese_red: '和风朱红大铠套装',
+  japanese_blue: '和风绀青大铠套装',
+  japanese_guard: '和风守卫铠甲套装',
+  fur: '因纽特极地毛皮套装',
+  seljuk: '塞尔柱重装鳞甲套装',
+});
+
+const CULTURE_LABELS = Object.freeze({
+  norman: '诺曼文明全套装备',
+  byzantines: '拜占庭文明全套装备',
+  japanese: '和风文明全套装备',
+  mayan: '玛雅文明全套装备',
+  inuit: '因纽特文明全套装备',
+  seljuk: '塞尔柱文明全套装备',
+});
+
+// 兼容历史别名 -> 插件注册表精确 ID
+const LEGACY_ID_ALIASES = Object.freeze({
+  japanese_yumi: 'yumibow',
+  inuit_bow: 'inuitbow',
+  inuit_trident: 'inuittrident',
+  japanese_red_helmet: 'japaneseredhelmet',
+  japanese_red_plate: 'japaneseredplate',
+  japanese_red_chestplate: 'japaneseredplate',
+  japanese_red_legs: 'japaneseredlegs',
+  japanese_red_leggings: 'japaneseredlegs',
+  japanese_red_boots: 'japaneseredboots',
+  japanese_blue_helmet: 'japanesebluehelmet',
+  japanese_blue_plate: 'japaneseblueplate',
+  japanese_blue_chestplate: 'japaneseblueplate',
+  japanese_blue_legs: 'japanesebluelegs',
+  japanese_blue_leggings: 'japanesebluelegs',
+  japanese_blue_boots: 'japaneseblueboots',
+  japanese_guard_helmet: 'japaneseguardhelmet',
+  japanese_guard_plate: 'japaneseguardplate',
+  japanese_guard_chestplate: 'japaneseguardplate',
+  japanese_guard_legs: 'japaneseguardlegs',
+  japanese_guard_leggings: 'japaneseguardlegs',
+  japanese_guard_boots: 'japaneseguardboots',
+  fur_helmet: 'furhelmet',
+  fur_plate: 'furplate',
+  fur_chestplate: 'furplate',
+  fur_legs: 'furlegs',
+  fur_leggings: 'furlegs',
+  fur_boots: 'furboots',
+});
+
+const ARMOR_SLOT_WORDS_RE = /(头盔|铁盔|风帽|兜帽|阵笠|兜|胸甲|胸铠|胸胴|腹卷|大衣|胴|护腿|皮裤|佩楯|战靴|皮靴|雪地靴|足袋|靴|helmet|chestplate|plate|leggings|legs|boots)/i;
+const EXPLICIT_FULL_SET_RE = /(全套|整套|系列|文明|套装|套|all|full\s*set|culture)/i;
+
+// 7 套 3D 盔甲套装规则（仅在未指定具体单件部位时命中）
+const ARMOR_SET_RULES = [
+  { pattern: /(诺曼|骑士).*(盔甲|锁甲|甲|套)|norman[\s_-]*(armor|set)/i, arg: 'norman' },
+  { pattern: /(拜占庭|东罗马).*(盔甲|鳞甲|札甲|甲|套)|byzantine[\s_-]*(armor|set)/i, arg: 'byzantine' },
+  { pattern: /(红|赤|朱).*(武士|大铠|铠甲|盔甲|甲)|武士红甲|朱红大铠|japanese[\s_-]*red/i, arg: 'japanese_red' },
+  { pattern: /(蓝|青|苍|绀).*(武士|大铠|铠甲|盔甲|甲)|武士蓝甲|绀青大铠|japanese[\s_-]*blue/i, arg: 'japanese_blue' },
+  { pattern: /(卫队|守卫|御林).*(武士|大铠|铠甲|盔甲|甲)|武士卫队甲|和风守卫甲|japanese[\s_-]*guard/i, arg: 'japanese_guard' },
+  { pattern: /(因纽特|极地|毛皮|皮草|兽皮).*(盔甲|甲|套|衣)|fur[\s_-]*(armor|set)/i, arg: 'fur' },
+  { pattern: /(塞尔柱|突厥|土耳其).*(盔甲|鳞甲|锁甲|甲|套)|seljuk[\s_-]*(armor|set)/i, arg: 'seljuk' },
+];
+
+// 明确指定文明全套的规则（如 "拜占庭全套"、"和风文明"、"玛雅全套"）
+const CULTURE_SET_RULES = [
+  { pattern: /^(诺曼|norman)(文明|全套|整套|系列|装备|全系列)?$/i, culture: 'norman', requireSetWord: true },
+  { pattern: /^(拜占庭|东罗马|byzantines?)(文明|全套|整套|系列|装备|全系列)$/i, culture: 'byzantines', requireSetWord: true },
+  { pattern: /^(和风|日本|武士|japanese)(文明|全套|整套|系列|装备|全系列)$/i, culture: 'japanese', requireSetWord: true },
+  { pattern: /^(玛雅|mayan)(文明|全套|整套|系列|装备|全系列)$/i, culture: 'mayan', requireSetWord: true },
+  { pattern: /^(因纽特|极地|inuit)(文明|全套|整套|系列|装备|全系列)$/i, culture: 'inuit', requireSetWord: true },
+  { pattern: /^(塞尔柱|突厥|土耳其|seljuk)(文明|全套|整套|系列|装备|全系列)$/i, culture: 'seljuk', requireSetWord: true },
+];
+
+// 明确无歧义的单件招牌武器/工具关键词规则（全部使用插件注册表精确 ID）
+const SPECIFIC_ITEM_RULES = [
+  { pattern: /(诺曼|骑士).*(阔剑|长剑|大剑|剑)|阔剑/i, id: 'norman_sword' },
+  { pattern: /(太刀|武士刀|和风.*刀|tachi)/i, id: 'japanese_tachi' },
+  { pattern: /(和风.*弓|长和弓|长弓|和弓|yumibow|yumi)/i, id: 'yumibow' },
+  { pattern: /(因纽特.*弓|极地.*弓|骨角弓|inuit[\s_-]*bow)/i, id: 'inuitbow' },
+  { pattern: /(塞尔柱.*弓|反曲.*弓|复合弓|seljuk[\s_-]*bow)/i, id: 'seljuk_bow' },
+  { pattern: /(鱼叉|三叉戟|inuit[\s_-]*trident)/i, id: 'inuittrident' },
+  { pattern: /(拜占庭|东罗马).*(战锤|钉头锤|锤)|钉头战锤|byzantine[\s_-]*mace/i, id: 'byzantine_mace' },
+  { pattern: /(玛雅|黑曜石).*(战棍|战锤|锤)|战棍|mayan[\s_-]*mace/i, id: 'mayan_mace' },
+  { pattern: /(弯刀|大马士革|塞尔柱.*刀|scimitar)/i, id: 'seljuk_scimitar' },
+];
+
+// 未指明具体套装的和风盔甲查询（存在红/青/守卫 3 套，属于歧义，禁止盲猜）
+const AMBIGUOUS_JAPANESE_ARMOR_RE = /^(?:和风|日本|武士)(?:大铠|铠甲|盔甲|甲|套装|护甲)$|^samurai[\s_-]*(?:armor|set)$|^大铠$/i;
 
 let cachedRegistry = null;
 
 function loadGearRegistry() {
   if (cachedRegistry) return cachedRegistry;
-  try {
-    if (fs.existsSync(GEAR_REGISTRY_PATH)) {
-      const parsed = JSON.parse(fs.readFileSync(GEAR_REGISTRY_PATH, 'utf-8'));
-      if (parsed && Array.isArray(parsed.items)) {
-        cachedRegistry = {
-          items: parsed.items,
-          equipmentSets: Array.isArray(parsed.equipmentSets) ? parsed.equipmentSets : [],
-        };
-        return cachedRegistry;
+  for (const regPath of GEAR_REGISTRY_PATHS) {
+    try {
+      if (fs.existsSync(regPath)) {
+        const parsed = JSON.parse(fs.readFileSync(regPath, 'utf-8'));
+        if (parsed && Array.isArray(parsed.items)) {
+          const items = parsed.items;
+          const equipmentSets = Array.isArray(parsed.equipmentSets) ? parsed.equipmentSets : [];
+          const itemsById = new Map();
+          const setsById = new Map();
+          const culturesSet = new Set();
+          for (const it of items) {
+            if (it?.id) itemsById.set(String(it.id).toLowerCase(), it);
+            if (it?.culture) culturesSet.add(String(it.culture).toLowerCase());
+          }
+          for (const s of equipmentSets) {
+            if (s?.id) setsById.set(String(s.id).toLowerCase(), s);
+          }
+          cachedRegistry = {
+            items,
+            equipmentSets,
+            itemsById,
+            setsById,
+            cultures: [...culturesSet],
+          };
+          return cachedRegistry;
+        }
       }
+    } catch (err) {
+      console.warn('[MillenaireGear] 加载装备目录失败:', err.message);
     }
-  } catch (err) {
-    console.warn('[MillenaireGear] 加载装备目录失败:', err.message);
   }
-  cachedRegistry = { items: [], equipmentSets: [] };
+  cachedRegistry = { items: [], equipmentSets: [], itemsById: new Map(), setsById: new Map(), cultures: [] };
   return cachedRegistry;
 }
 
@@ -41,78 +151,486 @@ export function getArmorSetsCatalog() {
   return [...loadGearRegistry().equipmentSets];
 }
 
-const GEAR_KEYWORD_MATCHERS = [
-  // 7 套 3D 盔甲套装优先匹配
-  { pattern: /(诺曼|骑士).*(甲|盔甲|套|装备)|norman.*(armor|set)/i, arg: 'norman', label: '诺曼骑士锁甲套装', isSet: true },
-  { pattern: /(拜占庭|东罗马).*(甲|盔甲|套|装备)|byzantine.*(armor|set)/i, arg: 'byzantine', label: '拜占庭重骑鳞甲套装', isSet: true },
-  { pattern: /(红|赤|朱).*(武士|大铠|铠甲|盔甲|甲)|武士红甲|japanese_red/i, arg: 'japanese_red', label: '和风红大铠套装', isSet: true },
-  { pattern: /(蓝|青|苍).*(武士|大铠|铠甲|盔甲|甲)|武士蓝甲|japanese_blue/i, arg: 'japanese_blue', label: '和风青大铠套装', isSet: true },
-  { pattern: /(卫队|守卫|御林).*(武士|大铠|甲|盔甲)|武士卫队甲|japanese_guard/i, arg: 'japanese_guard', label: '和风卫队铠甲套装', isSet: true },
-  { pattern: /(和风|日本|武士).*(甲|盔甲|大铠|套)|samurai.*armor/i, arg: 'japanese_red', label: '和风红大铠套装', isSet: true },
-  { pattern: /(因纽特|极地|毛皮|皮草).*(甲|盔甲|套|衣)|fur.*(armor|set)/i, arg: 'fur', label: '因纽特极地毛皮套装', isSet: true },
-  { pattern: /(塞尔柱|突厥|土耳其).*(甲|盔甲|套|装备)|seljuk.*(armor|set)/i, arg: 'seljuk', label: '塞尔柱重装鳞甲套装', isSet: true },
-  // 招牌武器与工具
-  { pattern: /(诺曼|骑士).*(阔剑|长剑|大剑|剑)|norman_sword/i, arg: 'norman_sword', label: '诺曼骑士阔剑', isSet: false },
-  { pattern: /(太刀|武士刀|和风.*刀|tachi)/i, arg: 'japanese_tachi', label: '和风太刀', isSet: false },
-  { pattern: /(和风.*弓|长弓|和弓|yumi)/i, arg: 'japanese_yumi', label: '和风大弓', isSet: false },
-  { pattern: /(因纽特.*弓|极地.*弓|inuit_bow)/i, arg: 'inuit_bow', label: '因纽特猎弓', isSet: false },
-  { pattern: /(塞尔柱.*弓|复合弓|seljuk_bow)/i, arg: 'seljuk_bow', label: '塞尔柱复合弓', isSet: false },
-  { pattern: /(鱼叉|三叉戟|inuit_trident)/i, arg: 'inuit_trident', label: '因纽特极地鱼叉', isSet: false },
-  { pattern: /(拜占庭.*锤|战锤|权杖|byzantine_mace)/i, arg: 'byzantine_mace', label: '拜占庭重战锤', isSet: false },
-  { pattern: /(玛雅.*锤|黑曜石.*锤|mayan_mace)/i, arg: 'mayan_mace', label: '玛雅黑曜石战锤', isSet: false },
-  { pattern: /(弯刀|塞尔柱.*刀|scimitar)/i, arg: 'seljuk_scimitar', label: '塞尔柱弯刀', isSet: false },
-];
+function stripMcFormatting(text) {
+  return String(text || '').replace(/§[0-9a-fk-or]/gi, '').trim();
+}
 
-/** 将中英文自然语言或 ID 解析为 /millgear 可用的参数与中文展示名 */
-export function matchGearByQuery(query = '') {
-  const { items, equipmentSets } = loadGearRegistry();
+function formatCandidate(entry) {
+  if (entry.kind === 'armor_set') {
+    return {
+      arg: entry.id,
+      label: ARMOR_SET_LABELS[entry.id] || `${entry.id} 盔甲套装`,
+      isSet: true,
+      matchKind: 'armor_set',
+    };
+  }
+  if (entry.kind === 'culture_set') {
+    return {
+      arg: entry.id,
+      label: CULTURE_LABELS[entry.id] || `${entry.id} 文明全套装备`,
+      isSet: true,
+      matchKind: 'culture_set',
+    };
+  }
+  return {
+    arg: entry.id,
+    label: entry.zhName || entry.id,
+    culture: entry.culture || '',
+    category: entry.category || '',
+    isSet: false,
+    matchKind: 'item',
+  };
+}
+
+function buildAmbiguousResult(query, candidates) {
+  const unique = [];
+  const seen = new Set();
+  for (const c of candidates) {
+    const key = String(c.arg || c.id || '').toLowerCase();
+    if (!key || seen.has(key)) continue;
+    seen.add(key);
+    unique.push(c.arg ? c : formatCandidate(c));
+  }
+  const preview = unique.slice(0, 5).map((c) => c.label).join(' / ');
+  return {
+    ok: false,
+    status: 'ambiguous',
+    ambiguous: true,
+    arg: null,
+    query,
+    candidates: unique,
+    message: `「${query}」匹配到多个装备或套装（${preview}${unique.length > 5 ? ' 等' : ''}），请指明具体名称、文明或套装喵~`,
+  };
+}
+
+/**
+ * 将中英文自然语言或 ID 解析为结构化结果（100% 对齐插件注册表）：
+ * - { ok: true, status: 'matched', arg, label, isSet, matchKind, item?, set?, culture? }
+ * - { ok: false, status: 'ambiguous', ambiguous: true, arg: null, query, candidates, message }
+ * - { ok: false, status: 'not_found', arg: null, query, message }
+ */
+export function resolveGearQuery(query = '') {
+  const { items, equipmentSets, itemsById, setsById, cultures } = loadGearRegistry();
   const q = String(query || '').trim();
   const qLower = q.toLowerCase();
+  const qCompact = qLower.replace(/[\s_-]+/g, '');
 
   if (!q || qLower === 'random' || qLower === '随机') {
-    if (!items.length) return { arg: 'random', label: '随机千年装备', isSet: false };
+    if (!items.length) {
+      return {
+        ok: true,
+        status: 'matched',
+        arg: 'random',
+        label: '随机千年装备',
+        isSet: false,
+        matchKind: 'random',
+      };
+    }
     const picked = items[Math.floor(Math.random() * items.length)];
-    return { arg: picked.id, label: picked.zhName || picked.id, isSet: false, item: picked };
+    return {
+      ok: true,
+      status: 'matched',
+      arg: picked.id,
+      label: picked.zhName || picked.id,
+      isSet: false,
+      matchKind: 'random',
+      item: picked,
+    };
   }
 
-  // 1. 精确匹配单件装备 ID
-  const exactItem = items.find((it) => it.id.toLowerCase() === qLower);
+  // 1. 精确匹配单件装备 ID（含兼容别名）
+  const canonicalAlias = LEGACY_ID_ALIASES[qLower] || null;
+  const exactItem = itemsById.get(qLower) || (canonicalAlias ? itemsById.get(canonicalAlias) : null);
   if (exactItem) {
-    return { arg: exactItem.id, label: exactItem.zhName || exactItem.id, isSet: false, item: exactItem };
+    return {
+      ok: true,
+      status: 'matched',
+      arg: exactItem.id,
+      label: exactItem.zhName || exactItem.id,
+      isSet: false,
+      matchKind: 'item',
+      item: exactItem,
+    };
   }
 
-  // 2. 精确匹配 3D 盔甲套装 ID
-  const exactSet = equipmentSets.find((s) => s.id.toLowerCase() === qLower);
+  // 2. 精确匹配单件装备中文名（忽略中点与空白）
+  const qZhCompact = q.replace(/[·・\s]/g, '');
+  const exactZhItem = items.find(
+    (it) => it.zhName && (it.zhName === q || it.zhName.replace(/[·・\s]/g, '') === qZhCompact)
+  );
+  if (exactZhItem) {
+    return {
+      ok: true,
+      status: 'matched',
+      arg: exactZhItem.id,
+      label: exactZhItem.zhName,
+      isSet: false,
+      matchKind: 'item',
+      item: exactZhItem,
+    };
+  }
+
+  // 3. 精确匹配 3D 盔甲套装 ID（如 norman / byzantine / japanese_red / fur / seljuk）
+  const exactSet = setsById.get(qLower);
   if (exactSet) {
-    return { arg: exactSet.id, label: exactSet.zhName || `${exactSet.id} 盔甲套装`, isSet: true, set: exactSet };
+    return {
+      ok: true,
+      status: 'matched',
+      arg: exactSet.id,
+      label: ARMOR_SET_LABELS[exactSet.id] || `${exactSet.id} 盔甲套装`,
+      isSet: true,
+      matchKind: 'armor_set',
+      set: exactSet,
+    };
   }
 
-  // 3. 关键词规则匹配
-  for (const rule of GEAR_KEYWORD_MATCHERS) {
-    if (rule.pattern.test(q)) {
-      return { arg: rule.arg, label: rule.label, isSet: rule.isSet };
+  // 4. 精确匹配文明 ID（如 byzantines / japanese / mayan / inuit / norman / seljuk）
+  if (cultures.includes(qLower)) {
+    return {
+      ok: true,
+      status: 'matched',
+      arg: qLower,
+      label: CULTURE_LABELS[qLower] || `${qLower} 文明全套装备`,
+      isSet: true,
+      matchKind: 'culture_set',
+      culture: qLower,
+    };
+  }
+
+  // 5. 未指明颜色/款式的和风盔甲查询 -> 显式返回歧义，避免盲猜 japanese_red
+  if (AMBIGUOUS_JAPANESE_ARMOR_RE.test(q)) {
+    const jpSets = ['japanese_red', 'japanese_blue', 'japanese_guard']
+      .filter((id) => setsById.has(id))
+      .map((id) => formatCandidate({ kind: 'armor_set', id }));
+    if (jpSets.length > 1) {
+      return buildAmbiguousResult(q, jpSets);
     }
   }
 
-  // 4. 模糊匹配装备中文名或套装中文名
-  const zhSet = equipmentSets.find((s) => s.zhName && (s.zhName.includes(q) || q.includes(s.zhName)));
-  if (zhSet) {
-    return { arg: zhSet.id, label: zhSet.zhName, isSet: true, set: zhSet };
-  }
-  const zhItem = items.find(
-    (it) => (it.zhName && (it.zhName.includes(q) || q.includes(it.zhName))) || it.id.toLowerCase().includes(qLower)
-  );
-  if (zhItem) {
-    return { arg: zhItem.id, label: zhItem.zhName || zhItem.id, isSet: false, item: zhItem };
-  }
-
-  // 5. 文明整套匹配
-  const cultureMatch = items.find((it) => String(it.culture || '').toLowerCase() === qLower);
-  if (cultureMatch) {
-    return { arg: cultureMatch.culture, label: `${cultureMatch.culture} 文明系列装备`, isSet: true };
+  // 6. 明确的文明全套中文查询（如 "拜占庭全套"、"和风文明"、"玛雅全套"）
+  for (const rule of CULTURE_SET_RULES) {
+    if (rule.pattern.test(q) && EXPLICIT_FULL_SET_RE.test(q) && cultures.includes(rule.culture)) {
+      return {
+        ok: true,
+        status: 'matched',
+        arg: rule.culture,
+        label: CULTURE_LABELS[rule.culture] || `${rule.culture} 文明全套装备`,
+        isSet: true,
+        matchKind: 'culture_set',
+        culture: rule.culture,
+      };
+    }
   }
 
+  // 7. 明确的 3D 盔甲套装中文查询（仅当未指定头盔/胸甲/护腿/战靴等单件部位时）
+  if (!ARMOR_SLOT_WORDS_RE.test(q)) {
+    for (const rule of ARMOR_SET_RULES) {
+      if (rule.pattern.test(q) && setsById.has(rule.arg)) {
+        const setObj = setsById.get(rule.arg);
+        return {
+          ok: true,
+          status: 'matched',
+          arg: setObj.id,
+          label: ARMOR_SET_LABELS[setObj.id] || `${setObj.id} 盔甲套装`,
+          isSet: true,
+          matchKind: 'armor_set',
+          set: setObj,
+        };
+      }
+    }
+  }
+
+  // 8. 明确无歧义的单件武器/工具关键词匹配（强校验 ID 存在于注册表）
+  for (const rule of SPECIFIC_ITEM_RULES) {
+    if (rule.pattern.test(q)) {
+      const targetItem = itemsById.get(rule.id);
+      if (targetItem) {
+        return {
+          ok: true,
+          status: 'matched',
+          arg: targetItem.id,
+          label: targetItem.zhName || targetItem.id,
+          isSet: false,
+          matchKind: 'item',
+          item: targetItem,
+        };
+      }
+    }
+  }
+
+  // 9. 全量候选检索（中文名 / ID 子串），严格区分唯一命中 vs 多候选歧义
+  const matchedItems = items.filter((it) => {
+    const idLower = String(it.id || '').toLowerCase();
+    const idCompact = idLower.replace(/_/g, '');
+    const zh = String(it.zhName || '');
+    const zhCompact = zh.replace(/[·・\s]/g, '');
+    if (zh && (zh.includes(q) || zhCompact.includes(qZhCompact))) return true;
+    if (qLower.length >= 2 && (idLower.includes(qLower) || idCompact.includes(qCompact))) return true;
+    return false;
+  });
+
+  if (matchedItems.length === 1) {
+    const single = matchedItems[0];
+    return {
+      ok: true,
+      status: 'matched',
+      arg: single.id,
+      label: single.zhName || single.id,
+      isSet: false,
+      matchKind: 'item',
+      item: single,
+    };
+  }
+  if (matchedItems.length > 1) {
+    return buildAmbiguousResult(q, matchedItems.map((it) => formatCandidate(it)));
+  }
+
+  // 10. 通用武器/工具泛称歧义提示（如 "战锤" / "弓" / "剑" 未命中子串但命中多个文化）
+  if (/^(?:战锤|锤|mace)$/i.test(q)) {
+    const maces = ['byzantine_mace', 'mayan_mace']
+      .map((id) => itemsById.get(id))
+      .filter(Boolean)
+      .map((it) => formatCandidate(it));
+    if (maces.length > 1) return buildAmbiguousResult(q, maces);
+  }
+
+  return {
+    ok: false,
+    status: 'not_found',
+    arg: null,
+    query: q,
+    message: `未在千年装备目录中找到「${q}」`,
+  };
+}
+
+/**
+ * 兼容旧入口：
+ * - 唯一匹配时返回 { ok: true, status: 'matched', arg, label, isSet, ... }
+ * - 存在歧义时返回结构化歧义对象 { ok: false, status: 'ambiguous', ambiguous: true, arg: null, candidates, message }
+ * - 未知物品返回 null（避免劫持无关聊天指令）
+ */
+export function matchGearByQuery(query = '') {
+  const res = resolveGearQuery(query);
+  if (res.status === 'not_found') return null;
+  return res;
+}
+
+/**
+ * 解析 Paper 插件 /millgear 返回的服务端聊天反馈
+ */
+export function parseMillGearServerMessage(rawText, { recipient = '', gearArg = '' } = {}) {
+  const text = stripMcFormatting(rawText);
+  if (!text) return null;
+
+  const recipientLower = String(recipient || '').trim().toLowerCase();
+
+  // 成功：§6[千年装备] §a已发放 §e<zhName> §7x<count> §a给 <targetName>。
+  // 或：  §6[千年装备] §a已发放 §e<gearArg> §a系列共 §e<n> §a件装备给 <targetName>。
+  const successMatch = text.match(/\[千年装备\]\s*已发放\s+.+?\s*给\s+([^\s。!！]+)/i);
+  if (successMatch) {
+    const confirmedRecipient = String(successMatch[1] || '').trim();
+    if (!recipientLower || confirmedRecipient.toLowerCase() === recipientLower) {
+      return {
+        ok: true,
+        confirmed: true,
+        reason: 'confirmed',
+        recipient: confirmedRecipient,
+        serverMessage: text,
+      };
+    }
+    return null;
+  }
+
+  if (/没有权限使用\s*\/millgear|you do not have permission|unknown command|未知命令|incomplete command/i.test(text)) {
+    return { ok: false, confirmed: false, reason: 'permission_denied', serverMessage: text };
+  }
+  if (/找不到在线玩家/i.test(text)) {
+    return { ok: false, confirmed: false, reason: 'recipient_offline', serverMessage: text };
+  }
+  if (/未知千年装备/i.test(text)) {
+    return { ok: false, confirmed: false, reason: 'unknown_gear_rejected', serverMessage: text };
+  }
+  if (/千年装备目录未加载/i.test(text)) {
+    return { ok: false, confirmed: false, reason: 'catalog_not_loaded', serverMessage: text };
+  }
+  if (/数量必须是|用法:\s*\/millgear/i.test(text)) {
+    return { ok: false, confirmed: false, reason: 'command_rejected', serverMessage: text };
+  }
+
+  // 若服务端返回其他明确与该 gearArg 相关的拒绝信息
+  if (gearArg && text.includes(gearArg) && /(?:失败|错误|未知|无效|拒绝)/i.test(text)) {
+    return { ok: false, confirmed: false, reason: 'command_rejected', serverMessage: text };
+  }
   return null;
+}
+
+function isRecipientOnline(bot, recipient, forBot = false) {
+  const clean = String(recipient || '').trim();
+  if (!clean) return false;
+  if (forBot && bot?.username && clean.toLowerCase() === bot.username.toLowerCase()) {
+    return Boolean(bot.entity);
+  }
+  const players = bot?.players;
+  if (!players || typeof players !== 'object') return false;
+  return Object.values(players).some(
+    (p) => p && typeof p.username === 'string' && p.username.toLowerCase() === clean.toLowerCase()
+  );
+}
+
+function snapshotBotInventoryCount(bot) {
+  let total = 0;
+  for (const it of bot?.inventory?.items?.() ?? []) {
+    total += Number(it?.count || 0);
+  }
+  return total;
+}
+
+/**
+ * 执行 /millgear 并等待服务端确认或错误回执，严格区分“指令已提交”与“实际发放确认”
+ */
+export async function executeMillGearCommand(
+  bot,
+  { recipient, gearArg, count = 1, forBot = false, timeoutMs = 2500, signal } = {}
+) {
+  checkAborted(signal);
+  const cleanRecipient = String(recipient || '').trim();
+  if (!cleanRecipient) {
+    return {
+      ok: false,
+      confirmed: false,
+      commandSubmitted: false,
+      status: 'failed',
+      reason: 'missing_target',
+      error: '缺少目标玩家名称',
+    };
+  }
+  if (!isRecipientOnline(bot, cleanRecipient, forBot)) {
+    return {
+      ok: false,
+      confirmed: false,
+      commandSubmitted: false,
+      status: 'failed',
+      reason: 'recipient_offline',
+      recipient: cleanRecipient,
+      error: `目标玩家 ${cleanRecipient} 当前不在线`,
+    };
+  }
+
+  const qty = Math.max(1, Math.min(16, Number(count || 1) || 1));
+  const waitMs = Math.max(300, Math.min(10000, Number(timeoutMs) || 2500));
+  const preBotCount = forBot ? snapshotBotInventoryCount(bot) : 0;
+
+  return await new Promise((resolve, reject) => {
+    let settled = false;
+    let timer = null;
+    let pollTimer = null;
+
+    const cleanup = () => {
+      if (timer) clearTimeout(timer);
+      if (pollTimer) clearInterval(pollTimer);
+      bot.removeListener?.('messagestr', onMessageStr);
+      bot.removeListener?.('message', onMessage);
+      signal?.removeEventListener?.('abort', onAbort);
+    };
+
+    const finish = (result) => {
+      if (settled) return;
+      settled = true;
+      cleanup();
+      resolve(result);
+    };
+
+    const onAbort = () => {
+      if (settled) return;
+      settled = true;
+      cleanup();
+      const err = new Error('Gear gift aborted');
+      err.name = 'AbortError';
+      reject(err);
+    };
+
+    const handleRawText = (rawText) => {
+      const parsed = parseMillGearServerMessage(rawText, { recipient: cleanRecipient, gearArg });
+      if (!parsed) return;
+      if (parsed.ok) {
+        finish({
+          ok: true,
+          confirmed: true,
+          commandSubmitted: true,
+          status: 'delivered',
+          reason: 'confirmed',
+          recipient: parsed.recipient || cleanRecipient,
+          serverMessage: parsed.serverMessage,
+        });
+      } else {
+        finish({
+          ok: false,
+          confirmed: false,
+          commandSubmitted: true,
+          status: 'rejected',
+          reason: parsed.reason,
+          recipient: cleanRecipient,
+          error: parsed.serverMessage,
+          serverMessage: parsed.serverMessage,
+        });
+      }
+    };
+
+    const onMessageStr = (msg) => handleRawText(msg);
+    const onMessage = (jsonMsg) => handleRawText(jsonMsg?.toString?.() ?? jsonMsg);
+
+    if (signal?.aborted) {
+      onAbort();
+      return;
+    }
+
+    bot.on?.('messagestr', onMessageStr);
+    bot.on?.('message', onMessage);
+    signal?.addEventListener?.('abort', onAbort, { once: true });
+
+    if (forBot) {
+      pollTimer = setInterval(() => {
+        if (settled) return;
+        if (snapshotBotInventoryCount(bot) > preBotCount) {
+          finish({
+            ok: true,
+            confirmed: true,
+            commandSubmitted: true,
+            status: 'delivered',
+            reason: 'inventory_confirmed',
+            recipient: cleanRecipient,
+          });
+        }
+      }, 120);
+    }
+
+    timer = setTimeout(() => {
+      finish({
+        ok: false,
+        confirmed: false,
+        commandSubmitted: true,
+        status: 'unconfirmed_timeout',
+        reason: 'delivery_timeout',
+        recipient: cleanRecipient,
+        error: `已提交 /millgear 指令，但 ${waitMs}ms 内未收到服务端发放确认`,
+      });
+    }, waitMs);
+
+    try {
+      ensureCommandFeedbackDisabled(bot);
+      bot.chat(`/millgear ${cleanRecipient} ${gearArg} ${qty}`);
+    } catch (err) {
+      finish({
+        ok: false,
+        confirmed: false,
+        commandSubmitted: false,
+        status: 'failed',
+        reason: 'chat_send_failed',
+        recipient: cleanRecipient,
+        error: err?.message || '发送 /millgear 指令失败',
+      });
+    }
+  });
 }
 
 function checkAborted(signal) {
@@ -128,43 +646,111 @@ function checkAborted(signal) {
  */
 export async function giftMillenaireGear(
   bot,
-  { query = '', targetName = '', forBot = false, count = 1, say, bodyLanguage, structuredMemory, signal } = {}
+  {
+    query = '',
+    targetName = '',
+    forBot = false,
+    count = 1,
+    timeoutMs = 2500,
+    say,
+    bodyLanguage,
+    structuredMemory,
+    signal,
+  } = {}
 ) {
   checkAborted(signal);
   if (!bot?.entity || !bot.username) {
-    return { ok: false, reason: 'bot_not_spawned' };
+    return {
+      ok: false,
+      confirmed: false,
+      commandSubmitted: false,
+      status: 'failed',
+      reason: 'bot_not_spawned',
+    };
   }
 
-  const matched = matchGearByQuery(query);
-  if (!matched) {
-    return { ok: false, reason: 'unknown_gear', query };
+  const resolved = resolveGearQuery(query);
+  if (resolved.status === 'ambiguous') {
+    return {
+      ok: false,
+      confirmed: false,
+      commandSubmitted: false,
+      status: 'ambiguous',
+      ambiguous: true,
+      reason: 'ambiguous_gear',
+      query,
+      candidates: resolved.candidates,
+      error: resolved.message,
+    };
+  }
+  if (resolved.status !== 'matched' || !resolved.arg) {
+    return {
+      ok: false,
+      confirmed: false,
+      commandSubmitted: false,
+      status: 'not_found',
+      reason: 'unknown_gear',
+      query,
+      error: resolved.message,
+    };
   }
 
   const recipient = forBot ? bot.username : String(targetName || '').trim();
   if (!recipient) {
-    return { ok: false, reason: 'missing_target' };
+    return {
+      ok: false,
+      confirmed: false,
+      commandSubmitted: false,
+      status: 'failed',
+      reason: 'missing_target',
+      error: '缺少目标玩家名称',
+    };
   }
 
   const qty = Math.max(1, Math.min(4, Number(count || 1) || 1));
-  ensureCommandFeedbackDisabled(bot);
-  bot.chat(`/millgear ${recipient} ${matched.arg} ${qty}`);
+  const execRes = await executeMillGearCommand(bot, {
+    recipient,
+    gearArg: resolved.arg,
+    count: qty,
+    forBot: Boolean(forBot),
+    timeoutMs,
+    signal,
+  });
+
+  if (!execRes.ok || !execRes.confirmed) {
+    return {
+      ok: false,
+      confirmed: false,
+      commandSubmitted: Boolean(execRes.commandSubmitted),
+      status: execRes.status || 'failed',
+      reason: execRes.reason || 'delivery_failed',
+      error: execRes.error || '装备发放未确认',
+      serverMessage: execRes.serverMessage || null,
+      recipient,
+      forBot: Boolean(forBot),
+      gearArg: resolved.arg,
+      label: resolved.label,
+      isSet: Boolean(resolved.isSet),
+      count: qty,
+    };
+  }
 
   if (forBot) {
-    await sleepWithAbort(550, signal);
+    await sleepWithAbort(300, signal);
     checkAborted(signal);
     await equipBestArmor(bot).catch(() => {});
     await equipBestWeapon(bot).catch(() => {});
     bodyLanguage?.trigger?.('celebrate');
-    say?.(`噔噔~ 猫猫换上千年村庄「${matched.label}」啦！战斗力和颜值双双拉满喵~`);
-    structuredMemory?.addEpisode?.(`换上了千年村庄「${matched.label}」`, {
+    say?.(`噔噔~ 猫猫换上千年村庄「${resolved.label}」啦！战斗力和颜值双双拉满喵~`);
+    structuredMemory?.addEpisode?.(`换上了千年村庄「${resolved.label}」`, {
       title: '千年换装',
       mood: 'happy',
       persistToLongTerm: false,
     });
   } else {
     bodyLanguage?.trigger?.('offer');
-    say?.(`已从千年村庄军械库取出「${matched.label}」发到 ${recipient} 背包里啦，快试穿看看喵~`);
-    structuredMemory?.addEpisode?.(`给 ${recipient} 发放了千年村庄「${matched.label}」`, {
+    say?.(`已从千年村庄军械库取出「${resolved.label}」发到 ${execRes.recipient || recipient} 背包里啦，快试穿看看喵~`);
+    structuredMemory?.addEpisode?.(`给 ${execRes.recipient || recipient} 发放了千年村庄「${resolved.label}」`, {
       title: '装备赠礼',
       mood: 'happy',
       persistToLongTerm: false,
@@ -173,11 +759,15 @@ export async function giftMillenaireGear(
 
   return {
     ok: true,
-    recipient,
+    confirmed: true,
+    commandSubmitted: true,
+    status: 'delivered',
+    recipient: execRes.recipient || recipient,
     forBot: Boolean(forBot),
-    gearArg: matched.arg,
-    label: matched.label,
-    isSet: Boolean(matched.isSet),
+    gearArg: resolved.arg,
+    label: resolved.label,
+    isSet: Boolean(resolved.isSet),
     count: qty,
+    serverMessage: execRes.serverMessage || null,
   };
 }

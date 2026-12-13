@@ -2667,6 +2667,40 @@ function checkWindowsLaunchers() {
     Test-ShutdownFixture 180 $null $false $false
     Test-ShutdownFixture 1 'Save failed' $true $false
     Test-ShutdownFixture 30 'Saved the game' $false $false
+    # Issue #77: verify Send-RconPacket writes the entire frame in a single Write() call (Paper RconClient single-read semantics)
+    Add-Type -TypeDefinition @"
+using System;
+using System.IO;
+using System.Collections.Generic;
+public class RconFramingTestStream : Stream {
+    public readonly List<int> WriteSizes = new List<int>();
+    private readonly MemoryStream _buf = new MemoryStream();
+    public int MaxReadChunk = 2;
+    public override bool CanRead { get { return true; } }
+    public override bool CanSeek { get { return true; } }
+    public override bool CanWrite { get { return true; } }
+    public override long Length { get { return _buf.Length; } }
+    public override long Position { get { return _buf.Position; } set { _buf.Position = value; } }
+    public override void Flush() {}
+    public override int Read(byte[] buffer, int offset, int count) {
+        return _buf.Read(buffer, offset, Math.Min(count, MaxReadChunk));
+    }
+    public override long Seek(long offset, SeekOrigin origin) { return _buf.Seek(offset, origin); }
+    public override void SetLength(long value) { _buf.SetLength(value); }
+    public override void Write(byte[] buffer, int offset, int count) {
+        WriteSizes.Add(count);
+        _buf.Write(buffer, offset, count);
+    }
+}
+"@
+    $frameStream = [RconFramingTestStream]::new()
+    Send-RconPacket $frameStream 7 3 'rcon_secret'
+    if ($frameStream.WriteSizes.Count -ne 1 -or $frameStream.WriteSizes[0] -ne (14 + [Text.Encoding]::UTF8.GetByteCount('rcon_secret'))) {
+        throw "RCON packet was split across $($frameStream.WriteSizes.Count) writes"
+    }
+    $frameStream.Position = 0
+    $replyText = & $realRead $frameStream 7 3
+    if ($replyText -ne 'rcon_secret') { throw "Chunked Read-RconReply mismatch: $replyText" }
     if ($source -match 'Stop-Process.+-Force|taskkill' -or $source -notmatch 'ReceiveTimeout = 180000') { throw 'unsafe timeout' }
     . .\start_all.ps1
     Initialize-CompanionRuntime
@@ -2706,6 +2740,91 @@ function checkWindowsLaunchers() {
   return { aud06: { saveSeconds: [5,30,120], disconnect: true, pendingExit: true }, syntax: 5, layouts: 2, rejectsReusedPid: true, checksPortAndEntry: true, pidCleanup: true };
 }
 
+
+async function checkIssues77_72_73_75() {
+  const { isPlannerRequestStale, getPlannerRequestSeq } = await import('../src/plannerBridge.js');
+  const { createRestCycleManager } = await import('../src/restScheduler.js');
+  const { isDuplicateTranscript, isLikelyEchoTranscript } = await import('../src/voiceChatClient.js');
+  const { parseMillFoodServerMessage, claimActiveFoodOffer } = await import('../src/millenaireFoods.js');
+  const { resolveGearQuery, parseMillGearServerMessage } = await import('../src/millenaireGear.js');
+  const { resolveStartFallFlyingActionId, isEntityGliding } = await import('../src/elytraFlight.js');
+  const { BaseStateManager } = await import('../src/baseState.js');
+  const { StructuredMemoryManager } = await import('../src/structuredMemory.js');
+  const { createPanelServer, sanitizeSsePayload } = await import('../../panel/server.js');
+
+  // --- Issue #72: Planner epoch, Voice echo/dup, Rest phases & Guard mutual exclusion ---
+  assert.equal(isPlannerRequestStale({ requestEpoch: 1, getCurrentEpoch: () => 2 }), true);
+  assert.equal(isPlannerRequestStale({ requestEpoch: 2, getCurrentEpoch: () => 2 }), false);
+  assert.equal(typeof getPlannerRequestSeq(), 'number');
+  assert.equal(isDuplicateTranscript('帮我建房子', [{ text: '帮我建房子', ts: 1000 }], 2000, 5000), true);
+  assert.equal(isLikelyEchoTranscript('好的主人我马上就来', [{ text: '好的主人，我马上就来！', ts: 1000 }], 2000, 6000), true);
+
+  const rest = createRestCycleManager({ enabled: true, activeMinutes: 1, restMinutes: 1 });
+  assert.equal(rest.getPhase(), 'online');
+  assert.equal(rest.canAcceptCommands(), true);
+  assert.equal(rest.shouldTriggerRest({ isGuardMode: true, allowInterruptGuard: false, now: Date.now() + 120000 }), false);
+  assert.equal(rest.shouldTriggerRest({ isGuardMode: true, allowInterruptGuard: true, now: Date.now() + 120000 }), true);
+  rest.beginRestBreak('test', Date.now());
+  assert.equal(rest.getPhase(), 'resting');
+  assert.equal(rest.canAcceptCommands(), false);
+  assert.equal(rest.beginReconnect(Date.now()), true);
+  assert.equal(rest.beginReconnect(Date.now()), false); // idempotent
+
+  // --- Issue #73: Food parse, Gear resolution, Elytra 1.21.11, Shared chest toggle, Landmarks ---
+  assert.equal(parseMillFoodServerMessage('[千年美食] 已发放 苹果酒 ×1 给 Alice').ok, true);
+  assert.equal(parseMillFoodServerMessage('[千年美食] 玩家 Alice 不在线').ok, false);
+  assert.equal(claimActiveFoodOffer('Bob').claimed, false);
+
+  const gExact = resolveGearQuery('诺曼阔剑');
+  assert.equal(gExact.status, 'matched');
+  const gUnknown = resolveGearQuery('外星激光炮_不存在');
+  assert.equal(gUnknown.status, 'not_found');
+  assert.equal(parseMillGearServerMessage('[MillGear] OK: 诺曼阔剑 x1 -> Alice (已放入背包)').ok, true);
+  assert.equal(parseMillGearServerMessage('[MillGear] FAILED: target_offline | 目标玩家不在线').ok, false);
+
+  assert.equal(resolveStartFallFlyingActionId({ protocolVersion: 774 }), 6);
+  assert.equal(resolveStartFallFlyingActionId({ protocolVersion: 770 }), 8);
+  assert.equal(isEntityGliding({ entity: { elytraFlying: true } }), true);
+  assert.equal(isEntityGliding({ entity: { metadata: { 0: 0x80 } } }), true);
+  assert.equal(isEntityGliding({ entity: { elytraFlying: false, metadata: { 0: 0 } } }), false);
+
+  const tmpBase = path.join(tempRoot, 'issue73_base.json');
+  const bs = new BaseStateManager(tmpBase);
+  bs.setSharedChestsEnabled(false);
+  assert.equal(bs.isSharedChestsEnabled(), false);
+  assert.equal(bs.pickStaleSharedChest(), null);
+
+  const tmpMem = path.join(tempRoot, 'issue73_mem.json');
+  const sm = new StructuredMemoryManager(tmpMem);
+  sm.addLandmark({ name: '农舍', x: 10, y: 64, z: 10, dimension: 'overworld', category: 'village_building', buildingId: 'b1' });
+  sm.addLandmark({ name: '农舍', x: 80, y: 64, z: 80, dimension: 'overworld', category: 'village_building', buildingId: 'b2' });
+  sm.addLandmark({ name: '农舍', x: 10, y: 64, z: 10, dimension: 'the_nether', category: 'village_building', buildingId: 'b3' });
+  assert.equal(sm.removeLandmark({ buildingId: 'b1', dimension: 'overworld', confirmed: false }).removedCount, 0);
+  assert.equal(sm.removeLandmark({ buildingId: 'b1', dimension: 'overworld', confirmed: true }).removedCount, 1);
+  assert.equal(sm.getLandmarks().length, 2);
+
+  // --- Issue #73 (AUD-26/27) & #75 (AUD-29 SSE sanitization) ---
+  const sanitized = sanitizeSsePayload({ apiKey: 'sk-secret', BOT_TOKEN: 'tok', safe: 'ok', hasKey: true });
+  assert.equal('apiKey' in sanitized, false);
+  assert.equal('BOT_TOKEN' in sanitized, false);
+  assert.equal(sanitized.safe, 'ok');
+  assert.equal(sanitized.hasKey, true);
+  assert.equal(typeof createPanelServer, 'function');
+
+  // --- Issue #77, #75 & Emote/CPM static contract verification ---
+  const javaSrc = fs.readFileSync(path.join(PROJECT_ROOT, 'paper_plugin_wand/src/main/java/com/geminicat/wand/GeminiVillageWandPlugin.java'), 'utf8');
+  assert.ok(javaSrc.includes('SHOP_PROFILES'), 'Missing multi-culture SHOP_PROFILES');
+  assert.ok(javaSrc.includes('unsupported_shop_building'), 'Missing unsupported shop feedback');
+  assert.ok(javaSrc.includes('cpm animate " + target.getName() + " " + emoteId + " 1"'), 'Missing explicit CPM animate 1');
+  assert.ok(javaSrc.includes('cpm animate " + target.getName() + " " + emoteId + " 0"'), 'Missing explicit CPM animate 0');
+
+  const builderSrc = fs.readFileSync(path.join(PROJECT_ROOT, 'bot/src/millenaireBuilder.js'), 'utf8');
+  assert.ok(builderSrc.includes('checkUpgradeBlockReplacement'), 'Missing unified upgrade replacement check');
+  assert.ok(builderSrc.includes('isNaturalUpgradeClearableBlock'), 'Missing natural clearable block helper');
+
+  return { issue77: true, issue72: true, issue73: true, issue75: true, emotesFixed: true };
+}
+
 async function main() {
   const report = { ok: true, isolated: true, dataDir, checks: {} };
   try {
@@ -2732,6 +2851,7 @@ async function main() {
     report.checks.giftTeleportAndBack = await checkGiftTeleportAndBack();
     report.checks.pluggableTts = await checkPluggableTtsProvider();
     report.checks.backupApiProviders = await checkBackupApiProviders();
+    report.checks.issues77_72_73_75 = await checkIssues77_72_73_75();
     if (runLiveMimo) {
       report.checks.liveMiMo = await checkLiveMiMoRoundTrip();
     } else {

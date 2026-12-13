@@ -149,6 +149,22 @@ export function isLikelyEchoTranscript(transcript, recentSpoken, nowMs = Date.no
   return false;
 }
 
+export function isDuplicateTranscript(transcript, recentAccepted, nowMs = Date.now(), windowMs = 4000) {
+  const norm = normalizeEchoText(transcript);
+  if (!norm) return true;
+  if (!Array.isArray(recentAccepted) || recentAccepted.length === 0) return false;
+  const effectiveWindow = Math.max(0, Number(windowMs) || 0);
+  if (effectiveWindow <= 0) return false;
+  for (const entry of recentAccepted) {
+    if (!entry) continue;
+    const ts = Number(entry.ts);
+    if (!Number.isFinite(ts) || nowMs - ts > effectiveWindow) continue;
+    const prevNorm = entry.norm ? String(entry.norm) : normalizeEchoText(entry.text);
+    if (prevNorm && prevNorm === norm) return true;
+  }
+  return false;
+}
+
 function parseSecretPacket(buf) {
   let offset = 0;
   const need = (n) => {
@@ -282,11 +298,17 @@ export function attachVoiceChatClient(
     getOwnerName = () => ownerUsername,
     getMoodStyle = () => '甜美俏皮、自然温柔的二次元猫娘少女',
     getTtsConfig = () => ({}),
+    getEpoch = () => 0,
+    isAcceptingInput = () => true,
+    echoWindowMs = Number(process.env.VOICE_ECHO_WINDOW_MS || 25000),
+    duplicateWindowMs = Number(process.env.VOICE_DUPLICATE_WINDOW_MS || 4000),
+    transcribeFn = transcribePcm48k,
     onTranscript = async () => {},
     onStateChange = () => {},
   } = {}
 ) {
   let stopped = false;
+  let voiceSessionEpoch = 0;
   let handshakeTimer = null;
   let authRetryTimer = null;
   let checkRetryTimer = null;
@@ -309,6 +331,7 @@ export function attachVoiceChatClient(
   let lastSpokenAt = null;
   let lastSpeechEndedAt = 0;
   const recentTranscripts = [];
+  const recentAcceptedTranscripts = [];
   const recentSpoken = [];
 
   // 入站语音缓冲与打断检测状态
@@ -462,17 +485,39 @@ export function attachVoiceChatClient(
     }
   }
 
-  function recordSpokenText(clean) {
+  function recordSpokenText(clean, ts = Date.now()) {
+    const normalizedText = String(clean || '').replace(/[\r\n]+/g, ' ').trim();
+    if (!normalizedText || normalizedText.startsWith('/')) return null;
     const entry = {
-      text: clean,
-      norm: normalizeEchoText(clean),
-      ts: Date.now(),
+      text: normalizedText,
+      norm: normalizeEchoText(normalizedText),
+      ts: Number.isFinite(Number(ts)) ? Number(ts) : Date.now(),
     };
+    if (!entry.norm) return null;
     recentSpoken.push(entry);
-    while (recentSpoken.length > 8) {
+    while (recentSpoken.length > 16) {
       recentSpoken.shift();
     }
     return entry;
+  }
+
+  function recordBotOutput(text, ts = Date.now()) {
+    return recordSpokenText(text, ts);
+  }
+
+  function invalidatePendingTranscripts(reason = 'invalidated') {
+    voiceSessionEpoch += 1;
+    resetUtteranceBuffer();
+    pendingTranscriptItem = null;
+    return voiceSessionEpoch;
+  }
+
+  function isTranscriptContextValid(captureSessionEpoch, captureExternalEpoch) {
+    if (stopped) return false;
+    if (voiceSessionEpoch !== captureSessionEpoch) return false;
+    if (typeof isAcceptingInput === 'function' && !isAcceptingInput()) return false;
+    if (typeof getEpoch === 'function' && getEpoch() !== captureExternalEpoch) return false;
+    return true;
   }
 
   async function flushUtteranceBuffer() {
@@ -481,6 +526,13 @@ export function attachVoiceChatClient(
       silenceFlushTimer = null;
     }
     bargeInActiveMs = 0;
+
+    if (stopped || (typeof isAcceptingInput === 'function' && !isAcceptingInput())) {
+      utteranceFrames = [];
+      utteranceSampleCount = 0;
+      utteranceSpeechFrames = 0;
+      return;
+    }
 
     const activeSpeechFrames = utteranceSpeechFrames;
     if (
@@ -500,6 +552,9 @@ export function attachVoiceChatClient(
       return;
     }
 
+    const captureSessionEpoch = voiceSessionEpoch;
+    const captureExternalEpoch = typeof getEpoch === 'function' ? getEpoch() : 0;
+
     const combined = new Int16Array(utteranceSampleCount);
     let writePos = 0;
     for (const f of utteranceFrames) {
@@ -516,7 +571,7 @@ export function attachVoiceChatClient(
 
     let text = '';
     try {
-      text = await transcribePcm48k(combined, { language: 'auto' });
+      text = await transcribeFn(combined, { language: 'auto' });
     } catch (err) {
       lastError = `ASR failed: ${err.message}`;
       console.warn('[VoiceChat] 语音转写失败:', err.message);
@@ -525,15 +580,37 @@ export function attachVoiceChatClient(
       transcribing = false;
     }
 
-    if (stopped || !text) return;
+    if (!text) return;
+    if (!isTranscriptContextValid(captureSessionEpoch, captureExternalEpoch)) {
+      console.log(`[VoiceChat] 丢弃过期转写（会话/任务状态已变更）: "${text}"`);
+      return;
+    }
 
-    if (process.env.VOICE_ECHO_GUARD_ENABLED !== 'false' && isLikelyEchoTranscript(text, recentSpoken, Date.now())) {
+    const nowMs = Date.now();
+    if (
+      process.env.VOICE_ECHO_GUARD_ENABLED !== 'false' &&
+      isLikelyEchoTranscript(text, recentSpoken, nowMs, echoWindowMs)
+    ) {
       console.log(`[VoiceChat] 忽略回声/重复播报内容: "${text}"`);
       return;
     }
 
+    if (isDuplicateTranscript(text, recentAcceptedTranscripts, nowMs, duplicateWindowMs)) {
+      console.log(`[VoiceChat] 忽略重复语音转写: "${text}"`);
+      return;
+    }
+
+    recentAcceptedTranscripts.push({
+      text,
+      norm: normalizeEchoText(text),
+      ts: nowMs,
+    });
+    while (recentAcceptedTranscripts.length > 12) {
+      recentAcceptedTranscripts.shift();
+    }
+
     lastTranscript = text;
-    lastTranscriptAt = new Date().toISOString();
+    lastTranscriptAt = new Date(nowMs).toISOString();
     recentTranscripts.push({
       ts: lastTranscriptAt,
       sender: speakerName,
@@ -543,24 +620,34 @@ export function attachVoiceChatClient(
     if (recentTranscripts.length > 10) recentTranscripts.shift();
     emitState();
 
-    dispatchTranscriptAsync(speakerName, text, speakerDist);
+    dispatchTranscriptAsync(speakerName, text, speakerDist, {
+      sessionEpoch: captureSessionEpoch,
+      externalEpoch: captureExternalEpoch,
+    });
   }
 
-  function dispatchTranscriptAsync(speakerName, text, speakerDist) {
+  function dispatchTranscriptAsync(speakerName, text, speakerDist, meta = {}) {
+    const item = { speakerName, text, speakerDist, meta };
     if (dispatchingTranscript) {
-      pendingTranscriptItem = { speakerName, text, speakerDist };
+      pendingTranscriptItem = item;
       return;
     }
     dispatchingTranscript = true;
     (async () => {
-      let current = { speakerName, text, speakerDist };
+      let current = item;
       try {
         while (current && !stopped) {
-          try {
-            await onTranscript(current.speakerName, current.text, current.speakerDist);
-          } catch (err) {
-            lastError = `Transcript handler failed: ${err.message}`;
-            console.warn('[VoiceChat] 语音消息处理失败:', err.message);
+          const cSessionEpoch = current.meta?.sessionEpoch ?? voiceSessionEpoch;
+          const cExternalEpoch = current.meta?.externalEpoch ?? (typeof getEpoch === 'function' ? getEpoch() : 0);
+          if (isTranscriptContextValid(cSessionEpoch, cExternalEpoch)) {
+            try {
+              await onTranscript(current.speakerName, current.text, current.speakerDist, current.meta);
+            } catch (err) {
+              lastError = `Transcript handler failed: ${err.message}`;
+              console.warn('[VoiceChat] 语音消息处理失败:', err.message);
+            }
+          } else {
+            console.log(`[VoiceChat] 丢弃队列中的过期语音指令: "${current.text}"`);
           }
           current = pendingTranscriptItem;
           pendingTranscriptItem = null;
@@ -688,6 +775,7 @@ export function attachVoiceChatClient(
   }
 
   function startUdpSession(secretInfo) {
+    invalidatePendingTranscripts('udp_session_switch');
     clearUdpTimers();
     if (udpSocket) {
       try { udpSocket.close(); } catch {}
@@ -1027,6 +1115,7 @@ export function attachVoiceChatClient(
       enabled: Boolean(isEnabled?.()),
       connected,
       handshakeStage,
+      sessionEpoch: voiceSessionEpoch,
       serverPort,
       hearDistance: Number(getHearDistance?.() || process.env.VOICE_HEAR_MAX_DISTANCE || 20),
       speaking,
@@ -1042,8 +1131,10 @@ export function attachVoiceChatClient(
   function stop() {
     if (stopped) return;
     stopped = true;
+    voiceSessionEpoch += 1;
     activeSpeechToken += 1;
     speaking = false;
+    resetUtteranceBuffer();
     pendingTranscriptItem = null;
 
     if (handshakeTimer) {
@@ -1077,6 +1168,9 @@ export function attachVoiceChatClient(
     getStatus,
     speakText,
     interruptSpeech,
+    recordBotOutput,
+    invalidatePendingTranscripts,
+    getSessionEpoch: () => voiceSessionEpoch,
     stop,
   };
 }

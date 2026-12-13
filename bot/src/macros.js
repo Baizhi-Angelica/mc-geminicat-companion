@@ -2344,9 +2344,15 @@ async function waitForCraftedItemSync(bot, itemName, prevCount, signal, { timeou
 }
 
 /** 从共享箱子取出指定材料或物品（支持 'log' / 'planks' / 'coal' 等通配名） */
-export async function withdrawMacro(bot, { item, count = 1, maxCap = 512, radius = 28, baseState, signal } = {}) {
+export async function withdrawMacro(bot, { item, count = 1, maxCap = 512, radius = 28, baseState, say, signal } = {}) {
   checkAborted(signal);
   const key = resolveItemName(item);
+  if (!isSharedChestsEnabled(baseState, bot)) {
+    const message = '共享箱功能当前已关闭，无法从共享箱取物。';
+    console.log('[Macro:withdraw] 共享箱功能已关闭，跳过取物');
+    say?.(message);
+    return { ok: false, reason: 'shared_chests_disabled', message, item: key, withdrawn: 0 };
+  }
   const cap = Math.max(1, Number(maxCap) || 512);
   const desired = Math.max(1, Math.min(cap, Number(count) || 1));
   const chests = findNearbyChestBlocks(bot, radius);
@@ -2427,7 +2433,10 @@ export async function withdrawMacro(bot, { item, count = 1, maxCap = 512, radius
   };
 }
 
-function isSharedChestsEnabled(baseState) {
+export function isSharedChestsEnabled(baseState, bot = null) {
+  if (typeof bot?._isSharedChestsEnabled === 'function') {
+    if (bot._isSharedChestsEnabled() === false) return false;
+  }
   if (typeof baseState?.isSharedChestsEnabled === 'function') {
     if (baseState.isSharedChestsEnabled() === false) return false;
   }
@@ -2440,7 +2449,7 @@ function isSharedChestsEnabled(baseState) {
 
 /** 若背包缺少合成材料，自动去附近共享箱子借取缺失的原料 */
 async function pullMissingIngredientsFromChests(bot, itemName, qty, baseState, signal) {
-  if (!isSharedChestsEnabled(baseState)) return;
+  if (!isSharedChestsEnabled(baseState, bot)) return;
   const recipeNeeds = SHARED_CHEST_RECIPE_NEEDS[itemName];
   if (!recipeNeeds) return;
 
@@ -2505,7 +2514,7 @@ export async function craftMacro(bot, { item, count = 1, baseState, signal } = {
   const qty = Math.max(1, Math.min(32, Number(count) || 1));
 
   // 先检查是否需要从共享箱子借取缺失原料（如皮革/线/铁锭/铜锭/圆石）
-  if (isSharedChestsEnabled(baseState)) {
+  if (isSharedChestsEnabled(baseState, bot)) {
     try {
       await pullMissingIngredientsFromChests(bot, itemName, qty, baseState, signal);
     } catch (err) {
@@ -2711,8 +2720,14 @@ export async function smeltMacro(bot, { item, count = 4, baseState, signal } = {
 }
 
 /** 存箱子宏：优先按多箱分类标签（矿石/木材/作物/装备附魔/建筑/杂项）分门别类入库，未分类或箱满时回退通用箱 */
-export async function depositMacro(bot, { radius = 24, baseState, signal } = {}) {
+export async function depositMacro(bot, { radius = 24, baseState, say, signal } = {}) {
   checkAborted(signal);
+  if (!isSharedChestsEnabled(baseState, bot)) {
+    const message = '共享箱功能当前已关闭，已跳过存箱操作。';
+    console.log('[Macro:store] 共享箱功能已关闭，跳过存箱');
+    say?.(message);
+    return { ok: false, reason: 'shared_chests_disabled', message, depositedTypes: 0, deposited: 0, byCategory: {} };
+  }
   const chests = findNearbyChestBlocks(bot, radius);
 
   if (!chests.length) {
@@ -3298,7 +3313,11 @@ export async function teleportNearPlayerForGift(
   { nearDistance = 6, tpaWaitMs = 1500, tpFallbackWaitMs = 1500, signal } = {}
 ) {
   checkAborted(signal);
-  const resolvedName = findPlayerRecord(bot, targetName)?.username || targetName;
+  const targetRecord = findPlayerRecord(bot, targetName);
+  if (!targetRecord) {
+    return { ok: false, teleported: false, reason: 'player_offline', dist: Infinity };
+  }
+  const resolvedName = targetRecord.username || targetName;
 
   const getDist = () => {
     const ent = findPlayerRecord(bot, resolvedName)?.entity;
