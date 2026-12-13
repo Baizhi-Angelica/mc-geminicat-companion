@@ -22,10 +22,123 @@ export const ELYTRA_PHASES = Object.freeze({
 });
 
 const ELYTRA_MAX_DURABILITY = 432;
-const ENTITY_ACTION_START_FALL_FLYING = 8;
+// Minecraft 1.21.6+ (含 1.21.11, protocol >= 771) 移除了 entity_action 里的 START/STOP_SNEAKING，
+// ServerboundPlayerCommandPacket.Action.START_FALL_FLYING 枚举序号由 8 前移为 6
+export const ENTITY_ACTION_START_FALL_FLYING_1_21_6 = 6;
+export const ENTITY_ACTION_START_FALL_FLYING_LEGACY = 8;
+const ENTITY_FLAG_FALL_FLYING = 0x80;
+const ENTITY_POSE_FALL_FLYING = 1;
 
 function sleep(ms) {
   return new Promise((resolve) => setTimeout(resolve, ms));
+}
+
+function parseMcVersionTuple(versionStr) {
+  const m = String(versionStr || '').trim().match(/^(\d+)\.(\d+)(?:\.(\d+))?/);
+  if (!m) return null;
+  return [Number(m[1]), Number(m[2]), Number(m[3] || 0)];
+}
+
+/**
+ * 解析当前服务端协议版本对应的 entity_action(player_command) START_FALL_FLYING actionId：
+ * - 优先从 registry protocol schema 读取
+ * - 1.21.6 ~ 1.21.11 (protocol >= 771) 返回 6
+ * - <= 1.21.5 返回 8
+ */
+export function resolveStartFallFlyingActionId(bot) {
+  try {
+    const pktFields = bot?.registry?.protocol?.play?.toServer?.types?.packet_entity_action?.[1];
+    if (Array.isArray(pktFields)) {
+      const actionField = pktFields.find((f) => f && f.name === 'actionId');
+      const mappings = actionField?.type?.[1]?.mappings;
+      if (mappings && typeof mappings === 'object') {
+        for (const [k, v] of Object.entries(mappings)) {
+          const val = String(v || '').toLowerCase();
+          if (val.includes('elytra') || val.includes('fall_flying') || val === 'start_flying') {
+            const num = Number(k);
+            if (Number.isInteger(num)) return num;
+          }
+        }
+      }
+    }
+  } catch {
+    // ignore schema introspection error
+  }
+
+  const protoVer = Number(bot?.protocolVersion ?? bot?._client?.protocolVersion ?? 0);
+  if (Number.isFinite(protoVer) && protoVer > 0) {
+    return protoVer >= 771 ? ENTITY_ACTION_START_FALL_FLYING_1_21_6 : ENTITY_ACTION_START_FALL_FLYING_LEGACY;
+  }
+
+  const tuple = parseMcVersionTuple(bot?.version || bot?._client?.version || '');
+  if (tuple) {
+    const [maj, min, patch] = tuple;
+    if (maj > 1 || (maj === 1 && min > 21) || (maj === 1 && min === 21 && patch >= 6)) {
+      return ENTITY_ACTION_START_FALL_FLYING_1_21_6;
+    }
+    return ENTITY_ACTION_START_FALL_FLYING_LEGACY;
+  }
+
+  // 本仓库目标服务端为 Paper 1.21.11，默认采用 1.21.6+ 的 6
+  return ENTITY_ACTION_START_FALL_FLYING_1_21_6;
+}
+
+/**
+ * 从实体元数据（flag 0x80 / pose FALL_FLYING）与 Mineflayer elytraFlying 标志检测服务端是否已确认滑翔态
+ */
+export function isEntityGliding(bot) {
+  const entity = bot?.entity;
+  if (!entity) return false;
+  if (entity.elytraFlying === true) return true;
+
+  const meta = entity.metadata;
+  if (meta && typeof meta === 'object') {
+    const flags = meta[0];
+    if (typeof flags === 'number' && Number.isFinite(flags) && (flags & ENTITY_FLAG_FALL_FLYING) !== 0) {
+      return true;
+    }
+    const metaKeys = bot?.registry?.entitiesByName?.player?.metadataKeys;
+    const poseIdx = Array.isArray(metaKeys) && metaKeys.indexOf('pose') >= 0 ? metaKeys.indexOf('pose') : 6;
+    const rawPose = meta[poseIdx];
+    if (rawPose === ENTITY_POSE_FALL_FLYING || String(rawPose ?? '').trim().toLowerCase() === 'fall_flying') {
+      return true;
+    }
+  }
+
+  if (entity.pose === ENTITY_POSE_FALL_FLYING || String(entity.pose ?? '').trim().toLowerCase() === 'fall_flying') {
+    return true;
+  }
+  return false;
+}
+
+/**
+ * 等待服务端通过实体元数据确认进入滑翔态（超时未确认则返回 false，避免空烧烟花）
+ */
+export async function waitForGlidingConfirmation(
+  bot,
+  { timeoutMs = 1500, pollMs = 50, isAborted = null, onRetry = null } = {}
+) {
+  const deadline = Date.now() + Math.max(100, Number(timeoutMs) || 1500);
+  const step = Math.max(20, Math.min(100, Number(pollMs) || 50));
+  const retryAt = Date.now() + Math.min(260, Math.max(80, Math.floor((Number(timeoutMs) || 1500) / 3)));
+  let retried = false;
+
+  while (Date.now() < deadline) {
+    if (isAborted?.()) return false;
+    if (isEntityGliding(bot)) return true;
+    if (!retried && typeof onRetry === 'function' && Date.now() >= retryAt && !bot?.entity?.onGround) {
+      retried = true;
+      try {
+        onRetry();
+      } catch {
+        // ignore
+      }
+    }
+    const remain = deadline - Date.now();
+    if (remain <= 0) break;
+    await sleep(Math.min(step, remain));
+  }
+  return !isAborted?.() && isEntityGliding(bot);
 }
 
 function getAllItemsIncludingArmor(bot) {
@@ -143,17 +256,18 @@ export function createElytraFlightController(bot, { say, isOpKitEnabled, onPhase
   const sendStartFallFlying = () => {
     try {
       if (bot?._client && typeof bot._client.write === 'function' && bot.entity?.id != null) {
+        const actionId = resolveStartFallFlyingActionId(bot);
         bot._client.write('entity_action', {
           entityId: bot.entity.id,
-          actionId: ENTITY_ACTION_START_FALL_FLYING,
+          actionId,
           jumpBoost: 0,
         });
-        return true;
+        return actionId;
       }
     } catch {
       // ignore
     }
-    return false;
+    return null;
   };
 
   const triggerFireworkBoost = async () => {
@@ -284,6 +398,8 @@ export function createElytraFlightController(bot, { say, isOpKitEnabled, onPhase
     cruiseAltitude,
     arrivalRadius = 8,
     timeoutMs = 45000,
+    glidingConfirmTimeoutMs = 1500,
+    glideLostTimeoutMs = 1500,
     signal,
   } = {}) => {
     if (!bot?.entity?.position) {
@@ -334,7 +450,7 @@ export function createElytraFlightController(bot, { say, isOpKitEnabled, onPhase
           return { ok: false, reason: swapRes.reason };
         }
 
-        // 2. TAKEOFF
+        // 2. TAKEOFF：起跳 -> 发送 1.21.11 正确的 START_FALL_FLYING -> 等待服务端元数据确认滑翔态后再点火
         setPhase(ELYTRA_PHASES.TAKEOFF);
         const initialYaw = computeYawToTarget(bot.entity.position, targetPos);
         await bot.look?.(initialYaw, 0.55, true);
@@ -342,23 +458,54 @@ export function createElytraFlightController(bot, { say, isOpKitEnabled, onPhase
         await sleep(160);
         bot.setControlState?.('jump', false);
         await sleep(120);
-        sendStartFallFlying();
-        await triggerFireworkBoost();
+        const sentActionId = sendStartFallFlying();
+
+        const confirmedGliding = await waitForGlidingConfirmation(bot, {
+          timeoutMs: glidingConfirmTimeoutMs,
+          pollMs: 50,
+          isAborted,
+          onRetry: sendStartFallFlying,
+        });
+
+        if (isAborted()) {
+          setPhase(ELYTRA_PHASES.ABORTED);
+          return { ok: false, reason: 'aborted', boostsUsed: 0, actionId: sentActionId };
+        }
+        if (!confirmedGliding) {
+          setPhase(ELYTRA_PHASES.FAILED);
+          return {
+            ok: false,
+            reason: 'gliding_not_confirmed',
+            boostsUsed: 0,
+            actionId: sentActionId,
+          };
+        }
+
+        let boostsUsed = 0;
+        let lastBoostAt = Date.now();
+        if (await triggerFireworkBoost()) {
+          boostsUsed += 1;
+          lastBoostAt = Date.now();
+        }
 
         // 3. CLIMB -> CRUISE -> LAND
         setPhase(ELYTRA_PHASES.CLIMB);
-        let lastBoostAt = Date.now();
-        let boostsUsed = 1;
+        let glideLostSince = 0;
 
         while (!isAborted()) {
           if (Date.now() - startedAt > timeoutMs) {
+            setPhase(ELYTRA_PHASES.FAILED);
             return { ok: false, reason: 'flight_timeout', boostsUsed };
           }
           const cur = bot.entity?.position;
-          if (!cur) return { ok: false, reason: 'entity_lost' };
+          if (!cur) {
+            setPhase(ELYTRA_PHASES.FAILED);
+            return { ok: false, reason: 'entity_lost', boostsUsed };
+          }
 
           const horizDist = Math.hypot(targetPos.x - cur.x, targetPos.z - cur.z);
           const yaw = computeYawToTarget(cur, targetPos);
+          const glidingNow = isEntityGliding(bot);
 
           if (horizDist <= arrivalRadius) {
             setPhase(ELYTRA_PHASES.LAND);
@@ -366,15 +513,28 @@ export function createElytraFlightController(bot, { say, isOpKitEnabled, onPhase
             if (bot.entity.onGround || Math.abs(cur.y - targetPos.y) <= 3.5) {
               return { ok: true, arrived: true, boostsUsed, pos: { x: cur.x, y: cur.y, z: cur.z } };
             }
+          } else if (!glidingNow) {
+            // 服务端未处于滑翔态时立刻停止点火，尝试一次重新滑翔；若落地或超时则安全中止并恢复胸甲
+            if (bot.entity.onGround && phase !== ELYTRA_PHASES.LAND) {
+              setPhase(ELYTRA_PHASES.FAILED);
+              return { ok: false, reason: 'gliding_lost', boostsUsed };
+            }
+            if (!glideLostSince) {
+              glideLostSince = Date.now();
+              sendStartFallFlying();
+            } else if (Date.now() - glideLostSince >= glideLostTimeoutMs) {
+              setPhase(ELYTRA_PHASES.FAILED);
+              return { ok: false, reason: 'gliding_lost', boostsUsed };
+            }
           } else if (horizDist <= 28) {
+            glideLostSince = 0;
             setPhase(ELYTRA_PHASES.LAND);
             // 柔和减速俯冲降落（Paper 服务端已取消 Bot 摔伤与撞墙伤害）
             const pitch = cur.y > targetPos.y + 8 ? -0.32 : -0.12;
             await bot.look?.(yaw, pitch, true);
-            sendStartFallFlying();
           } else if (phase === ELYTRA_PHASES.CLIMB) {
+            glideLostSince = 0;
             await bot.look?.(yaw, 0.45, true);
-            sendStartFallFlying();
             if (Date.now() - lastBoostAt >= 1800) {
               if (await triggerFireworkBoost()) {
                 lastBoostAt = Date.now();
@@ -386,11 +546,11 @@ export function createElytraFlightController(bot, { say, isOpKitEnabled, onPhase
             }
           } else {
             // CRUISE
+            glideLostSince = 0;
             const obstacleAhead = hasForwardObstacle(bot, yaw, 6);
             const needLift = obstacleAhead || cur.y < targetCruiseY - 6;
             const pitch = needLift ? 0.35 : 0.04;
             await bot.look?.(yaw, pitch, true);
-            sendStartFallFlying();
 
             const vel = bot.entity.velocity;
             const speed = vel ? Math.hypot(vel.x, vel.z) : 0;
@@ -456,6 +616,7 @@ export function createElytraFlightController(bot, { say, isOpKitEnabled, onPhase
         phase,
         active,
         isFlying: active,
+        isGliding: isEntityGliding(bot),
         target: activeTarget,
         savedChestplateName,
       };

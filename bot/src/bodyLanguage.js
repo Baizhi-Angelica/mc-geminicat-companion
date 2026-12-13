@@ -238,7 +238,7 @@ export function attachBodyLanguage(bot, opts = {}) {
     });
   }
 
-  function dispatchServerEmote(emoteId, durationTicks = 55, { force = false } = {}) {
+  function dispatchServerEmote(emoteId, durationTicks = 55, { force = false, recipient = '' } = {}) {
     if (!bot?.username || typeof bot.chat !== 'function') return;
     const now = Date.now();
     if (!force && now - lastEmoteCmdAt < 1000) return;
@@ -246,8 +246,10 @@ export function attachBodyLanguage(bot, opts = {}) {
     const safeTicks = Number.isFinite(Number(durationTicks))
       ? Math.max(20, Math.round(Number(durationTicks)))
       : 55;
+    const safeRecipient = String(recipient || '').trim().replace(/[^a-zA-Z0-9_]/g, '');
+    const suffix = safeRecipient ? ` ${safeRecipient}` : '';
     try {
-      bot.chat(`/geminicat_emote ${bot.username} ${emoteId} ${safeTicks}`);
+      bot.chat(`/geminicat_emote ${bot.username} ${emoteId} ${safeTicks}${suffix}`);
     } catch {
       // ignore if disconnected
     }
@@ -372,7 +374,7 @@ export function attachBodyLanguage(bot, opts = {}) {
     }
   }
 
-  function trigger(eventName, { force = false, durationTicks } = {}) {
+  function trigger(eventName, { force = false, durationTicks, recipient = '' } = {}) {
     if (stopped) return false;
     if (!SUPPORTED_EVENTS.has(eventName)) return false;
     const isOfferFood = eventName === 'offer_food';
@@ -389,7 +391,7 @@ export function attachBodyLanguage(bot, opts = {}) {
       dispatchServerEmote(
         eventName,
         customDurationTicks ?? EMOTE_PRESETS[eventName].durationTicks,
-        { force: Boolean(force || isOfferFood) }
+        { force: Boolean(force || isOfferFood), recipient: isOfferFood ? recipient : '' }
       );
     } else if (eventName === 'celebrate') {
       dispatchServerEmote('starry', customDurationTicks ?? 55, { force: Boolean(force) });

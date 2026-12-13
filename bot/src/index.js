@@ -34,7 +34,7 @@ import {
   createRestCycleManager,
   DEFAULT_REST_REMINDER_MESSAGE,
 } from './restScheduler.js';
-import { attachVoiceChatClient } from './voiceChatClient.js';
+import { attachVoiceChatClient, normalizeEchoText } from './voiceChatClient.js';
 import { getTtsConfig, getPublicTtsStatus, isTtsEnabled, synthesizeTtsPcm48k } from './ttsProvider.js';
 import { StructuredMemoryManager } from './structuredMemory.js';
 import { describeSceneWithVlm, renderFirstPersonPng } from './visionVlm.js';
@@ -66,7 +66,7 @@ import {
   isFollowActive,
   fleeMacro,
 } from './macros.js';
-import { requestSlowPlan, getPlannerTelemetry, testProviderConnection } from './plannerBridge.js';
+import { requestSlowPlan, getPlannerTelemetry, testProviderConnection, isPlannerAbortError } from './plannerBridge.js';
 
 const require = createRequire(import.meta.url);
 let movementPlugin = null;
@@ -308,6 +308,65 @@ function matchFastCommand(rawMessage) {
   return null;
 }
 
+const PREEMPTING_INTENTS = new Set([
+  'follow_player',
+  'stop_action',
+  'tpa_to_player',
+  'go_home',
+  'go_back',
+  'pause_proactive',
+  'toggle_guard',
+  'deposit_chest',
+  'place_torch',
+  'go_sleep',
+  'start_fishing',
+  'mine_wood',
+  'mine_ore',
+  'pause_build',
+  'resume_build',
+  'cancel_build',
+  'gift_food',
+  'flee_danger',
+]);
+
+const SUPPORTED_QUICK_INTENTS = new Set([
+  ...PREEMPTING_INTENTS,
+  'set_home',
+  'resume_proactive',
+  'report_status',
+  'give_wand',
+  'upgrade_building',
+  'look_scene',
+  'mark_landmark',
+  'tag_chest',
+  'gift_gear',
+  'emote_beg',
+  'emote_shy',
+  'emote_starry',
+  'emote_sing',
+  'emote_question',
+  'emote_cry',
+  'emote_angry',
+]);
+
+function normalizeCommandFingerprint({ intent = '', message = '', actor = '' } = {}) {
+  const cleanActor = String(actor || '').trim().toLowerCase() || 'owner';
+  const cleanIntent = String(intent || '').trim().toLowerCase();
+  if (cleanIntent) {
+    return `intent:${cleanIntent}:${cleanActor}`;
+  }
+  const normMsg = normalizeEchoText(message);
+  if (!normMsg) return '';
+  return `msg:${normMsg}:${cleanActor}`;
+}
+
+function getRestBlockMessage(reason) {
+  if (reason === 'rest_transitioning') return '猫猫正在准备回家下线休息中，暂时不接收新指令喵~';
+  if (reason === 'resting') return '猫猫正在离线休息中，休息结束后会自动上线喵~';
+  if (reason === 'reconnecting') return '猫猫休息结束正在重新上线中，请稍等几秒喵~';
+  return 'Bot 当前离线或尚未进入世界';
+}
+
 function isOwner(username) {
   if (!username) return false;
   if (!OWNER_USERNAME || OWNER_USERNAME === 'YourMainMCName') return true;
@@ -338,6 +397,9 @@ async function callGatekeeper(endpoint, payload, { timeoutMs = 5000 } = {}) {
 let shuttingDown = false;
 let currentBot = null;
 let reconnectTimerId = null;
+let reconnectScheduledAt = 0;
+let reconnectScheduledReason = null;
+let reconnectInFlight = false;
 let consecutiveReconnectFailures = 0;
 
 const restCycle = createRestCycleManager({
@@ -350,28 +412,65 @@ function getNextReconnectBackoffMs() {
 }
 
 function scheduleReconnect(delayMs, reason = 'reconnect') {
-  if (shuttingDown) return;
+  if (shuttingDown) return false;
+  if (reconnectInFlight) {
+    console.log(`[Reconnect] 已有重连流程正在执行，忽略重复调度 (${reason})`);
+    return false;
+  }
+
+  let effectiveReason = reason;
+  let effectiveDelay = Math.max(1000, Number(delayMs) || 5000);
+  if (restCycle.isResting() && effectiveReason !== 'rest_break_complete') {
+    effectiveReason = 'rest_break_complete';
+    effectiveDelay = Math.max(1000, restCycle.getRemainingRestMs() + 500);
+  }
+
+  const targetAt = Date.now() + effectiveDelay;
+  if (
+    reconnectTimerId &&
+    reconnectScheduledReason === effectiveReason &&
+    Math.abs(reconnectScheduledAt - targetAt) <= 1500
+  ) {
+    return false;
+  }
+
   if (reconnectTimerId) {
     clearTimeout(reconnectTimerId);
     reconnectTimerId = null;
   }
-  const waitMs = Math.max(1000, Number(delayMs) || 5000);
+  reconnectScheduledAt = targetAt;
+  reconnectScheduledReason = effectiveReason;
+
   reconnectTimerId = setTimeout(() => {
     reconnectTimerId = null;
-    if (shuttingDown) return;
+    reconnectScheduledAt = 0;
+    reconnectScheduledReason = null;
+    if (shuttingDown || currentBot || reconnectInFlight) return;
     if (restCycle.isResting()) {
       scheduleReconnect(restCycle.getRemainingRestMs() + 500, 'rest_break_complete');
       return;
     }
-    if (reason === 'rest_break_complete') {
-      restCycle.finishRest();
+    if (effectiveReason === 'rest_break_complete' || restCycle.isRestingOffline()) {
+      const recon = restCycle.beginReconnect();
+      if (!recon.ok) {
+        if (recon.reason === 'rest_not_elapsed') {
+          scheduleReconnect((recon.remainingMs || 1000) + 500, 'rest_break_complete');
+        }
+        return;
+      }
       consecutiveReconnectFailures = 0;
       console.log('[RestCycle] 10 分钟休息结束，猫猫伸个懒腰重新上线继续工作啦喵~');
     }
-    if (!currentBot) {
-      startBotSession();
+    reconnectInFlight = true;
+    try {
+      if (!currentBot) {
+        startBotSession();
+      }
+    } finally {
+      reconnectInFlight = false;
     }
-  }, waitMs);
+  }, effectiveDelay);
+  return true;
 }
 
 function startBotSession() {
@@ -387,7 +486,8 @@ function startBotSession() {
     return;
   }
   let hasSpawned = false;
-  let lastPlannerWakeAt = 0;
+  let lastAutonomousPlannerWakeAt = 0;
+  let lastPlayerPlannerWakeAt = 0;
   let lastProactiveLlmAt = 0;
   let proactiveConsecutiveFailures = 0;
   let lastPlayerChatAt = 0;
@@ -411,13 +511,17 @@ function startBotSession() {
   let nightHomeBusy = false;
   let guardMode = false;
   let guardOwner = OWNER_USERNAME;
+  let modeToken = 0;
+  let companionActionMode = 'idle'; // 'idle' | 'follow' | 'guard' | 'work'
   let activeTaskController = null;
   let activeTaskLabel = null;
+  let activeTaskSource = null; // 'player' | 'autonomous' | 'system' | null
   let activePlan = null;
   let continuousWork = null;
   let threatLoopBusy = false;
   let deathRecoveryPromise = null;
   let interruptedBuildResumeAfter = 0;
+  let dangerPausedEpoch = -1;
   const intervals = [];
   let proactiveTimerId = null;
   let progressTimerId = null;
@@ -435,14 +539,62 @@ function startBotSession() {
   let cancelEpoch = 0;
   let deathEpoch = 0;
   let deathRecoveryTimerId = null;
-  let buildPauseReason = null; // 'night' | 'danger' | 'manual_stop' | null
+  let buildPauseReason = null; // 'night' | 'danger' | 'manual_stop' | 'rest_break' | null
   let resolveDeathRecovery = null;
   const sessionTimeouts = new Set();
-  const activePlannerControllers = new Set();
+  const activePlannerControllers = new Map(); // AbortController -> { kind, epoch, startedAt }
+  const COMMAND_DEDUP_WINDOW_MS = Math.max(500, Number(process.env.COMMAND_DEDUP_WINDOW_MS || 1500));
+  const recentCommands = new Map(); // fingerprint -> { ts, source, intent }
 
   function bumpCancelEpoch() {
     cancelEpoch += 1;
     return cancelEpoch;
+  }
+
+  function bumpModeToken(nextMode = null) {
+    modeToken += 1;
+    if (nextMode !== null) {
+      companionActionMode = nextMode;
+    }
+    return modeToken;
+  }
+
+  function exitGuardMode(reason = 'exit_guard') {
+    const wasGuard = guardMode;
+    guardMode = false;
+    modeToken += 1;
+    if (companionActionMode === 'guard') {
+      companionActionMode = 'idle';
+    }
+    if (continuousWork?.mode === 'guard') {
+      continuousWork = null;
+    }
+    if (wasGuard) {
+      try {
+        if (typeof bot?.pvp?.forceStop === 'function') bot.pvp.forceStop();
+        else bot?.pvp?.stop?.();
+      } catch {
+        // ignore
+      }
+      stopFollowMacro(bot);
+      console.log(`[Guard] 已退出护卫模式 (${reason}, modeToken=${modeToken})`);
+    }
+    return modeToken;
+  }
+
+  function isDuplicateCommand(fingerprint, source = 'chat', intent = '', now = Date.now()) {
+    if (!fingerprint) return false;
+    for (const [k, rec] of recentCommands.entries()) {
+      if (now - rec.ts > COMMAND_DEDUP_WINDOW_MS) {
+        recentCommands.delete(k);
+      }
+    }
+    const existing = recentCommands.get(fingerprint);
+    if (existing && now - existing.ts <= COMMAND_DEDUP_WINDOW_MS) {
+      return true;
+    }
+    recentCommands.set(fingerprint, { ts: now, source, intent });
+    return false;
   }
 
   const UNREACHABLE_TARGET_TTL_MS = 15 * 60 * 1000;
@@ -541,15 +693,29 @@ function startBotSession() {
     return '';
   }
 
-  function abortActivePlanners() {
-    for (const ctrl of activePlannerControllers) {
+  function abortActivePlanners({ onlyAutonomous = false } = {}) {
+    let abortedCount = 0;
+    for (const [ctrl, meta] of [...activePlannerControllers.entries()]) {
+      if (onlyAutonomous && meta?.kind !== 'autonomous') {
+        continue;
+      }
       try {
         ctrl.abort();
       } catch {
         // ignore
       }
+      activePlannerControllers.delete(ctrl);
+      abortedCount += 1;
     }
-    activePlannerControllers.clear();
+    activePlanningCount = activePlannerControllers.size;
+    return abortedCount;
+  }
+
+  function hasActivePlannerOfKind(kind) {
+    for (const meta of activePlannerControllers.values()) {
+      if (meta?.kind === kind) return true;
+    }
+    return false;
   }
 
   function isBotConnected() {
@@ -566,9 +732,9 @@ function startBotSession() {
     if (!isBotConnected()) return false;
     if (!hasSpawned || !bot.entity) return false;
     if (allowDuringRestTransition) {
-      return !restCycle.isResting();
+      return !restCycle.isResting() && !restCycle.isReconnectingFromRest();
     }
-    return !restCycle.isRestingOffline();
+    return restCycle.canAcceptCommands();
   }
 
   function scheduleSessionTimeout(fn, delayMs) {
@@ -802,6 +968,7 @@ function startBotSession() {
       bot.chat(clean.slice(0, 240));
       if (!clean.startsWith('/')) {
         ctx.pushChat(bot.username || 'GeminiCat', clean.slice(0, 240));
+        voiceChatClient?.recordBotOutput?.(clean.slice(0, 240));
       }
     } catch {
       return false;
@@ -863,12 +1030,15 @@ function startBotSession() {
     return `HP ${snap.hp}/20 饱食 ${snap.food}/20 | ${posStr} | ${homeStr} | 共享箱${baseState.getSharedChests().length}个 | ${planStr} | 背包(${36 - snap.freeSlots}/36): ${topItems || '空'}`;
   }
 
-  async function runExclusiveTask(label, fn, { preserveContinuous = false } = {}) {
+  async function runExclusiveTask(label, fn, { preserveContinuous = false, source = null } = {}) {
     if (!isSessionActive()) return null;
     cancelActiveTask({ preserveContinuous });
     const controller = new AbortController();
     activeTaskController = controller;
     activeTaskLabel = label;
+    activeTaskSource =
+      source ||
+      (String(label || '').startsWith('local_chore:') ? 'autonomous' : 'system');
     isBusy = true;
     try {
       return await fn(controller.signal);
@@ -883,6 +1053,7 @@ function startBotSession() {
       if (activeTaskController === controller) {
         activeTaskController = null;
         activeTaskLabel = null;
+        activeTaskSource = null;
         isBusy = false;
       }
     }
@@ -1001,7 +1172,8 @@ function startBotSession() {
   }
 
   async function runContinuousWorkMode(mode, actor, { silentStart = false } = {}) {
-    guardMode = false;
+    exitGuardMode(`continuous:${mode}`);
+    bumpModeToken('work');
     const label = `continuous:${mode}`;
     const modeInfo = {
       mode,
@@ -1253,7 +1425,7 @@ function startBotSession() {
       case 'stop':
         bumpCancelEpoch();
         abortActivePlanners();
-        guardMode = false;
+        exitGuardMode('night_home');
         cancelActiveTask({ pauseBuildReason: 'manual_stop' });
         return { ok: true };
 
@@ -1744,7 +1916,7 @@ function startBotSession() {
           }
           console.log(`[Plan] 执行步骤 ${i + 1}/${actionable.length}: ${step.action} ${JSON.stringify(step.args || {})}`);
           const res = await executeSingleStep(step, defaultSender, triggerEvent, signal);
-          if (!isSessionActive() || signal.aborted) {
+          if (!isSessionActive() || signal.aborted || cancelEpoch !== expectedEpoch) {
             allOk = false;
             stepLogs.push('中断');
             break;
@@ -1779,7 +1951,7 @@ function startBotSession() {
           productiveSteps += 1;
           stepLogs.push(`${step.action}:完成`);
         }
-        if (isSessionActive()) {
+        if (isSessionActive() && cancelEpoch === expectedEpoch) {
           ctx.pushOutcome(`[${allOk ? '完成' : '未完'}] ${planGoal} (${stepLogs.join(' -> ')})`);
           if (!isOwnerOnline() && productiveSteps > 0) {
             baseState.addOfflineAccomplishment(planGoal);
@@ -1796,7 +1968,7 @@ function startBotSession() {
           activePlan = null;
         }
       }
-      if (allOk && triggerEvent?.type === 'chat' && isSessionActive()) {
+      if (allOk && triggerEvent?.type === 'chat' && isSessionActive() && cancelEpoch === expectedEpoch) {
         bodyLanguage?.trigger('nod');
       }
     });
@@ -1804,27 +1976,59 @@ function startBotSession() {
 
   async function wakeSlowPlanner(triggerEvent, { expectedEpoch = cancelEpoch } = {}) {
     if (!isSessionActive()) {
-      return;
+      return { ok: false, reason: restCycle.getBlockReason() || 'bot_offline' };
     }
     const myEpoch = expectedEpoch;
     const isAutonomousTick =
       triggerEvent?.type === 'proactive_idle_tick' || triggerEvent?.type === 'progress_checkin_15m';
+    const isUrgent = triggerEvent?.type === 'rare_fishing_loot';
+    const plannerKind = isUrgent ? 'urgent' : isAutonomousTick ? 'autonomous' : 'player';
     const now = Date.now();
-    const isUrgent = triggerEvent.type === 'rare_fishing_loot';
 
-    if (activePlanningCount > 0 && !isUrgent) {
-      console.log(`[Planner] 上一次规划仍在进行中，跳过 (${triggerEvent.type})`);
-      return;
-    }
-    if (now - lastPlannerWakeAt < runtimeConfig.plannerCooldownMs && !isUrgent) {
-      console.log('[Planner] 冷却中，跳过本次唤醒');
-      return;
+    if (plannerKind === 'autonomous') {
+      if (activePlannerControllers.size > 0) {
+        console.log(`[Planner] 已有规划任务运行中，跳过自主唤醒 (${triggerEvent.type})`);
+        return { ok: false, reason: 'planner_busy' };
+      }
+      if (now - lastAutonomousPlannerWakeAt < runtimeConfig.plannerCooldownMs) {
+        console.log('[Planner] 自主规划冷却中，跳过本次唤醒');
+        return { ok: false, reason: 'autonomous_cooldown' };
+      }
+      lastAutonomousPlannerWakeAt = now;
+    } else if (plannerKind === 'player') {
+      // 玩家显式请求绝不受自主唤醒冷却阻塞，并立即中止正在进行的自主规划
+      abortActivePlanners({ onlyAutonomous: true });
+      if (hasActivePlannerOfKind('player')) {
+        // 中止更早轮次的玩家规划，确保最新玩家指令优先
+        let abortedOlderPlayer = false;
+        for (const [ctrl, meta] of [...activePlannerControllers.entries()]) {
+          if (meta?.kind === 'player' && meta.epoch !== myEpoch) {
+            try {
+              ctrl.abort();
+            } catch {
+              // ignore
+            }
+            activePlannerControllers.delete(ctrl);
+            abortedOlderPlayer = true;
+          }
+        }
+        activePlanningCount = activePlannerControllers.size;
+        if (!abortedOlderPlayer && hasActivePlannerOfKind('player')) {
+          const busyMsg = '我还在思考刚才那个请求呢，稍等一下下喵~';
+          safeChat(busyMsg);
+          return { ok: false, reason: 'planner_busy', feedback: busyMsg };
+        }
+      }
+      lastPlayerPlannerWakeAt = now;
     }
 
-    lastPlannerWakeAt = now;
-    activePlanningCount += 1;
     const plannerController = new AbortController();
-    activePlannerControllers.add(plannerController);
+    activePlannerControllers.set(plannerController, {
+      kind: plannerKind,
+      epoch: myEpoch,
+      startedAt: now,
+    });
+    activePlanningCount = activePlannerControllers.size;
 
     let decision = null;
     try {
@@ -1863,76 +2067,105 @@ function startBotSession() {
             }
           : triggerEvent;
       const prompt = ctx.buildPlannerPrompt(enrichedTrigger);
-      console.log(`[Planner] 唤醒慢规划层 (trigger=${triggerEvent.type}, mode=${snap.companionMode})...`);
+      console.log(`[Planner] 唤醒慢规划层 (trigger=${triggerEvent.type}, kind=${plannerKind}, epoch=${myEpoch}, mode=${snap.companionMode})...`);
       decision = await requestSlowPlan(prompt, enrichedTrigger, ctx.latestSnapshot, {
         signal: plannerController.signal,
+        requestEpoch: myEpoch,
+        getCurrentEpoch: () => cancelEpoch,
       });
       if (!isSessionActive() || plannerController.signal.aborted || cancelEpoch !== myEpoch) {
         console.log('[Planner] 会话已下线、进入休息或收到中断指令，丢弃过期规划结果');
-        return;
+        return { ok: false, stale: true, reason: 'stale_epoch' };
       }
       if (isAutonomousTick && isAutonomousExecutionBlocked()) {
         console.log(`[Planner] Bot 当前已忙碌/离开空闲态，丢弃过期自主规划 (${triggerEvent.type})`);
-        return;
+        return { ok: false, stale: true, reason: 'autonomous_blocked' };
       }
       console.log(
         `[Planner] 决策完成 (backend=${decision.backend}, ${decision.latencyMs}ms): goal="${decision.goal || ''}" steps=${JSON.stringify(decision.steps)}`
       );
     } catch (err) {
-      if (err?.name === 'AbortError' || plannerController.signal.aborted || !isSessionActive() || cancelEpoch !== myEpoch) {
+      if (
+        isPlannerAbortError(err) ||
+        plannerController.signal.aborted ||
+        !isSessionActive() ||
+        cancelEpoch !== myEpoch
+      ) {
         console.log('[Planner] 会话已下线、进入休息或收到中断指令，丢弃过期规划结果');
-        return;
+        return { ok: false, stale: true, reason: 'stale_epoch' };
       }
       console.error('[Planner] 慢规划层异常:', err.message);
+      return { ok: false, reason: 'planner_error', error: err.message };
     } finally {
       activePlannerControllers.delete(plannerController);
       // 拿到规划结果后立刻解锁 activePlanningCount，避免耗时任务执行期间吞掉玩家公屏聊天！
-      activePlanningCount = Math.max(0, activePlanningCount - 1);
+      activePlanningCount = activePlannerControllers.size;
     }
 
     if (decision) {
       if (!isSessionActive() || plannerController.signal.aborted || cancelEpoch !== myEpoch) {
         console.log('[Planner] 会话已下线、进入休息或收到中断指令，丢弃过期规划结果');
-        return;
+        return { ok: false, stale: true, reason: 'stale_epoch' };
       }
       if (isAutonomousTick && isAutonomousExecutionBlocked()) {
         console.log(`[Planner] Bot 当前已忙碌/离开空闲态，丢弃过期自主规划 (${triggerEvent.type})`);
-        return;
+        return { ok: false, stale: true, reason: 'autonomous_blocked' };
       }
       dispatchPlannerDecision(decision, triggerEvent, { expectedEpoch: myEpoch }).catch((err) => {
         console.error('[Plan] 计划调度异常:', err.message);
       });
+      return { ok: true, decision, epoch: myEpoch };
     }
+    return { ok: false, reason: 'empty_decision' };
   }
 
   async function executeLocalIntent(intent, username, meta = {}) {
+    if (!isSessionActive()) {
+      const reason = restCycle.getBlockReason() || 'bot_offline';
+      return { ok: false, reason, error: getRestBlockMessage(reason) };
+    }
     const actor = username || getOnlineOwnerName() || OWNER_USERNAME;
 
     if (intent === 'follow_player') {
-      guardMode = false;
+      bumpCancelEpoch();
+      abortActivePlanners();
+      exitGuardMode('follow_player');
+      const myModeToken = bumpModeToken('follow');
+      dangerPausedEpoch = -1;
       cancelActiveTask();
       if (followMacro(bot, actor, 2, {
         smoothEnabled: featureFlags.smoothFollow,
         isSmoothEnabled: () => featureFlags.smoothFollow,
       })) {
-        continuousWork = { mode: 'follow', actor, startedAt: Date.now() };
+        continuousWork = { mode: 'follow', actor, modeToken: myModeToken, startedAt: Date.now() };
         safeChat('来啦，我会一直跟着你！（发 stop 或 home 结束跟随）');
+        return { ok: true, mode: 'follow', modeToken: myModeToken };
       } else {
+        companionActionMode = 'idle';
         safeChat('你离得有点远我看不到你呀，发个 tpwo 我直接传过去~');
         bodyLanguage?.trigger('shake');
+        return { ok: false, reason: 'target_out_of_range', modeToken: myModeToken };
       }
     } else if (intent === 'stop_action') {
       bumpCancelEpoch();
       abortActivePlanners();
-      guardMode = false;
+      voiceChatClient?.invalidatePendingTranscripts?.('stop_action');
+      exitGuardMode('stop_action');
+      const myModeToken = bumpModeToken('idle');
+      dangerPausedEpoch = -1;
       cancelActiveTask({ pauseBuildReason: 'manual_stop' });
       safeChat('好哒，先原地停下~');
       bodyLanguage?.trigger('nod');
+      return { ok: true, mode: 'idle', modeToken: myModeToken };
     } else if (intent === 'tpa_to_player') {
-      if (!actor) return;
+      if (!actor) return { ok: false, reason: 'missing_actor', error: '未找到目标玩家' };
+      bumpCancelEpoch();
+      abortActivePlanners();
+      dangerPausedEpoch = -1;
       cancelActiveTask();
       bot.chat(`/tpa ${actor}`);
       safeChat('嗖的一下传送到你身边啦~');
+      return { ok: true };
     } else if (intent === 'set_home') {
       const res = await sethomeMacro(bot, { baseState });
       if (res.ok) {
@@ -1940,28 +2173,41 @@ function startBotSession() {
         safeChat(`好耶，把 (${res.pos.join(',')}) 设为咱们的家咯！以后你去下矿我就自己 /home 回来干活~`);
         bodyLanguage?.trigger('nod');
       }
+      return { ok: Boolean(res?.ok), ...(res?.ok ? {} : { reason: res?.reason || 'sethome_failed' }) };
     } else if (intent === 'go_home') {
       bumpCancelEpoch();
       abortActivePlanners();
-      guardMode = false;
+      voiceChatClient?.invalidatePendingTranscripts?.('go_home');
+      exitGuardMode('go_home');
+      bumpModeToken('idle');
+      dangerPausedEpoch = -1;
       cancelActiveTask({ pauseBuildReason: 'manual_stop' });
       const res = await goHomeMacro(bot, { baseState });
       if (res.ok) {
         safeChat('嗖~回到咱们的小家啦，我先帮着打理基地！');
+        return { ok: true };
       } else {
         safeChat('我还没设过家呢，在基地附近发一句「设家」我就记住位置啦~');
         bodyLanguage?.trigger('shake');
+        return { ok: false, reason: res?.reason || 'no_home' };
       }
     } else if (intent === 'go_back') {
+      bumpCancelEpoch();
+      abortActivePlanners();
+      dangerPausedEpoch = -1;
       cancelActiveTask();
       await goBackMacro(bot);
       safeChat('已经 /back 回到上一个位置啦~');
+      return { ok: true };
     } else if (intent === 'pause_proactive') {
       bumpCancelEpoch();
       abortActivePlanners();
+      voiceChatClient?.invalidatePendingTranscripts?.('pause_proactive');
       proactiveEnabled = false;
       pausedAtHome = true;
-      guardMode = false;
+      exitGuardMode('pause_proactive');
+      bumpModeToken('idle');
+      dangerPausedEpoch = -1;
       cancelActiveTask({ pauseBuildReason: 'manual_stop' });
       if (baseState.getHome()) {
         await goHomeMacro(bot, { baseState });
@@ -1970,6 +2216,7 @@ function startBotSession() {
         safeChat('明白，我先原地安静挂机不乱跑啦，需要时点恢复或喊「继续」~');
       }
       bodyLanguage?.trigger('nod');
+      return { ok: true, pausedAtHome: true };
     } else if (intent === 'resume_proactive') {
       proactiveEnabled = true;
       pausedAtHome = false;
@@ -1997,26 +2244,39 @@ function startBotSession() {
       }
     } else if (intent === 'toggle_guard') {
       const explicitFight = String(meta?.message || '').trim().toLowerCase() === 'fight';
-      guardMode = explicitFight ? true : !guardMode;
+      const nextGuard = explicitFight ? true : !guardMode;
+      const myEpoch = bumpCancelEpoch();
+      abortActivePlanners();
+      dangerPausedEpoch = -1;
       guardOwner = actor;
-      if (guardMode) {
-        const myEpoch = cancelEpoch;
+      if (nextGuard) {
+        const myModeToken = bumpModeToken('guard');
         cancelActiveTask();
-        const guardWork = { mode: 'guard', actor: guardOwner, startedAt: Date.now() };
+        guardMode = true;
+        const guardWork = { mode: 'guard', actor: guardOwner, modeToken: myModeToken, startedAt: Date.now() };
         continuousWork = guardWork;
         await equipBestArmor(bot, { preserveElytra: Boolean(elytraFlight?.getStatus?.()?.isFlying) });
-        if (!isSessionActive() || !guardMode || continuousWork !== guardWork || cancelEpoch !== myEpoch) {
-          return;
+        if (
+          !isSessionActive() ||
+          !guardMode ||
+          modeToken !== myModeToken ||
+          cancelEpoch !== myEpoch ||
+          continuousWork !== guardWork
+        ) {
+          return { ok: false, reason: 'superseded', modeToken };
         }
         followMacro(bot, guardOwner, 3, {
           smoothEnabled: featureFlags.smoothFollow,
           isSmoothEnabled: () => featureFlags.smoothFollow,
         });
         safeChat('护卫战斗模式已开启！我会跟在你旁边自动迎敌（发 stop 或 home 结束）~');
+        return { ok: true, mode: 'guard', guardMode: true, modeToken: myModeToken };
       } else {
+        const myModeToken = exitGuardMode('manual_toggle_off');
         cancelActiveTask();
         safeChat('已关闭护卫模式~');
         bodyLanguage?.trigger('nod');
+        return { ok: true, mode: 'idle', guardMode: false, modeToken: myModeToken };
       }
     } else if (intent === 'go_sleep') {
       const res = await runExclusiveTask('sleep', (signal) => sleepMacro(bot, { radius: 20, signal }));
@@ -2162,15 +2422,18 @@ function startBotSession() {
         bodyLanguage?.trigger('question');
       }
     } else if (intent === 'flee_danger') {
+      if (!isSessionActive()) return { ok: false, reason: 'inactive' };
       const now = Date.now();
-      if (now - lastFleeAt < 10000) return;
+      if (now - lastFleeAt < 10000) return { ok: false, reason: 'flee_cooldown' };
       lastFleeAt = now;
       const wasBuilding = Boolean(millenaireBuilder?.getStatus?.()?.building);
       const reasonText = meta?.reason ? String(meta.reason) : '';
       structuredMemory.setMood('shaken', reasonText || 'encountered danger');
-      cancelActiveTask({ pauseBuildReason: wasBuilding ? 'danger' : null });
-      if (wasBuilding) {
+      const preserveManualStop = buildPauseReason === 'manual_stop' || buildPauseReason === 'rest_break';
+      cancelActiveTask({ pauseBuildReason: wasBuilding && !preserveManualStop ? 'danger' : null });
+      if (wasBuilding && !preserveManualStop) {
         buildPauseReason = 'danger';
+        dangerPausedEpoch = cancelEpoch;
         interruptedBuildResumeAfter = now + 8000;
       }
       fleeMacro(bot, 12, { threatPos: meta?.threatPos || null });
@@ -2181,6 +2444,7 @@ function startBotSession() {
           safeChat(reasonText ? `好危险先撤：${reasonText}！` : '呜哇好危险，先撤一下！', { urgent: true });
         }
       }
+      return { ok: true };
     }
   }
 
@@ -2239,7 +2503,10 @@ function startBotSession() {
       console.log('[RestCycle] 连续工作已满设定时长，准备提醒主人并回家自动下线休息');
       bumpCancelEpoch();
       abortActivePlanners();
-      guardMode = false;
+      voiceChatClient?.invalidatePendingTranscripts?.('rest_break');
+      exitGuardMode('rest_break');
+      bumpModeToken('idle');
+      dangerPausedEpoch = -1;
       stopFollowMacro(bot);
       if (millenaireBuilder?.getStatus?.()?.building) {
         millenaireBuilder.pauseBuild({ reason: 'rest_break' });
@@ -2647,6 +2914,9 @@ function startBotSession() {
       proactiveEnabled,
       pausedAtHome,
       guardMode,
+      companionActionMode,
+      modeToken,
+      commandEpoch: cancelEpoch,
       isBusy,
       isPlanning: activePlanningCount > 0,
       vitals: {
@@ -2738,7 +3008,8 @@ function startBotSession() {
     handleWandAction: async (payload = {}) => {
       const action = String(payload.action || '').trim().toLowerCase();
       if (action !== 'status' && !isSessionActive()) {
-        return { ok: false, error: 'Bot 当前离线或正在休息中' };
+        const reason = restCycle.getBlockReason() || 'bot_offline';
+        return { ok: false, reason, error: getRestBlockMessage(reason) };
       }
       const player = payload.player || getOnlineOwnerName() || OWNER_USERNAME;
       if (action === 'give_wand') {
@@ -2762,7 +3033,9 @@ function startBotSession() {
         }
         runExclusiveTask('wand_gift_food', (signal) =>
           foodGifter.giftNow({ query, culture, reason: 'owner_request', signal })
-        ).catch(() => {});
+        ).catch((err) => {
+          console.warn('[Wand] gift_food 异步任务异常:', err?.message || err);
+        });
         return { ok: true, message: '猫猫正在挑选一道千年村庄特色美食并亲自送到你身边喵~' };
       }
 
@@ -2782,7 +3055,9 @@ function startBotSession() {
         const st = millenaireBuilder.getStatus();
         if (st.paused && st.activeJob) {
           buildPauseReason = null;
-          runExclusiveTask('wand_resume', (signal) => millenaireBuilder.resumeBuild({ signal })).catch(() => {});
+          runExclusiveTask('wand_resume', (signal) => millenaireBuilder.resumeBuild({ signal })).catch((err) => {
+            console.warn('[Wand] resumeBuild 异步任务异常:', err?.message || err);
+          });
           return { ok: true, message: `已恢复建造「${st.activeJob.name}」！` };
         }
         const r = millenaireBuilder.pauseBuild({ reason: 'manual' });
@@ -2890,31 +3165,41 @@ function startBotSession() {
       return vis;
     },
     pauseAtHome: async () => {
-      if (!isSessionActive()) return buildPanelState();
-      await executeLocalIntent('pause_proactive', OWNER_USERNAME);
-      return buildPanelState();
+      const res = await dispatchPlayerCommand({
+        username: OWNER_USERNAME,
+        intent: 'pause_proactive',
+        source: 'panel',
+      });
+      return { ...res, state: buildPanelState() };
     },
     resume: async () => {
-      if (!isSessionActive()) return buildPanelState();
-      await executeLocalIntent('resume_proactive', OWNER_USERNAME);
-      return buildPanelState();
+      const res = await dispatchPlayerCommand({
+        username: OWNER_USERNAME,
+        intent: 'resume_proactive',
+        source: 'panel',
+      });
+      return { ...res, state: buildPanelState() };
     },
     quickCmd: async (intent) => {
-      if (!isSessionActive()) return buildPanelState();
-      await executeLocalIntent(intent, getOnlineOwnerName() || OWNER_USERNAME);
-      return buildPanelState();
+      const res = await dispatchPlayerCommand({
+        username: getOnlineOwnerName() || OWNER_USERNAME,
+        intent,
+        source: 'panel',
+      });
+      return { ...res, state: buildPanelState() };
     },
     triggerEmote: (emoteId) => (isSessionActive() ? bodyLanguage?.trigger?.(emoteId) : false),
     panelChat: async (message) => {
       if (!isSessionActive()) {
-        return { ok: false, error: 'Bot 当前离线或正在休息中', state: buildPanelState() };
+        const reason = restCycle.getBlockReason() || 'bot_offline';
+        return { ok: false, reason, error: getRestBlockMessage(reason), state: buildPanelState() };
       }
       const clean = String(message || '').trim();
-      if (!clean) return { ok: false, error: 'Empty message' };
+      if (!clean) return { ok: false, reason: 'empty_message', error: 'Empty message', state: buildPanelState() };
       const sender =
         OWNER_USERNAME && OWNER_USERNAME !== 'YourMainMCName' ? OWNER_USERNAME : '主人';
-      await handleIncomingPlayerMessage(sender, clean, { source: 'panel' });
-      return { ok: true, state: buildPanelState() };
+      const res = await dispatchPlayerCommand({ username: sender, message: clean, source: 'panel' });
+      return { ...res, state: buildPanelState() };
     },
     setChestCategory: (pos, category) => {
       if (!pos || !Number.isFinite(Number(pos.x)) || !Number.isFinite(Number(pos.y)) || !Number.isFinite(Number(pos.z))) {
@@ -3210,8 +3495,14 @@ function startBotSession() {
       getOwnerName: () => getOnlineOwnerName() || OWNER_USERNAME,
       getMoodStyle: () => structuredMemory.getMood().ttsStyle,
       getTtsConfig: getLiveTtsConfig,
-      onTranscript: async (ownerName, text, dist) => {
-        await handleIncomingPlayerMessage(ownerName, text, { source: 'voice', dist });
+      getEpoch: () => cancelEpoch,
+      isAcceptingInput: () => isSessionActive(),
+      onTranscript: async (ownerName, text, dist, meta = {}) => {
+        await handleIncomingPlayerMessage(ownerName, text, {
+          source: 'voice',
+          dist,
+          expectedEpoch: meta?.externalEpoch ?? null,
+        });
       },
       onStateChange: () => {},
     });
@@ -3343,6 +3634,9 @@ function startBotSession() {
         }
 
         if (guardMode && !isBusy && !nightHomeStandby) {
+          const myEpoch = cancelEpoch;
+          const myModeToken = modeToken;
+          const myGuardWork = continuousWork;
           const guardAnchor = (guardOwner && bot.players[guardOwner]?.entity?.position) || bot.entity.position;
           const hasGuardThreat =
             (bot.health ?? 20) < 9 ||
@@ -3354,18 +3648,17 @@ function startBotSession() {
                 isEntityReachableForCombat(bot, e, 9, guardAnchor)
             );
           if (hasGuardThreat) {
-            const myEpoch = cancelEpoch;
-            const myGuardWork = continuousWork;
             const guardRes = await runExclusiveTask(
               'guard',
               (signal) => defendNearbyHostiles(bot, { maxRange: 9, protectPlayer: guardOwner, signal }),
-              { preserveContinuous: true }
+              { preserveContinuous: true, source: 'player' }
             );
             if (
               !isSessionActive() ||
               !guardMode ||
               nightHomeStandby ||
               cancelEpoch !== myEpoch ||
+              modeToken !== myModeToken ||
               (myGuardWork && continuousWork !== myGuardWork)
             ) {
               return;
@@ -3376,7 +3669,14 @@ function startBotSession() {
                 isSmoothEnabled: () => featureFlags.smoothFollow,
               });
             }
-          } else if (guardOwner && !bot.pathfinder.isMoving() && !isFollowActive(bot)) {
+          } else if (
+            guardMode &&
+            modeToken === myModeToken &&
+            cancelEpoch === myEpoch &&
+            guardOwner &&
+            !bot.pathfinder.isMoving() &&
+            !isFollowActive(bot)
+          ) {
             followMacro(bot, guardOwner, 3, {
               smoothEnabled: featureFlags.smoothFollow,
               isSmoothEnabled: () => featureFlags.smoothFollow,
@@ -3415,10 +3715,14 @@ function startBotSession() {
             isOverworld(bot) &&
             buildPauseReason !== 'manual_stop' &&
             buildPauseReason !== 'night' &&
+            buildPauseReason !== 'rest_break' &&
             job.pausedReason !== 'manual' &&
             job.pausedReason !== 'manual_stop' &&
             job.pausedReason !== 'night' &&
-            (buildPauseReason === 'danger' || job.pausedReason === 'danger' || job.pausedReason === 'interrupted');
+            job.pausedReason !== 'rest_break' &&
+            job.pausedReason !== 'cancelled' &&
+            dangerPausedEpoch === cancelEpoch &&
+            (buildPauseReason === 'danger' || job.pausedReason === 'danger');
           if (
             canResumeDanger &&
             !isBusy &&
@@ -3468,12 +3772,21 @@ function startBotSession() {
           dist: Number(h.dist.toFixed(1)),
           dy: h.dy,
         }));
+        const preThreatEpoch = cancelEpoch;
+        const preThreatModeToken = modeToken;
         const threat = await callGatekeeper(
           '/score_threat',
           { snapshot: { ...snap, nearby: visibleNearby } },
           { timeoutMs: 2500 }
         );
-        if (!isSessionActive() || (bot.health ?? 0) <= 0) return;
+        if (
+          !isSessionActive() ||
+          (bot.health ?? 0) <= 0 ||
+          cancelEpoch !== preThreatEpoch ||
+          modeToken !== preThreatModeToken
+        ) {
+          return;
+        }
 
         const scoreHigh = Boolean(threat && threat.score >= 4.0);
 
@@ -3616,7 +3929,7 @@ function startBotSession() {
 
     ownerLeftAt = Date.now();
     offlineCapLogged = false;
-    guardMode = false;
+    exitGuardMode('owner_left');
     if (continuousWork && (continuousWork.mode === 'follow' || continuousWork.mode === 'guard')) {
       continuousWork = null;
     }
@@ -3688,7 +4001,8 @@ function startBotSession() {
     console.log(`[MC] Bot 死亡于 ${posText} (isDay=${isDay}, lava=${lastDeathCauseWasLava})`);
     scheduleSessionTimeout(() => bodyLanguage?.trigger('cry'), 4500);
     nightHomeBusy = false;
-    guardMode = false;
+    dangerPausedEpoch = -1;
+    exitGuardMode('death');
     cancelActiveTask();
     ctx.pushOutcome(`[死亡] 在 ${posText} 阵亡`);
 
@@ -3801,39 +4115,118 @@ function startBotSession() {
     bot.chat('/tpaccept');
   });
 
-  async function handleIncomingPlayerMessage(username, message, { source = 'chat', dist = null } = {}) {
-    if (!isSessionActive()) return;
-    if (!username || username === bot.username) return;
-    const cleanMsg = String(message || '').trim();
-    if (!cleanMsg) return;
+  async function dispatchPlayerCommand({
+    username = '',
+    message = '',
+    intent = null,
+    meta = {},
+    source = 'chat',
+    dist = null,
+    expectedEpoch = null,
+  } = {}) {
+    if (!isSessionActive()) {
+      const reason = restCycle.getBlockReason() || 'bot_offline';
+      return { ok: false, accepted: false, reason, error: getRestBlockMessage(reason) };
+    }
+    if (expectedEpoch !== null && expectedEpoch !== undefined && expectedEpoch !== cancelEpoch) {
+      return { ok: false, accepted: false, stale: true, reason: 'stale_epoch' };
+    }
 
-    if (isOwner(username)) {
+    const actor = username || getOnlineOwnerName() || OWNER_USERNAME;
+    if (!actor || actor === bot.username) {
+      return { ok: false, accepted: false, reason: 'invalid_sender' };
+    }
+
+    if (isOwner(actor)) {
       hasOwnerJoinedThisSession = true;
       ownerLeftAt = 0;
     }
     lastPlayerChatAt = Date.now();
     proactiveConsecutiveFailures = 0;
+
+    // 入口 A：直接指定本地意图（控制面板快捷按钮 / 暂停 / 恢复）
+    if (intent) {
+      const cleanIntent = String(intent).trim();
+      if (!SUPPORTED_QUICK_INTENTS.has(cleanIntent)) {
+        return {
+          ok: false,
+          accepted: false,
+          reason: 'unknown_quick_cmd',
+          error: `不支持的快捷指令: ${cleanIntent}`,
+        };
+      }
+      const fp = normalizeCommandFingerprint({ intent: cleanIntent, actor });
+      if (isDuplicateCommand(fp, source, cleanIntent)) {
+        console.log(`[Command:${source}] 忽略短时间内重复指令: ${cleanIntent}`);
+        return { ok: true, accepted: false, duplicate: true, reason: 'duplicate_command', intent: cleanIntent };
+      }
+      if (PREEMPTING_INTENTS.has(cleanIntent)) {
+        abortActivePlanners({ onlyAutonomous: true });
+      }
+      const execRes = await executeLocalIntent(cleanIntent, actor, { ...meta, source });
+      return {
+        ok: execRes?.ok !== false,
+        accepted: true,
+        route: 'direct_intent',
+        intent: cleanIntent,
+        result: execRes || null,
+        ...(execRes?.ok === false
+          ? { reason: execRes.reason || 'intent_failed', error: execRes.error || execRes.reason || '指令执行失败' }
+          : {}),
+      };
+    }
+
+    const cleanMsg = String(message || '').trim();
+    if (!cleanMsg) {
+      return { ok: false, accepted: false, reason: 'empty_message', error: 'Empty message' };
+    }
     const formattedChatMsg =
       source === 'voice' ? `[语音] ${cleanMsg}` : source === 'panel' ? `[面板] ${cleanMsg}` : cleanMsg;
 
-    // 0. 0ms 快捷指令直通
+    // 0. 0ms 快捷指令直通（最高优先级）
     const fastMatched = matchFastCommand(cleanMsg);
     if (fastMatched) {
-      if (!isOwner(username)) return;
-      ctx.pushChat(username, formattedChatMsg);
+      if (!isOwner(actor)) {
+        return { ok: false, accepted: false, reason: 'not_owner' };
+      }
+      const fp = normalizeCommandFingerprint({ intent: fastMatched.intent, actor });
+      if (isDuplicateCommand(fp, source, fastMatched.intent)) {
+        console.log(`[FastCmd:${source}] 忽略跨入口重复快捷指令: ${cleanMsg} -> ${fastMatched.intent}`);
+        return { ok: true, accepted: false, duplicate: true, reason: 'duplicate_command', intent: fastMatched.intent };
+      }
+      ctx.pushChat(actor, formattedChatMsg);
       console.log(
         `[FastCmd:${source}] 0ms 命中快捷指令: ${cleanMsg} -> ${fastMatched.intent}${dist !== null ? ` (dist=${dist.toFixed(1)})` : ''}`
       );
-      await executeLocalIntent(fastMatched.intent, username, {
+      if (PREEMPTING_INTENTS.has(fastMatched.intent)) {
+        abortActivePlanners({ onlyAutonomous: true });
+      }
+      const execRes = await executeLocalIntent(fastMatched.intent, actor, {
         ...fastMatched.meta,
         message: cleanMsg,
         source,
       });
-      return;
+      return {
+        ok: execRes?.ok !== false,
+        accepted: true,
+        route: 'fast_command',
+        intent: fastMatched.intent,
+        result: execRes || null,
+        ...(execRes?.ok === false
+          ? { reason: execRes.reason || 'intent_failed', error: execRes.error || execRes.reason || '指令执行失败' }
+          : {}),
+      };
+    }
+
+    // 跨入口自由文本去重（聊天/语音/面板短时间重复触发）
+    const msgFp = normalizeCommandFingerprint({ message: cleanMsg, actor });
+    if (isDuplicateCommand(msgFp, source, 'free_text')) {
+      console.log(`[Command:${source}] 忽略跨入口重复消息: ${cleanMsg}`);
+      return { ok: true, accepted: false, duplicate: true, reason: 'duplicate_command' };
     }
 
     // 0.5 自然对话情绪自动联动 3D 表情（无需车万女仆 Mod，0ms 本地匹配、不阻塞对话）
-    if (isOwner(username)) {
+    if (isOwner(actor)) {
       if (/(可爱|漂亮|好看|好萌|真萌|乖乖|摸摸头|贴贴|喜欢你)/.test(cleanMsg)) {
         bodyLanguage?.trigger('shy');
       } else if (/(谢谢|感谢|真棒|辛苦|干得好|太强|最棒|爱你|厉害|牛逼|好耶)/.test(cleanMsg)) {
@@ -3843,40 +4236,75 @@ function startBotSession() {
       }
     }
 
-    const myEpoch = cancelEpoch;
+    const startEpoch = cancelEpoch;
 
     // 1. 毫秒级唤醒门控（Boolean；来自桌面面板的直聊消息必唤醒）
     if (source !== 'panel') {
       const gate = await callGatekeeper('/should_wake', {
-        sender: username,
+        sender: actor,
         message: cleanMsg,
       });
-      if (!isSessionActive() || cancelEpoch !== myEpoch) return;
+      if (!isSessionActive() || cancelEpoch !== startEpoch) {
+        return { ok: false, accepted: false, stale: true, reason: 'stale_epoch' };
+      }
 
       if (gate && !gate.wake) {
         console.log(`[Gatekeeper:${source}] 忽略闲聊/低优先级消息 (p=${gate.probability?.toFixed(2)}, ${gate.latency_ms}ms): ${cleanMsg}`);
-        return;
+        return { ok: true, accepted: false, reason: 'gatekeeper_ignored' };
       }
     }
 
     // 仅在通过唤醒门控后才写入近期聊天上下文，避免被忽略的闲聊污染记忆缓冲
-    ctx.pushChat(username, formattedChatMsg);
+    ctx.pushChat(actor, formattedChatMsg);
 
     // 2. 毫秒级意图直通（Choice）
     const route = await callGatekeeper('/route_intent', {
-      sender: username,
+      sender: actor,
       message: cleanMsg,
     });
-    if (!isSessionActive() || cancelEpoch !== myEpoch) return;
+    if (!isSessionActive() || cancelEpoch !== startEpoch) {
+      return { ok: false, accepted: false, stale: true, reason: 'stale_epoch' };
+    }
 
     if (route && route.intent && route.intent !== 'escalate_to_planner' && route.confidence >= 0.65) {
       console.log(`[Gatekeeper:${source}] 本地直通意图: ${route.intent} (${(route.confidence * 100).toFixed(1)}%, ${route.latency_ms}ms)`);
-      await executeLocalIntent(route.intent, username, { message: cleanMsg, source });
-      return;
+      if (PREEMPTING_INTENTS.has(route.intent)) {
+        abortActivePlanners({ onlyAutonomous: true });
+      }
+      const execRes = await executeLocalIntent(route.intent, actor, { message: cleanMsg, source });
+      return {
+        ok: execRes?.ok !== false,
+        accepted: true,
+        route: 'gatekeeper_intent',
+        intent: route.intent,
+        result: execRes || null,
+        ...(execRes?.ok === false
+          ? { reason: execRes.reason || 'intent_failed', error: execRes.error || execRes.reason || '指令执行失败' }
+          : {}),
+      };
     }
 
-    // 3. 复杂规划/多步合成/1.21科普与送道具/深度聊天 -> 唤醒慢规划层
-    await wakeSlowPlanner({ type: 'chat', sender: username, message: cleanMsg, source }, { expectedEpoch: myEpoch });
+    // 3. 复杂规划/多步合成/1.21科普与送道具/深度聊天 -> 唤醒慢规划层（玩家指令推进新 epoch 并抢占自主规划）
+    const planEpoch = bumpCancelEpoch();
+    abortActivePlanners({ onlyAutonomous: true });
+    if (activeTaskSource === 'autonomous') {
+      cancelActiveTask();
+    }
+    const planRes = await wakeSlowPlanner(
+      { type: 'chat', sender: actor, message: cleanMsg, source },
+      { expectedEpoch: planEpoch }
+    );
+    return {
+      ok: Boolean(planRes?.ok),
+      accepted: true,
+      route: 'slow_planner',
+      epoch: planEpoch,
+      ...(planRes?.ok ? {} : { reason: planRes?.reason || 'planner_failed', error: planRes?.error || planRes?.feedback }),
+    };
+  }
+
+  async function handleIncomingPlayerMessage(username, message, { source = 'chat', dist = null, expectedEpoch = null } = {}) {
+    return await dispatchPlayerCommand({ username, message, source, dist, expectedEpoch });
   }
 
   bot.on('chat', async (username, message) => {
@@ -3985,15 +4413,18 @@ function startBotSession() {
     console.error('[MC] 错误:', err?.message || err);
   });
   bot.once('end', (reason) => {
-    if (restCycle.isTransitioningToRest() && !restCycle.isResting()) {
+    const failedRestReconnect = restCycle.isReconnectingFromRest();
+    if (failedRestReconnect) {
+      restCycle.finishRest();
+    } else if (restCycle.isTransitioningToRest() && !restCycle.isResting()) {
       restCycle.enterRest();
     }
-    const isRestEnd = reason === 'rest_break' || restCycle.isRestingOffline();
+    const isRestEnd = !failedRestReconnect && (reason === 'rest_break' || restCycle.isRestingOffline());
     cleanupSessionModules({ pauseBuildReason: isRestEnd ? 'rest_break' : 'disconnect' });
     if (currentBot === bot) currentBot = null;
     console.log('[MC] 连接断开:', reason);
     if (!shuttingDown) {
-      if (restCycle.isRestingOffline()) {
+      if (isRestEnd && restCycle.isRestingOffline()) {
         if (!restCycle.isResting()) {
           restCycle.enterRest();
         }
@@ -4200,27 +4631,70 @@ function startBotControlServer() {
         const enabled = variant !== 'vanilla';
         process.env.CPM_3D_SKIN_ENABLED = enabled ? 'true' : 'false';
         process.env.CPM_SKIN_VARIANT = variant;
+        const configSaved = true;
         let liveCommand = null;
-        if (activeSessionApi?.isSessionActive?.() && currentBot && currentBot.username) {
+        let appliedInGame = false;
+        let reason = null;
+        let error = null;
+
+        const canApplyLive = Boolean(
+          activeSessionApi?.isSessionActive?.() && currentBot && currentBot.entity && currentBot.username
+        );
+        if (canApplyLive) {
           liveCommand = `/geminicat_skin ${currentBot.username} ${variant}`;
-          currentBot.chat(liveCommand);
-          if (enabled) {
-            const emote = variant === 'starry_dress' ? 'starry' : 'happy';
-            const botRef = currentBot;
-            setTimeout(() => {
-              if (activeSessionApi?.isSessionActive?.() && currentBot === botRef && botRef.username) {
-                try {
-                  botRef.chat(`/geminicat_emote ${botRef.username} ${emote} 45`);
-                } catch {}
-              }
-            }, 450);
+          try {
+            currentBot.chat(liveCommand);
+            appliedInGame = true;
+            if (enabled) {
+              const emote = variant === 'starry_dress' ? 'starry' : 'happy';
+              const botRef = currentBot;
+              setTimeout(() => {
+                if (activeSessionApi?.isSessionActive?.() && currentBot === botRef && botRef.username) {
+                  try {
+                    botRef.chat(`/geminicat_emote ${botRef.username} ${emote} 45`);
+                  } catch {}
+                }
+              }, 450);
+            }
+          } catch (chatErr) {
+            appliedInGame = false;
+            reason = 'cpm_command_failed';
+            error = chatErr?.message || 'CPM skin command failed';
+            console.warn('[CPM] 皮肤热切换命令发送失败:', error);
           }
+        } else {
+          reason = restCycle.getBlockReason() || (!currentBot ? 'bot_offline' : 'bot_not_spawned');
+          error = getRestBlockMessage(reason);
         }
+
         res.writeHead(200);
-        res.end(JSON.stringify({ ok: true, cpm3dSkinEnabled: enabled, cpmSkinVariant: variant, liveCommand }));
+        res.end(
+          JSON.stringify({
+            ok: appliedInGame,
+            configSaved,
+            appliedInGame,
+            appliedLive: appliedInGame,
+            cpm3dSkinEnabled: enabled,
+            cpmSkinVariant: variant,
+            liveCommand,
+            reason,
+            ...(error ? { error } : {}),
+          })
+        );
       } catch (err) {
-        res.writeHead(500);
-        res.end(JSON.stringify({ ok: false, error: err.message }));
+        const isTooLarge = /exceeds 1MB/i.test(err?.message || '');
+        const isJsonErr = err instanceof SyntaxError;
+        res.writeHead(isTooLarge ? 413 : isJsonErr ? 400 : 500);
+        res.end(
+          JSON.stringify({
+            ok: false,
+            configSaved: false,
+            appliedInGame: false,
+            appliedLive: false,
+            reason: isTooLarge ? 'payload_too_large' : isJsonErr ? 'invalid_json' : 'skin_mode_error',
+            error: err?.message || 'Skin mode request failed',
+          })
+        );
       }
       return;
     }
@@ -4229,16 +4703,30 @@ function startBotControlServer() {
       try {
         const payload = await readJsonBody(req);
         if (!activeSessionApi) {
+          const reason = restCycle.getBlockReason() || 'bot_not_ready';
           res.writeHead(503);
-          res.end(JSON.stringify({ ok: false, error: 'Bot session not ready' }));
+          res.end(JSON.stringify({ ok: false, reason, error: restCycle.isRestingOffline() ? getRestBlockMessage(reason) : 'Bot session not ready' }));
           return;
         }
         const result = await activeSessionApi.handleWandAction(payload);
-        res.writeHead(result.ok ? 200 : 400);
-        res.end(JSON.stringify(result));
+        const statusCode = result?.ok
+          ? 200
+          : ['bot_offline', 'resting', 'rest_transitioning', 'reconnecting'].includes(result?.reason)
+            ? 503
+            : 400;
+        res.writeHead(statusCode);
+        res.end(
+          JSON.stringify({
+            ...result,
+            ok: Boolean(result?.ok),
+            ...(result?.ok ? {} : { reason: result?.reason || 'wand_action_failed', error: result?.error || result?.message || '权杖操作失败' }),
+          })
+        );
       } catch (err) {
-        res.writeHead(500);
-        res.end(JSON.stringify({ ok: false, error: err.message }));
+        const isTooLarge = /exceeds 1MB/i.test(err?.message || '');
+        const isJsonErr = err instanceof SyntaxError;
+        res.writeHead(isTooLarge ? 413 : isJsonErr ? 400 : 500);
+        res.end(JSON.stringify({ ok: false, reason: isTooLarge ? 'payload_too_large' : isJsonErr ? 'invalid_json' : 'wand_action_error', error: err.message }));
       }
       return;
     }
@@ -4280,41 +4768,61 @@ function startBotControlServer() {
     }
 
     if (req.method === 'POST' && urlPath === '/control') {
+      const sendControlResult = (result) => {
+        const isOk = Boolean(result?.ok);
+        const reason = result?.reason || null;
+        const statusCode = isOk
+          ? 200
+          : ['bot_offline', 'bot_not_spawned', 'resting', 'rest_transitioning', 'reconnecting'].includes(reason)
+            ? 503
+            : ['unknown_quick_cmd', 'empty_message', 'invalid_sender'].includes(reason)
+              ? 400
+              : 200;
+        res.writeHead(statusCode);
+        res.end(
+          JSON.stringify({
+            ...result,
+            ok: isOk,
+            ...(isOk ? {} : { reason: reason || 'action_failed', error: result?.error || result?.message || '操作未完成' }),
+          })
+        );
+      };
       try {
         const payload = await readJsonBody(req);
         if (!activeSessionApi) {
+          const reason = restCycle.getBlockReason() || 'bot_not_ready';
           res.writeHead(503);
-          res.end(JSON.stringify({ ok: false, error: 'Bot session not ready' }));
+          res.end(
+            JSON.stringify({
+              ok: false,
+              reason,
+              error: restCycle.isRestingOffline() ? getRestBlockMessage(reason) : 'Bot session not ready',
+            })
+          );
           return;
         }
         if (payload.action === 'pause_at_home') {
-          const state = await activeSessionApi.pauseAtHome();
-          res.writeHead(200);
-          res.end(JSON.stringify({ ok: true, state }));
+          const result = await activeSessionApi.pauseAtHome();
+          sendControlResult(result);
         } else if (payload.action === 'resume') {
-          const state = await activeSessionApi.resume();
-          res.writeHead(200);
-          res.end(JSON.stringify({ ok: true, state }));
+          const result = await activeSessionApi.resume();
+          sendControlResult(result);
         } else if (payload.action === 'quick_cmd' && payload.command) {
-          const state = await activeSessionApi.quickCmd(payload.command);
-          res.writeHead(200);
-          res.end(JSON.stringify({ ok: true, state }));
+          const result = await activeSessionApi.quickCmd(payload.command);
+          sendControlResult(result);
         } else if (payload.action === 'panel_chat' && payload.message) {
           const result = await activeSessionApi.panelChat(payload.message);
-          res.writeHead(200);
-          res.end(JSON.stringify(result));
+          sendControlResult(result);
         } else if (payload.action === 'set_chest_category' && payload.pos) {
           const result = activeSessionApi.setChestCategory(payload.pos, payload.category);
-          res.writeHead(200);
-          res.end(JSON.stringify(result));
+          sendControlResult(result);
         } else if (payload.action === 'mill_gear') {
           const result = await activeSessionApi.giftMillGear({
             query: payload.query || 'random',
             forBot: Boolean(payload.forBot),
             count: Number(payload.count || 1),
           });
-          res.writeHead(200);
-          res.end(JSON.stringify(result));
+          sendControlResult(result);
         } else if (payload.action === 'update_settings') {
           const state = activeSessionApi.applySettings(payload.settings || {});
           res.writeHead(200);
@@ -4325,11 +4833,19 @@ function startBotControlServer() {
           res.end(JSON.stringify(result));
         } else {
           res.writeHead(400);
-          res.end(JSON.stringify({ ok: false, error: 'Unknown control action' }));
+          res.end(JSON.stringify({ ok: false, reason: 'unknown_control_action', error: 'Unknown control action' }));
         }
       } catch (err) {
-        res.writeHead(500);
-        res.end(JSON.stringify({ ok: false, error: err.message }));
+        const isTooLarge = /exceeds 1MB/i.test(err?.message || '');
+        const isJsonErr = err instanceof SyntaxError;
+        res.writeHead(isTooLarge ? 413 : isJsonErr ? 400 : 500);
+        res.end(
+          JSON.stringify({
+            ok: false,
+            reason: isTooLarge ? 'payload_too_large' : isJsonErr ? 'invalid_json' : 'control_action_error',
+            error: err?.message || 'Control action failed',
+          })
+        );
       }
       return;
     }

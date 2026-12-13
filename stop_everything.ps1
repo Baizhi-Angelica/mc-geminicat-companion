@@ -11,40 +11,63 @@ function Set-ShutdownStage($Name) {
     Write-Host "[shutdown] $Name"
 }
 
-function Send-RconPacket($Writer, [int]$Id, [int]$Type, [string]$Text) {
+function Send-RconPacket($Stream, [int]$Id, [int]$Type, [string]$Text) {
+    $target = if ($Stream -is [IO.BinaryWriter]) { $Stream.BaseStream } else { $Stream }
     $bytes = [Text.Encoding]::UTF8.GetBytes($Text)
-    $Writer.Write([int](10 + $bytes.Length))
-    $Writer.Write($Id)
-    $Writer.Write($Type)
-    $Writer.Write($bytes)
-    $Writer.Write([int16]0)
-    $Writer.Flush()
+    $ms = [IO.MemoryStream]::new(14 + $bytes.Length)
+    try {
+        $bw = [IO.BinaryWriter]::new($ms)
+        try {
+            $bw.Write([int](10 + $bytes.Length))
+            $bw.Write($Id)
+            $bw.Write($Type)
+            $bw.Write($bytes)
+            $bw.Write([int16]0)
+            $bw.Flush()
+            $packet = $ms.ToArray()
+        } finally { $bw.Dispose() }
+    } finally { $ms.Dispose() }
+    $target.Write($packet, 0, $packet.Length)
+    $target.Flush()
 }
 
-function Read-RconReply($Reader, $Id, $Type) {
-    $size = $Reader.ReadInt32()
+function Read-RconExact($Stream, [int]$Length) {
+    $source = if ($Stream -is [IO.BinaryReader]) { $Stream.BaseStream } else { $Stream }
+    $buf = New-Object byte[] $Length
+    $offset = 0
+    while ($offset -lt $Length) {
+        $read = $source.Read($buf, $offset, $Length - $offset)
+        if ($read -le 0) { throw 'Incomplete RCON response' }
+        $offset += $read
+    }
+    return ,$buf
+}
+
+function Read-RconReply($Stream, [int]$Id, [int]$Type) {
+    $header = Read-RconExact $Stream 4
+    $size = [BitConverter]::ToInt32($header, 0)
     if ($size -lt 10 -or $size -gt 65536) { throw 'Invalid RCON packet' }
-    $request = $Reader.ReadInt32()
-    $kind = $Reader.ReadInt32()
+    $body = Read-RconExact $Stream $size
+    $request = [BitConverter]::ToInt32($body, 0)
+    $kind = [BitConverter]::ToInt32($body, 4)
     if ($request -ne $Id -or $kind -ne $Type) { throw 'RCON authentication or response ID mismatch' }
-    $payload = $Reader.ReadBytes($size - 10)
-    if ($payload.Length -ne ($size - 10) -or $Reader.ReadInt16() -ne 0) { throw 'Incomplete RCON response' }
-    return [Text.Encoding]::UTF8.GetString($payload)
+    if ($body[$size - 2] -ne 0 -or $body[$size - 1] -ne 0) { throw 'Incomplete RCON response' }
+    return [Text.Encoding]::UTF8.GetString($body, 8, $size - 10)
 }
 
-function Invoke-PaperShutdown($Reader, $Writer, $Password, $JavaProcess) {
+function Invoke-PaperShutdown($ReadStream, $WriteStream, $Password, $JavaProcess) {
     Set-ShutdownStage 'auth'
-    Send-RconPacket $Writer 1 3 $Password
-    $null = Read-RconReply $Reader 1 2
+    Send-RconPacket $WriteStream 1 3 $Password
+    $null = Read-RconReply $ReadStream 1 2
     Set-ShutdownStage 'request_save'
-    Send-RconPacket $Writer 2 2 'save-all flush'
+    Send-RconPacket $WriteStream 2 2 'save-all flush'
     Set-ShutdownStage 'waiting_save'
-    $reply = Read-RconReply $Reader 2 0
+    $reply = Read-RconReply $ReadStream 2 0
     if ($reply -notmatch '(?i)\bSaved the game\b|游戏已保存|已保存游戏' -or $reply -match '(?i)failed|error|失败') {
         throw 'Paper did not acknowledge save-all flush'
     }
     Set-ShutdownStage 'request_stop'
-    Send-RconPacket $Writer 3 2 'stop'
+    Send-RconPacket $WriteStream 3 2 'stop'
     # Paper may close RCON during shutdown. Only the verified JVM handle can confirm exit.
     Set-ShutdownStage 'waiting_exit'
     if (!$JavaProcess.WaitForExit(180000)) { throw 'Paper exit timeout' }
@@ -109,7 +132,7 @@ try {
             $client.ReceiveTimeout = 180000
             $client.SendTimeout = 5000
             $stream = $client.GetStream()
-            Invoke-PaperShutdown ([IO.BinaryReader]::new($stream)) ([IO.BinaryWriter]::new($stream)) $rconPass $jvm
+            Invoke-PaperShutdown $stream $stream $rconPass $jvm
         } finally { $client.Dispose() }
     }
     if (Test-CompanionPort '127.0.0.1' $paperPort) { throw 'Paper port still occupied' }

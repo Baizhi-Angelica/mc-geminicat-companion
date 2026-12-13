@@ -335,6 +335,56 @@
     opacity: 0; pointer-events: none; transform: translateY(8px); transition: all 0.2s;
   }
   .toast.show { opacity: 1; transform: translateY(0); }
+  .toast.warn { border-color: var(--amber); background: #332717; color: #ffe7b3; }
+  .toast.error { border-color: var(--danger); background: #361822; color: #ffd4dc; }
+  .action-banner {
+    display: none;
+    max-width: 1340px;
+    margin: 12px auto 0;
+    padding: 10px 14px;
+    border-radius: 12px;
+    border: 1px solid rgba(255,107,129,0.55);
+    background: rgba(54, 24, 34, 0.92);
+    color: #ffd9e0;
+    font-size: 12.5px;
+    line-height: 1.45;
+    align-items: flex-start;
+    justify-content: space-between;
+    gap: 12px;
+    box-shadow: 0 8px 24px rgba(0,0,0,0.28);
+  }
+  .action-banner.show { display: flex; }
+  .action-banner.warn {
+    border-color: rgba(255,202,100,0.55);
+    background: rgba(51, 39, 23, 0.92);
+    color: #ffe8b8;
+  }
+  .action-banner-body { display: flex; flex-direction: column; gap: 2px; min-width: 0; }
+  .action-banner-meta { font-size: 11px; opacity: 0.78; font-family: Consolas, monospace; }
+  .skin-apply-status {
+    display: none;
+    font-size: 11.5px;
+    line-height: 1.45;
+    padding: 6px 8px;
+    border-radius: 8px;
+    border: 1px solid transparent;
+  }
+  .skin-apply-status.show { display: block; }
+  .skin-apply-status.ok {
+    background: rgba(92,225,166,0.12);
+    border-color: rgba(92,225,166,0.4);
+    color: #aef2d4;
+  }
+  .skin-apply-status.warn {
+    background: rgba(255,202,100,0.13);
+    border-color: rgba(255,202,100,0.45);
+    color: #ffe4a8;
+  }
+  .skin-apply-status.error {
+    background: rgba(255,107,129,0.14);
+    border-color: rgba(255,107,129,0.48);
+    color: #ffc2cc;
+  }
   .btn.update-ready {
     background: linear-gradient(135deg, #f59e0b, #ec4899);
     color: #fff; border-color: rgba(251,191,36,0.55);
@@ -387,6 +437,7 @@
     <span class="pill"><i class="dot" id="dot-paper"></i>Paper 1.21.11</span>
     <span class="pill"><i class="dot" id="dot-gk"></i>Gatekeeper CPU</span>
     <span class="pill"><i class="dot" id="dot-bot"></i>GeminiCat</span>
+    <span class="pill" id="pill-sse" title="SSE 实时事件流状态"><i class="dot warn" id="dot-sse"></i><span id="label-sse">SSE 连接中</span></span>
   </div>
 
   <div class="top-actions">
@@ -396,6 +447,15 @@
     <button class="btn danger" id="btn-stop-stack" onclick="stopStackAndExit()">⏹ 一键关服退出</button>
   </div>
 </header>
+
+<div class="action-banner" id="action-feedback-banner" role="alert" aria-live="polite">
+  <div class="action-banner-body">
+    <strong id="action-banner-title">操作反馈</strong>
+    <div id="action-banner-reason"></div>
+    <div class="action-banner-meta" id="action-banner-meta"></div>
+  </div>
+  <button class="btn sm" onclick="dismissActionBanner()">✕ 关闭</button>
+</div>
 
 <main class="layout">
   <!-- Left Column: 3D Skin Avatar + Live Status -->
@@ -426,6 +486,7 @@
         <button class="btn sm" id="btn-skin-starry" onclick="setSkinVariant('starry_dress')">✨ 3D 设定星空裙</button>
         <button class="btn sm" id="btn-skin-vanilla" onclick="setSkinVariant('vanilla')">🐱 原版 2D 皮肤</button>
       </div>
+      <div id="skin-apply-status" class="skin-apply-status"></div>
       <div style="font-size:11px;opacity:.74;display:flex;align-items:center;justify-content:space-between;gap:6px;flex-wrap:wrap;">
         <span>灵感参考开源包：<a href="https://www.bilibili.com/video/BV1ax1XzNEHV" target="_blank" rel="noopener" style="color:#a78bfa;text-decoration:underline;">车万女仆·狐梦伴岁 (BV1ax1XzNEHV)</a></span>
         <span style="display:flex;gap:8px;flex-wrap:wrap;">
@@ -981,9 +1042,73 @@ let formHydrated = false;
 let lastVisionStamp = null;
 let rotX = -10, rotY = -26, dragging = false, lastX = 0, lastY = 0;
 
-function showToast(msg, durationMs = 3200) {
+const ACTION_LABELS = {
+  start_stack: '一键启动全部',
+  stop_stack: '一键关服退出',
+  pause_at_home: '暂时停止（回基地挂机）',
+  resume: '恢复主动陪伴',
+  panel_chat: '猫猫对话',
+  set_chest_category: '修改共享箱分类',
+  mill_gear: '发放千年装备',
+  voice_test: '试听 TTS 语音',
+  vision_capture: '拍摄第一人称视角',
+  test_provider: '模型连通性测试',
+  skin_mode: '切换皮肤',
+  update_settings: '保存配置',
+  'quick_cmd:tpa_to_player': '传到身边',
+  'quick_cmd:follow_player': '跟我来',
+  'quick_cmd:toggle_guard': '护卫开关',
+  'quick_cmd:start_fishing': '去钓鱼',
+  'quick_cmd:deposit_chest': '存共享箱',
+  'quick_cmd:place_torch': '插火把',
+  'quick_cmd:set_home': '设家',
+  'quick_cmd:go_home': '回基地',
+  'quick_cmd:stop_action': '原地停下',
+  'wand:give_wand': '领取营造权杖',
+  'wand:pause_resume_build': '暂停/继续施工',
+  'wand:cancel_build': '取消施工',
+  'wand:gift_food': '投喂千年美食',
+};
+
+let activeBannerKey = null;
+
+function getActionLabel(actionKey) {
+  return ACTION_LABELS[actionKey] || actionKey || '面板操作';
+}
+
+function showActionBanner(level, title, reason, code = '', key = '') {
+  const el = document.getElementById('action-feedback-banner');
+  if (!el) return;
+  activeBannerKey = key || title || '';
+  el.classList.remove('warn', 'show');
+  if (level === 'warn') el.classList.add('warn');
+  el.classList.add('show');
+  const titleEl = document.getElementById('action-banner-title');
+  const reasonEl = document.getElementById('action-banner-reason');
+  const metaEl = document.getElementById('action-banner-meta');
+  if (titleEl) titleEl.textContent = (level === 'warn' ? '⚠️ ' : '❌ ') + title;
+  if (reasonEl) reasonEl.textContent = String(reason || '未知原因');
+  if (metaEl) {
+    const parts = [new Date().toLocaleTimeString()];
+    if (code) parts.push('code=' + code);
+    metaEl.textContent = parts.join(' · ');
+  }
+}
+
+function dismissActionBanner(onlyIfKey = '') {
+  if (onlyIfKey && activeBannerKey !== onlyIfKey) return;
+  const el = document.getElementById('action-feedback-banner');
+  if (el) el.classList.remove('show', 'warn');
+  activeBannerKey = null;
+}
+
+function showToast(msg, durationMs = 3200, level = 'info') {
   const el = document.getElementById('toast');
+  if (!el) return;
   el.textContent = msg;
+  el.classList.remove('warn', 'error');
+  if (level === 'warn') el.classList.add('warn');
+  else if (level === 'error') el.classList.add('error');
   el.classList.add('show');
   clearTimeout(el._t);
   el._t = setTimeout(() => el.classList.remove('show'), durationMs);
@@ -1043,20 +1168,54 @@ function syncSkinModeUi(variant, autoSwitchPreview = false) {
   }
 }
 
+function renderSkinApplyStatus(level, text) {
+  const el = document.getElementById('skin-apply-status');
+  if (!el) return;
+  el.className = 'skin-apply-status show ' + level;
+  el.textContent = text;
+}
+
 async function setSkinVariant(variant) {
+  const btns = ['btn-skin-kimono', 'btn-skin-starry', 'btn-skin-vanilla']
+    .map((id) => document.getElementById(id))
+    .filter(Boolean);
+  btns.forEach((b) => { b.disabled = true; });
   try {
     const res = await fetch('/api/skin_mode', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ variant }),
     });
-    const data = await res.json();
-    if (data && data.ok) {
-      syncSkinModeUi(data.cpmSkinVariant, true);
-      if (typeof showToast === 'function') showToast(data.message || '皮肤模式已切换');
+    let data = {};
+    try { data = await res.json(); } catch {}
+    const reason = data.reason || data.error || data.message || ('HTTP ' + res.status);
+
+    if (data.configSaved && data.appliedInGame) {
+      syncSkinModeUi(data.cpmSkinVariant || variant, true);
+      renderSkinApplyStatus('ok', '✅ 配置已保存，并已在游戏内实时生效。');
+      dismissActionBanner('skin_mode');
+      showToast(data.message || '皮肤配置已保存并已在游戏内生效', 3600);
+    } else if (data.configSaved && !data.appliedInGame) {
+      syncSkinModeUi(data.cpmSkinVariant || variant, true);
+      const warnText = '⚠️ 配置已保存至 .env，但尚未在游戏内生效：' + reason;
+      renderSkinApplyStatus('warn', warnText);
+      showActionBanner('warn', '皮肤配置已保存，但尚未在游戏内生效', reason, data.code || 'NOT_APPLIED_IN_GAME', 'skin_mode');
+      showToast(warnText, 6000, 'warn');
+    } else {
+      const errText = '❌ 皮肤切换失败（配置未保存）：' + reason;
+      renderSkinApplyStatus('error', errText);
+      showActionBanner('error', '皮肤切换失败', reason, data.code || 'SKIN_SWITCH_FAILED', 'skin_mode');
+      showToast(errText, 6000, 'error');
     }
+    refresh();
   } catch (err) {
-    if (typeof showToast === 'function') showToast('切换皮肤失败: ' + err.message, 5000);
+    const errMsg = err?.message || String(err);
+    renderSkinApplyStatus('error', '❌ 皮肤切换请求失败：' + errMsg);
+    showActionBanner('error', '皮肤切换请求失败', errMsg, 'NETWORK_ERROR', 'skin_mode');
+    showToast('❌ 皮肤切换失败：' + errMsg, 6000, 'error');
+    refresh();
+  } finally {
+    btns.forEach((b) => { b.disabled = false; });
   }
 }
 
@@ -1634,29 +1793,58 @@ async function refresh() {
   } catch {}
 }
 
+function resolveControlActionKey(payload) {
+  if (!payload || typeof payload !== 'object') return 'control';
+  if (payload.action === 'quick_cmd' && payload.command) return 'quick_cmd:' + payload.command;
+  if (payload.action === 'wand_action' && payload.wandPayload?.action) return 'wand:' + payload.wandPayload.action;
+  return payload.action || 'control';
+}
+
 async function sendControl(payload) {
-  const res = await fetch('/api/control', {
-    method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify(payload),
-  });
-  const data = await res.json();
-  if (data.ok) {
-    if (payload.action === 'vision_capture') {
-      reloadVisionPreview();
-      const descEl = document.getElementById('vision-vlm-desc');
-      if (descEl && data.description) {
-        descEl.textContent = `👁️ ${data.description}`;
+  const actionKey = resolveControlActionKey(payload);
+  const actionLabel = getActionLabel(actionKey);
+  try {
+    const res = await fetch('/api/control', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(payload),
+    });
+    let data = {};
+    try { data = await res.json(); } catch {}
+
+    if (res.ok && data.ok) {
+      dismissActionBanner(actionKey);
+      if (payload.action === 'vision_capture') {
+        reloadVisionPreview();
+        const descEl = document.getElementById('vision-vlm-desc');
+        if (descEl && data.description) {
+          descEl.textContent = `👁️ ${data.description}`;
+        }
+        showToast('📸 已拍摄第一人称视角并生成点评！');
+      } else if (payload.action === 'voice_test') {
+        showToast(`🔊 TTS 语音测试成功（${data.provider || 'tts'} · ${data.pcmSamples || 0} 样本${data.speakResult?.ok ? ' · 已游戏内 3D 播报' : ''}）`);
+      } else {
+        showToast(data.message || `${actionLabel}成功！`);
       }
-      showToast('📸 已拍摄第一人称视角并生成点评！');
-    } else if (payload.action === 'voice_test') {
-      showToast(`🔊 TTS 语音测试成功（${data.provider || 'tts'} · ${data.pcmSamples || 0} 样本${data.speakResult?.ok ? ' · 已游戏内 3D 播报' : ''}）`);
-    } else {
-      showToast(data.message || '指令已发送成功！');
+      refresh();
+      return { ok: true, data };
+    }
+
+    const reason = data.error || data.message || data.reason || ('HTTP ' + res.status);
+    showActionBanner('error', `${actionLabel}失败`, reason, data.code || ('HTTP_' + res.status), actionKey);
+    showToast(`❌ ${actionLabel}失败：${reason}`, 5500, 'error');
+    if (data.state && latestData) {
+      latestData = { ...latestData, botState: data.state };
+      renderDashboard(latestData);
     }
     refresh();
-  } else {
-    showToast('⚠️ ' + (data.error || data.message || '操作失败'));
+    return { ok: false, data };
+  } catch (err) {
+    const errMsg = err?.message || String(err);
+    showActionBanner('error', `${actionLabel}请求失败`, errMsg, 'NETWORK_ERROR', actionKey);
+    showToast(`❌ ${actionLabel}失败：${errMsg}`, 5500, 'error');
+    refresh();
+    return { ok: false, error: errMsg };
   }
 }
 
@@ -1688,19 +1876,51 @@ function togglePauseAtHome() {
   sendControl({ action: isPaused ? 'resume' : 'pause_at_home' });
 }
 
+async function postSettings(payload, label, bannerKey) {
+  try {
+    const res = await fetch('/api/settings', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(payload),
+    });
+    let d = {};
+    try { d = await res.json(); } catch {}
+    if (!res.ok || !d.ok) {
+      const reason = d.error || d.reason || d.message || ('HTTP ' + res.status);
+      showActionBanner('error', `${label}失败`, reason, d.code || ('HTTP_' + res.status), bannerKey);
+      showToast(`❌ ${label}失败：${reason}`, 5500, 'error');
+      const featGridEl = document.getElementById('feature-grid');
+      if (featGridEl) featGridEl.dataset.sig = '';
+      refresh();
+      return { ok: false, data: d };
+    }
+    if (d.hotReloaded) {
+      dismissActionBanner(bannerKey);
+      showToast(`✅ ${label}成功并已实时热生效！`);
+    } else {
+      const reason = d.reason || '猫猫 Bot 未在线，尚未热推送到运行中的实例';
+      showActionBanner('warn', `${label}已保存至 .env，但尚未热生效`, reason, d.code || 'NOT_HOT_RELOADED', bannerKey);
+      showToast(`⚠️ 已保存到 .env，但尚未热生效：${reason}`, 5000, 'warn');
+    }
+    refresh();
+    return { ok: true, data: d };
+  } catch (err) {
+    const errMsg = err?.message || String(err);
+    showActionBanner('error', `${label}请求失败`, errMsg, 'NETWORK_ERROR', bannerKey);
+    showToast(`❌ ${label}失败：${errMsg}`, 5500, 'error');
+    const featGridEl = document.getElementById('feature-grid');
+    if (featGridEl) featGridEl.dataset.sig = '';
+    refresh();
+    return { ok: false, error: errMsg };
+  }
+}
+
 async function toggleFeature(key, enabled) {
-  const res = await fetch('/api/settings', {
-    method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({ features: { [key]: enabled } }),
-  });
-  const d = await res.json();
-  if (key === 'ttsOutput') {
+  const res = await postSettings({ features: { [key]: enabled } }, `${enabled ? '开启' : '关闭'}功能 (${key})`, 'feature:' + key);
+  if (res.ok && key === 'ttsOutput') {
     const el = document.getElementById('tts-enabled');
     if (el) el.checked = Boolean(enabled);
   }
-  showToast(d.ok ? `已${enabled ? '开启' : '关闭'}该功能` : '切换失败');
-  refresh();
 }
 
 async function saveTtsSettings() {
@@ -1713,30 +1933,21 @@ async function saveTtsSettings() {
   const sampleRate = Math.max(8000, Math.min(96000, Math.round(Number(document.getElementById('tts-sample-rate').value) || 24000)));
   const apiKey = document.getElementById('tts-api-key').value;
 
-  const res = await fetch('/api/settings', {
-    method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({
-      features: { ttsOutput: enabled },
-      ttsConfig: {
-        enabled,
-        provider,
-        baseUrl,
-        model,
-        voice,
-        format,
-        sampleRate,
-        apiKey,
-      },
-    }),
-  });
-  const d = await res.json();
-  if (d.ok) {
+  const res = await postSettings({
+    features: { ttsOutput: enabled },
+    ttsConfig: {
+      enabled,
+      provider,
+      baseUrl,
+      model,
+      voice,
+      format,
+      sampleRate,
+      apiKey,
+    },
+  }, 'TTS 接口配置保存', 'settings:tts');
+  if (res.ok) {
     document.getElementById('tts-api-key').value = '';
-    showToast(d.hotReloaded ? '✅ TTS 接口配置已保存并热生效！' : '✅ TTS 接口配置已保存到 .env！');
-    refresh();
-  } else {
-    showToast('⚠️ TTS 配置保存失败');
   }
 }
 
@@ -1758,18 +1969,11 @@ async function saveEngineSettings() {
     customModel: document.getElementById('model-custom').value,
     customApiKey: document.getElementById('key-custom').value,
   };
-  const res = await fetch('/api/settings', {
-    method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify(payload),
-  });
-  const d = await res.json();
-  if (d.ok) {
+  const res = await postSettings(payload, '引擎与备用 API 配置保存', 'settings:engine');
+  if (res.ok) {
     for (const id of ['key-deepseek', 'key-glm', 'key-gemini', 'key-custom']) {
       document.getElementById(id).value = '';
     }
-    showToast(d.hotReloaded ? '✅ 已保存 .env 并热生效到运行中的猫猫！' : '✅ 已保存到 .env（下次启动生效）');
-    refresh();
   }
 }
 
@@ -1781,21 +1985,14 @@ async function saveParams() {
   const voiceDist = Math.max(2, Math.min(64, Math.round(Number(document.getElementById('param-voice-dist').value) || 20)));
   const buildDelayMs = Math.max(0, Math.min(2000, Math.round(Number(document.getElementById('param-build-delay').value ?? 140))));
 
-  const res = await fetch('/api/settings', {
-    method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({
-      proactiveIntervalMs: Math.round(proactiveMin * 60000),
-      progressCheckinIntervalMs: Math.round(checkinMin * 60000),
-      offlineChoreMaxMinutes: Math.round(offlineMax),
-      plannerCooldownMs: Math.round(cooldownSec * 1000),
-      voiceHearDistance: voiceDist,
-      buildStepDelayMs: buildDelayMs,
-    }),
-  });
-  const d = await res.json();
-  showToast(d.ok ? (d.hotReloaded ? '✅ 参数已保存并立刻热生效！' : '✅ 参数已保存到 .env！') : '保存失败');
-  refresh();
+  await postSettings({
+    proactiveIntervalMs: Math.round(proactiveMin * 60000),
+    progressCheckinIntervalMs: Math.round(checkinMin * 60000),
+    offlineChoreMaxMinutes: Math.round(offlineMax),
+    plannerCooldownMs: Math.round(cooldownSec * 1000),
+    voiceHearDistance: voiceDist,
+    buildStepDelayMs: buildDelayMs,
+  }, '巡检参数保存', 'settings:params');
 }
 
 function collectProviderOverrides(provider) {
@@ -1843,27 +2040,42 @@ async function testProvider(provider) {
   }
   showToast(`⏳ 正在测试 ${provider} 连通性...`);
   const overrides = collectProviderOverrides(provider);
-  const res = await fetch('/api/control', {
-    method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({ action: 'test_provider', provider, overrides }),
-  });
-  const d = await res.json();
-  if (d.ok) {
-    const unsavedHint = d.usedUnsaved ? ' · 当前为未保存预览值，记得点底部保存' : '';
-    const msg = `✅ ${provider} 连通成功！（${d.model || ''}，${d.latencyMs}ms${unsavedHint}）`;
-    if (resEl) {
-      resEl.style.color = 'var(--mint)';
-      resEl.textContent = msg;
+  try {
+    const res = await fetch('/api/control', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ action: 'test_provider', provider, overrides }),
+    });
+    let d = {};
+    try { d = await res.json(); } catch {}
+    if (res.ok && d.ok) {
+      dismissActionBanner('test_provider:' + provider);
+      const unsavedHint = d.usedUnsaved ? ' · 当前为未保存预览值，记得点底部保存' : '';
+      const msg = `✅ ${provider} 连通成功！（${d.model || ''}，${d.latencyMs}ms${unsavedHint}）`;
+      if (resEl) {
+        resEl.style.color = 'var(--mint)';
+        resEl.textContent = msg;
+      }
+      showToast(msg, 4500);
+    } else {
+      const reason = d.error || d.reason || ('HTTP ' + res.status);
+      const msg = `❌ ${provider} 测试失败：${reason}`;
+      if (resEl) {
+        resEl.style.color = 'var(--danger)';
+        resEl.textContent = msg;
+      }
+      showActionBanner('error', `${provider} 连通性测试失败`, reason, d.code || 'PROVIDER_TEST_FAILED', 'test_provider:' + provider);
+      showToast(msg, 5000, 'error');
     }
-    showToast(msg, 4500);
-  } else {
-    const msg = `❌ ${provider} 测试失败：${d.error || '未知错误'}`;
+  } catch (err) {
+    const reason = err?.message || String(err);
+    const msg = `❌ ${provider} 测试请求失败：${reason}`;
     if (resEl) {
       resEl.style.color = 'var(--danger)';
       resEl.textContent = msg;
     }
-    showToast(msg, 5000);
+    showActionBanner('error', `${provider} 连通性测试失败`, reason, 'NETWORK_ERROR', 'test_provider:' + provider);
+    showToast(msg, 5000, 'error');
   }
 }
 
@@ -1908,8 +2120,9 @@ async function stopStackAndExit() {
       body: JSON.stringify({ action: 'stop_stack', exitPanel: true }),
     });
     const data = await res.json();
-    if (!res.ok || !data.ok || !data.exitingPanel) throw new Error(data.message || '未确认退出，面板将保留');
-    clearInterval(refreshTimerId);
+    if (!res.ok || !data.ok || !data.exitingPanel) throw new Error(data.error || data.message || '未确认退出，面板将保留');
+    disconnectSse();
+    stopPolling();
     showToast('✅ ' + data.message, 6000);
     setTimeout(() => {
       try { window.close(); } catch {}
@@ -1921,7 +2134,9 @@ async function stopStackAndExit() {
         '</div>';
     }, 1400);
   } catch (err) {
-    showToast('⚠️ 关服请求异常：' + (err?.message || err), 5000);
+    const reason = err?.message || String(err);
+    showActionBanner('error', '一键关服退出失败', reason, 'STOP_STACK_FAILED', 'stop_stack');
+    showToast('⚠️ 关服请求异常：' + reason, 5000, 'error');
     if (btn) {
       btn.disabled = false;
       btn.textContent = '⏹ 一键关服退出';
@@ -2021,10 +2236,165 @@ async function copyUpdatePrompt() {
   }
 }
 
+// ===== AUD-29: SSE 实时事件流 + 自动退避重连 + HTTP 轮询兜底 =====
+let refreshTimerId = null;
+let sseSource = null;
+let sseReconnectTimer = null;
+let sseRetryAttempt = 0;
+let sseHealthy = false;
+let sseStoppedManually = false;
+
+function setSseStatusUi(state, text) {
+  const dot = document.getElementById('dot-sse');
+  const label = document.getElementById('label-sse');
+  if (dot) dot.className = 'dot ' + (state === 'on' ? 'on' : state === 'warn' ? 'warn' : '');
+  if (label) label.textContent = text;
+}
+
+function stopPolling() {
+  if (refreshTimerId) {
+    clearInterval(refreshTimerId);
+    refreshTimerId = null;
+  }
+}
+
+function schedulePolling(intervalMs) {
+  stopPolling();
+  refreshTimerId = setInterval(refresh, intervalMs);
+}
+
+function disconnectSse() {
+  sseStoppedManually = true;
+  sseHealthy = false;
+  if (sseReconnectTimer) {
+    clearTimeout(sseReconnectTimer);
+    sseReconnectTimer = null;
+  }
+  if (sseSource) {
+    try { sseSource.close(); } catch {}
+    sseSource = null;
+  }
+}
+
+function scheduleSseReconnect() {
+  if (sseStoppedManually || sseReconnectTimer) return;
+  const baseDelay = Math.min(30000, 1000 * Math.pow(2, sseRetryAttempt));
+  const jitter = Math.floor(Math.random() * 400);
+  sseRetryAttempt = Math.min(sseRetryAttempt + 1, 6);
+  const delay = baseDelay + jitter;
+  setSseStatusUi('warn', `轮询回退 · ${Math.ceil(delay / 1000)}s重连`);
+  sseReconnectTimer = setTimeout(() => {
+    sseReconnectTimer = null;
+    connectSse();
+  }, delay);
+}
+
+function connectSse() {
+  if (sseStoppedManually) return;
+  if (typeof EventSource === 'undefined') {
+    setSseStatusUi('warn', '轮询模式');
+    schedulePolling(2500);
+    return;
+  }
+  if (sseSource) {
+    try { sseSource.close(); } catch {}
+    sseSource = null;
+  }
+  setSseStatusUi('warn', 'SSE 连接中');
+  const es = new EventSource('/api/events');
+  sseSource = es;
+
+  es.addEventListener('open', () => {
+    if (sseSource !== es) return;
+    sseHealthy = true;
+    sseRetryAttempt = 0;
+    setSseStatusUi('on', 'SSE 实时流');
+    // SSE 健康时降低 HTTP 轮询频率作为安全兜底
+    schedulePolling(15000);
+  });
+
+  es.addEventListener('snapshot', (ev) => {
+    if (sseSource !== es) return;
+    try {
+      const payload = JSON.parse(ev.data);
+      renderDashboard(payload);
+    } catch {}
+  });
+
+  es.addEventListener('state', (ev) => {
+    if (sseSource !== es) return;
+    try {
+      const diff = JSON.parse(ev.data);
+      if (!latestData) {
+        refresh();
+        return;
+      }
+      const merged = { ...latestData, ts: diff.ts || Date.now() };
+      for (const key of ['services', 'config', 'ttsConfig', 'botState', 'logs']) {
+        if (Object.prototype.hasOwnProperty.call(diff, key)) {
+          merged[key] = diff[key];
+        }
+      }
+      renderDashboard(merged);
+    } catch {}
+  });
+
+  es.addEventListener('task', (ev) => {
+    if (sseSource !== es) return;
+    try {
+      const task = JSON.parse(ev.data);
+      if (!latestData || !latestData.botState) {
+        refresh();
+        return;
+      }
+      const nextBotState = {
+        ...latestData.botState,
+        isBusy: Boolean(task.isBusy),
+        isPlanning: Boolean(task.isPlanning),
+        activePlan: task.activePlan ?? null,
+        recentOutcomes: Array.isArray(task.recentOutcomes) ? task.recentOutcomes : latestData.botState.recentOutcomes,
+        village: {
+          ...(latestData.botState.village || {}),
+          building: Boolean(task.villageBuilding),
+          paused: Boolean(task.villagePaused),
+          activeJob: task.villageJob ?? null,
+        },
+      };
+      renderDashboard({ ...latestData, ts: task.ts || Date.now(), botState: nextBotState });
+    } catch {}
+  });
+
+  es.addEventListener('error', (ev) => {
+    if (sseSource !== es) return;
+    // 服务端推送的命名 error 事件带有 ev.data；原生连接断开事件没有 ev.data
+    if (typeof ev.data === 'string' && ev.data.trim()) {
+      try {
+        const errPayload = JSON.parse(ev.data);
+        const key = errPayload.action || errPayload.source || 'sse_error';
+        const label = getActionLabel(errPayload.action || errPayload.source);
+        const reason = errPayload.error || errPayload.reason || '控制桥或后台任务异常';
+        showActionBanner('error', `${label}异常`, reason, errPayload.code || '', key);
+      } catch {}
+      return;
+    }
+    sseHealthy = false;
+    try { es.close(); } catch {}
+    if (sseSource === es) sseSource = null;
+    schedulePolling(2500);
+    scheduleSseReconnect();
+  });
+}
+
+window.addEventListener('beforeunload', () => {
+  disconnectSse();
+  stopPolling();
+});
+
 init3DSkin();
 refresh();
 checkGithubVersionUI(false);
-const refreshTimerId = setInterval(refresh, 2500);
+schedulePolling(2500);
+connectSse();
 </script>
 </body>
 </html>

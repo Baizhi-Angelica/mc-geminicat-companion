@@ -159,6 +159,90 @@ const NATURAL_TERRAIN_BLENDING = new Set([
   'spruce_leaves',
 ]);
 
+const ORIGINAL_IGNORED_PROPS = new Set([
+  'open',
+  'lit',
+  'occupied',
+  'powered',
+  'waterlogged',
+  'stage',
+  'age',
+  'distance',
+  'persistent',
+]);
+
+const NATURAL_UPGRADE_CLEARABLE = new Set([
+  ...NATURAL_TERRAIN_BLENDING,
+  ...CLEAR_REPLACEABLE_UNDERFOOT,
+  'rooted_dirt',
+  'dirt_path',
+  'farmland',
+  'sandstone',
+  'red_sandstone',
+  'calcite',
+  'moss_block',
+  'moss_carpet',
+  'ice',
+  'packed_ice',
+  'blue_ice',
+  'powder_snow',
+  'glow_lichen',
+  'hanging_roots',
+  'seagrass',
+  'tall_seagrass',
+  'kelp',
+  'sugar_cane',
+  'bamboo',
+  'sweet_berry_bush',
+  'pink_petals',
+  'wildflowers',
+  'firefly_bush',
+  'short_dry_grass',
+  'tall_dry_grass',
+  'cactus',
+  'blue_orchid',
+  'allium',
+  'azure_bluet',
+  'red_tulip',
+  'orange_tulip',
+  'white_tulip',
+  'pink_tulip',
+  'oxeye_daisy',
+  'cornflower',
+  'lily_of_the_valley',
+  'sunflower',
+  'lilac',
+  'rose_bush',
+  'peony',
+  'torchflower',
+  'pitcher_plant',
+  'brown_mushroom',
+  'red_mushroom',
+  'azalea',
+  'flowering_azalea',
+  'spore_blossom',
+]);
+
+function isNaturalUpgradeClearableBlock(blockName) {
+  const short = stripNamespace(blockName);
+  if (!short) return false;
+  if (isContainerBlockName(short) || isProtectedClearingBlock(short)) return false;
+  if (NATURAL_UPGRADE_CLEARABLE.has(short)) return true;
+  if (short.endsWith('_leaves')) return true;
+  return false;
+}
+
+function isOriginalBlockNameMatch(liveName, expectedName) {
+  const live = stripNamespace(liveName);
+  const expected = stripNamespace(expectedName);
+  if (!live || !expected) return false;
+  if (live === expected) return true;
+  return (
+    (live === 'dirt' && expected === 'grass_block') ||
+    (live === 'grass_block' && expected === 'dirt')
+  );
+}
+
 const SINGLE_STACK_ITEM_SUFFIXES = ['_bed', '_bucket', '_boat', '_raft', '_minecart'];
 const SIXTEEN_STACK_ITEM_SUFFIXES = ['_sign', '_hanging_sign', '_banner'];
 
@@ -1911,11 +1995,17 @@ export function createMillenaireBuilder({
     }
     const block = bot.blockAt(pos);
     if (!block) throw new Error(`区块未加载 ${coord(pos)}`);
-    if (isProtectedClearingBlock(block.name) || isMillenaireCustomNoteBlock(block)) {
+    if (job.isUpgrade) {
+      const verdict = checkUpgradeBlockReplacement(pos, block, job.anchor);
+      if (!verdict.ok) {
+        throw new Error(
+          verdict.reason === 'protected_block'
+            ? `受保护方块 ${block.name} ${coord(pos)}`
+            : `原建筑方块已变化 ${coord(pos)}`
+        );
+      }
+    } else if (isProtectedClearingBlock(block.name) || isMillenaireCustomNoteBlock(block)) {
       throw new Error(`受保护方块 ${block.name} ${coord(pos)}`);
-    }
-    if (job.isUpgrade && !AIR_NAMES.has(block.name) && !matchesOriginal(pos)) {
-      throw new Error(`原建筑方块已变化 ${coord(pos)}`);
     }
     return block;
   }
@@ -2751,15 +2841,16 @@ export function createMillenaireBuilder({
           if (!block) return fail('unloaded', `工地未加载 ${coord(pos)}，请靠近后重试。`);
           const key = `${dx},${y-anchor.y},${dz}`;
           const task = plan.allGrid.get(key);
-          const match = task && isBlockMatchingTarget(bot, pos, task.name, task.props);
-          if (isProtectedClearingBlock(block.name) || isMillenaireCustomNoteBlock(block)) {
-            const unchanged = existing && (!task || match) && matchesOriginal(pos, anchor);
-            if (!unchanged && !(match && completed.has(`p${isPass2Block(task.name) ? 2 : 1}:${key}`))) {
+          const match = task && (task.isAirCarve ? AIR_NAMES.has(block.name) : isBlockMatchingTarget(bot, pos, task.name, task.props));
+          if (existing) {
+            if (task && !match) {
+              const verdict = checkUpgradeBlockReplacement(pos, block, anchor);
+              if (!verdict.ok) return fail(verdict.reason, verdict.message);
+            }
+          } else if (isProtectedClearingBlock(block.name) || isMillenaireCustomNoteBlock(block)) {
+            if (!(match && completed.has(`p${isPass2Block(task.name) ? 2 : 1}:${key}`))) {
               return fail('protected_block', `工地有受保护方块 ${block.name} ${coord(pos)}。`);
             }
-          }
-          if (existing && task && !match && !AIR_NAMES.has(block.name) && !matchesOriginal(pos, anchor)) {
-            return fail('foreign_block', `升级位置已被其他方块占用 ${coord(pos)}。`);
           }
           if (!edge && y < anchor.y && block.boundingBox === 'block' && !CLEAR_REPLACEABLE_UNDERFOOT.has(block.name)) break;
         }
@@ -2768,9 +2859,47 @@ export function createMillenaireBuilder({
     return { ok: true };
   }
 
+  function getOriginalEntry(pos, a = store.activeJob?.anchor) {
+    if (!a || !originalGrid) return null;
+    return originalGrid.get(`${pos.x - a.x},${pos.y - a.y},${pos.z - a.z}`) || null;
+  }
+
   function matchesOriginal(pos, a = store.activeJob?.anchor) {
-    const old = originalGrid?.get(`${pos.x-a.x},${pos.y-a.y},${pos.z-a.z}`);
-    return old && isBlockMatchingTarget(bot, pos, old.name, old.props);
+    const old = getOriginalEntry(pos, a);
+    if (!old) return false;
+    const blk = bot.blockAt(pos);
+    if (!blk) return false;
+    const liveName = stripNamespace(blk.name);
+    const expectedName = stripNamespace(old.name);
+    if (old.isAirCarve) return AIR_NAMES.has(liveName);
+    if (!isOriginalBlockNameMatch(liveName, expectedName)) return false;
+    if (liveName !== expectedName) return true;
+    const entries = Object.entries(old.props || {});
+    if (!entries.length) return true;
+    const curProps = typeof blk.getProperties === 'function' ? blk.getProperties() : {};
+    for (const [k, v] of entries) {
+      if (ORIGINAL_IGNORED_PROPS.has(k)) continue;
+      if (String(curProps?.[k]) !== String(v)) return false;
+    }
+    return true;
+  }
+
+  function checkUpgradeBlockReplacement(pos, block, anchor = store.activeJob?.anchor) {
+    if (!block || AIR_NAMES.has(block.name)) return { ok: true };
+    if (isContainerBlockName(block.name)) {
+      return { ok: false, reason: 'protected_block', message: `工地有受保护方块 ${block.name} ${coord(pos)}。` };
+    }
+    const isOriginal = matchesOriginal(pos, anchor);
+    if (isProtectedClearingBlock(block.name) || isMillenaireCustomNoteBlock(block)) {
+      if (isOriginal) return { ok: true };
+      return { ok: false, reason: 'protected_block', message: `工地有受保护方块 ${block.name} ${coord(pos)}。` };
+    }
+    if (isOriginal) return { ok: true };
+    const old = getOriginalEntry(pos, anchor);
+    if ((!old || old.isAirCarve) && isNaturalUpgradeClearableBlock(block.name)) {
+      return { ok: true };
+    }
+    return { ok: false, reason: 'foreign_block', message: `升级位置已被其他方块占用 ${coord(pos)}。` };
   }
 
   async function startBuild(request = {}) {
@@ -3259,12 +3388,19 @@ export function createMillenaireBuilder({
     const bp = catalogMap.get(removed.blueprintId);
     try {
       const lmRes = structuredMemory?.removeLandmark?.({
-        buildingId: removed.id,
+        buildingId: removed.id || buildingId,
         dimension: candidateDim,
         name: removed.name,
         names: [removed.name, removed.blueprintName, bp?.name].filter(Boolean),
         pos: removed.anchor,
-        bounds,
+        bounds: {
+          minX: bounds.minX,
+          minY: bounds.minY,
+          minZ: bounds.minZ,
+          maxX: bounds.maxX,
+          maxY: bounds.maxY,
+          maxZ: bounds.maxZ,
+        },
         category: 'village_building',
         radius: 0,
       });

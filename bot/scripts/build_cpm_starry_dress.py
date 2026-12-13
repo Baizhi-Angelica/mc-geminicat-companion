@@ -507,7 +507,7 @@ def main():
     for adef in anims.values():
         for fr in adef["frames"]:
             for c in fr["components"]:
-                if c["storeID"] not in valid_ids:
+                if c["storeID"] >= 0 and c["storeID"] not in valid_ids:
                     missing_refs += 1
 
     with zipfile.ZipFile(PROJECT_OUT, "w", compression=zipfile.ZIP_DEFLATED) as zf:

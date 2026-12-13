@@ -113,14 +113,34 @@ function buildChildEnv() {
   };
 }
 
-function createPlannerAbortError(message = 'Planner request aborted') {
+let plannerRequestSeq = 0;
+
+export function getPlannerRequestSeq() {
+  return plannerRequestSeq;
+}
+
+export function createPlannerAbortError(message = 'Planner request aborted', { stale = false, code = 'PLANNER_ABORTED' } = {}) {
   const err = new Error(message);
   err.name = 'AbortError';
+  err.stale = Boolean(stale);
+  err.code = code;
   return err;
 }
 
-function isExternalAbort(signal) {
-  return Boolean(signal?.aborted);
+export function isPlannerAbortError(err) {
+  return Boolean(err && (err.name === 'AbortError' || err.stale === true || err.code === 'PLANNER_STALE' || err.code === 'PLANNER_ABORTED'));
+}
+
+export function isPlannerRequestStale({ signal = null, requestEpoch = null, getCurrentEpoch = null } = {}) {
+  if (signal?.aborted) return true;
+  if (requestEpoch !== null && requestEpoch !== undefined && typeof getCurrentEpoch === 'function') {
+    return getCurrentEpoch() !== requestEpoch;
+  }
+  return false;
+}
+
+function isExternalAbort(signal, requestEpoch = null, getCurrentEpoch = null) {
+  return isPlannerRequestStale({ signal, requestEpoch, getCurrentEpoch });
 }
 
 function clampFiniteInt(val, fallback, min, max) {
@@ -902,10 +922,31 @@ export async function testProviderConnection(providerId, overrides = {}) {
 /**
  * 调用慢规划层（主引擎 -> 已配置的备用 API 回退链 -> 本地规则兜底）
  */
-export async function requestSlowPlan(prompt, triggerEvent, snapshot = {}, { signal = null } = {}) {
-  if (signal?.aborted) {
-    throw createPlannerAbortError();
-  }
+export async function requestSlowPlan(
+  prompt,
+  triggerEvent,
+  snapshot = {},
+  { signal = null, requestEpoch = null, getCurrentEpoch = null } = {}
+) {
+  const throwIfStale = () => {
+    if (signal?.aborted) {
+      throw createPlannerAbortError('Planner request aborted', { stale: false, code: 'PLANNER_ABORTED' });
+    }
+    if (
+      requestEpoch !== null &&
+      requestEpoch !== undefined &&
+      typeof getCurrentEpoch === 'function' &&
+      getCurrentEpoch() !== requestEpoch
+    ) {
+      throw createPlannerAbortError('Planner request superseded by newer epoch', {
+        stale: true,
+        code: 'PLANNER_STALE',
+      });
+    }
+  };
+
+  throwIfStale();
+  const requestSeq = ++plannerRequestSeq;
   const backend = (process.env.PLANNER_BACKEND || 'agy').trim().toLowerCase();
   const provider = (process.env.PLANNER_MODEL_PROVIDER || 'antigravity-acp').trim();
   const model = (process.env.PLANNER_MODEL || 'gemini-4-hydrogen-low').trim();
@@ -933,7 +974,7 @@ export async function requestSlowPlan(prompt, triggerEvent, snapshot = {}, { sig
 
   // 1. 尝试主引擎（agy / pi）
   for (const step of primaryChain) {
-    if (signal?.aborted) throw createPlannerAbortError();
+    throwIfStale();
     const curAttempt = attemptIndex;
     attemptIndex += 1;
     try {
@@ -941,7 +982,7 @@ export async function requestSlowPlan(prompt, triggerEvent, snapshot = {}, { sig
         step === 'agy'
           ? await callAgyCli(prompt, { model, effort, timeoutMs, signal })
           : await callPiCli(prompt, { provider, model, timeoutMs, signal });
-      if (signal?.aborted) throw createPlannerAbortError();
+      throwIfStale();
       if (res?.parsed) {
         if (curAttempt > 0 || sawPrimaryFailure) plannerTelemetry.fallbackCalls += 1;
         plannerTelemetry.lastBackend = step;
@@ -950,11 +991,21 @@ export async function requestSlowPlan(prompt, triggerEvent, snapshot = {}, { sig
         plannerTelemetry.lastAt = new Date().toISOString();
         plannerTelemetry.lastError = curAttempt > 0 ? lastErrMsg : null;
         plannerTelemetry.quotaFallbackActive = curAttempt > 0 && sawQuotaFailure;
-        return { ...res.parsed, backend: step, model: res.model, latencyMs: plannerTelemetry.lastLatencyMs };
+        return {
+          ...res.parsed,
+          backend: step,
+          model: res.model,
+          latencyMs: plannerTelemetry.lastLatencyMs,
+          requestEpoch,
+          requestSeq,
+        };
       }
       throw new Error(`Invalid or empty JSON output from ${step}`);
     } catch (err) {
-      if (isExternalAbort(signal)) throw createPlannerAbortError();
+      if (isPlannerAbortError(err) || isExternalAbort(signal, requestEpoch, getCurrentEpoch)) {
+        throwIfStale();
+        throw err;
+      }
       sawPrimaryFailure = true;
       lastErrMsg = err.message;
       if (isLikelyQuotaError(err.message)) sawQuotaFailure = true;
@@ -983,7 +1034,7 @@ export async function requestSlowPlan(prompt, triggerEvent, snapshot = {}, { sig
     }
 
     for (const b of orderedApis) {
-      if (signal?.aborted) throw createPlannerAbortError();
+      throwIfStale();
       const curAttempt = attemptIndex;
       attemptIndex += 1;
       try {
@@ -1012,7 +1063,7 @@ export async function requestSlowPlan(prompt, triggerEvent, snapshot = {}, { sig
                   providerId: b.id,
                   signal,
                 });
-        if (signal?.aborted) throw createPlannerAbortError();
+        throwIfStale();
         if (res?.parsed) {
           const isFallbackAttempt = curAttempt > 0 || sawPrimaryFailure;
           if (isFallbackAttempt) plannerTelemetry.fallbackCalls += 1;
@@ -1025,11 +1076,21 @@ export async function requestSlowPlan(prompt, triggerEvent, snapshot = {}, { sig
           if (isFallbackAttempt) {
             console.log(`[Planner] 已无缝回退到备用接口 ${b.label} (${res.model})`);
           }
-          return { ...res.parsed, backend: `backup:${b.id}`, model: res.model, latencyMs: plannerTelemetry.lastLatencyMs };
+          return {
+            ...res.parsed,
+            backend: `backup:${b.id}`,
+            model: res.model,
+            latencyMs: plannerTelemetry.lastLatencyMs,
+            requestEpoch,
+            requestSeq,
+          };
         }
         throw new Error(`Invalid or empty JSON output from ${b.id}`);
       } catch (err) {
-        if (isExternalAbort(signal)) throw createPlannerAbortError();
+        if (isPlannerAbortError(err) || isExternalAbort(signal, requestEpoch, getCurrentEpoch)) {
+          throwIfStale();
+          throw err;
+        }
         sawPrimaryFailure = true;
         lastErrMsg = err.message;
         if (isLikelyQuotaError(err.message)) sawQuotaFailure = true;
@@ -1038,7 +1099,7 @@ export async function requestSlowPlan(prompt, triggerEvent, snapshot = {}, { sig
     }
   }
 
-  if (signal?.aborted) throw createPlannerAbortError();
+  throwIfStale();
 
   // 3. 最终本地规则兜底
   plannerTelemetry.fallbackCalls += 1;
@@ -1054,5 +1115,7 @@ export async function requestSlowPlan(prompt, triggerEvent, snapshot = {}, { sig
     backend: 'fallback',
     model: 'local-rules',
     latencyMs: plannerTelemetry.lastLatencyMs,
+    requestEpoch,
+    requestSeq,
   };
 }
