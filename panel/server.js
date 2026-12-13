@@ -6,7 +6,7 @@ import fs from 'node:fs';
 import http from 'node:http';
 import net from 'node:net';
 import path from 'node:path';
-import { spawn, execFile, execFileSync } from 'node:child_process';
+import { spawn, execFileSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 import { testProviderConnection, getConfiguredBackupProviders } from '../bot/src/plannerBridge.js';
 import { getPublicTtsStatus } from '../bot/src/ttsProvider.js';
@@ -71,11 +71,6 @@ function loadFreshEnv(force = false) {
 loadFreshEnv();
 
 const DATA_DIR = path.resolve(PROJECT_ROOT, process.env.DATA_DIR || 'data');
-const paperOverride = process.env.PAPER_DIR || process.env.PAPER_SERVER_DIR;
-const PAPER_DIR = paperOverride
-  ? path.resolve(PROJECT_ROOT, paperOverride)
-  : [PROJECT_ROOT, COMPANION_ROOT].map(root => path.join(root, 'paper_server_1.21.11'))
-    .find(dir => fs.existsSync(path.join(dir, 'server.properties')));
 const PANEL_PORT = Number(process.env.PANEL_PORT || 8780);
 const BOT_CONTROL_URL = `http://127.0.0.1:${process.env.BOT_CONTROL_PORT || 8766}`;
 const GATEKEEPER_URL = `http://${process.env.GATEKEEPER_HOST || '127.0.0.1'}:${process.env.GATEKEEPER_PORT || 8765}`;
@@ -314,219 +309,34 @@ function runPsScriptDetached(scriptPath) {
   ).unref();
 }
 
-function readPaperRconConfig() {
-  const cfg = { host: '127.0.0.1', port: 25575, password: 'mc_local_stop_2026' };
-  const propPath = PAPER_DIR && path.join(PAPER_DIR, 'server.properties');
-  let paperPort = 25565;
-  if (propPath && fs.existsSync(propPath)) {
-    for (const rawLine of fs.readFileSync(propPath, 'utf-8').split(/\r?\n/)) {
-      const line = rawLine.trim();
-      if (line.startsWith('server-port=')) paperPort = Number(line.slice('server-port='.length));
-      if (line.startsWith('rcon.port=')) cfg.port = Number(line.slice('rcon.port='.length));
-      if (line.startsWith('rcon.password=')) cfg.password = line.slice('rcon.password='.length).trim();
-    }
-  } else if (paperOverride && !process.env.MC_RCON_PORT) {
-    throw new Error('No RCON port configured for PAPER_DIR');
-  }
-  if (paperPort !== Number(process.env.MC_PORT || 25565) && !process.env.MC_RCON_PORT) {
-    throw new Error('MC_PORT does not match the selected Paper server.properties');
-  }
-  if (process.env.MC_RCON_PORT) cfg.port = Number(process.env.MC_RCON_PORT);
-  if (process.env.MC_RCON_PASS) cfg.password = process.env.MC_RCON_PASS;
-  if (!Number.isInteger(cfg.port) || cfg.port < 1 || cfg.port > 65535) throw new Error('Invalid RCON port');
-  return cfg;
-}
+// The launcher and the panel share one save/exit state machine.
+let shutdownStage = 'checking';
+let shutdownTask = null;
 
-function buildRconPacket(reqId, reqType, payload) {
-  const payloadBuf = Buffer.from(String(payload || ''), 'utf-8');
-  const bodyLen = 4 + 4 + payloadBuf.length + 2;
-  const buf = Buffer.alloc(4 + bodyLen);
-  buf.writeInt32LE(bodyLen, 0);
-  buf.writeInt32LE(reqId, 4);
-  buf.writeInt32LE(reqType, 8);
-  payloadBuf.copy(buf, 12);
-  buf.writeUInt16LE(0, 12 + payloadBuf.length);
-  return buf;
-}
-
-function sendPaperRconShutdown({ host, port, password, timeoutMs = 4500 } = {}) {
-  return new Promise((resolve) => {
-    const sock = new net.Socket();
-    let settled = false;
-    let stage = 'auth';
-    let rxBuf = Buffer.alloc(0);
-    let saveTimer = null;
-    let stopTimer = null;
-    const finish = (ok, detail = '') => {
-      if (settled) return;
-      settled = true;
-      if (saveTimer) {
-        clearTimeout(saveTimer);
-        saveTimer = null;
-      }
-      if (stopTimer) {
-        clearTimeout(stopTimer);
-        stopTimer = null;
-      }
-      try { sock.destroy(); } catch {}
-      resolve({ ok, detail });
-    };
-    sock.setTimeout(timeoutMs);
-    sock.once('timeout', () => finish(stage === 'stop', stage === 'stop' ? 'stop_sent_timeout' : 'rcon_timeout'));
-    sock.once('error', (err) => finish(stage === 'stop', err?.message || 'rcon_error'));
-    sock.once('close', () => finish(stage === 'stop', 'rcon_closed'));
-
-    sock.connect(port, host, () => {
-      sock.write(buildRconPacket(1, 3, password));
+function stopStackSafely() {
+  if (shutdownTask) return shutdownTask;
+  shutdownStage = 'checking';
+  shutdownTask = new Promise(resolve => {
+    const child = spawn('powershell.exe', [
+      '-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', path.join(PROJECT_ROOT, 'stop_everything.ps1'),
+    ], { cwd: PROJECT_ROOT, windowsHide: true, stdio: ['ignore','pipe','pipe'] });
+    let output = '';
+    child.stdout.setEncoding('utf8');
+    child.stdout.on('data', chunk => {
+      output += chunk;
+      for (const match of output.matchAll(/\[shutdown\] ([^\r\n]+)/g)) shutdownStage = match[1];
     });
-
-    sock.on('data', (chunk) => {
-      if (stage === 'auth') {
-        rxBuf = Buffer.concat([rxBuf, chunk]);
-        if (rxBuf.length < 8) return;
-        const pktLen = rxBuf.readInt32LE(0);
-        if (pktLen < 4 || rxBuf.length < 4 + pktLen) return;
-        const reqId = rxBuf.readInt32LE(4);
-        if (reqId === -1) {
-          finish(false, 'rcon_auth_failed');
-          return;
-        }
-        stage = 'save';
-        sock.write(buildRconPacket(2, 2, 'save-all'));
-        saveTimer = setTimeout(() => {
-          saveTimer = null;
-          if (settled) return;
-          stage = 'stop';
-          try {
-            sock.write(buildRconPacket(3, 2, 'stop'));
-          } catch {}
-          stopTimer = setTimeout(() => {
-            stopTimer = null;
-            finish(true, 'save_all_and_stop_sent');
-          }, 700);
-        }, 850);
-      }
+    child.stderr.on('data', chunk => console.warn('[shutdown]', String(chunk)));
+    child.on('error', err => resolve({ ok: false, message: err.message }));
+    child.on('close', code => {
+      const ok = code === 0 && ['confirmed','already_offline'].includes(shutdownStage);
+      const message = !ok ? `关服未确认（${shutdownStage}），请检查 Paper 和 RCON 后重试。`
+        : shutdownStage === 'confirmed' ? 'Paper 已确认存档并退出，Bot 与 Gatekeeper 已关闭。'
+          : 'Paper 已离线，本次没有执行存档。Bot 与 Gatekeeper 已关闭。';
+      resolve({ ok, stage: shutdownStage, message });
     });
-  });
-}
-
-function verifyManagedPid(pid) {
-  if (process.platform !== 'win32') {
-    return Promise.resolve(true);
-  }
-  return new Promise((resolve) => {
-    const psScript = [
-      '$p = Get-CimInstance Win32_Process -Filter ("ProcessId = " + $env:TARGET_PID) -ErrorAction SilentlyContinue;',
-      'if (-not $p) { exit 2 }',
-      '$name = [string]$p.Name;',
-      '$cmd = [string]$p.CommandLine;',
-      'if ($name -notmatch "^(powershell|pwsh|node|python|java)\.exe$") { exit 3 }',
-      '$rootEsc = [regex]::Escape($env:TARGET_ROOT);',
-      '$compEsc = [regex]::Escape($env:TARGET_COMP_ROOT);',
-      'if ($cmd -match $rootEsc -or ($cmd -match $compEsc -and $cmd -match "paper_server_1\.21\.11")) { exit 0 }',
-      'exit 4',
-    ].join(' ');
-    execFile(
-      'powershell.exe',
-      ['-NoProfile', '-ExecutionPolicy', 'Bypass', '-Command', psScript],
-      {
-        windowsHide: true,
-        timeout: 4000,
-        env: {
-          ...process.env,
-          TARGET_PID: String(pid),
-          TARGET_ROOT: PROJECT_ROOT,
-          TARGET_COMP_ROOT: COMPANION_ROOT,
-        },
-      },
-      (err) => resolve(!err)
-    );
-  });
-}
-
-async function killPidBestEffort(pid) {
-  const num = Number(pid);
-  if (!Number.isInteger(num) || num <= 0 || num === process.pid) return false;
-  const verified = await verifyManagedPid(num);
-  if (!verified) return false;
-  if (process.platform === 'win32') {
-    return new Promise((resolve) => {
-      execFile('taskkill', ['/PID', String(num), '/T', '/F'], { windowsHide: true, timeout: 4000 }, (err) => {
-        resolve(!err);
-      });
-    });
-  }
-  try {
-    process.kill(num, 'SIGTERM');
-    return true;
-  } catch {
-    return false;
-  }
-}
-
-function runStopPsScriptAwait(scriptPath, timeoutMs = 20000) {
-  if (process.platform !== 'win32' || !fs.existsSync(scriptPath)) {
-    return Promise.resolve({ ran: false });
-  }
-  return new Promise((resolve) => {
-    execFile(
-      'powershell.exe',
-      ['-NoProfile', '-ExecutionPolicy', 'Bypass', '-WindowStyle', 'Hidden', '-File', scriptPath],
-      { cwd: PROJECT_ROOT, windowsHide: true, timeout: timeoutMs },
-      (err) => resolve({ ran: true, ok: !err, error: err?.message || null })
-    );
-  });
-}
-
-async function stopStackSafely() {
-  // 清理 running_pids.json 中记录的 Bot / Gatekeeper / Paper 进程
-  const killedPids = [];
-  const pidFile = path.join(DATA_DIR, 'running_pids.json');
-  const pidsData = readJsonFileSafe(pidFile, null);
-  const ports = {
-    bot: Number(process.env.BOT_CONTROL_PORT || 8766),
-    gatekeeper: Number(process.env.GATEKEEPER_PORT || 8765),
-    paper: Number(process.env.MC_PORT || 25565),
-  };
-  for (const [name, port] of Object.entries(ports)) {
-    const recorded = pidsData?.[`${name}Port`];
-    if (recorded && recorded !== port) throw new Error(`DATA_DIR belongs to a different ${name} port`);
-  }
-  const rconCfg = readPaperRconConfig();
-  const rconRes = await sendPaperRconShutdown(rconCfg);
-  if (pidsData && typeof pidsData === 'object') {
-    for (const key of ['bot', 'gatekeeper']) {
-      if (pidsData[key]) {
-        const ok = await killPidBestEffort(pidsData[key]);
-        if (ok) killedPids.push(`${key}:${pidsData[key]}`);
-      }
-    }
-  }
-
-  // 先移除 running_pids.json，避免 stop_everything.ps1 重复强杀已释放/复用的 PID
-  try {
-    if (fs.existsSync(pidFile)) fs.unlinkSync(pidFile);
-  } catch {}
-
-  // 在 Windows 上同步等待 stop_everything.ps1 扫尾（若 Paper 尚未停稳则等待 RCON 存档后关闭）
-  const psRes = await runStopPsScriptAwait(path.join(PROJECT_ROOT, 'stop_everything.ps1'), 18000);
-
-  // 兜底检查 Paper PID
-  if (pidsData?.paper) {
-    const mcPort = Number(loadFreshEnv().MC_PORT || 25565);
-    const paperStillUp = await checkTcpPort('127.0.0.1', mcPort, 350);
-    if (paperStillUp) {
-      await killPidBestEffort(pidsData.paper);
-    }
-  }
-
-  return {
-    ok: true,
-    rconSent: rconRes.ok,
-    rconDetail: rconRes.detail,
-    killedPids,
-    psRan: psRes.ran,
-  };
+  }).finally(() => { shutdownTask = null; });
+  return shutdownTask;
 }
 
 let cachedVersionCheck = null;
@@ -1215,15 +1025,17 @@ const server = http.createServer(async (req, res) => {
       return;
     }
 
+    if (body.action === 'shutdown_status') {
+      res.writeHead(200);
+      res.end(JSON.stringify({ stage: shutdownStage }));
+      return;
+    }
     if (body.action === 'stop_stack') {
       const exitPanel = body.exitPanel !== false;
       const stopRes = await stopStackSafely();
-      const msg = exitPanel
-        ? '已安全存档并关闭私服、Gatekeeper 与猫猫 Bot，控制面板即将退出！'
-        : '已安全存档并关闭私服、Gatekeeper 与猫猫 Bot！';
-      res.writeHead(200);
-      res.end(JSON.stringify({ ok: true, exitingPanel: exitPanel, ...stopRes, message: msg }));
-      if (exitPanel) {
+      res.writeHead(stopRes.ok ? 200 : 503);
+      res.end(JSON.stringify({ ...stopRes, exitingPanel: stopRes.ok && exitPanel }));
+      if (stopRes.ok && exitPanel) {
         setTimeout(() => {
           try {
             server.close(() => process.exit(0));
@@ -1254,7 +1066,13 @@ const server = http.createServer(async (req, res) => {
     };
 
     if (body.action === 'wand_action') {
-      await proxyToBot('/wand/action', body.wandPayload || body, 10000);
+      const wand = body.wandPayload;
+      if (!['give_wand', 'pause_resume_build', 'cancel_build', 'status', 'gift_food'].includes(wand?.action)) {
+        res.writeHead(400);
+        res.end(JSON.stringify({ ok: false, message: '请在游戏内持权杖预览并确认。' }));
+        return;
+      }
+      await proxyToBot('/wand/action', wand, 10000);
       return;
     }
     if (body.action === 'voice_test') {

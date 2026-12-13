@@ -23,9 +23,16 @@ function buildBotInventoryMap(bot) {
   return map;
 }
 
-function buildChestInventoryMap(baseState, mcData) {
+function buildChestInventoryMap(bot, baseState, mcData) {
   const map = new Map();
-  const agg = baseState?.getAggregatedChestItems?.() || {};
+  const chests = baseState?.getSharedChests?.();
+  const agg = chests && bot.isTempChestPos ? {} : (baseState?.getAggregatedChestItems?.() || {});
+  if (chests && bot.isTempChestPos) {
+    for (const chest of chests) {
+      if (bot.isTempChestPos(chest) || bot.isTempChestPos(chest.secondary)) continue;
+      for (const [name, qty] of Object.entries(chest.items || {})) agg[name] = (agg[name] || 0) + Number(qty);
+    }
+  }
   for (const [name, count] of Object.entries(agg)) {
     const def = mcData.itemsByName[name];
     if (!def) continue;
@@ -306,7 +313,7 @@ export async function recursiveCraft(
 
   const tryBuildPlan = () => {
     const simBot = buildBotInventoryMap(bot);
-    const simChest = buildChestInventoryMap(baseState, mcData);
+    const simChest = buildChestInventoryMap(bot, baseState, mcData);
     const withdrawNeeds = new Map();
     const flags = {
       hasTable: Boolean(nearbyTableBlock),
@@ -335,7 +342,9 @@ export async function recursiveCraft(
     const chestIds = ['chest', 'barrel']
       .map((n) => bot.registry?.blocksByName?.[n]?.id)
       .filter((id) => id !== undefined);
-    const hasPhysicalChest = chestIds.length > 0 && Boolean(bot.findBlock({ matching: chestIds, maxDistance: 24 }));
+    const hasPhysicalChest = chestIds.length > 0 && Boolean(bot.findBlock({
+      matching: block => chestIds.includes(block.type) && !bot.isTempChestPos?.(block.position), maxDistance: 24,
+    }));
     if (hasPhysicalChest) {
       const candidateNames = collectCandidateLeafIngredients(bot, mcData, targetDef.id, 0, Math.min(2, maxDepth));
       for (const cand of candidateNames) {

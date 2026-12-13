@@ -2323,6 +2323,13 @@ async function checkRuntimeIsolation() {
         const res = await fetch('http://127.0.0.1:' + this.address().port + '/api/last_vision.png');
         assert.equal(res.status, 200);
         assert.deepEqual(Buffer.from(await res.arrayBuffer()), fs.readFileSync(process.env.EXPECTED_PNG));
+        for (const action of ['start_build','build_new','upgrade_nearest','build_marvel','demolition_receipt']) {
+          const blocked = await fetch('http://127.0.0.1:' + this.address().port + '/api/control', {
+            method:'POST', body:JSON.stringify({ action:'wand_action', wandPayload:{ action } }),
+          });
+          assert.equal(blocked.status,400);
+          assert.equal((await blocked.json()).ok,false);
+        }
         this.close();
       });
     };
@@ -2381,6 +2388,231 @@ async function checkBotLifecycle() {
   return { occupiedPortBlocksLogin: true, pidBom: true, ownPidCleanup: true, successorPreserved: true };
 }
 
+async function checkConstructionSafety() {
+  const root = fs.mkdtempSync(path.join(tempRoot, 'audit71-'));
+  const catalogPath = path.join(root, 'catalog.json');
+  const marvelBlueprintPath = path.join(root, 'marvel.json');
+  const blocks = Array.from({ length: 100 }, (_, i) => ({ name: 'stone', x: i % 10, y: 0, z: Math.floor(i / 10) }));
+  const small = { id: 'hut', levels: [{ level: 0, blocks }, { level: 1, blocks: [{ name: 'bricks' }] }] };
+  fs.writeFileSync(catalogPath, JSON.stringify([small, {
+    id: 'paired', blocks: [
+      { name: 'oak_door', props: { facing: 'north', half: 'lower' } },
+      { name: 'oak_door', y: 1, props: { facing: 'north', half: 'upper' } },
+      { name: 'red_bed', x: 1, props: { facing: 'east', part: 'foot' } },
+      { name: 'red_bed', x: 2, props: { facing: 'east', part: 'head' } },
+    ],
+  }]));
+  fs.writeFileSync(marvelBlueprintPath, JSON.stringify({ ...small, id: 'norman_notre_dame' }));
+  const buildingsPath = path.join(root, 'buildings.json');
+  const anchor = { x: 0, y: 64, z: 0 };
+  const fixture = { id: 'hut@0,64,0', blueprintId: 'hut', name: 'hut', anchor, width: 10, height: 1, depth: 10, level: 0, facing: 'north' };
+  const writes = [], regions = [], landmarks = [], cells = new Map();
+  const key = p => [p.x,p.y,p.z].join(',');
+  let failAt = 0, attempts = 0, missing = '', preview = 0;
+  const bot = {
+    entity: {}, game: { dimension: 'overworld' },
+    blockAt(p) {
+      if (key(p) === missing) return null;
+      const name = cells.get(key(p)) || (p.y < 64 ? 'dirt' : 'air');
+      return { name, position: p, boundingBox: name === 'air' ? 'empty' : 'block' };
+    },
+    chat(cmd) {
+      writes.push(cmd);
+      const m = cmd.match(/run minecraft:setblock (-?\d+) (-?\d+) (-?\d+) minecraft:(\w+)/);
+      if (m && ++attempts !== failAt) cells.set(m.slice(1,4).join(','), m[4]);
+    },
+  };
+  const options = { bot, catalogPath, buildingsPath, marvelBlueprintPath, getStepDelayMs: () => 0,
+    onRegionChange: (...args) => regions.push(args), structuredMemory: { removeLandmark: lm => landmarks.push(lm) } };
+  const reload = () => createMillenaireBuilder(options);
+  function reset(buildings = [], activeJob = null) {
+    writes.length = regions.length = attempts = failAt = 0;
+    cells.clear();
+    missing = '';
+    fs.writeFileSync(buildingsPath, JSON.stringify({ buildings, activeJob }));
+    return reload();
+  }
+  const request = (x = 0) => ({
+    action: 'build_new', blueprintId: 'hut', world: 'world', player: 'Owner', facing: 'north', lookDir: 'south',
+    wandAuthorized: true, previewAt: Date.now(), previewId: String(++preview), anchor: { ...anchor, x },
+    clickedPos: { x: x + 5, y: 65, z: -1 }, box: { minX: x, maxX: x+9, minY:64, maxY:64, minZ:0, maxZ:9 },
+  });
+  const accept = async (builder, req) => {
+    const registered = await builder.registerPreview(req);
+    return registered.ok ? builder.startBuild(req) : registered;
+  };
+  // AUD-01, AUD-07. No defaults, click drift, implicit upgrades or stale confirmations.
+  let builder = reset();
+  assert.equal((await builder.startBuild(request())).ok, false);
+  for (const invalid of [{ blueprintId: 'hu' }, { anchor: null }, { box: null }, { clickedPos: null },
+    { world: null }, { previewAt: Date.now()-12001 }, { facing: '' }, { action: 'build_or_upgrade' }]) {
+    assert.equal((await accept(builder, { ...request(), ...invalid })).ok, false);
+  }
+  const drift = request();
+  assert.ok((await builder.registerPreview(drift)).ok);
+  assert.equal((await builder.startBuild({ ...drift, anchor: { ...anchor, x:1 } })).ok, false);
+  assert.equal(writes.length + regions.length, 0);
+  for (const distance of [0,1,2,3,4]) {
+    builder = reset([fixture]);
+    const result = await accept(builder, request(9+distance));
+    assert.equal(result.ok, distance > 0, result.message);
+    if (distance) assert.equal(JSON.parse(fs.readFileSync(buildingsPath)).activeJob.isUpgrade, false);
+  }
+  builder = reset([fixture]);
+  const upgrade = { ...request(), action:'upgrade_building', clickedPos: anchor, buildingId: fixture.id };
+  assert.equal((await accept(builder, { ...upgrade, buildingId:'stale' })).ok, false);
+  cells.set('0,64,0','diamond_block');
+  assert.equal((await accept(builder, upgrade)).reason, 'foreign_block');
+  cells.set('0,64,0','stone');
+  assert.ok((await accept(builder, upgrade)).ok);
+  assert.equal(builder.getStatus().activeJob.level, 1);
+
+  // AUD-02. Full footprint, unloaded cells, and both halves of paired placements.
+  builder = reset();
+  for (const name of ['chest','barrel','red_shulker_box','white_bed','blast_furnace','hopper']) {
+    cells.set('9,64,9',name);
+    const result = await accept(builder, request());
+    assert.equal(result.reason, 'protected_block');
+    assert.match(result.message, /9,64,9/);
+  }
+  cells.clear();
+  missing = '9,64,9';
+  assert.equal((await accept(builder, request())).reason, 'unloaded');
+  assert.equal(writes.length, 0);
+  for (const pos of ['0,65,0','2,64,0']) {
+    builder = reset();
+    const paired = { ...request(), blueprintId:'paired', clickedPos:{ x:1,y:65,z:-1 },
+      box:{ minX:0,maxX:2,minY:64,maxY:65,minZ:0,maxZ:0 } };
+    const result = await accept(builder, paired);
+    assert.ok(result.ok,result.message);
+    cells.set(pos,'chest');
+    assert.equal((await builder.resumeBuild()).ok, false);
+    assert.equal(writes.length, 0);
+  }
+
+  // Inject a container after scanning, during physical preparation.
+  builder = reset();
+  assert.ok((await accept(builder, request())).ok);
+  bot.lookAt = async () => cells.set('0,64,0','barrel');
+  assert.equal((await builder.resumeBuild()).reason,'repair');
+  assert.equal(builder.getStatus().activeJob.placed,0);
+  assert.ok(!writes.some(cmd => cmd.includes('setblock')));
+  delete bot.lookAt;
+
+  // AUD-03. The Bot cannot mutate crate contents. Only Paper can acknowledge ownership and cleanup.
+  const java = fs.readFileSync(path.join(PROJECT_ROOT, 'paper_plugin_wand/src/main/java/com/geminicat/wand/GeminiVillageWandPlugin.java'), 'utf8');
+  const crate = java.slice(java.indexOf('private void handleConstructionCrate'),java.indexOf('private boolean handleMillProtectCommand'));
+  assert.match(crate, /owner\.equals\(crate\.getPersistentDataContainer/);
+  assert.match(crate, /job\.equals\(stack\.getPersistentDataContainer[^\n]+\) \{\s*inv\.setItem\(slot, null\)/);
+  assert.match(crate, /if \(inv\.isEmpty\(\)\) \{\s*block\.setType\(Material\.AIR/);
+  assert.doesNotMatch(crate, /\.clear\(/);
+  const demolition = java.slice(java.indexOf('private void demolishAreaToGrass'),java.indexOf('private void renderBoundingParticles'));
+  assert.doesNotMatch(demolition, /getNearbyEntities|maxY\(\)\s*\+|dropItem/);
+  assert.match(demolition, /!holder\.getInventory\(\)\.isEmpty/);
+  const tc = { primary: anchor, world:'world', dimension:'overworld', jobId:'box-job', placedByJob:true };
+  for (const result of ['private','replaced']) {
+    builder = reset([], { id:'hut', jobId:tc.jobId, anchor, tempChest:tc, dimension:'overworld' });
+    bot.isTempChestPos = builder.isTempChestPos;
+    bot.registry = { blocksByName: { barrel:{ id:1 } } };
+    bot.findBlocks = () => [new Vec3(0,64,0)];
+    assert.equal((await depositMacro(bot)).reason, 'no_chest');
+    bot.game.dimension = 'the_nether';
+    assert.equal(builder.isTempChestPos(anchor), false);
+    await builder.cancelBuild();
+    bot.game.dimension = 'overworld';
+    missing = key(anchor);
+    builder = reload();
+    builder.retryChestCleanup();
+    assert.equal(writes.length, 0);
+    missing = '';
+    builder.retryChestCleanup();
+    assert.deepEqual(writes, ['/millprotect crate cleanup box-job world 0 64 0']);
+    assert.ok(builder.confirmChestCleanup({ ...tc, result }).ok);
+    assert.equal(reload().isTempChestPos(anchor), false);
+  }
+
+  // AUD-04. Lost prepare response, restart, unload, stale receipt, duplicate delivery.
+  builder = reset([fixture]);
+  const target = { buildingId:fixture.id, world:'world' };
+  assert.equal((await builder.removeBuilding({ ...target, buildingId:'missing', targetPos:anchor })).ok, false);
+  const blocked = createMillenaireBuilder({ ...options, baseState:{ getSharedChests: () => [{ ...anchor, items:{ diamond:1 } }] } });
+  assert.equal((await blocked.removeBuilding(target)).reason, 'non_empty_containers');
+  const first = await builder.removeBuilding(target);
+  assert.equal(first.bounds.maxY, 64);
+  builder = reload();
+  assert.equal(builder.getStatus().buildings[0].status, 'demolishing');
+  assert.deepEqual(await builder.removeBuilding(target), first);
+  assert.equal(builder.confirmDemolition({ ...first, completed:false, message:'world unloaded' }).ok, false);
+  const retry = await builder.removeBuilding(target);
+  assert.equal(builder.confirmDemolition({ ...first, completed:true }).ok, false);
+  assert.equal(reload().getStatus().buildings.length, 1);
+  assert.equal(landmarks.length + writes.length, 0);
+  for (let i=0; i<2; i++) assert.ok(reload().confirmDemolition({ ...retry, completed:true }).ok);
+  assert.equal(landmarks.length, 1);
+  assert.equal(reload().getStatus().buildings.length, 0);
+
+  // AUD-05. Acceptance must survive lost HTTP response, reload, pause and duplicate clicks.
+  builder = reset();
+  const marvel = { ...request(), action:'build_marvel', blueprintId:'norman_notre_dame', marvelWandAuthorized:true };
+  bot.game.dimension = 'the_nether';
+  assert.equal((await accept(builder, marvel)).reason,'wrong_dimension');
+  bot.game.dimension = 'overworld';
+  fs.renameSync(buildingsPath, buildingsPath + '.old');
+  fs.mkdirSync(buildingsPath);
+  assert.equal((await accept(builder, marvel)).reason, 'persistence_failed');
+  fs.rmdirSync(buildingsPath);
+  assert.equal(regions.length,0);
+  const accepted = await accept(builder, marvel);
+  assert.ok(accepted.accepted && accepted.jobId);
+  assert.equal((await builder.startBuild(marvel)).ok,false);
+  assert.equal(regions[0][0].temporary,true);
+  builder = reload();
+  builder.pauseBuild();
+  assert.equal((await accept(builder, request())).reason,'job_conflict');
+  assert.equal(reload().getStatus().activeJob.jobId,accepted.jobId);
+  assert.ok((await builder.cancelBuild()).cancelled);
+  assert.deepEqual(regions.at(-1), [null, accepted.jobId]);
+  assert.equal(writes.at(-1), '/millprotect refund ' + accepted.jobId);
+  assert.equal(reload().getStatus().activeJob, null);
+  builder = reset();
+  const normal = await accept(builder, request());
+  await builder.cancelBuild();
+  assert.deepEqual(regions.at(-1),[null, normal.jobId]);
+
+  // AUD-08. Real command path, no packet on the injected failure, then replay from disk.
+  for (const nth of [10,32,100]) {
+    builder = reset();
+    failAt = nth;
+    assert.ok((await accept(builder,request())).accepted);
+    const failed = await builder.resumeBuild();
+    assert.equal(failed.reason,'repair',failed.message);
+    const job = JSON.parse(fs.readFileSync(buildingsPath)).activeJob;
+    assert.equal(job.placed, nth-1, failed.message);
+    assert.equal(job.completedKeys.filter(k => k.startsWith('p1:')).length, nth-1);
+    assert.equal(builder.getStatus().buildings.length,0);
+    const repaired = await reload().resumeBuild();
+    assert.ok(repaired.ok,repaired.message);
+    assert.equal(cells.size,100);
+    assert.equal(attempts,101);
+  }
+  // Losing an earlier verified block must prevent completion and invalidate its saved key.
+  builder = reset();
+  assert.ok((await accept(builder,request())).ok);
+  const chat = bot.chat;
+  bot.chat = cmd => {
+    chat(cmd);
+    if (attempts === 100) cells.delete('0,64,0');
+  };
+  assert.equal((await builder.resumeBuild()).reason,'repair');
+  assert.equal(reload().getStatus().activeJob.placed,99);
+  assert.equal(builder.getStatus().buildings.length,0);
+  bot.chat = chat;
+  assert.ok((await reload().resumeBuild()).ok);
+  assert.equal(cells.size,100);
+  return { preview:true, protectedCells:true, crateIsolation:true, demolitionReceipts:true,
+    marvelRecovery:true, placementRetries:[10,32,100], selectionDistances:[0,1,2,3,4] };
+}
+
 function checkWindowsLaunchers() {
   if (process.platform !== 'win32') return { skipped: true };
   const root = path.join(tempRoot, 'mock repo');
@@ -2395,6 +2627,47 @@ function checkWindowsLaunchers() {
       $null = [Management.Automation.Language.Parser]::ParseFile($file.FullName, [ref]$null, [ref]$errors)
       if ($errors) { throw $errors[0] }
     }
+    # Load just the real shutdown functions. No service discovery, process termination or sockets.
+    $source = [IO.File]::ReadAllText((Join-Path $PWD 'stop_everything.ps1'))
+    $code = $source.Substring($source.IndexOf('function Set-ShutdownStage'), $source.IndexOf('function Stop-RecordedService') - $source.IndexOf('function Set-ShutdownStage'))
+    . ([scriptblock]::Create($code))
+    $java = [pscustomobject]@{ ExitCode=0; Exits=$true }
+    $java | Add-Member ScriptMethod WaitForExit { param($ms) return $this.Exits -and $ms -ge 120000 }
+    function Test-ShutdownFixture($delay, $reply, $exitExpected, $success) {
+        $java.Exits = $exitExpected
+        $stream = [IO.MemoryStream]::new()
+        $out = [IO.MemoryStream]::new()
+        $mock = [IO.BinaryWriter]::new($stream)
+        Send-RconPacket $mock 1 2 ''
+        if ($null -ne $reply) { Send-RconPacket $mock 2 0 $reply }
+        $stream.Position = 0
+        $reader = [IO.BinaryReader]::new($stream)
+        $writer = [IO.BinaryWriter]::new($out)
+        $script:elapsed = 0
+        $script:stage = ''
+        $ok = $false
+        try {
+            Invoke-PaperShutdown $reader $writer 'fixture' $java
+            $ok = $true
+        } catch { if ($success) { throw } }
+        $commands = [Text.Encoding]::UTF8.GetString($out.ToArray())
+        if ($ok -ne $success -or ($ok -and $script:stage -ne 'paper_exited')) { throw "unexpected shutdown result $delay" }
+        if (($commands.Contains('stop')) -ne ($reply -eq 'Saved the game')) { throw 'unconfirmed save allowed stop' }
+        if ($reply -and $script:elapsed -ne $delay) { throw 'save wait bypassed' }
+    }
+    $realRead = (Get-Command Read-RconReply).ScriptBlock
+    function Read-RconReply($Reader, $Id, $Type) {
+        if ($Id -eq 2) {
+            if ($script:stage -ne 'waiting_save') { throw 'wrong stage' }
+            $script:elapsed += $delay
+        }
+        & $realRead $Reader $Id $Type
+    }
+    foreach ($seconds in @(5,30,120)) { Test-ShutdownFixture $seconds 'Saved the game' $true $true }
+    Test-ShutdownFixture 180 $null $false $false
+    Test-ShutdownFixture 1 'Save failed' $true $false
+    Test-ShutdownFixture 30 'Saved the game' $false $false
+    if ($source -match 'Stop-Process.+-Force|taskkill' -or $source -notmatch 'ReceiveTimeout = 180000') { throw 'unsafe timeout' }
     . .\start_all.ps1
     Initialize-CompanionRuntime
     if ($env:BOT_CONTROL_PORT -ne '18768' -or $env:GATEKEEPER_PORT -ne '18767') { throw 'port override' }
@@ -2430,7 +2703,7 @@ function checkWindowsLaunchers() {
     env: { ...process.env, PAPER_DIR: '', PAPER_SERVER_DIR: '', BOT_CONTROL_PORT: '18768', GATEKEEPER_PORT: '18767' },
   });
   assert.equal(result.status, 0, result.stderr || result.error?.message);
-  return { syntax: 5, layouts: 2, rejectsReusedPid: true, checksPortAndEntry: true, pidCleanup: true };
+  return { aud06: { saveSeconds: [5,30,120], disconnect: true, pendingExit: true }, syntax: 5, layouts: 2, rejectsReusedPid: true, checksPortAndEntry: true, pidCleanup: true };
 }
 
 async function main() {
@@ -2440,6 +2713,7 @@ async function main() {
     report.checks.aud21 = await checkRuntimeIsolation();
     report.checks.aud22 = await checkBotLifecycle();
     report.checks.windowsLaunchers = checkWindowsLaunchers();
+    report.checks.issue71 = await checkConstructionSafety();
     report.checks.blueprintsAndRotation = checkBlueprintsAndRotation();
     report.checks.builderAuthorityAndPersistence = await checkBuilderAuthorityAndPersistence();
     report.checks.jars = assetsRoot ? checkRequiredJars() : { skipped: true };

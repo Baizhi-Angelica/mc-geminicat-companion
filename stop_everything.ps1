@@ -4,108 +4,122 @@ $Host.UI.RawUI.WindowTitle = "MC Gemini Companion 一键安全关闭"
 . (Join-Path $PSScriptRoot 'start_all.ps1')
 Initialize-CompanionRuntime
 $paperDir = Get-CompanionPaperDirectory
-$paperPattern = [regex]::Escape((Join-Path $paperDir ''))
-$gkPy = Join-Path $PSScriptRoot 'gatekeeper\.venv\Scripts\python.exe'
 $records = Get-CompanionRecords
-
-# Only stop recorded service processes matching this installation, port and start time.
-$bot = Get-CompanionProcess $records 'bot' $env:BOT_CONTROL_PORT (Join-Path $PSScriptRoot 'bot\src\index.js')
-if ($bot) { Stop-Process -Id $bot.ProcessId -ErrorAction SilentlyContinue }
-$gateEntry = Join-Path $PSScriptRoot 'gatekeeper\server.py'
-$gate = Get-CompanionProcess $records 'gatekeeper' $env:GATEKEEPER_PORT $gateEntry
-if ($gate) {
-    # On Windows a venv redirector can have a second python.exe running the script.
-    Get-CimInstance Win32_Process -Filter "ParentProcessId = $($gate.ProcessId) AND Name = 'python.exe'" |
-        Where-Object { $_.CommandLine -match [regex]::Escape($gateEntry) } |
-        ForEach-Object { Stop-Process -Id $_.ProcessId -ErrorAction SilentlyContinue }
-    Stop-Process -Id $gate.ProcessId -ErrorAction SilentlyContinue
+$stage = 'checking'
+function Set-ShutdownStage($Name) {
+    $script:stage = $Name
+    Write-Host "[shutdown] $Name"
 }
 
-Clear-CompanionProcessRecord 'bot' $records.bot $env:BOT_CONTROL_PORT
-Clear-CompanionProcessRecord 'gatekeeper' $records.gatekeeper $env:GATEKEEPER_PORT
-$serverProps = Join-Path $paperDir 'server.properties'
-if (!(Test-Path -LiteralPath $serverProps)) {
-    Write-Warning "No server.properties in $paperDir, skipping Paper."
-    return
+function Send-RconPacket($Writer, [int]$Id, [int]$Type, [string]$Text) {
+    $bytes = [Text.Encoding]::UTF8.GetBytes($Text)
+    $Writer.Write([int](10 + $bytes.Length))
+    $Writer.Write($Id)
+    $Writer.Write($Type)
+    $Writer.Write($bytes)
+    $Writer.Write([int16]0)
+    $Writer.Flush()
 }
-$rconPort = 25575
-$rconPass = ''
-$paperPort = 25565
-foreach ($line in [IO.File]::ReadAllLines($serverProps)) {
-    if ($line -match '^server-port=(\d+)') { $paperPort = [int]$Matches[1] }
-    elseif ($line -match '^rcon\.port=(\d+)') { $rconPort = [int]$Matches[1] }
-    elseif ($line -match '^rcon\.password=(.+)$') { $rconPass = $Matches[1].Trim() }
+
+function Read-RconReply($Reader, $Id, $Type) {
+    $size = $Reader.ReadInt32()
+    if ($size -lt 10 -or $size -gt 65536) { throw 'Invalid RCON packet' }
+    $request = $Reader.ReadInt32()
+    $kind = $Reader.ReadInt32()
+    if ($request -ne $Id -or $kind -ne $Type) { throw 'RCON authentication or response ID mismatch' }
+    $payload = $Reader.ReadBytes($size - 10)
+    if ($payload.Length -ne ($size - 10) -or $Reader.ReadInt16() -ne 0) { throw 'Incomplete RCON response' }
+    return [Text.Encoding]::UTF8.GetString($payload)
 }
-if ($paperPort -ne [int]$env:MC_PORT) { throw 'MC_PORT does not match the selected Paper server.properties' }
-$originalRconPort = $env:MC_RCON_PORT
-$originalRconPass = $env:MC_RCON_PASS
-if ($originalRconPort) { $rconPort = [int]$originalRconPort }
-if ($originalRconPass) { $rconPass = $originalRconPass }
-if ($rconPort -lt 1 -or $rconPort -gt 65535) { throw 'Invalid RCON port' }
 
-$pyBin = if (Test-Path $gkPy) { $gkPy } else { (Get-Command python -ErrorAction SilentlyContinue).Source }
-if ($pyBin) {
-    Write-Host "向 Paper 1.21.11 发送安全存档与关服指令 (save-all & stop, port=$rconPort)..." -ForegroundColor Yellow
-    $env:MC_RCON_PORT = [string]$rconPort
-    $env:MC_RCON_PASS = [string]$rconPass
-    try {
-        & $pyBin -c @'
-import os, socket, struct, time
-
-def rcon_send(sock, req_id, req_type, payload):
-    data = struct.pack('<ii', req_id, req_type) + payload.encode('utf-8') + b'\x00\x00'
-    sock.sendall(struct.pack('<i', len(data)) + data)
-    raw_len = sock.recv(4)
-    if len(raw_len) < 4:
-        return ''
-    length = struct.unpack('<i', raw_len)[0]
-    buf = b''
-    while len(buf) < length:
-        chunk = sock.recv(length - len(buf))
-        if not chunk:
-            break
-        buf += chunk
-    return buf[8:-2].decode('utf-8', errors='ignore')
-
-try:
-    port = int(os.environ.get('MC_RCON_PORT', '25575'))
-    password = os.environ.get('MC_RCON_PASS', '')
-    s = socket.create_connection(('127.0.0.1', port), timeout=3)
-    s.settimeout(3)
-    rcon_send(s, 1, 3, password)
-    print('[RCON]', rcon_send(s, 2, 2, 'save-all') or 'save-all sent', flush=True)
-    time.sleep(1)
-    try:
-        print('[RCON]', rcon_send(s, 3, 2, 'stop') or 'stop sent', flush=True)
-    except Exception:
-        print('[RCON] stop sent (socket closed)', flush=True)
-    s.close()
-except Exception as e:
-    print('[RCON] Paper 可能未运行或未开启 RCON:', e)
-'@
-    } finally {
-        $env:MC_RCON_PORT = $originalRconPort
-        $env:MC_RCON_PASS = $originalRconPass
+function Invoke-PaperShutdown($Reader, $Writer, $Password, $JavaProcess) {
+    Set-ShutdownStage 'auth'
+    Send-RconPacket $Writer 1 3 $Password
+    $null = Read-RconReply $Reader 1 2
+    Set-ShutdownStage 'request_save'
+    Send-RconPacket $Writer 2 2 'save-all flush'
+    Set-ShutdownStage 'waiting_save'
+    $reply = Read-RconReply $Reader 2 0
+    if ($reply -notmatch '(?i)\bSaved the game\b|游戏已保存|已保存游戏' -or $reply -match '(?i)failed|error|失败') {
+        throw 'Paper did not acknowledge save-all flush'
     }
+    Set-ShutdownStage 'request_stop'
+    Send-RconPacket $Writer 3 2 'stop'
+    # Paper may close RCON during shutdown. Only the verified JVM handle can confirm exit.
+    Set-ShutdownStage 'waiting_exit'
+    if (!$JavaProcess.WaitForExit(180000)) { throw 'Paper exit timeout' }
+    if ($JavaProcess.ExitCode -ne 0) { throw 'Abnormal Paper process exit' }
+    Set-ShutdownStage 'paper_exited'
 }
 
-# 等待 Paper 优雅退出（最多 15 秒），超时后兜底结束残留进程
-for ($i = 0; $i -lt 15; $i++) {
-    $javaRunning = Get-CimInstance Win32_Process -Filter "Name = 'java.exe'" -ErrorAction SilentlyContinue |
-        Where-Object { $_.CommandLine -match 'paper-1\.21\.11\.jar' -and $_.CommandLine -match $paperPattern }
-    if (-not $javaRunning) { break }
-    Start-Sleep -Seconds 1
-}
-$lingeringPaper = Get-CimInstance Win32_Process -Filter "Name = 'java.exe'" -ErrorAction SilentlyContinue |
-    Where-Object { $_.CommandLine -match 'paper-1\.21\.11\.jar' -and $_.CommandLine -match $paperPattern }
-if ($lingeringPaper) {
-    $lingeringPaper | ForEach-Object {
-        Write-Host "Paper 超过 15 秒未退出，强制结束残留进程 (PID=$($_.ProcessId))..." -ForegroundColor Red
-        Stop-Process -Id $_.ProcessId -Force -ErrorAction SilentlyContinue
+function Stop-RecordedService($Name, $Port, $Entry) {
+    $proc = Get-CompanionProcess $records $Name $Port $Entry
+    if ($proc) {
+        if ($Name -eq 'gatekeeper') {
+            Get-CimInstance Win32_Process -Filter "ParentProcessId = $($proc.ProcessId) AND Name = 'python.exe'" |
+                Where-Object { $_.CommandLine -match [regex]::Escape($Entry) } |
+                ForEach-Object { Stop-Process -Id $_.ProcessId -ErrorAction Stop }
+        }
+        Stop-Process -Id $proc.ProcessId -ErrorAction Stop
+        Wait-Process -Id $proc.ProcessId -Timeout 10 -ErrorAction SilentlyContinue
+        if (Get-CompanionProcess $records $Name $Port $Entry) { throw "$Name did not exit" }
     }
+    if (Test-CompanionPort '127.0.0.1' $Port) { throw "$Name port still occupied" }
 }
 
-Clear-CompanionProcessRecord 'paper' $records.paper $env:MC_PORT
-
-Write-Host "全部服务已安全存档并关闭！" -ForegroundColor Green
-Start-Sleep -Seconds 2
+try {
+    foreach ($key in @('bot','gatekeeper','paper')) {
+        $port = @{bot=$env:BOT_CONTROL_PORT; gatekeeper=$env:GATEKEEPER_PORT; paper=$env:MC_PORT}[$key]
+        if ($records."$($key)Port" -and $records."$($key)Port" -ne [int]$port) { throw "$key port mismatch" }
+    }
+    $serverProps = Join-Path $paperDir 'server.properties'
+    $paperPort = 25565
+    $rconPort = 25575
+    $rconPass = ''
+    foreach ($line in [IO.File]::ReadAllLines($serverProps)) {
+        if ($line -match '^server-port=(\d+)') { $paperPort = [int]$Matches[1] }
+        elseif ($line -match '^rcon\.port=(\d+)') { $rconPort = [int]$Matches[1] }
+        elseif ($line -match '^rcon\.password=(.+)$') { $rconPass = $Matches[1].Trim() }
+    }
+    if ($paperPort -ne [int]$env:MC_PORT) { throw 'Paper port mismatch' }
+    if ($env:MC_RCON_PORT) { $rconPort = [int]$env:MC_RCON_PORT }
+    if ($env:MC_RCON_PASS) { $rconPass = $env:MC_RCON_PASS }
+    $paperPattern = [regex]::Escape($paperDir.TrimEnd('\') + '\')
+    $java = @(Get-CimInstance Win32_Process -Filter "Name = 'java.exe'" | Where-Object {
+        $_.CommandLine -match 'paper-1\.21\.11\.jar' -and $_.CommandLine -match $paperPattern
+    })
+    $wrapper = Get-CompanionProcess $records 'paper' $paperPort (Join-Path $paperDir 'start_paper_server.ps1')
+    if ($java.Count -gt 1) { throw 'Multiple matching JVMs' }
+    if (!$java.Count -and ($wrapper -or (Test-CompanionPort '127.0.0.1' $paperPort))) { throw 'Unable to identify Paper JVM' }
+    if ($java.Count) {
+        $jvm = Get-Process -Id $java[0].ProcessId
+        $null = $jvm.Handle
+        if (!$rconPass -or $rconPort -lt 1 -or $rconPort -gt 65535) { throw 'Invalid RCON configuration' }
+        $listeners = Get-NetTCPConnection -State Listen -LocalPort $rconPort
+        if (!($listeners | Where-Object { $_.OwningProcess -eq $jvm.Id })) { throw 'RCON is not owned by this Paper instance' }
+    }
+    Set-ShutdownStage 'stopping_services'
+    Stop-RecordedService 'bot' $env:BOT_CONTROL_PORT (Join-Path $PSScriptRoot 'bot\src\index.js')
+    Stop-RecordedService 'gatekeeper' $env:GATEKEEPER_PORT (Join-Path $PSScriptRoot 'gatekeeper\server.py')
+    if ($java.Count) {
+        Set-ShutdownStage 'connecting'
+        $client = [Net.Sockets.TcpClient]::new()
+        try {
+            if (!$client.ConnectAsync('127.0.0.1', $rconPort).Wait(5000)) { throw 'RCON connect timeout' }
+            $client.ReceiveTimeout = 180000
+            $client.SendTimeout = 5000
+            $stream = $client.GetStream()
+            Invoke-PaperShutdown ([IO.BinaryReader]::new($stream)) ([IO.BinaryWriter]::new($stream)) $rconPass $jvm
+        } finally { $client.Dispose() }
+    }
+    if (Test-CompanionPort '127.0.0.1' $paperPort) { throw 'Paper port still occupied' }
+    Clear-CompanionProcessRecord 'bot' $records.bot $env:BOT_CONTROL_PORT
+    Clear-CompanionProcessRecord 'gatekeeper' $records.gatekeeper $env:GATEKEEPER_PORT
+    Clear-CompanionProcessRecord 'paper' $records.paper $env:MC_PORT
+    if ($java.Count) { Set-ShutdownStage 'confirmed' }
+    else { Set-ShutdownStage 'already_offline' }
+} catch {
+    Write-Host "[shutdown] pending $stage - $($_.Exception.Message)" -ForegroundColor Red
+    Write-Warning 'Shutdown not confirmed. Process records retained. Check Paper before retrying.'
+    exit 1
+}

@@ -463,9 +463,8 @@ export class StructuredMemoryManager {
           continue;
         }
         // Legacy landmark without buildingId: only remove if spatially verified (preserve on ambiguity)
-        const matchesSpatialLegacy =
-          Boolean(parsedBounds && isLandmarkInBounds(lm, parsedBounds, 2, 4)) ||
-          Boolean(parsedPos && isLandmarkNearPos(lm, parsedPos, r));
+        const matchesSpatialLegacy = nameSet.has(String(lm.name || '').trim().toLowerCase()) &&
+          (parsedBounds ? isLandmarkInBounds(lm, parsedBounds, 0, 0) : parsedPos && isLandmarkNearPos(lm, parsedPos, r));
         if (matchesSpatialLegacy) {
           removed.push(lm);
         } else {
