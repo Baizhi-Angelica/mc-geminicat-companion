@@ -118,8 +118,7 @@ import java.util.concurrent.ThreadLocalRandom;
 
 public final class GeminiVillageWandPlugin extends JavaPlugin implements Listener {
 
-    private static final int BOT_BRIDGE_PORT = 8766;
-    private static final String BOT_BASE_URL = "http://127.0.0.1:" + BOT_BRIDGE_PORT;
+    private String botBaseUrl;
     private static final String GUI_TITLE = "§6✦ 千年村庄 · 营造与升级总览 ✦";
     private static final String WAND_DISPLAY_NAME = "§6✦ 千年村庄·营造权杖 ✦";
     private static final String MARVEL_WAND_DISPLAY_NAME = "§d✦ 诺曼奇观·巴黎圣母院专属权杖 ✦";
@@ -239,8 +238,25 @@ public final class GeminiVillageWandPlugin extends JavaPlugin implements Listene
     private volatile List<BlueprintSummary> cachedCatalog = defaultCatalog();
     private volatile long catalogFetchedAtMs = 0L;
 
+    private String resolveBotBaseUrl() {
+        String url = System.getProperty("geminicat.botControlUrl");
+        if (url == null || url.isBlank()) url = System.getenv("BOT_CONTROL_URL");
+        if (url == null || url.isBlank()) url = getConfig().getString("bot-control-url");
+        if (url == null || url.isBlank()) {
+            String port = System.getenv("BOT_CONTROL_PORT");
+            url = (port == null || port.isBlank()) ? "http://127.0.0.1:8766" : "http://127.0.0.1:" + port;
+        }
+        URI uri = URI.create(url.trim());
+        if (uri.getHost() == null || !("http".equalsIgnoreCase(uri.getScheme()) || "https".equalsIgnoreCase(uri.getScheme()))
+                || uri.getQuery() != null || uri.getFragment() != null || uri.getUserInfo() != null) {
+            throw new IllegalArgumentException("Invalid bot-control-url");
+        }
+        return uri.toString().replaceAll("/+$", "");
+    }
+
     @Override
     public void onEnable() {
+        botBaseUrl = resolveBotBaseUrl();
         this.wandKey = NamespacedKey.fromString("geminicat:village_wand");
         this.blueprintKey = NamespacedKey.fromString("geminicat:selected_blueprint");
         this.millBlockSpecKey = NamespacedKey.fromString("geminicat:mill_block_spec");
@@ -1113,7 +1129,7 @@ public final class GeminiVillageWandPlugin extends JavaPlugin implements Listene
         Bukkit.getScheduler().runTaskAsynchronously(this, () -> {
             try {
                 HttpRequest req = HttpRequest.newBuilder()
-                        .uri(URI.create(BOT_BASE_URL + "/maid/interaction"))
+                        .uri(URI.create(botBaseUrl + "/maid/interaction"))
                         .timeout(Duration.ofSeconds(3))
                         .header("Content-Type", "application/json")
                         .POST(HttpRequest.BodyPublishers.ofString(gson.toJson(payload), StandardCharsets.UTF_8))
@@ -1158,7 +1174,7 @@ public final class GeminiVillageWandPlugin extends JavaPlugin implements Listene
             boolean claimed = false;
             try {
                 HttpRequest req = HttpRequest.newBuilder()
-                        .uri(URI.create(BOT_BASE_URL + "/maid/interaction"))
+                        .uri(URI.create(botBaseUrl + "/maid/interaction"))
                         .timeout(Duration.ofSeconds(3))
                         .header("Content-Type", "application/json; charset=utf-8")
                         .POST(HttpRequest.BodyPublishers.ofString(gson.toJson(payload), StandardCharsets.UTF_8))
@@ -1723,7 +1739,7 @@ public final class GeminiVillageWandPlugin extends JavaPlugin implements Listene
             return;
         }
         HttpRequest req = HttpRequest.newBuilder()
-                .uri(URI.create(BOT_BASE_URL + "/wand/preview?" + queryString))
+                .uri(URI.create(botBaseUrl + "/wand/preview?" + queryString))
                 .timeout(Duration.ofSeconds(3))
                 .GET()
                 .build();
@@ -2074,7 +2090,7 @@ public final class GeminiVillageWandPlugin extends JavaPlugin implements Listene
         }
 
         HttpRequest req = HttpRequest.newBuilder()
-                .uri(URI.create(BOT_BASE_URL + "/wand/action"))
+                .uri(URI.create(botBaseUrl + "/wand/action"))
                 .timeout(Duration.ofSeconds(5))
                 .header("Content-Type", "application/json; charset=utf-8")
                 .POST(HttpRequest.BodyPublishers.ofString(gson.toJson(payload), StandardCharsets.UTF_8))
@@ -2092,7 +2108,7 @@ public final class GeminiVillageWandPlugin extends JavaPlugin implements Listene
                         if (err != null || resp == null || resp.statusCode() < 200 || resp.statusCode() >= 300) {
                             if (player.isOnline()) {
                                 String reason = (err != null || resp == null)
-                                        ? ("无法连接猫猫 Bot (" + BOT_BASE_URL + ")")
+                                        ? ("无法连接猫猫 Bot (" + botBaseUrl + ")")
                                         : extractMessage(resp.body(), resp.statusCode());
                                 player.sendMessage("§c[营造权杖] 拆除「" + region.name() + "」失败：" + reason + "（已中止拆除，建筑与保护区未修改）。");
                             }
@@ -2495,7 +2511,7 @@ public final class GeminiVillageWandPlugin extends JavaPlugin implements Listene
 
         player.sendActionBar("§7正在加载村庄蓝图目录...");
         HttpRequest req = HttpRequest.newBuilder()
-                .uri(URI.create(BOT_BASE_URL + "/wand/catalog"))
+                .uri(URI.create(botBaseUrl + "/wand/catalog"))
                 .timeout(Duration.ofSeconds(3))
                 .GET()
                 .build();
@@ -2689,7 +2705,7 @@ public final class GeminiVillageWandPlugin extends JavaPlugin implements Listene
 
     private void postWandAction(Player player, JsonObject payload, ProtectedRegion fallbackBuildRegion) {
         HttpRequest req = HttpRequest.newBuilder()
-                .uri(URI.create(BOT_BASE_URL + "/wand/action"))
+                .uri(URI.create(botBaseUrl + "/wand/action"))
                 .timeout(Duration.ofSeconds(5))
                 .header("Content-Type", "application/json; charset=utf-8")
                 .POST(HttpRequest.BodyPublishers.ofString(gson.toJson(payload), StandardCharsets.UTF_8))
@@ -2705,7 +2721,7 @@ public final class GeminiVillageWandPlugin extends JavaPlugin implements Listene
                             return;
                         }
                     if (err != null || resp == null) {
-                        player.sendMessage("§c[营造权杖] 无法连接猫猫 Bot (" + BOT_BASE_URL + ")，请确认 Bot 正在运行。");
+                        player.sendMessage("§c[营造权杖] 无法连接猫猫 Bot (" + botBaseUrl + ")，请确认 Bot 正在运行。");
                         return;
                     }
                     String message = extractMessage(resp.body(), resp.statusCode());
@@ -4937,7 +4953,7 @@ public final class GeminiVillageWandPlugin extends JavaPlugin implements Listene
         );
 
         HttpRequest req = HttpRequest.newBuilder()
-                .uri(URI.create(BOT_BASE_URL + "/wand/action"))
+                .uri(URI.create(botBaseUrl + "/wand/action"))
                 .timeout(Duration.ofSeconds(6))
                 .header("Content-Type", "application/json; charset=utf-8")
                 .POST(HttpRequest.BodyPublishers.ofString(gson.toJson(payload), StandardCharsets.UTF_8))
@@ -4955,7 +4971,7 @@ public final class GeminiVillageWandPlugin extends JavaPlugin implements Listene
                         }
                         if (err != null || resp == null) {
                         if (player.isOnline()) {
-                            player.sendMessage("§c[奇观权杖] 无法连接猫猫 Bot (" + BOT_BASE_URL + ")，请确认 Bot 在线后再试（权杖未消耗）。");
+                            player.sendMessage("§c[奇观权杖] 无法连接猫猫 Bot (" + botBaseUrl + ")，请确认 Bot 在线后再试（权杖未消耗）。");
                         }
                         return;
                     }

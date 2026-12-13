@@ -25,7 +25,6 @@ const PROJECT_ROOT = path.resolve(BOT_ROOT, '..');
 
 const DEFAULT_CATALOG_PATH = path.join(BOT_ROOT, 'blueprints', 'millenaire_catalog.json');
 const DEFAULT_MARVEL_BLUEPRINT_PATH = path.join(BOT_ROOT, 'blueprints', 'norman_notre_dame.json');
-const DEFAULT_CUSTOM_BLUEPRINTS_DIR = path.join(PROJECT_ROOT, 'data', 'blueprints');
 const DEFAULT_BUILDINGS_PATH = path.join(PROJECT_ROOT, 'data', 'village_buildings.json');
 
 const CARDINAL_TO_INDEX = { north: 0, east: 1, south: 2, west: 3 };
@@ -1044,7 +1043,7 @@ export function createMillenaireBuilder({
   onBuildComplete,
   catalogPath = DEFAULT_CATALOG_PATH,
   marvelBlueprintPath = DEFAULT_MARVEL_BLUEPRINT_PATH,
-  customBlueprintsDir = DEFAULT_CUSTOM_BLUEPRINTS_DIR,
+  customBlueprintsDir = path.resolve(PROJECT_ROOT, process.env.DATA_DIR || 'data', 'blueprints'),
   buildingsPath = DEFAULT_BUILDINGS_PATH,
 } = {}) {
   const catalogMap = new Map();

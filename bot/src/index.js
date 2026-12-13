@@ -80,10 +80,12 @@ try {
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
 const PROJECT_ROOT = path.resolve(__dirname, '..', '..');
-dotenv.config({ path: path.join(PROJECT_ROOT, '.env') });
+dotenv.config({ path: path.resolve(PROJECT_ROOT, process.env.COMPANION_ENV_FILE || '.env') });
+const DATA_DIR = path.resolve(PROJECT_ROOT, process.env.DATA_DIR || 'data');
+const buildingsPath = path.join(DATA_DIR, 'village_buildings.json');
 
 // 同步输出日志到 data/bot.log 方便排查行为细节
-const BOT_LOG_PATH = path.join(PROJECT_ROOT, 'data', 'bot.log');
+const BOT_LOG_PATH = path.join(DATA_DIR, 'bot.log');
 fs.mkdirSync(path.dirname(BOT_LOG_PATH), { recursive: true });
 for (const level of ['log', 'warn', 'error']) {
   const orig = console[level].bind(console);
@@ -103,6 +105,9 @@ const { plugin: pvp } = pvpPkg;
 
 const GATEKEEPER_URL = `http://${process.env.GATEKEEPER_HOST || '127.0.0.1'}:${process.env.GATEKEEPER_PORT || 8765}`;
 const BOT_CONTROL_PORT = Number(process.env.BOT_CONTROL_PORT || 8766);
+if (!Number.isInteger(BOT_CONTROL_PORT) || BOT_CONTROL_PORT < 1 || BOT_CONTROL_PORT > 65535) {
+  throw new Error('Invalid BOT_CONTROL_PORT');
+}
 const OWNER_USERNAME = (process.env.OWNER_USERNAME || '').trim();
 
 function isEnvFlagEnabled(name, defaultEnabled = true) {
@@ -208,13 +213,13 @@ let lastVisionAt = null;
 let lastVisionDesc = null;
 
 const structuredMemory = new StructuredMemoryManager(
-  path.join(PROJECT_ROOT, 'data', 'structured_memory.json'),
-  path.join(PROJECT_ROOT, 'data', 'memory.json')
+  path.join(DATA_DIR, 'structured_memory.json'),
+  path.join(DATA_DIR, 'memory.json')
 );
-const ctx = new SandwichContextManager(path.join(PROJECT_ROOT, 'data', 'memory.json'), {
+const ctx = new SandwichContextManager(path.join(DATA_DIR, 'memory.json'), {
   structuredMemory,
 });
-const baseState = new BaseStateManager(path.join(PROJECT_ROOT, 'data', 'base_state.json'));
+const baseState = new BaseStateManager(path.join(DATA_DIR, 'base_state.json'));
 
 function isSharedChestsEnabled() {
   if (!featureFlags.sharedChestEnabled) return false;
@@ -1603,7 +1608,7 @@ function startBotSession() {
         const vis = await describeSceneWithVlm(bot, {
           question: args.question || triggerEvent?.message || '看看周围',
           targetPos,
-          outPath: path.join(PROJECT_ROOT, 'data', 'last_vision.png'),
+          outPath: path.join(DATA_DIR, 'last_vision.png'),
           snapshot: ctx.latestSnapshot,
         });
         if (!isSessionActive() || signal?.aborted) {
@@ -2157,7 +2162,7 @@ function startBotSession() {
       const vis = await describeSceneWithVlm(bot, {
         question: meta?.message || '看看周围',
         targetPos,
-        outPath: path.join(PROJECT_ROOT, 'data', 'last_vision.png'),
+        outPath: path.join(DATA_DIR, 'last_vision.png'),
         snapshot: ctx.latestSnapshot,
       });
       if (vis.ok) {
@@ -3196,7 +3201,7 @@ function startBotSession() {
       if (!isSessionActive()) {
         return { ok: false, error: 'Bot 当前离线或正在休息中' };
       }
-      const outPath = path.join(PROJECT_ROOT, 'data', 'last_vision.png');
+      const outPath = path.join(DATA_DIR, 'last_vision.png');
       if (describe === false) {
         const ren = await renderFirstPersonPng(bot, { targetPos, outPath });
         if (ren.ok) lastVisionAt = new Date().toISOString();
@@ -3492,6 +3497,7 @@ function startBotSession() {
 
     if (sessionEnded || !isBotConnected()) return;
     millenaireBuilder = createMillenaireBuilder({
+      buildingsPath,
       bot,
       baseState,
       structuredMemory,
@@ -4370,7 +4376,30 @@ function readJsonBody(req) {
   });
 }
 
-// 启动本地控制面板通信桥（仅监听 127.0.0.1:8766）
+// Publish only after listen succeeds. A stale process must never unregister its successor.
+function updateBotPid(register) {
+  const file = path.join(DATA_DIR, 'running_pids.json');
+  let records = {};
+  try {
+    records = JSON.parse(fs.readFileSync(file, 'utf8').replace(/^\uFEFF/, ''));
+  } catch (err) {
+    if (err.code !== 'ENOENT') throw err;
+  }
+  if (register) {
+    records.bot = process.pid;
+    records.botPort = BOT_CONTROL_PORT;
+    records.botStarted = Date.now() - Math.round(process.uptime() * 1000);
+  } else {
+    if (records.bot !== process.pid) return;
+    delete records.bot;
+    delete records.botPort;
+    delete records.botStarted;
+  }
+  const temp = `${file}.${process.pid}.tmp`;
+  fs.writeFileSync(temp, JSON.stringify(records, null, 2));
+  fs.renameSync(temp, file);
+}
+
 function startBotControlServer() {
   const server = http.createServer(async (req, res) => {
     const urlPath = (req.url || '/').split('?')[0];
@@ -4397,7 +4426,7 @@ function startBotControlServer() {
       try {
         let blueprints = activeSessionApi ? activeSessionApi.getCatalog() : [];
         if (!blueprints.length) {
-          const fallbackBuilder = createMillenaireBuilder({ baseState, structuredMemory });
+          const fallbackBuilder = createMillenaireBuilder({ baseState, structuredMemory, buildingsPath });
           blueprints = fallbackBuilder.getCatalogSummaries();
         }
         res.writeHead(200);
@@ -4421,7 +4450,7 @@ function startBotControlServer() {
         };
         let preview = activeSessionApi ? await activeSessionApi.getPreviewBlocks(opts) : null;
         if (!preview) {
-          const fallbackBuilder = createMillenaireBuilder({ baseState, structuredMemory });
+          const fallbackBuilder = createMillenaireBuilder({ baseState, structuredMemory, buildingsPath });
           preview = await fallbackBuilder.getPreviewBlocks(opts);
         }
         res.writeHead(preview?.ok ? 200 : 400);
@@ -4638,9 +4667,21 @@ function startBotControlServer() {
   });
 
   server.on('error', (err) => {
-    console.warn(`[BotControl] 端口 ${BOT_CONTROL_PORT} 监听提示:`, err.message);
+    console.error(`[BotControl] 端口 ${BOT_CONTROL_PORT} 监听失败:`, err.message);
+    process.exit(1);
   });
   server.listen(BOT_CONTROL_PORT, '127.0.0.1', () => {
+    if (shuttingDown) return;
+    try {
+      updateBotPid(true);
+      process.once('exit', () => {
+        try { updateBotPid(false); } catch (err) { console.warn('[BotControl] PID cleanup:', err.message); }
+      });
+      startBotSession();
+    } catch (err) {
+      console.error('[BotControl] Startup failed:', err);
+      process.exit(1);
+    }
     console.log(`[BotControl] 本地控制桥已就绪: http://127.0.0.1:${BOT_CONTROL_PORT}`);
   });
   return server;
@@ -4676,5 +4717,3 @@ for (const sig of ['SIGINT', 'SIGTERM']) {
     forceExitTimer.unref?.();
   });
 }
-
-startBotSession();

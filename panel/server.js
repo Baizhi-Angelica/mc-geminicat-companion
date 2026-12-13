@@ -17,7 +17,12 @@ const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
 const PROJECT_ROOT = path.resolve(__dirname, '..');
 const COMPANION_ROOT = path.resolve(PROJECT_ROOT, '..');
-const ENV_PATH = path.join(PROJECT_ROOT, '.env');
+const ENV_PATH = path.resolve(PROJECT_ROOT, process.env.COMPANION_ENV_FILE || '.env');
+// A launcher can override file settings for a single isolated instance.
+const runtimeOverrides = Object.fromEntries([
+  'DATA_DIR', 'PAPER_DIR', 'PAPER_SERVER_DIR', 'MC_HOST', 'MC_PORT', 'MC_RCON_PORT',
+  'MC_RCON_PASS', 'PANEL_PORT', 'GATEKEEPER_HOST', 'GATEKEEPER_PORT', 'BOT_CONTROL_PORT',
+].filter(key => process.env[key]).map(key => [key, process.env[key]]));
 const PUBLIC_DIR = path.join(__dirname, 'public');
 
 function parseDotEnv(text) {
@@ -43,15 +48,15 @@ let cachedEnvMap = {};
 function loadFreshEnv(force = false) {
   if (!fs.existsSync(ENV_PATH)) {
     cachedEnvMtimeMs = -1;
-    cachedEnvMap = {};
-    return {};
+    cachedEnvMap = runtimeOverrides;
+    return cachedEnvMap;
   }
   try {
     const stat = fs.statSync(ENV_PATH);
     if (!force && stat.mtimeMs === cachedEnvMtimeMs) {
       return cachedEnvMap;
     }
-    const parsed = parseDotEnv(fs.readFileSync(ENV_PATH, 'utf-8'));
+    const parsed = { ...parseDotEnv(fs.readFileSync(ENV_PATH, 'utf-8')), ...runtimeOverrides };
     for (const [k, v] of Object.entries(parsed)) {
       process.env[k] = v;
     }
@@ -65,6 +70,12 @@ function loadFreshEnv(force = false) {
 
 loadFreshEnv();
 
+const DATA_DIR = path.resolve(PROJECT_ROOT, process.env.DATA_DIR || 'data');
+const paperOverride = process.env.PAPER_DIR || process.env.PAPER_SERVER_DIR;
+const PAPER_DIR = paperOverride
+  ? path.resolve(PROJECT_ROOT, paperOverride)
+  : [PROJECT_ROOT, COMPANION_ROOT].map(root => path.join(root, 'paper_server_1.21.11'))
+    .find(dir => fs.existsSync(path.join(dir, 'server.properties')));
 const PANEL_PORT = Number(process.env.PANEL_PORT || 8780);
 const BOT_CONTROL_URL = `http://127.0.0.1:${process.env.BOT_CONTROL_PORT || 8766}`;
 const GATEKEEPER_URL = `http://${process.env.GATEKEEPER_HOST || '127.0.0.1'}:${process.env.GATEKEEPER_PORT || 8765}`;
@@ -136,7 +147,7 @@ async function fetchJsonSafe(url, options = {}, timeoutMs = 1500) {
 function readJsonFileSafe(p, fallback) {
   try {
     if (!fs.existsSync(p)) return fallback;
-    return JSON.parse(fs.readFileSync(p, 'utf-8'));
+    return JSON.parse(fs.readFileSync(p, 'utf-8').replace(/^\uFEFF/, ''));
   } catch {
     return fallback;
   }
@@ -224,7 +235,7 @@ async function forwardBotPost(endpointPath, payload, timeoutMs = 15000) {
 }
 
 function readRecentLogs(limit = 22) {
-  const logPath = path.join(PROJECT_ROOT, 'data', 'bot.log');
+  const logPath = path.join(DATA_DIR, 'bot.log');
   try {
     if (!fs.existsSync(logPath)) return [];
     const stat = fs.statSync(logPath);
@@ -305,29 +316,24 @@ function runPsScriptDetached(scriptPath) {
 
 function readPaperRconConfig() {
   const cfg = { host: '127.0.0.1', port: 25575, password: 'mc_local_stop_2026' };
-  const candidates = [
-    path.join(PROJECT_ROOT, 'paper_server_1.21.11', 'server.properties'),
-    path.join(COMPANION_ROOT, 'paper_server_1.21.11', 'server.properties'),
-  ];
-  for (const propPath of candidates) {
-    if (!fs.existsSync(propPath)) continue;
-    try {
-      const text = fs.readFileSync(propPath, 'utf-8');
-      for (const rawLine of text.split(/\r?\n/)) {
-        const line = rawLine.trim();
-        if (line.startsWith('rcon.port=')) {
-          const n = Number(line.slice('rcon.port='.length).trim());
-          if (Number.isInteger(n) && n > 0 && n <= 65535) cfg.port = n;
-        } else if (line.startsWith('rcon.password=')) {
-          const pw = line.slice('rcon.password='.length).trim();
-          if (pw) cfg.password = pw;
-        }
-      }
-      break;
-    } catch {
-      // fallback to defaults
+  const propPath = PAPER_DIR && path.join(PAPER_DIR, 'server.properties');
+  let paperPort = 25565;
+  if (propPath && fs.existsSync(propPath)) {
+    for (const rawLine of fs.readFileSync(propPath, 'utf-8').split(/\r?\n/)) {
+      const line = rawLine.trim();
+      if (line.startsWith('server-port=')) paperPort = Number(line.slice('server-port='.length));
+      if (line.startsWith('rcon.port=')) cfg.port = Number(line.slice('rcon.port='.length));
+      if (line.startsWith('rcon.password=')) cfg.password = line.slice('rcon.password='.length).trim();
     }
+  } else if (paperOverride && !process.env.MC_RCON_PORT) {
+    throw new Error('No RCON port configured for PAPER_DIR');
   }
+  if (paperPort !== Number(process.env.MC_PORT || 25565) && !process.env.MC_RCON_PORT) {
+    throw new Error('MC_PORT does not match the selected Paper server.properties');
+  }
+  if (process.env.MC_RCON_PORT) cfg.port = Number(process.env.MC_RCON_PORT);
+  if (process.env.MC_RCON_PASS) cfg.password = process.env.MC_RCON_PASS;
+  if (!Number.isInteger(cfg.port) || cfg.port < 1 || cfg.port > 65535) throw new Error('Invalid RCON port');
   return cfg;
 }
 
@@ -473,13 +479,21 @@ function runStopPsScriptAwait(scriptPath, timeoutMs = 20000) {
 }
 
 async function stopStackSafely() {
-  const rconCfg = readPaperRconConfig();
-  const rconRes = await sendPaperRconShutdown(rconCfg);
-
   // 清理 running_pids.json 中记录的 Bot / Gatekeeper / Paper 进程
   const killedPids = [];
-  const pidFile = path.join(PROJECT_ROOT, 'data', 'running_pids.json');
+  const pidFile = path.join(DATA_DIR, 'running_pids.json');
   const pidsData = readJsonFileSafe(pidFile, null);
+  const ports = {
+    bot: Number(process.env.BOT_CONTROL_PORT || 8766),
+    gatekeeper: Number(process.env.GATEKEEPER_PORT || 8765),
+    paper: Number(process.env.MC_PORT || 25565),
+  };
+  for (const [name, port] of Object.entries(ports)) {
+    const recorded = pidsData?.[`${name}Port`];
+    if (recorded && recorded !== port) throw new Error(`DATA_DIR belongs to a different ${name} port`);
+  }
+  const rconCfg = readPaperRconConfig();
+  const rconRes = await sendPaperRconShutdown(rconCfg);
   if (pidsData && typeof pidsData === 'object') {
     for (const key of ['bot', 'gatekeeper']) {
       if (pidsData[key]) {
@@ -763,6 +777,7 @@ const server = http.createServer(async (req, res) => {
 
   if (req.method === 'GET' && urlPath === '/api/skin.png') {
     const skinPath = [
+      path.join(PROJECT_ROOT, 'skins', 'gemini_mc_skin_slim.png'),
       path.join(COMPANION_ROOT, 'skins', 'gemini_mc_skin_slim.png'),
       path.join(PROJECT_ROOT, 'assets', 'skins', 'gemini_mc_skin_slim.png'),
     ].find((p) => fs.existsSync(p));
@@ -777,6 +792,7 @@ const server = http.createServer(async (req, res) => {
 
   if (req.method === 'GET' && urlPath === '/api/skin_preview.png') {
     const prevPath = [
+      path.join(PROJECT_ROOT, 'skins', 'gemini_mc_skin_preview.png'),
       path.join(COMPANION_ROOT, 'skins', 'gemini_mc_skin_preview.png'),
       path.join(PROJECT_ROOT, 'assets', 'skins', 'gemini_mc_skin_preview.png'),
     ].find((p) => fs.existsSync(p));
@@ -820,7 +836,7 @@ const server = http.createServer(async (req, res) => {
   }
 
   if (req.method === 'GET' && urlPath === '/api/last_vision.png') {
-    const visionPath = path.join(PROJECT_ROOT, 'data', 'last_vision.png');
+    const visionPath = path.join(DATA_DIR, 'last_vision.png');
     if (fs.existsSync(visionPath)) {
       streamFileSafe(res, visionPath, { 'Content-Type': 'image/png', 'Cache-Control': 'no-cache' });
       return;
@@ -835,7 +851,7 @@ const server = http.createServer(async (req, res) => {
   if (req.method === 'GET' && urlPath === '/api/dashboard') {
     const env = loadFreshEnv();
     const [paperUp, gkHealth, botState] = await Promise.all([
-      checkTcpPort('127.0.0.1', Number(env.MC_PORT || 25565)),
+      checkTcpPort(env.MC_HOST || '127.0.0.1', Number(env.MC_PORT || 25565)),
       fetchJsonSafe(`${GATEKEEPER_URL}/health`, {}, 1000),
       fetchJsonSafe(`${BOT_CONTROL_URL}/state`, {}, 1000),
     ]);
@@ -845,14 +861,14 @@ const server = http.createServer(async (req, res) => {
 
     let effectiveBotState = botState;
     if (!effectiveBotState) {
-      const offlineBase = readJsonFileSafe(path.join(PROJECT_ROOT, 'data', 'base_state.json'), {
+      const offlineBase = readJsonFileSafe(path.join(DATA_DIR, 'base_state.json'), {
         home: null,
         sharedChests: [],
         introducedTips: [],
         ironKitUnlocked: false,
       });
-      const offlineMemories = readJsonFileSafe(path.join(PROJECT_ROOT, 'data', 'memory.json'), []);
-      const offlineStructured = readJsonFileSafe(path.join(PROJECT_ROOT, 'data', 'structured_memory.json'), {
+      const offlineMemories = readJsonFileSafe(path.join(DATA_DIR, 'memory.json'), []);
+      const offlineStructured = readJsonFileSafe(path.join(DATA_DIR, 'structured_memory.json'), {
         landmarks: [],
         episodes: offlineMemories.slice(-20).map((m) => ({
           ts: m.ts || null,
@@ -868,11 +884,11 @@ const server = http.createServer(async (req, res) => {
           reason: '离线待机',
         },
       });
-      const offlineVillage = readJsonFileSafe(path.join(PROJECT_ROOT, 'data', 'village_buildings.json'), {
+      const offlineVillage = readJsonFileSafe(path.join(DATA_DIR, 'village_buildings.json'), {
         buildings: [],
         activeJob: null,
       });
-      const visionPath = path.join(PROJECT_ROOT, 'data', 'last_vision.png');
+      const visionPath = path.join(DATA_DIR, 'last_vision.png');
       let offlineVisionAt = null;
       try {
         if (fs.existsSync(visionPath)) {

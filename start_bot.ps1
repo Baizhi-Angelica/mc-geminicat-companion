@@ -1,8 +1,15 @@
 #Requires -Version 5.1
-$ErrorActionPreference = "Stop"
-[Console]::OutputEncoding = [System.Text.UTF8Encoding]::new()
+param([switch]$Background)
+. (Join-Path $PSScriptRoot 'start_all.ps1')
+Initialize-CompanionRuntime
 $env:PATH = "$env:LOCALAPPDATA\agy\bin;$env:APPDATA\npm;$env:PATH"
 $botDir = Join-Path $PSScriptRoot "bot"
-Set-Location $botDir
-Write-Host "=== Starting MC Gemini Companion Bot ===" -ForegroundColor Cyan
-node src/index.js
+$entry = Join-Path $botDir 'src\index.js'
+Write-Host "Starting Bot (control port $env:BOT_CONTROL_PORT)"
+if ($Background) {
+    Start-Process node -WorkingDirectory $botDir -ArgumentList ('"{0}"' -f $entry) -WindowStyle Hidden -PassThru
+} else {
+    Set-Location -LiteralPath $botDir
+    & node $entry
+    exit $LASTEXITCODE
+}
