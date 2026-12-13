@@ -118,33 +118,58 @@ async def lifespan(app: FastAPI):
         mediapipe_version = getattr(mp, "__version__", "unknown")
         decision_mod = mp_decision
         resolved_model_path = _resolve_model_path(MODEL_PATH)
+        local_maker = None
         if os.path.exists(resolved_model_path):
             t0 = time.perf_counter()
-            maker = mp_decision.DecisionMaker.create_from_model_path(resolved_model_path)
-            wake_question = mp_decision.BooleanQuestion(
+            local_maker = mp_decision.DecisionMaker.create_from_model_path(resolved_model_path)
+            local_wake_question = mp_decision.BooleanQuestion(
                 condition=WAKE_CONDITION,
                 threshold=0.5,
                 positive_examples=WAKE_POSITIVE_EXAMPLES,
                 negative_examples=WAKE_NEGATIVE_EXAMPLES,
             )
-            intent_question = mp_decision.ChoiceQuestion(
+            local_intent_question = mp_decision.ChoiceQuestion(
                 criteria=INTENT_CRITERIA,
                 examples=INTENT_EXAMPLES,
                 temperature=0.05,
             )
-            maker.prewarm_boolean(wake_question)
-            maker.prewarm_choice(intent_question)
+            local_maker.prewarm_boolean(local_wake_question)
+            local_maker.prewarm_choice(local_intent_question)
+            with _maker_lock:
+                maker = local_maker
+                wake_question = local_wake_question
+                intent_question = local_intent_question
+                init_error = None
+            local_maker = None
             elapsed_ms = (time.perf_counter() - t0) * 1000.0
             print(
                 f"[Gatekeeper] MediaPipe {mediapipe_version} DecisionMaker 已加载并预热 "
                 f"({elapsed_ms:.0f}ms): {resolved_model_path}"
             )
         else:
-            init_error = f"Model file not found: {resolved_model_path}"
+            with _maker_lock:
+                maker = None
+                wake_question = None
+                intent_question = None
+                init_error = f"Model file not found: {resolved_model_path}"
             print(f"[Gatekeeper] 警告: 未找到模型文件 {resolved_model_path}，当前运行在降级规则模式")
     except Exception as e:
-        init_error = str(e)
-        print(f"[Gatekeeper] MediaPipe 初始化失败，回退规则模式: {e}")
+        if "local_maker" in locals() and local_maker is not None:
+            try:
+                local_maker.close()
+            except Exception:
+                pass
+        with _maker_lock:
+            if maker is not None:
+                try:
+                    maker.close()
+                except Exception:
+                    pass
+                maker = None
+            wake_question = None
+            intent_question = None
+            init_error = str(e)
+        print(f"[Gatekeeper] MediaPipe 初始化/预热失败，回退规则模式: {e}")
     yield
     with _maker_lock:
         if maker is not None:
@@ -174,13 +199,17 @@ class ThreatRequest(BaseModel):
 
 @app.get("/health")
 def health():
+    with _maker_lock:
+        loaded = maker is not None and wake_question is not None and intent_question is not None
+        err = init_error
     return {
-        "ok": True,
-        "model_loaded": maker is not None,
-        "fallback": maker is None,
+        "ok": loaded,
+        "status": "healthy" if loaded else "degraded",
+        "model_loaded": loaded,
+        "fallback": not loaded,
         "mediapipe_version": mediapipe_version,
         "model_path": resolved_model_path,
-        "error": init_error,
+        "error": err,
     }
 
 

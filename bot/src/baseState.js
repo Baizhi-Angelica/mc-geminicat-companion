@@ -225,9 +225,116 @@ function shallowEqualCounts(a, b) {
   return true;
 }
 
+function writeFileAtomicSync(filePath, content) {
+  const dir = path.dirname(filePath);
+  fs.mkdirSync(dir, { recursive: true });
+  const tmpPath = path.join(
+    dir,
+    `.${path.basename(filePath)}.tmp.${process.pid}.${Date.now()}.${Math.random().toString(36).slice(2, 6)}`
+  );
+  try {
+    fs.writeFileSync(tmpPath, content, 'utf-8');
+    fs.renameSync(tmpPath, filePath);
+  } catch (err) {
+    try {
+      if (fs.existsSync(tmpPath)) fs.unlinkSync(tmpPath);
+    } catch {
+      // ignore temp cleanup error
+    }
+    throw err;
+  }
+}
+
+function roundPos(pos) {
+  if (!pos || typeof pos !== 'object') return null;
+  const x = Number(pos.x);
+  const y = Number(pos.y);
+  const z = Number(pos.z);
+  if (!Number.isFinite(x) || !Number.isFinite(y) || !Number.isFinite(z)) return null;
+  return { x: Math.round(x), y: Math.round(y), z: Math.round(z) };
+}
+
+function samePos(a, b) {
+  return Boolean(a && b && a.x === b.x && a.y === b.y && a.z === b.z);
+}
+
+function comparePos(a, b) {
+  if (a.x !== b.x) return a.x - b.x;
+  if (a.z !== b.z) return a.z - b.z;
+  return a.y - b.y;
+}
+
+function posKey(p) {
+  return `${p.x},${p.y},${p.z}`;
+}
+
+function computePartnerFromFacingType(pos, facing, chestType) {
+  const f = String(facing || '').trim().toLowerCase();
+  const t = String(chestType || '').trim().toLowerCase();
+  if (t !== 'left' && t !== 'right') return null;
+  if (f === 'north') return { x: pos.x + (t === 'right' ? 1 : -1), y: pos.y, z: pos.z };
+  if (f === 'south') return { x: pos.x + (t === 'right' ? -1 : 1), y: pos.y, z: pos.z };
+  if (f === 'west') return { x: pos.x, y: pos.y, z: pos.z + (t === 'right' ? 1 : -1) };
+  if (f === 'east') return { x: pos.x, y: pos.y, z: pos.z + (t === 'right' ? -1 : 1) };
+  return null;
+}
+
+export function normalizeChestPair(pos, opts = {}) {
+  const base = roundPos(pos);
+  if (!base) return null;
+  const facing = opts?.facing ? String(opts.facing).trim().toLowerCase() : null;
+  const chestType = String(opts?.type || opts?.chestType || '').trim().toLowerCase() || null;
+  const explicitPartner = roundPos(opts?.secondPos || opts?.otherPos || opts?.pairPos || null);
+  const derivedPartner = !explicitPartner && facing && (chestType === 'left' || chestType === 'right')
+    ? computePartnerFromFacingType(base, facing, chestType)
+    : null;
+  const partner = explicitPartner || derivedPartner;
+  const isDouble = Boolean(
+    partner ||
+    opts?.isDouble ||
+    opts?.kind === 'double_chest' ||
+    chestType === 'left' ||
+    chestType === 'right'
+  );
+  const kind = opts?.kind || (isDouble ? 'double_chest' : null);
+
+  if (partner && !samePos(base, partner)) {
+    const [primary, secondary] = comparePos(base, partner) <= 0 ? [base, partner] : [partner, base];
+    return {
+      primary,
+      secondary,
+      isDouble: true,
+      kind: kind || 'double_chest',
+      facing,
+      chestType,
+      pairKey: `${posKey(primary)}|${posKey(secondary)}`,
+    };
+  }
+
+  return {
+    primary: base,
+    secondary: null,
+    isDouble,
+    kind,
+    facing,
+    chestType,
+    pairKey: posKey(base),
+  };
+}
+
+function parseTimestampMs(ts) {
+  if (!ts) return 0;
+  const ms = Date.parse(ts);
+  return Number.isFinite(ms) ? ms : 0;
+}
+
+function isProtectedFromEviction(chest) {
+  return Boolean(chest && (chest.category != null || (chest.label && String(chest.label).trim()) || (chest.name && String(chest.name).trim())));
+}
+
 const DEFAULT_STATE = {
   home: null, // { x, y, z, setAt }
-  sharedChests: [], // [{ x, y, z, lastSeenAt, category?, autoCategory?, items: { oak_log: 32, ... } }]
+  sharedChests: [], // [{ x, y, z, secondary?, pairKey?, isDouble?, facing?, discoveredAt, lastDiscoveredAt, contentSyncedAt, lastSyncedAt, lastSeenAt, category?, autoCategory?, items: { oak_log: 32, ... } }]
   introducedTips: [], // ['bundle', 'shield', ...]
   offlineAccomplishments: [], // ['砍树并存箱子', ...]
   ironKitUnlocked: false,
@@ -237,16 +344,22 @@ const DEFAULT_STATE = {
 export class BaseStateManager {
   constructor(filePath) {
     this.filePath = filePath;
+    this.storeCorrupt = false;
     fs.mkdirSync(path.dirname(filePath), { recursive: true });
     this.state = this._load();
   }
 
   _load() {
     if (!fs.existsSync(this.filePath)) {
+      this.storeCorrupt = false;
       return structuredClone(DEFAULT_STATE);
     }
     try {
       const parsed = JSON.parse(fs.readFileSync(this.filePath, 'utf-8'));
+      if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+        throw new Error('base_state.json root is not a JSON object');
+      }
+      this.storeCorrupt = false;
       return {
         ...structuredClone(DEFAULT_STATE),
         ...parsed,
@@ -256,16 +369,24 @@ export class BaseStateManager {
         ironKitUnlocked: Boolean(parsed.ironKitUnlocked),
         ironKitUnlockedAt: parsed.ironKitUnlockedAt ?? null,
       };
-    } catch {
+    } catch (err) {
+      this.storeCorrupt = true;
+      console.error('[BaseState] base_state.json 损坏，已进入只读保护模式（不覆盖原文件）:', err.message);
       return structuredClone(DEFAULT_STATE);
     }
   }
 
   _save() {
+    if (this.storeCorrupt) {
+      console.error('[BaseState] 拒绝覆盖已损坏的 base_state.json（只读保护模式）');
+      return false;
+    }
     try {
-      fs.writeFileSync(this.filePath, JSON.stringify(this.state, null, 2), 'utf-8');
+      writeFileAtomicSync(this.filePath, JSON.stringify(this.state, null, 2));
+      return true;
     } catch (err) {
-      console.warn('[BaseState] 保存失败:', err.message);
+      console.error('[BaseState] 保存 base_state.json 失败:', err.message);
+      return false;
     }
   }
 
@@ -284,51 +405,197 @@ export class BaseStateManager {
     this._save();
   }
 
-  _findChestRecord(pos, { isDouble = false, kind = null } = {}) {
-    if (!pos) return null;
-    const x = Math.round(pos.x);
-    const y = Math.round(pos.y);
-    const z = Math.round(pos.z);
-    const exact = this.state.sharedChests.find((c) => c.x === x && c.y === y && c.z === z);
-    if (exact) return exact;
-    const allowAdjacent = Boolean(isDouble || kind === 'double_chest');
-    return (
-      this.state.sharedChests.find(
-        (c) =>
-          c.y === y &&
-          Math.abs(c.x - x) + Math.abs(c.z - z) === 1 &&
-          (allowAdjacent || c.isDouble || c.kind === 'double_chest')
-      ) || null
+  _chestMatchesPos(chest, pos) {
+    if (!chest || !pos) return false;
+    if (chest.x === pos.x && chest.y === pos.y && chest.z === pos.z) return true;
+    if (chest.secondary && chest.secondary.x === pos.x && chest.secondary.y === pos.y && chest.secondary.z === pos.z) {
+      return true;
+    }
+    return false;
+  }
+
+  _findChestRecord(pos, opts = {}) {
+    const norm = normalizeChestPair(pos, opts);
+    if (!norm) return null;
+
+    // 1. Exact match on primary or secondary coordinate (or pairKey)
+    const exact = this.state.sharedChests.find(
+      (c) =>
+        (norm.pairKey && c.pairKey && c.pairKey === norm.pairKey) ||
+        this._chestMatchesPos(c, norm.primary) ||
+        (norm.secondary && this._chestMatchesPos(c, norm.secondary))
     );
+    if (exact) return exact;
+
+    // 2. Adjacent double-chest pairing (never pair barrels or explicit single chests or mismatched facings)
+    if (norm.kind === 'barrel' || norm.chestType === 'single') return null;
+    const allowAdjacent = Boolean(norm.isDouble || norm.kind === 'double_chest');
+    return (
+      this.state.sharedChests.find((c) => {
+        if (!c || c.kind === 'barrel') return false;
+        if (norm.facing && c.facing && norm.facing !== c.facing) return false;
+        const adjacent =
+          c.y === norm.primary.y &&
+          Math.abs(c.x - norm.primary.x) + Math.abs(c.z - norm.primary.z) === 1;
+        if (!adjacent) return false;
+        return Boolean(
+          allowAdjacent ||
+          c.isDouble ||
+          c.kind === 'double_chest' ||
+          (norm.facing && c.facing && norm.facing === c.facing)
+        );
+      }) || null
+    );
+  }
+
+  _mergeDuplicateChestHalves(target, norm) {
+    if (!target || !norm?.secondary) return false;
+    const beforeLen = this.state.sharedChests.length;
+    const kept = [];
+    for (const c of this.state.sharedChests) {
+      if (c === target) {
+        kept.push(c);
+        continue;
+      }
+      const isDuplicateHalf =
+        this._chestMatchesPos(c, norm.primary) || this._chestMatchesPos(c, norm.secondary);
+      if (isDuplicateHalf) {
+        // Preserve manual category/label and fresher sync metadata from the merged duplicate half
+        if (!target.category && c.category) target.category = c.category;
+        if (!target.label && c.label) target.label = c.label;
+        if (!target.name && c.name) target.name = c.name;
+        const cSync = parseTimestampMs(c.contentSyncedAt || c.lastSyncedAt);
+        const tSync = parseTimestampMs(target.contentSyncedAt || target.lastSyncedAt);
+        if (cSync > tSync && c.items && typeof c.items === 'object') {
+          target.items = c.items;
+          target.autoCategory = c.autoCategory ?? inferChestCategory(c.items);
+          target.contentSyncedAt = c.contentSyncedAt || c.lastSyncedAt;
+          target.lastSyncedAt = target.contentSyncedAt;
+          target.lastSeenAt = target.contentSyncedAt;
+        }
+        continue;
+      }
+      kept.push(c);
+    }
+    if (kept.length !== beforeLen) {
+      this.state.sharedChests = kept;
+      return true;
+    }
+    return false;
+  }
+
+  _enforceChestCap(maxChests = 20) {
+    while (this.state.sharedChests.length > maxChests) {
+      // Prefer evicting oldest auto-discovered (non-tagged, non-named) chests first
+      let evictIdx = -1;
+      let oldestTs = Infinity;
+      for (let i = 0; i < this.state.sharedChests.length; i++) {
+        const c = this.state.sharedChests[i];
+        if (isProtectedFromEviction(c)) continue;
+        const ts = parseTimestampMs(c.lastDiscoveredAt || c.discoveredAt || c.contentSyncedAt || c.lastSeenAt);
+        if (ts < oldestTs) {
+          oldestTs = ts;
+          evictIdx = i;
+        }
+      }
+      if (evictIdx < 0) {
+        // All chests are manually tagged/named; evict the oldest among them
+        for (let i = 0; i < this.state.sharedChests.length; i++) {
+          const c = this.state.sharedChests[i];
+          const ts = parseTimestampMs(c.lastDiscoveredAt || c.discoveredAt || c.contentSyncedAt || c.lastSeenAt);
+          if (ts < oldestTs) {
+            oldestTs = ts;
+            evictIdx = i;
+          }
+        }
+      }
+      this.state.sharedChests.splice(evictIdx >= 0 ? evictIdx : 0, 1);
+    }
+  }
+
+  /** 仅登记/刷新共享箱子坐标发现时间（绝不重置 90s 内容同步过期时钟） */
+  registerSharedChest(pos, opts = {}) {
+    return this.upsertSharedChest(pos, null, opts);
+  }
+
+  /** 15s 坐标扫描轻量刷新（不重置内容同步时间） */
+  touchSharedChestDiscovery(pos, opts = {}) {
+    return this.upsertSharedChest(pos, null, opts);
   }
 
   /** 注册或更新一个玩家放置的共享箱子/木桶坐标与内容摘要（内容无变化时跳过磁盘写入避免 15s 同步 I/O 风暴） */
   upsertSharedChest(pos, itemsSummary = null, opts = {}) {
-    if (!pos) return false;
-    const x = Math.round(pos.x);
-    const y = Math.round(pos.y);
-    const z = Math.round(pos.z);
-    const isDouble = Boolean(opts?.isDouble || opts?.kind === 'double_chest');
-    const kind = opts?.kind || (isDouble ? 'double_chest' : null);
+    const norm = normalizeChestPair(pos, opts);
+    if (!norm) return false;
+    const nowIso = new Date().toISOString();
+    const hasContentSync = Boolean(itemsSummary && typeof itemsSummary === 'object');
 
-    const existing = this._findChestRecord({ x, y, z }, { isDouble, kind });
+    const existing = this._findChestRecord(pos, opts);
 
     if (existing) {
-      existing.lastSeenAt = new Date().toISOString();
+      existing.lastDiscoveredAt = nowIso;
+      if (!existing.discoveredAt) existing.discoveredAt = nowIso;
+
       let metaChanged = false;
-      if (isDouble && !existing.isDouble) {
+      if (norm.isDouble && !existing.isDouble) {
         existing.isDouble = true;
         metaChanged = true;
       }
-      if (kind && existing.kind !== kind) {
-        existing.kind = kind;
+      if (norm.kind && existing.kind !== norm.kind) {
+        existing.kind = norm.kind;
         metaChanged = true;
       }
-      if (itemsSummary && typeof itemsSummary === 'object') {
+      if (norm.facing && existing.facing !== norm.facing) {
+        existing.facing = norm.facing;
+        metaChanged = true;
+      }
+      if (opts?.label && existing.label !== opts.label) {
+        existing.label = String(opts.label).trim();
+        metaChanged = true;
+      }
+
+      // Canonicalize double-chest primary/secondary coordinates and merge duplicate half if present
+      let pairedNorm = norm;
+      if (!pairedNorm.secondary && (norm.isDouble || existing.isDouble)) {
+        const curPrimary = { x: existing.x, y: existing.y, z: existing.z };
+        if (!samePos(curPrimary, norm.primary) && Math.abs(curPrimary.x - norm.primary.x) + Math.abs(curPrimary.z - norm.primary.z) === 1 && curPrimary.y === norm.primary.y) {
+          pairedNorm = normalizeChestPair(curPrimary, { ...opts, secondPos: norm.primary, isDouble: true });
+        }
+      }
+      if (pairedNorm?.secondary) {
+        if (
+          existing.x !== pairedNorm.primary.x ||
+          existing.y !== pairedNorm.primary.y ||
+          existing.z !== pairedNorm.primary.z ||
+          !samePos(existing.secondary, pairedNorm.secondary) ||
+          existing.pairKey !== pairedNorm.pairKey
+        ) {
+          existing.x = pairedNorm.primary.x;
+          existing.y = pairedNorm.primary.y;
+          existing.z = pairedNorm.primary.z;
+          existing.secondary = { ...pairedNorm.secondary };
+          existing.pairKey = pairedNorm.pairKey;
+          existing.isDouble = true;
+          existing.kind = existing.kind || 'double_chest';
+          metaChanged = true;
+        }
+        if (this._mergeDuplicateChestHalves(existing, pairedNorm)) {
+          metaChanged = true;
+        }
+      }
+
+      if (hasContentSync) {
         const nextAuto = inferChestCategory(itemsSummary);
-        const changed = metaChanged || !shallowEqualCounts(existing.items, itemsSummary) || existing.autoCategory !== nextAuto;
+        const changed =
+          metaChanged ||
+          !shallowEqualCounts(existing.items, itemsSummary) ||
+          existing.autoCategory !== nextAuto ||
+          !existing.contentSyncedAt;
         existing.items = itemsSummary;
         existing.autoCategory = nextAuto;
+        existing.contentSyncedAt = nowIso;
+        existing.lastSyncedAt = nowIso;
+        existing.lastSeenAt = nowIso;
         if (changed) {
           this._save();
         }
@@ -338,23 +605,56 @@ export class BaseStateManager {
       return false; // not brand new
     }
 
-    const initialItems = itemsSummary && typeof itemsSummary === 'object' ? itemsSummary : {};
+    const initialItems = hasContentSync ? itemsSummary : {};
     this.state.sharedChests.push({
-      x,
-      y,
-      z,
-      ...(kind ? { kind } : {}),
-      ...(isDouble ? { isDouble: true } : {}),
-      lastSeenAt: new Date().toISOString(),
+      x: norm.primary.x,
+      y: norm.primary.y,
+      z: norm.primary.z,
+      ...(norm.secondary ? { secondary: { ...norm.secondary } } : {}),
+      pairKey: norm.pairKey,
+      ...(norm.kind ? { kind: norm.kind } : {}),
+      ...(norm.isDouble ? { isDouble: true } : {}),
+      ...(norm.facing ? { facing: norm.facing } : {}),
+      ...(opts?.label ? { label: String(opts.label).trim() } : {}),
+      discoveredAt: nowIso,
+      lastDiscoveredAt: nowIso,
+      contentSyncedAt: hasContentSync ? nowIso : null,
+      lastSyncedAt: hasContentSync ? nowIso : null,
+      lastSeenAt: hasContentSync ? nowIso : null,
       category: null,
       autoCategory: inferChestCategory(initialItems),
       items: initialItems,
     });
-    if (this.state.sharedChests.length > 20) {
-      this.state.sharedChests = this.state.sharedChests.slice(-20);
-    }
+    this._enforceChestCap(20);
     this._save();
     return true; // newly discovered shared chest
+  }
+
+  /**
+   * 公平挑选一个最久未同步内容的共享箱子（按 contentSyncedAt / lastSyncedAt 排序，空箱同步后也会正常轮转等待 90s）
+   */
+  pickStaleSharedChest({ botPos = null, maxDistance = 5.0, staleThresholdMs = 90000, now = Date.now() } = {}) {
+    let best = null;
+    let bestSyncMs = Infinity;
+
+    for (const c of this.state.sharedChests) {
+      if (!c) continue;
+      if (botPos) {
+        const d1 = Math.hypot((c.x - botPos.x), (c.y - botPos.y), (c.z - botPos.z));
+        const d2 = c.secondary
+          ? Math.hypot((c.secondary.x - botPos.x), (c.secondary.y - botPos.y), (c.secondary.z - botPos.z))
+          : Infinity;
+        if (Math.min(d1, d2) > maxDistance) continue;
+      }
+      const syncMs = parseTimestampMs(c.contentSyncedAt || c.lastSyncedAt || c.lastSeenAt);
+      const isStale = syncMs === 0 || now - syncMs > staleThresholdMs;
+      if (!isStale) continue;
+      if (syncMs < bestSyncMs) {
+        bestSyncMs = syncMs;
+        best = c;
+      }
+    }
+    return best;
   }
 
   /** 手动设置/清除某个共享箱子的分类标签（如 ores / wood / crops / books_gear / blocks / misc） */
@@ -368,7 +668,7 @@ export class BaseStateManager {
     if (!rec) return null;
     const normalized = normalizeChestCategory(rawCategory);
     rec.category = normalized;
-    rec.lastSeenAt = new Date().toISOString();
+    rec.lastDiscoveredAt = new Date().toISOString();
     this._save();
     return rec;
   }
@@ -392,10 +692,19 @@ export class BaseStateManager {
     return this.state.sharedChests;
   }
 
-  /** 汇总所有已知共享箱子的库存（供慢规划层与新道具合成判断） */
+  /** 汇总所有已知共享箱子的库存（按规范化 pairKey 去重，绝不将双箱两半重复计数） */
   getAggregatedChestItems() {
     const agg = {};
+    const seenKeys = new Set();
     for (const chest of this.state.sharedChests) {
+      if (!chest) continue;
+      const key =
+        chest.pairKey ||
+        (chest.secondary
+          ? normalizeChestPair(chest, { secondPos: chest.secondary, isDouble: true })?.pairKey
+          : posKey(chest));
+      if (key && seenKeys.has(key)) continue;
+      if (key) seenKeys.add(key);
       for (const [name, count] of Object.entries(chest.items || {})) {
         agg[name] = (agg[name] || 0) + Number(count || 0);
       }

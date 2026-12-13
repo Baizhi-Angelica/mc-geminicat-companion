@@ -63,8 +63,9 @@ export function createRestCycleManager({
   }
 
   function getRemainingRestMs(now = nowFn()) {
-    if (!resting) return 0;
-    return Math.max(0, restUntil - now);
+    if (resting) return Math.max(0, restUntil - now);
+    if (restTransitioning) return Math.max(0, restDurationMs);
+    return 0;
   }
 
   function getWorkedMs(now = nowFn()) {
@@ -100,8 +101,16 @@ export function createRestCycleManager({
     restTransitioning = false;
   }
 
-  /** 正式进入 10 分钟离线休息态，返回 restUntil 时间戳 */
+  /** 正式进入 10 分钟离线休息态，返回 restUntil 时间戳（幂等：若已在休息中则保留原倒计时） */
   function enterRest(now = nowFn()) {
+    if (resting && now < restUntil) {
+      restTransitioning = false;
+      return {
+        restStartedAt,
+        restUntil,
+        restDurationMs: Math.max(0, restUntil - now),
+      };
+    }
     resting = true;
     restTransitioning = false;
     restStartedAt = now;

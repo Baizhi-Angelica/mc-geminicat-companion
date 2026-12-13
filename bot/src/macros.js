@@ -1807,8 +1807,11 @@ export async function mineMacro(bot, { target = 'log', count = 4, maxDistance, o
 
       inDigPhase = true;
       await equipBestToolForBlock(bot, fresh);
+      checkAborted(signal);
       await bot.lookAt(pos.offset(0.5, 0.5, 0.5), true);
-      await sleep(80);
+      checkAborted(signal);
+      await sleepWithAbort(80, signal);
+      checkAborted(signal);
       const minedLogName = fresh.name;
       let lowestLogPos = pos;
       await bot.dig(fresh, true);
@@ -1842,7 +1845,9 @@ export async function mineMacro(bot, { target = 'log', count = 4, maxDistance, o
             continue;
           }
           await equipBestToolForBlock(bot, upBlock);
+          checkAborted(signal);
           await bot.lookAt(upPos.offset(0.5, 0.5, 0.5), true);
+          checkAborted(signal);
           await bot.dig(upBlock, true);
           if (dy === -1 && upPos.y < lowestLogPos.y) {
             lowestLogPos = upPos;
@@ -1883,7 +1888,9 @@ export async function mineMacro(bot, { target = 'log', count = 4, maxDistance, o
                 }
 
                 await equipBestToolForBlock(bot, nb);
+                checkAborted(signal);
                 await bot.lookAt(np.offset(0.5, 0.5, 0.5), true);
+                checkAborted(signal);
                 await bot.dig(nb, true);
                 mined += 1;
                 veinQueue.push(np);
@@ -2389,7 +2396,9 @@ export async function withdrawMacro(bot, { item, count = 1, maxCap = 512, radius
           console.log(`[Macro:withdraw] 从共享箱子借取 ${c.name} x${take}`);
         }
       }
-      baseState?.upsertSharedChest(chestBlock.position, summarizeContainer(container));
+      if (isSharedChestsEnabled(baseState)) {
+        baseState?.upsertSharedChest(chestBlock.position, summarizeContainer(container));
+      }
     } catch (err) {
       if (err?.name === 'AbortError' || signal?.aborted) throw err;
       console.log('[Macro:withdraw] 取物跳过:', err.message);
@@ -2415,8 +2424,20 @@ export async function withdrawMacro(bot, { item, count = 1, maxCap = 512, radius
   };
 }
 
+function isSharedChestsEnabled(baseState) {
+  if (typeof baseState?.isSharedChestsEnabled === 'function') {
+    if (baseState.isSharedChestsEnabled() === false) return false;
+  }
+  const envVal = String(process.env.SHARED_CHESTS_ENABLED ?? '').trim().toLowerCase();
+  if (envVal === 'false' || envVal === '0' || envVal === 'off' || envVal === 'no') {
+    return false;
+  }
+  return true;
+}
+
 /** 若背包缺少合成材料，自动去附近共享箱子借取缺失的原料 */
 async function pullMissingIngredientsFromChests(bot, itemName, qty, baseState, signal) {
+  if (!isSharedChestsEnabled(baseState)) return;
   const recipeNeeds = SHARED_CHEST_RECIPE_NEEDS[itemName];
   if (!recipeNeeds) return;
 
@@ -2481,11 +2502,13 @@ export async function craftMacro(bot, { item, count = 1, baseState, signal } = {
   const qty = Math.max(1, Math.min(32, Number(count) || 1));
 
   // 先检查是否需要从共享箱子借取缺失原料（如皮革/线/铁锭/铜锭/圆石）
-  try {
-    await pullMissingIngredientsFromChests(bot, itemName, qty, baseState, signal);
-  } catch (err) {
-    if (err?.name === 'AbortError' || signal?.aborted) throw err;
-    console.log(`[Macro:craft] 从共享箱子借原料跳过:`, err.message);
+  if (isSharedChestsEnabled(baseState)) {
+    try {
+      await pullMissingIngredientsFromChests(bot, itemName, qty, baseState, signal);
+    } catch (err) {
+      if (err?.name === 'AbortError' || signal?.aborted) throw err;
+      console.log(`[Macro:craft] 从共享箱子借原料跳过:`, err.message);
+    }
   }
 
   try {
@@ -2809,7 +2832,9 @@ export async function depositMacro(bot, { radius = 24, baseState, signal } = {})
           break;
         }
       }
-      baseState?.upsertSharedChest(chestBlock.position, summarizeContainer(container));
+      if (isSharedChestsEnabled(baseState)) {
+        baseState?.upsertSharedChest(chestBlock.position, summarizeContainer(container));
+      }
     } finally {
       try {
         await sleep(180);
@@ -2864,16 +2889,92 @@ export async function sethomeMacro(bot, { baseState } = {}) {
   return { ok: true, pos: [p.x, p.y, p.z] };
 }
 
-/** 自主传送回家 (/home) */
-export async function goHomeMacro(bot, { baseState } = {}) {
-  if (!baseState?.getHome()) {
+/** 自主传送回家 (/home) 并校验位置/维度变化，避免未传送成功时误报 ok:true */
+export async function goHomeMacro(bot, { baseState, signal, timeoutMs = 4500 } = {}) {
+  checkAborted(signal);
+  const home = baseState?.getHome?.() || null;
+  if (!home) {
     console.log('[Macro:home] 尚未设置 /sethome');
-    return { ok: false, reason: 'no_home_set' };
+    return { ok: false, moved: false, reason: 'no_home_set' };
   }
-  bot.chat('/home');
-  await sleep(1200);
-  console.log('[Macro:home] 已执行 /home 返回基地');
-  return { ok: true, home: baseState.getHome() };
+
+  const beforePos = bot.entity?.position?.clone?.() || null;
+  const beforeDim = bot.game?.dimension || null;
+  const waitLimitMs = Math.max(1200, Math.min(10000, Number(timeoutMs) || 4500));
+
+  let rejectedReason = null;
+  let movedByEvent = false;
+  const onMessage = (jsonMsg) => {
+    const text = String(jsonMsg?.toString?.() ?? jsonMsg ?? '').trim();
+    if (!text) return;
+    if (/(?:do not have a home|no home|haven't set|home not found|未设置家|没有设置家|尚未设置|传送失败|冷却中|cooldown)/i.test(text)) {
+      rejectedReason = text.slice(0, 120);
+    }
+  };
+  const onMovedEvent = () => {
+    movedByEvent = true;
+  };
+
+  bot.on?.('messagestr', onMessage);
+  bot.on?.('forcedMove', onMovedEvent);
+  bot.on?.('respawn', onMovedEvent);
+
+  try {
+    bot.chat('/home');
+    const deadline = Date.now() + waitLimitMs;
+    const isNearHomePos = (p) =>
+      Boolean(p && home && Number.isFinite(home.x) && Number.isFinite(home.z) && Math.hypot(p.x - home.x, p.z - home.z) <= 8);
+    const startedNearHome = isNearHomePos(beforePos);
+
+    let dimChanged = false;
+    let movedDist = 0;
+
+    while (Date.now() < deadline) {
+      checkAborted(signal);
+      if (rejectedReason) break;
+
+      const curPos = bot.entity?.position || null;
+      const curDim = bot.game?.dimension || null;
+      dimChanged = Boolean(beforeDim && curDim && curDim !== beforeDim);
+      movedDist = beforePos && curPos ? beforePos.distanceTo(curPos) : 0;
+
+      if (dimChanged || movedDist >= 2.0) {
+        console.log(`[Macro:home] 已通过 /home 返回基地 (moved=${movedDist.toFixed(1)}m, dimChanged=${dimChanged})`);
+        return { ok: true, moved: true, reason: dimChanged ? 'dimension_changed' : 'teleported', home };
+      }
+      if (movedByEvent && isNearHomePos(curPos)) {
+        console.log('[Macro:home] 已确认到达基地附近');
+        return { ok: true, moved: true, reason: 'forced_move_near_home', home };
+      }
+
+      await sleepWithAbort(150, signal);
+    }
+
+    const finalPos = bot.entity?.position || null;
+    const finalDim = bot.game?.dimension || null;
+    dimChanged = Boolean(beforeDim && finalDim && finalDim !== beforeDim);
+    movedDist = beforePos && finalPos ? beforePos.distanceTo(finalPos) : 0;
+
+    if (rejectedReason) {
+      console.log('[Macro:home] /home 被服务器拒绝:', rejectedReason);
+      return { ok: false, moved: false, reason: 'home_rejected', detail: rejectedReason, home };
+    }
+    if (dimChanged || movedDist >= 2.0) {
+      console.log(`[Macro:home] 已通过 /home 返回基地 (moved=${movedDist.toFixed(1)}m)`);
+      return { ok: true, moved: true, reason: dimChanged ? 'dimension_changed' : 'teleported', home };
+    }
+    if (startedNearHome && isNearHomePos(finalPos)) {
+      console.log('[Macro:home] 已在基地附近，无需大幅位移');
+      return { ok: true, moved: false, reason: 'already_at_home', home };
+    }
+
+    console.log('[Macro:home] /home 后未检测到位置或维度变化');
+    return { ok: false, moved: false, reason: 'no_position_change', home };
+  } finally {
+    bot.removeListener?.('messagestr', onMessage);
+    bot.removeListener?.('forcedMove', onMovedEvent);
+    bot.removeListener?.('respawn', onMovedEvent);
+  }
 }
 
 /** 自主返回上一个位置 (/back) */
