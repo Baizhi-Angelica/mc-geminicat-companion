@@ -7,6 +7,7 @@ export class SandwichContextManager {
     this.structuredMemory = structuredMemory;
     this.millenaireBuilder = millenaireBuilder;
     fs.mkdirSync(path.dirname(memoryPath), { recursive: true });
+    this._corruptFileDetected = false;
     this.memories = this._loadMemories();
     this.latestSnapshot = null;
     this.recentChat = [];
@@ -25,27 +26,76 @@ export class SandwichContextManager {
     if (!fs.existsSync(this.memoryPath)) return [];
     try {
       const parsed = JSON.parse(fs.readFileSync(this.memoryPath, 'utf-8'));
-      return Array.isArray(parsed) ? parsed : [];
-    } catch {
+      if (!Array.isArray(parsed)) {
+        this._corruptFileDetected = true;
+        console.warn('[ContextManager] 记忆文件格式损坏（非数组），已启用写保护避免覆盖:', this.memoryPath);
+        return [];
+      }
+      return parsed.filter((m) => m && typeof m === 'object' && typeof m.fact === 'string');
+    } catch (err) {
+      this._corruptFileDetected = true;
+      console.warn('[ContextManager] 记忆文件 JSON 损坏，已启用写保护避免静默覆盖:', this.memoryPath, err.message);
       return [];
     }
   }
 
-  addMemory(fact) {
+  _writeMemoriesAtomic() {
+    if (this._corruptFileDetected) {
+      console.warn('[ContextManager] 检测到历史记忆文件损坏，跳过落盘写入以免覆盖原文件:', this.memoryPath);
+      return false;
+    }
+    const dir = path.dirname(this.memoryPath);
+    fs.mkdirSync(dir, { recursive: true });
+    const tmpPath = path.join(
+      dir,
+      `.${path.basename(this.memoryPath)}.${process.pid}.${Date.now()}.${Math.random().toString(36).slice(2, 8)}.tmp`
+    );
+    try {
+      fs.writeFileSync(tmpPath, JSON.stringify(this.memories, null, 2), 'utf-8');
+      fs.renameSync(tmpPath, this.memoryPath);
+      return true;
+    } catch (err) {
+      try {
+        if (fs.existsSync(tmpPath)) fs.unlinkSync(tmpPath);
+      } catch {
+        // ignore cleanup error
+      }
+      console.warn('[ContextManager] 保存记忆失败:', err.message);
+      return false;
+    }
+  }
+
+  addMemory(fact, { pinned = false, source = '' } = {}) {
     const clean = String(fact || '').trim();
     if (!clean) return;
-    if (this.memories.length && this.memories[this.memories.length - 1].fact === clean) {
+    const isPinned = Boolean(pinned || source === 'user' || source === 'manual');
+    const last = this.memories.length ? this.memories[this.memories.length - 1] : null;
+    if (last && last.fact === clean) {
+      if (isPinned && !last.pinned) {
+        last.pinned = true;
+        this._writeMemoriesAtomic();
+      }
       return;
     }
-    this.memories.push({ ts: new Date().toISOString(), fact: clean });
+    const entry = {
+      ts: new Date().toISOString(),
+      fact: clean,
+      ...(isPinned ? { pinned: true } : {}),
+      ...(source ? { source: String(source).trim() } : {}),
+    };
+    this.memories.push(entry);
     if (this.memories.length > 30) {
-      this.memories = this.memories.slice(-30);
+      const isPinnedEntry = (m) => Boolean(m && (m.pinned === true || m.source === 'user' || m.source === 'manual'));
+      while (this.memories.length > 30) {
+        const autoIdx = this.memories.findIndex((m) => !isPinnedEntry(m));
+        if (autoIdx !== -1) {
+          this.memories.splice(autoIdx, 1);
+        } else {
+          this.memories.shift();
+        }
+      }
     }
-    try {
-      fs.writeFileSync(this.memoryPath, JSON.stringify(this.memories, null, 2), 'utf-8');
-    } catch (err) {
-      console.warn('[ContextManager] 保存记忆失败:', err.message);
-    }
+    this._writeMemoriesAtomic();
     if (this.structuredMemory && typeof this.structuredMemory.addEpisode === 'function') {
       this.structuredMemory.addEpisode(clean, { title: '长期记忆', persistToLongTerm: false });
     }
@@ -71,24 +121,52 @@ export class SandwichContextManager {
     this.latestSnapshot = snapshot;
   }
 
+  _normalizeUnreachableEntry(item) {
+    if (typeof item === 'string') {
+      const clean = item.trim().toLowerCase();
+      if (!clean || clean === '[object object]') return null;
+      const baseKey = clean.replace(/\([^)]*\)$/, '').trim() || clean;
+      return { key: baseKey, label: clean };
+    }
+    if (item && typeof item === 'object') {
+      const rawTarget = String(item.target ?? item.name ?? item.key ?? '').trim().toLowerCase();
+      if (!rawTarget) return null;
+      const remSec = Number(item.remainingSec);
+      if (Number.isFinite(remSec) && remSec > 0) {
+        const dur = remSec >= 60 ? `${Math.round(remSec / 60)}m` : `${Math.round(remSec)}s`;
+        return { key: rawTarget, label: `${rawTarget}(${dur})` };
+      }
+      return { key: rawTarget, label: rawTarget };
+    }
+    return null;
+  }
+
   _collectUnreachableTargets(snap, nowMs) {
-    const targets = new Set();
+    const targetMap = new Map();
+    const addEntry = (key, label = key) => {
+      if (!key) return;
+      const existing = targetMap.get(key);
+      if (!existing || (label.includes('(') && !existing.includes('('))) {
+        targetMap.set(key, label);
+      }
+    };
+
     if (Array.isArray(snap?.unreachableTargets)) {
       for (const t of snap.unreachableTargets) {
-        const clean = String(t || '').trim().toLowerCase();
-        if (clean) targets.add(clean);
+        const norm = this._normalizeUnreachableEntry(t);
+        if (norm) addEntry(norm.key, norm.label);
       }
     }
 
     const extractFromText = (text) => {
       const s = String(text || '').toLowerCase();
       if (!s.includes('none_reachable')) return;
-      if (/(?:\blog\b|\bwood\b|\btree\b|木头|原木|砍树)/.test(s)) targets.add('log');
-      if (/(?:\bcoal\b|煤矿|煤炭|挖煤|煤)/.test(s)) targets.add('coal');
-      if (/(?:\biron\b|铁矿|挖铁)/.test(s)) targets.add('iron');
-      if (/(?:\bcopper\b|铜矿|挖铜)/.test(s)) targets.add('copper');
-      if (/(?:\bstone\b|\bcobblestone\b|石头|圆石)/.test(s)) targets.add('stone');
-      if (/(?:\bdiamond\b|钻石)/.test(s)) targets.add('diamond');
+      if (/(?:\blog\b|\bwood\b|\btree\b|木头|原木|砍树)/.test(s)) addEntry('log');
+      if (/(?:\bcoal\b|煤矿|煤炭|挖煤|煤)/.test(s)) addEntry('coal');
+      if (/(?:\biron\b|铁矿|挖铁)/.test(s)) addEntry('iron');
+      if (/(?:\bcopper\b|铜矿|挖铜)/.test(s)) addEntry('copper');
+      if (/(?:\bstone\b|\bcobblestone\b|石头|圆石)/.test(s)) addEntry('stone');
+      if (/(?:\bdiamond\b|钻石)/.test(s)) addEntry('diamond');
     };
 
     const recentSources = [
@@ -105,7 +183,86 @@ export class SandwichContextManager {
       extractFromText(o?.summary ?? o?.reason ?? '');
     }
 
-    return [...targets];
+    return [...targetMap.values()];
+  }
+
+  _selectPromptLandmarks(rawLandmarks, snap, maxCount = 12) {
+    if (!Array.isArray(rawLandmarks) || rawLandmarks.length === 0) return [];
+    const normDim = (d) =>
+      String(d || 'overworld')
+        .trim()
+        .toLowerCase()
+        .replace(/^minecraft:/, '');
+    const rawCurDim = snap?.dimension ?? snap?.game?.dimension ?? null;
+    const curDim = rawCurDim ? normDim(rawCurDim) : null;
+
+    let candidates = rawLandmarks.filter((l) => l && typeof l === 'object' && l.name);
+    if (curDim) {
+      const sameDim = candidates.filter((l) => normDim(l.dimension) === curDim);
+      if (sameDim.length > 0) {
+        candidates = sameDim;
+      }
+    }
+
+    let curPos = null;
+    if (Array.isArray(snap?.pos) && snap.pos.length >= 3) {
+      const [x, y, z] = snap.pos.map(Number);
+      if (Number.isFinite(x) && Number.isFinite(y) && Number.isFinite(z)) {
+        curPos = { x, y, z };
+      }
+    } else if (snap?.pos && typeof snap.pos === 'object') {
+      const x = Number(snap.pos.x);
+      const y = Number(snap.pos.y);
+      const z = Number(snap.pos.z);
+      if (Number.isFinite(x) && Number.isFinite(y) && Number.isFinite(z)) {
+        curPos = { x, y, z };
+      }
+    }
+
+    const enriched = candidates.map((l, idx) => {
+      const lx = Number(l.x);
+      const ly = Number(l.y);
+      const lz = Number(l.z);
+      const hasCoords = Number.isFinite(lx) && Number.isFinite(ly) && Number.isFinite(lz);
+      const dist = curPos && hasCoords
+        ? Math.hypot(lx - curPos.x, ly - curPos.y, lz - curPos.z)
+        : Number.POSITIVE_INFINITY;
+      const ts = Date.parse(l.updatedAt || l.createdAt || '') || 0;
+      return { l, dist, ts, idx };
+    });
+
+    if (enriched.length <= maxCount) {
+      return enriched
+        .sort((a, b) => (a.dist !== b.dist ? a.dist - b.dist : b.ts - a.ts))
+        .map((e) => e.l);
+    }
+
+    if (!curPos) {
+      return enriched
+        .sort((a, b) => (b.ts !== a.ts ? b.ts - a.ts : b.idx - a.idx))
+        .slice(0, maxCount)
+        .map((e) => e.l);
+    }
+
+    const byProximity = [...enriched].sort((a, b) => (a.dist !== b.dist ? a.dist - b.dist : b.ts - a.ts));
+    const byRecency = [...enriched].sort((a, b) => (b.ts !== a.ts ? b.ts - a.ts : a.dist - b.dist));
+    const recentQuota = Math.min(3, Math.floor(maxCount / 4));
+    const proximityQuota = maxCount - recentQuota;
+
+    const picked = [];
+    const seen = new Set();
+    for (const item of byProximity) {
+      if (picked.length >= proximityQuota) break;
+      seen.add(item.idx);
+      picked.push(item.l);
+    }
+    for (const item of byRecency) {
+      if (picked.length >= maxCount) break;
+      if (seen.has(item.idx)) continue;
+      seen.add(item.idx);
+      picked.push(item.l);
+    }
+    return picked;
   }
 
   buildPlannerPrompt(triggerEvent) {
@@ -196,7 +353,8 @@ export class SandwichContextManager {
         '请用 1 句开心俏皮的话在 say 里向玩家报喜（把附魔属性简短说出来），action 设为 "chat" 即可，并顺手记一条 memory。';
     }
 
-    const landmarks = this.structuredMemory?.getLandmarks?.() || [];
+    const allLandmarks = this.structuredMemory?.getLandmarks?.() || [];
+    const landmarks = this._selectPromptLandmarks(allLandmarks, snap, 12);
     const episodes = this.structuredMemory?.getEpisodes?.(8) || [];
     const moodObj = this.structuredMemory?.getMood?.() || null;
     const moodLine = moodObj
@@ -222,8 +380,12 @@ export class SandwichContextManager {
     ];
 
     if (landmarks.length) {
+      const lmHeader =
+        allLandmarks.length > landmarks.length
+          ? `# 地标 (精选 ${landmarks.length}/${allLandmarks.length})`
+          : '# 地标';
       sections.push(
-        '# 地标',
+        lmHeader,
         landmarks.map((l) => `- ${l.name}(${l.category || 'landmark'}@${l.x},${l.y},${l.z})`).join('\n')
       );
     }

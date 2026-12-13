@@ -315,8 +315,15 @@ export function findDryShoreSpot(bot, openWaterPositions, precomputedScores = nu
  * 执行一轮自动钓鱼（默认钓 maxCasts 杆），自动走到水边岸上、甩杆、等待吸取掉落物。
  * 若钓到附魔书、附魔弓/钓竿、命名牌、鹦鹉螺壳或鞍，立即触发 onRareLoot 回调唤醒模型报喜！
  */
+function clampInt(value, defaultVal, min, max) {
+  const n = Number(value);
+  if (!Number.isFinite(n)) return defaultVal;
+  return Math.max(min, Math.min(max, Math.floor(n)));
+}
+
 export async function runFishingChore(bot, { maxCasts = 5, onRareLoot, signal } = {}) {
   checkAborted(signal, bot);
+  const safeMaxCasts = clampInt(maxCasts, 5, 1, 50);
   const rod = selectBestFishingRod(bot.inventory.items());
   if (!rod) {
     console.log('[Chore:fish] 背包里没有钓竿，跳过钓鱼');
@@ -392,7 +399,7 @@ export async function runFishingChore(bot, { maxCasts = 5, onRareLoot, signal } 
   const foundRares = [];
   let completedCasts = 0;
 
-  for (let i = 0; i < maxCasts; i++) {
+  for (let i = 0; i < safeMaxCasts; i++) {
     checkAborted(signal);
     const activeRod = selectBestFishingRod(bot.inventory.items());
     if (!activeRod) {
@@ -403,18 +410,23 @@ export async function runFishingChore(bot, { maxCasts = 5, onRareLoot, signal } 
     if (isBotStandingInWater(bot) && shorePlan?.shorePos) {
       await moveToShore().catch(() => {});
     }
+    checkAborted(signal);
     await bot.equip(activeRod, 'hand');
+    checkAborted(signal);
     await bot.lookAt(waterBlock.position.offset(0.5, 0.35, 0.5), true);
+    checkAborted(signal);
 
     const before = snapshotItemCounts(bot);
-    const onAbort = () => {
+    let retracted = false;
+    const retractRodOnce = () => {
+      if (retracted) return;
+      retracted = true;
       try {
         bot.activateItem(); // 收杆
       } catch {
         // ignore
       }
     };
-    signal?.addEventListener('abort', onAbort, { once: true });
 
     let castTimer = null;
     let bobberCheckTimer = null;
@@ -427,7 +439,7 @@ export async function runFishingChore(bot, { maxCasts = 5, onRareLoot, signal } 
         fishPromise,
         new Promise((_, reject) => {
           const onSignalAbort = () => {
-            onAbort();
+            retractRodOnce();
             const err = new Error('Chore aborted');
             err.name = 'AbortError';
             reject(err);
@@ -441,7 +453,7 @@ export async function runFishingChore(bot, { maxCasts = 5, onRareLoot, signal } 
             removeAbortReject = () => signal.removeEventListener('abort', onSignalAbort);
           }
           castTimer = setTimeout(() => {
-            onAbort();
+            retractRodOnce();
             reject(new Error('Fishing cast timed out after 38s'));
           }, 38000);
           bobberCheckTimer = setTimeout(() => {
@@ -457,7 +469,7 @@ export async function runFishingChore(bot, { maxCasts = 5, onRareLoot, signal } 
               const bBelow = bot.blockAt(bobber.position.floored().offset(0, -1, 0));
               const inWater = bAt?.name === 'water' || bBelow?.name === 'water';
               if (!inWater) {
-                onAbort();
+                retractRodOnce();
                 reject(new Error('Bobber landed outside water; reeling in early'));
               }
             }
@@ -466,7 +478,7 @@ export async function runFishingChore(bot, { maxCasts = 5, onRareLoot, signal } 
       ]);
       completedCasts += 1;
     } catch (err) {
-      if (signal?.aborted) break;
+      if (signal?.aborted || err?.name === 'AbortError') break;
       console.log('[Chore:fish] 钓鱼中断:', err.message);
       if (String(err.message || '').includes('Bobber landed outside water')) {
         await sleep(300);
@@ -477,7 +489,6 @@ export async function runFishingChore(bot, { maxCasts = 5, onRareLoot, signal } 
       if (castTimer) clearTimeout(castTimer);
       if (bobberCheckTimer) clearTimeout(bobberCheckTimer);
       removeAbortReject?.();
-      signal?.removeEventListener('abort', onAbort);
     }
 
     // 轮询最多 1200ms 等待水花掉落物被吸进背包
@@ -518,6 +529,8 @@ function getCropAge(block) {
  */
 export async function runFarmingChore(bot, { radius = 24, maxCrops = 16, signal } = {}) {
   checkAborted(signal, bot);
+  const safeRadius = clampInt(radius, 24, 4, 64);
+  const safeMaxCrops = clampInt(maxCrops, 16, 1, 128);
   const maturePositions = bot.findBlocks({
     matching: (b) => {
       if (!b || !b.name) return false;
@@ -525,8 +538,8 @@ export async function runFarmingChore(bot, { radius = 24, maxCrops = 16, signal 
       if (!cfg) return false;
       return getCropAge(b) >= cfg.maxAge;
     },
-    maxDistance: radius,
-    count: maxCrops,
+    maxDistance: safeRadius,
+    count: safeMaxCrops,
   });
 
   if (!maturePositions.length) {

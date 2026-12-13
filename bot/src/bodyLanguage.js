@@ -373,8 +373,12 @@ export function attachBodyLanguage(bot, opts = {}) {
   }
 
   function trigger(eventName, { force = false, durationTicks } = {}) {
-    if (stopped || !isEnabled()) return false;
+    if (stopped) return false;
     if (!SUPPORTED_EVENTS.has(eventName)) return false;
+    const isOfferFood = eventName === 'offer_food';
+    const enabled = isEnabled();
+    // offer_food 负责驱动 Paper 端 10 秒右键领取美食窗口，不受日常卖萌肢体语言开关禁用影响
+    if (!enabled && !isOfferFood) return false;
 
     const customDurationTicks = Number.isFinite(Number(durationTicks))
       ? Math.max(20, Math.round(Number(durationTicks)))
@@ -385,13 +389,15 @@ export function attachBodyLanguage(bot, opts = {}) {
       dispatchServerEmote(
         eventName,
         customDurationTicks ?? EMOTE_PRESETS[eventName].durationTicks,
-        { force: Boolean(force) }
+        { force: Boolean(force || isOfferFood) }
       );
     } else if (eventName === 'celebrate') {
       dispatchServerEmote('starry', customDurationTicks ?? 55, { force: Boolean(force) });
     } else if (eventName === 'sneak_greet') {
       dispatchServerEmote('happy', customDurationTicks ?? 45, { force: Boolean(force) });
     }
+
+    if (!enabled) return true;
 
     if (isStrictlyIdle() && !performingGesture) {
       pendingTrigger = null;

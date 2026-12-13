@@ -119,8 +119,35 @@ function createPlannerAbortError(message = 'Planner request aborted') {
   return err;
 }
 
-function isAbortError(err, signal) {
-  return Boolean(signal?.aborted || err?.name === 'AbortError');
+function isExternalAbort(signal) {
+  return Boolean(signal?.aborted);
+}
+
+function clampFiniteInt(val, fallback, min, max) {
+  const n = Number(val);
+  if (!Number.isFinite(n)) return fallback;
+  return Math.max(min, Math.min(max, Math.floor(n)));
+}
+
+function sanitizeActionArgs(action, rawArgs) {
+  const args = { ...rawArgs };
+  if (args.count !== undefined) {
+    args.count = clampFiniteInt(args.count, 1, 1, 64);
+  }
+  if (args.radius !== undefined) {
+    const maxRadius = action === 'flatten' ? 16 : 64;
+    args.radius = clampFiniteInt(args.radius, action === 'flatten' ? 4 : 24, 1, maxRadius);
+  }
+  if (args.maxCasts !== undefined) {
+    args.maxCasts = clampFiniteInt(args.maxCasts, 5, 1, 50);
+  }
+  if (args.maxRange !== undefined) {
+    args.maxRange = clampFiniteInt(args.maxRange, 10, 1, 32);
+  }
+  if (args.maxCrops !== undefined) {
+    args.maxCrops = clampFiniteInt(args.maxCrops, 16, 1, 128);
+  }
+  return args;
 }
 
 function spawnCommand(cmd, args, { timeoutMs = 45000, useShell = false, stdinText = null, signal = null } = {}) {
@@ -277,14 +304,14 @@ function normalizeStep(stepObj) {
   if (!stepObj || typeof stepObj !== 'object') return null;
   const rawAction = String(stepObj.action || '').trim().toLowerCase();
   if (!ALLOWED_ACTIONS.has(rawAction)) return null;
-  const args =
+  const rawArgs =
     stepObj.args && typeof stepObj.args === 'object' && !Array.isArray(stepObj.args)
       ? stepObj.args
       : {};
-  return { action: rawAction, args };
+  return { action: rawAction, args: sanitizeActionArgs(rawAction, rawArgs) };
 }
 
-/** 解析模型输出（兼容 agy json 信封、裸单步 JSON 与多步 steps 计划） */
+/** 解析模型输出（兼容 agy json 信封、裸单步 JSON 与多步 steps 计划；拒绝截断 JSON、空对象 {} 或无有效字段回复） */
 export function parsePlannerOutput(rawText) {
   let obj = extractFirstJsonObject(rawText);
 
@@ -292,29 +319,24 @@ export function parsePlannerOutput(rawText) {
     obj = extractFirstJsonObject(obj.response);
   }
 
-  if (!obj || typeof obj !== 'object') {
-    const cleanText = String(rawText || '').replace(/\s+/g, ' ').trim();
-    if (!cleanText) return null;
-    return {
-      goal: '',
-      action: 'chat',
-      args: {},
-      steps: [{ action: 'chat', args: {} }],
-      say: cleanText.slice(0, 180),
-      memory: '',
-      tipId: '',
-      landmark: null,
-      mood: '',
-    };
+  if (!obj || typeof obj !== 'object' || Array.isArray(obj)) {
+    return null;
   }
 
+  const rawSay = typeof obj.say === 'string' ? obj.say.replace(/[\r\n]+/g, ' ').trim().slice(0, 220) : '';
   let steps = [];
   if (Array.isArray(obj.steps) && obj.steps.length > 0) {
     steps = obj.steps.map(normalizeStep).filter(Boolean).slice(0, 5);
   }
+  if (!steps.length && obj.action) {
+    const single = normalizeStep({ action: obj.action, args: obj.args });
+    if (single) steps = [single];
+  }
   if (!steps.length) {
-    const single = normalizeStep({ action: obj.action || 'chat', args: obj.args });
-    steps = [single || { action: 'chat', args: {} }];
+    if (!rawSay) {
+      return null;
+    }
+    steps = [{ action: 'chat', args: {} }];
   }
 
   const primary = steps[0];
@@ -533,9 +555,8 @@ function extractOpenAIMessageText(data) {
       .map((part) => (typeof part === 'string' ? part : part?.text || ''))
       .join('');
   }
-  const primary = String(content || '').trim();
-  if (primary) return primary;
-  return String(msg.reasoning_content || msg.reasoning || '').trim();
+  // 绝不将仅含 reasoning_content/reasoning 的思考过程误当作最终 JSON 指令
+  return String(content || '').trim();
 }
 
 /** 通用 OpenAI 兼容备用 API 调用（支持 DeepSeek、智谱 GLM 5.3/5.4、硅基流动、Ollama 等） */
@@ -544,9 +565,13 @@ async function callOpenAICompatApi(prompt, { apiKey, baseUrl, model, timeoutMs, 
   if (!baseUrl || !model) throw new Error('Missing baseUrl or model');
   const endpoint = resolveOpenAIChatEndpoint(baseUrl);
   const controller = new AbortController();
-  const onExternalAbort = () => controller.abort();
+  let timedOut = false;
+  const onExternalAbort = () => controller.abort(createPlannerAbortError());
   signal?.addEventListener?.('abort', onExternalAbort, { once: true });
-  const timer = setTimeout(() => controller.abort(), timeoutMs);
+  const timer = setTimeout(() => {
+    timedOut = true;
+    controller.abort(new Error(`OpenAI-compat provider timed out after ${timeoutMs}ms`));
+  }, timeoutMs);
   const useGlmNoThinking = isGlmOpenAICompat(baseUrl, model, providerId);
 
   const sendOnce = async (disableThinking) => {
@@ -591,8 +616,16 @@ async function callOpenAICompatApi(prompt, { apiKey, baseUrl, model, timeoutMs, 
     const data = await res.json();
     const content = extractOpenAIMessageText(data);
     const parsed = parsePlannerOutput(content);
-    if (!parsed) throw new Error('Empty JSON output from OpenAI-compat API');
+    if (!parsed) throw new Error('Invalid or empty JSON output from OpenAI-compat API');
     return { parsed, model };
+  } catch (err) {
+    if (signal?.aborted) throw createPlannerAbortError();
+    if (timedOut) {
+      const te = new Error(`OpenAI-compat provider timed out after ${timeoutMs}ms`);
+      te.code = 'ETIMEDOUT';
+      throw te;
+    }
+    throw err;
   } finally {
     clearTimeout(timer);
     signal?.removeEventListener?.('abort', onExternalAbort);
@@ -607,9 +640,13 @@ async function callGeminiRestApi(prompt, { apiKey, baseUrl, model, timeoutMs, si
   const root = String(baseUrl || 'https://generativelanguage.googleapis.com/v1beta').trim().replace(/\/+$/, '');
   const url = `${root}/models/${encodeURIComponent(m)}:generateContent`;
   const controller = new AbortController();
-  const onExternalAbort = () => controller.abort();
+  let timedOut = false;
+  const onExternalAbort = () => controller.abort(createPlannerAbortError());
   signal?.addEventListener?.('abort', onExternalAbort, { once: true });
-  const timer = setTimeout(() => controller.abort(), timeoutMs);
+  const timer = setTimeout(() => {
+    timedOut = true;
+    controller.abort(new Error(`Gemini API timed out after ${timeoutMs}ms`));
+  }, timeoutMs);
   const useThinkingLevel = /^gemini-4/i.test(m);
 
   const sendOnce = async (withThinkingLevel) => {
@@ -652,10 +689,18 @@ async function callGeminiRestApi(prompt, { apiKey, baseUrl, model, timeoutMs, si
     const data = await res.json();
     const parts = data?.candidates?.[0]?.content?.parts || [];
     const answerParts = parts.filter((p) => !p?.thought && typeof p?.text === 'string');
-    const content = (answerParts.length ? answerParts : parts).map((p) => p?.text || '').join('');
+    const content = answerParts.map((p) => p?.text || '').join('').trim();
     const parsed = parsePlannerOutput(content);
-    if (!parsed) throw new Error('Empty JSON output from Gemini API');
+    if (!parsed) throw new Error('Invalid or empty JSON output from Gemini API');
     return { parsed, model: m };
+  } catch (err) {
+    if (signal?.aborted) throw createPlannerAbortError();
+    if (timedOut) {
+      const te = new Error(`Gemini API timed out after ${timeoutMs}ms`);
+      te.code = 'ETIMEDOUT';
+      throw te;
+    }
+    throw err;
   } finally {
     clearTimeout(timer);
     signal?.removeEventListener?.('abort', onExternalAbort);
@@ -676,25 +721,20 @@ async function callMiMoPlannerApi(prompt, { model, apiKey, baseUrl, timeoutMs, s
         { role: 'user', content: prompt },
       ],
     },
-    { apiKey, baseUrl, timeoutMs }
+    { apiKey, baseUrl, timeoutMs, signal }
   );
   if (signal?.aborted) throw createPlannerAbortError();
-  const content = data?.choices?.[0]?.message?.content || '';
+  const content = extractOpenAIMessageText(data);
   const parsed = parsePlannerOutput(content);
-  if (!parsed) throw new Error('Empty JSON output from MiMo API');
+  if (!parsed) throw new Error('Invalid or empty JSON output from MiMo API');
   return { parsed, model: m };
 }
 
-export function getConfiguredBackupProviders(env = process.env) {
-  const order = String(env.BACKUP_API_ORDER || 'deepseek,glm,gemini,mimo,custom')
-    .split(',')
-    .map((s) => s.trim().toLowerCase())
-    .filter(Boolean);
-
+function getBackupProviderDefs(env = process.env) {
   const mimoKey = env === process.env ? resolveMiMoApiKey() : (env.MIMO_API_KEY || env.XIAOMI_API_KEY || resolveMiMoApiKey()).trim();
   const mimoBaseUrl = (env.MIMO_BASE_URL || getMiMoBaseUrl()).trim();
 
-  const defs = {
+  return {
     deepseek: {
       id: 'deepseek',
       label: 'DeepSeek API',
@@ -741,8 +781,23 @@ export function getConfiguredBackupProviders(env = process.env) {
       kind: 'openai',
     },
   };
+}
 
-  if (defs.mimo.configured && !order.includes('mimo')) {
+export function getConfiguredBackupProviders(env = process.env) {
+  const rawOrder = String(env.BACKUP_API_ORDER ?? '').trim();
+  const hasExplicitOrder = rawOrder.length > 0;
+  const order = [
+    ...new Set(
+      (hasExplicitOrder ? rawOrder : 'deepseek,glm,gemini,mimo,custom')
+        .split(',')
+        .map((s) => s.trim().toLowerCase())
+        .filter(Boolean)
+    ),
+  ];
+
+  const defs = getBackupProviderDefs(env);
+
+  if (!hasExplicitOrder && defs.mimo.configured && !order.includes('mimo')) {
     order.push('mimo');
   }
 
@@ -874,10 +929,13 @@ export async function requestSlowPlan(prompt, triggerEvent, snapshot = {}, { sig
   let sawPrimaryFailure = false;
   let sawQuotaFailure = false;
   let lastErrMsg = null;
+  let attemptIndex = 0;
 
   // 1. 尝试主引擎（agy / pi）
   for (const step of primaryChain) {
     if (signal?.aborted) throw createPlannerAbortError();
+    const curAttempt = attemptIndex;
+    attemptIndex += 1;
     try {
       const res =
         step === 'agy'
@@ -885,16 +943,18 @@ export async function requestSlowPlan(prompt, triggerEvent, snapshot = {}, { sig
           : await callPiCli(prompt, { provider, model, timeoutMs, signal });
       if (signal?.aborted) throw createPlannerAbortError();
       if (res?.parsed) {
+        if (curAttempt > 0 || sawPrimaryFailure) plannerTelemetry.fallbackCalls += 1;
         plannerTelemetry.lastBackend = step;
         plannerTelemetry.lastModel = res.model;
         plannerTelemetry.lastLatencyMs = Date.now() - t0;
         plannerTelemetry.lastAt = new Date().toISOString();
-        plannerTelemetry.lastError = null;
-        plannerTelemetry.quotaFallbackActive = false;
+        plannerTelemetry.lastError = curAttempt > 0 ? lastErrMsg : null;
+        plannerTelemetry.quotaFallbackActive = curAttempt > 0 && sawQuotaFailure;
         return { ...res.parsed, backend: step, model: res.model, latencyMs: plannerTelemetry.lastLatencyMs };
       }
+      throw new Error(`Invalid or empty JSON output from ${step}`);
     } catch (err) {
-      if (isAbortError(err, signal)) throw createPlannerAbortError();
+      if (isExternalAbort(signal)) throw createPlannerAbortError();
       sawPrimaryFailure = true;
       lastErrMsg = err.message;
       if (isLikelyQuotaError(err.message)) sawQuotaFailure = true;
@@ -902,15 +962,30 @@ export async function requestSlowPlan(prompt, triggerEvent, snapshot = {}, { sig
     }
   }
 
-  // 2. 尝试已配置的备用 API（若用户主引擎直接指定了某个备用 API，优先尝试它；fallback 模式直接跳过）
+  // 2. 独立解析主 API 引擎 + 去重后的备用 API 回退链（fallback 模式直接跳过）
   if (backend !== 'fallback') {
-    const backups = getConfiguredBackupProviders().filter((b) => b.configured);
+    const allDefs = getBackupProviderDefs();
+    const fallbackList = getConfiguredBackupProviders().filter((b) => b.configured);
+    const orderedApis = [];
+    const seenIds = new Set();
+
     if (['deepseek', 'glm', 'gemini', 'mimo', 'custom'].includes(backend)) {
-      backups.sort((a, b) => (a.id === backend ? -1 : b.id === backend ? 1 : 0));
+      const primaryApi = allDefs[backend];
+      if (primaryApi?.configured) {
+        orderedApis.push(primaryApi);
+        seenIds.add(primaryApi.id);
+      }
+    }
+    for (const b of fallbackList) {
+      if (seenIds.has(b.id)) continue;
+      seenIds.add(b.id);
+      orderedApis.push(b);
     }
 
-    for (const b of backups) {
+    for (const b of orderedApis) {
       if (signal?.aborted) throw createPlannerAbortError();
+      const curAttempt = attemptIndex;
+      attemptIndex += 1;
       try {
         const res =
           b.kind === 'gemini'
@@ -939,20 +1014,26 @@ export async function requestSlowPlan(prompt, triggerEvent, snapshot = {}, { sig
                 });
         if (signal?.aborted) throw createPlannerAbortError();
         if (res?.parsed) {
-          if (sawPrimaryFailure) plannerTelemetry.fallbackCalls += 1;
+          const isFallbackAttempt = curAttempt > 0 || sawPrimaryFailure;
+          if (isFallbackAttempt) plannerTelemetry.fallbackCalls += 1;
           plannerTelemetry.lastBackend = `backup:${b.id}`;
           plannerTelemetry.lastModel = res.model;
           plannerTelemetry.lastLatencyMs = Date.now() - t0;
           plannerTelemetry.lastAt = new Date().toISOString();
-          plannerTelemetry.lastError = lastErrMsg;
-          plannerTelemetry.quotaFallbackActive = sawPrimaryFailure;
-          console.log(`[Planner] 已无缝回退到备用接口 ${b.label} (${res.model})`);
+          plannerTelemetry.lastError = isFallbackAttempt ? lastErrMsg : null;
+          plannerTelemetry.quotaFallbackActive = isFallbackAttempt;
+          if (isFallbackAttempt) {
+            console.log(`[Planner] 已无缝回退到备用接口 ${b.label} (${res.model})`);
+          }
           return { ...res.parsed, backend: `backup:${b.id}`, model: res.model, latencyMs: plannerTelemetry.lastLatencyMs };
         }
+        throw new Error(`Invalid or empty JSON output from ${b.id}`);
       } catch (err) {
-        if (isAbortError(err, signal)) throw createPlannerAbortError();
+        if (isExternalAbort(signal)) throw createPlannerAbortError();
+        sawPrimaryFailure = true;
         lastErrMsg = err.message;
-        console.warn(`[Planner:backup:${b.id}] 备用接口失败，尝试下一级:`, err.message);
+        if (isLikelyQuotaError(err.message)) sawQuotaFailure = true;
+        console.warn(`[Planner:backup:${b.id}] 接口失败，尝试下一级:`, err.message);
       }
     }
   }

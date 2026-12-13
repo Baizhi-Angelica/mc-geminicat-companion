@@ -168,10 +168,11 @@ function scanEnvironment(bot, force = false, baseState = null, millenaireBuilder
     const bedIds = getBedBlockIds(reg);
     const nearestBed = bedIds.length ? bot.findBlock({ matching: bedIds, maxDistance: 20 }) : null;
 
+    const sharedChestsEnabled = isSharedChestsEnabled(baseState);
     const chestPositions = chestIds.length
       ? bot.findBlocks({ matching: chestIds, maxDistance: 24, count: 8 })
       : [];
-    if (baseState && chestPositions.length) {
+    if (baseState && chestPositions.length && sharedChestsEnabled) {
       for (const cp of chestPositions) {
         if (millenaireBuilder?.isTempChestPos?.(cp)) continue;
         baseState.upsertSharedChest(cp);
@@ -295,6 +296,34 @@ function computePlayerLookingAt(bot, ownerEnt, maxRange = 32) {
   }
 }
 
+function isSharedChestsEnabled(baseState) {
+  if (typeof baseState?.isSharedChestsEnabled === 'function') {
+    if (baseState.isSharedChestsEnabled() === false) return false;
+  }
+  const envVal = String(process.env.SHARED_CHESTS_ENABLED ?? '').trim().toLowerCase();
+  if (envVal === 'false' || envVal === '0' || envVal === 'off' || envVal === 'no') {
+    return false;
+  }
+  return true;
+}
+
+export function formatUnreachableTarget(item) {
+  if (typeof item === 'string') {
+    return item.trim().toLowerCase();
+  }
+  if (item && typeof item === 'object') {
+    const rawTarget = String(item.target ?? item.name ?? item.key ?? '').trim().toLowerCase();
+    if (!rawTarget) return '';
+    const remSec = Number(item.remainingSec);
+    if (Number.isFinite(remSec) && remSec > 0) {
+      const dur = remSec >= 60 ? `${Math.round(remSec / 60)}m` : `${Math.round(remSec)}s`;
+      return `${rawTarget}(${dur})`;
+    }
+    return rawTarget;
+  }
+  return '';
+}
+
 export function buildWorldSnapshot(
   bot,
   { includeEnv = false, ownerUsername = '', baseState = null, ownerOnline = true, millenaireBuilder = null } = {}
@@ -353,6 +382,7 @@ export function buildWorldSnapshot(
 
   const snap = {
     pos: pos ? [Math.round(pos.x), Math.round(pos.y), Math.round(pos.z)] : null,
+    dimension: bot.game?.dimension || 'overworld',
     hp: Math.round(bot.health ?? 0),
     food: Math.round(bot.food ?? 0),
     time: bot.time?.isDay ? 'day' : 'night',
@@ -378,7 +408,11 @@ export function buildWorldSnapshot(
       if (expired || dimChanged || movedFar) {
         unreachableMap.delete(targetKey);
       } else {
-        unreachableSet.add(targetKey);
+        const remainingSec = Math.max(0, Math.round((15 * 60 * 1000 - (now - (info.ts || 0))) / 1000));
+        const formatted = formatUnreachableTarget(
+          typeof targetKey === 'object' ? targetKey : { target: targetKey, remainingSec }
+        );
+        if (formatted) unreachableSet.add(formatted);
       }
     }
   }
@@ -389,11 +423,12 @@ export function buildWorldSnapshot(
       unreachableSet.add('log');
     }
     if (baseState) {
+      const sharedChestsEnabled = isSharedChestsEnabled(baseState);
       const home = baseState.getHome();
       const nearHome = Boolean(
         home && pos && Math.hypot(pos.x - home.x, pos.z - home.z) <= 40
       );
-      const chestItems = baseState.getAggregatedChestItems();
+      const chestItems = sharedChestsEnabled ? baseState.getAggregatedChestItems() : {};
       // 只给模型最关键的前 12 类共享箱子库存，保持上下文精简
       const topChestItems = Object.fromEntries(
         Object.entries(chestItems).sort((a, b) => b[1] - a[1]).slice(0, 12)
@@ -401,8 +436,9 @@ export function buildWorldSnapshot(
       snap.base = {
         home: home ? [home.x, home.y, home.z] : null,
         nearHome,
-        sharedChests: baseState.getSharedChests().length,
+        sharedChests: sharedChestsEnabled ? baseState.getSharedChests().length : 0,
         sharedChestItems: topChestItems,
+        ...(sharedChestsEnabled ? {} : { sharedChestsEnabled: false }),
       };
       snap.guide121 = selectRelevant121Suggestions({
         botInv: invSummary,

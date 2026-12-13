@@ -50,15 +50,96 @@ function buildMiMoHeaders(apiKey, bodyLength) {
   };
 }
 
-function httpsJsonRequest(urlObj, payloadBuf, headers, { socket = null, timeoutMs = 25000 } = {}) {
+function createMiMoAbortError(message = 'MiMo request aborted') {
+  const err = new Error(message);
+  err.name = 'AbortError';
+  return err;
+}
+
+function parseRetryAfterMs(headerVal) {
+  if (!headerVal) return 0;
+  const raw = String(headerVal).trim();
+  const secs = Number(raw);
+  if (Number.isFinite(secs) && secs > 0) {
+    return Math.min(10000, Math.round(secs * 1000));
+  }
+  const dateMs = Date.parse(raw);
+  if (Number.isFinite(dateMs)) {
+    return Math.max(0, Math.min(10000, dateMs - Date.now()));
+  }
+  return 0;
+}
+
+function sleepWithSignal(ms, signal) {
   return new Promise((resolve, reject) => {
+    if (signal?.aborted) {
+      reject(createMiMoAbortError());
+      return;
+    }
+    const onAbort = () => {
+      clearTimeout(timer);
+      reject(createMiMoAbortError());
+    };
+    const timer = setTimeout(() => {
+      signal?.removeEventListener?.('abort', onAbort);
+      resolve();
+    }, Math.max(0, ms));
+    signal?.addEventListener?.('abort', onAbort, { once: true });
+  });
+}
+
+function isNetworkTransportError(err) {
+  if (!err || err.name === 'AbortError') return false;
+  if (Number.isFinite(Number(err.status))) return false;
+  if (err.isParseError) return false;
+  const code = String(err.code || '').toUpperCase();
+  if (
+    [
+      'ECONNRESET',
+      'ECONNREFUSED',
+      'ENOTFOUND',
+      'EAI_AGAIN',
+      'ETIMEDOUT',
+      'EHOSTUNREACH',
+      'ENETUNREACH',
+      'EPIPE',
+      'ERR_SOCKET_CLOSED',
+      'UND_ERR_CONNECT_TIMEOUT',
+    ].includes(code)
+  ) {
+    return true;
+  }
+  const msg = String(err.message || '');
+  return /timed out|socket hang up|network|ECONN|ENOTFOUND|ETIMEDOUT|TLS|Proxy CONNECT/i.test(msg);
+}
+
+function httpsJsonRequest(urlObj, payloadBuf, headers, { socket = null, timeoutMs = 25000, signal = null } = {}) {
+  return new Promise((resolve, reject) => {
+    if (signal?.aborted) {
+      reject(createMiMoAbortError());
+      return;
+    }
+    const effectiveTimeout = Math.max(200, Math.floor(Number(timeoutMs) || 25000));
     let settled = false;
+    let req = null;
+
+    const onAbort = () => {
+      const abortErr = createMiMoAbortError();
+      done(abortErr);
+      if (req) {
+        try { req.destroy(abortErr); } catch {}
+      }
+    };
+
     const done = (err, val) => {
       if (settled) return;
       settled = true;
+      signal?.removeEventListener?.('abort', onAbort);
       if (err) reject(err);
       else resolve(val);
     };
+
+    signal?.addEventListener?.('abort', onAbort, { once: true });
 
     const isHttp = urlObj.protocol === 'http:';
     const transport = isHttp ? http : https;
@@ -70,40 +151,56 @@ function httpsJsonRequest(urlObj, payloadBuf, headers, { socket = null, timeoutM
       path: `${urlObj.pathname}${urlObj.search}`,
       method: 'POST',
       headers,
-      timeout: timeoutMs,
+      timeout: effectiveTimeout,
       ...(socket ? { socket, agent: false, ...(isHttp ? {} : { servername: urlObj.hostname }) } : {}),
     };
 
-    const req = transport.request(reqOpts, (res) => {
+    req = transport.request(reqOpts, (res) => {
       const chunks = [];
       res.on('data', (c) => chunks.push(c));
       res.on('error', (err) => done(err));
-      res.on('aborted', () => done(new Error('MiMo response aborted')));
+      res.on('aborted', () => done(signal?.aborted ? createMiMoAbortError() : new Error('MiMo response aborted')));
       res.on('end', () => {
         const text = Buffer.concat(chunks).toString('utf-8');
         if (res.statusCode < 200 || res.statusCode >= 300) {
-          done(new Error(`MiMo HTTP ${res.statusCode}: ${text.slice(0, 200)}`));
+          const httpErr = new Error(`MiMo HTTP ${res.statusCode}: ${text.slice(0, 200)}`);
+          httpErr.status = res.statusCode;
+          if (res.statusCode === 429) {
+            httpErr.retryAfterMs = parseRetryAfterMs(res.headers?.['retry-after']);
+          }
+          done(httpErr);
           return;
         }
         try {
           done(null, JSON.parse(text));
         } catch (err) {
-          done(new Error(`MiMo JSON parse failed: ${err.message}`));
+          const parseErr = new Error(`MiMo JSON parse failed: ${err.message}`);
+          parseErr.isParseError = true;
+          done(parseErr);
         }
       });
     });
 
     req.on('timeout', () => {
-      req.destroy(new Error(`MiMo request timed out after ${timeoutMs}ms`));
+      const timeoutErr = new Error(`MiMo request timed out after ${effectiveTimeout}ms`);
+      timeoutErr.code = 'ETIMEDOUT';
+      timeoutErr.isTimeout = true;
+      req.destroy(timeoutErr);
     });
-    req.on('error', (err) => done(err));
+    req.on('error', (err) => {
+      done(signal?.aborted ? createMiMoAbortError() : err);
+    });
     req.write(payloadBuf);
     req.end();
   });
 }
 
-function openConnectTunnel(proxyUrlStr, targetHost, targetPort, timeoutMs = 15000) {
+function openConnectTunnel(proxyUrlStr, targetHost, targetPort, timeoutMs = 15000, signal = null) {
   return new Promise((resolve, reject) => {
+    if (signal?.aborted) {
+      reject(createMiMoAbortError());
+      return;
+    }
     let proxyUrl;
     try {
       proxyUrl = new URL(proxyUrlStr);
@@ -124,14 +221,28 @@ function openConnectTunnel(proxyUrlStr, targetHost, targetPort, timeoutMs = 1500
     }
 
     let settled = false;
+    const effectiveTimeout = Math.max(200, Math.floor(Number(timeoutMs) || 15000));
     const req = proxyMod.request({
       hostname: proxyUrl.hostname,
       port: proxyUrl.port ? Number(proxyUrl.port) : proxyUrl.protocol === 'https:' ? 443 : 80,
       method: 'CONNECT',
       path: `${targetHost}:${targetPort}`,
       headers: proxyHeaders,
-      timeout: timeoutMs,
+      timeout: effectiveTimeout,
     });
+
+    const onAbort = () => {
+      if (settled) return;
+      settled = true;
+      const err = createMiMoAbortError();
+      reject(err);
+      try { req.destroy(err); } catch {}
+    };
+    signal?.addEventListener?.('abort', onAbort, { once: true });
+
+    const cleanup = () => {
+      signal?.removeEventListener?.('abort', onAbort);
+    };
 
     req.on('connect', (res, socket) => {
       if (settled) {
@@ -139,6 +250,12 @@ function openConnectTunnel(proxyUrlStr, targetHost, targetPort, timeoutMs = 1500
         return;
       }
       settled = true;
+      cleanup();
+      if (signal?.aborted) {
+        socket.destroy();
+        reject(createMiMoAbortError());
+        return;
+      }
       if (res.statusCode !== 200) {
         socket.destroy();
         reject(new Error(`Proxy CONNECT failed with HTTP ${res.statusCode}`));
@@ -150,7 +267,9 @@ function openConnectTunnel(proxyUrlStr, targetHost, targetPort, timeoutMs = 1500
     req.on('timeout', () => {
       if (settled) return;
       settled = true;
+      cleanup();
       const err = new Error('Proxy CONNECT timeout');
+      err.code = 'ETIMEDOUT';
       reject(err);
       req.destroy(err);
     });
@@ -158,15 +277,23 @@ function openConnectTunnel(proxyUrlStr, targetHost, targetPort, timeoutMs = 1500
     req.on('error', (err) => {
       if (settled) return;
       settled = true;
-      reject(err);
+      cleanup();
+      reject(signal?.aborted ? createMiMoAbortError() : err);
     });
 
     req.end();
   });
 }
 
-/** 发送 MiMo /chat/completions POST 请求（直连优先，失败自动回退代理隧道或 fetch） */
-export async function postMiMoChatCompletion(body, { timeoutMs = 25000, apiKey: apiKeyOverride, baseUrl: baseUrlOverride } = {}) {
+/** 发送 MiMo /chat/completions POST 请求（支持外部 AbortSignal、总超时截止、429 退避、仅网络错误切换通道） */
+export async function postMiMoChatCompletion(
+  body,
+  { timeoutMs = 25000, apiKey: apiKeyOverride, baseUrl: baseUrlOverride, signal = null } = {}
+) {
+  if (signal?.aborted) {
+    throw createMiMoAbortError();
+  }
+
   const apiKey = (apiKeyOverride !== undefined && String(apiKeyOverride).trim())
     ? String(apiKeyOverride).trim()
     : resolveMiMoApiKey();
@@ -182,18 +309,60 @@ export async function postMiMoChatCompletion(body, { timeoutMs = 25000, apiKey: 
   const payloadBuf = Buffer.from(JSON.stringify(body), 'utf-8');
   const headers = buildMiMoHeaders(apiKey, payloadBuf.length);
 
+  const totalBudgetMs = Math.max(1000, Number(timeoutMs) || 25000);
+  const deadline = Date.now() + totalBudgetMs;
+  const remainingMs = () => deadline - Date.now();
+
   try {
-    return await httpsJsonRequest(urlObj, payloadBuf, headers, { timeoutMs });
+    return await httpsJsonRequest(urlObj, payloadBuf, headers, { timeoutMs: remainingMs(), signal });
   } catch (directErr) {
+    if (signal?.aborted || directErr?.name === 'AbortError') {
+      throw createMiMoAbortError();
+    }
+
+    // HTTP 429：退避后在同一通道重试一次（绝不立刻切换代理/fetch 二次打爆限流）
+    if (directErr?.status === 429) {
+      const backoffMs = Math.min(directErr.retryAfterMs || 1500, Math.max(0, remainingMs() - 1000));
+      if (backoffMs >= 200 && remainingMs() - backoffMs >= 1000) {
+        await sleepWithSignal(backoffMs, signal);
+        if (signal?.aborted) throw createMiMoAbortError();
+        return await httpsJsonRequest(urlObj, payloadBuf, headers, { timeoutMs: remainingMs(), signal });
+      }
+      throw directErr;
+    }
+
+    // 非网络传输错误（如 400/401/403/5xx 或 JSON 解析失败）直接上抛，不切换通道
+    if (!isNetworkTransportError(directErr) || remainingMs() <= 400) {
+      throw directErr;
+    }
+
     const proxyUrl = getProxyUrl();
-    if (proxyUrl) {
+    if (proxyUrl && !signal?.aborted && remainingMs() > 400) {
       let tunnelSock = null;
       try {
         const targetPort = urlObj.port ? Number(urlObj.port) : (urlObj.protocol === 'http:' ? 80 : 443);
-        tunnelSock = await openConnectTunnel(proxyUrl, urlObj.hostname, targetPort, Math.min(12000, timeoutMs));
-        return await httpsJsonRequest(urlObj, payloadBuf, headers, { socket: tunnelSock, timeoutMs });
-      } catch {
-        // fall through to fetch fallback
+        tunnelSock = await openConnectTunnel(
+          proxyUrl,
+          urlObj.hostname,
+          targetPort,
+          Math.min(12000, remainingMs()),
+          signal
+        );
+        if (signal?.aborted) throw createMiMoAbortError();
+        if (remainingMs() <= 300) throw directErr;
+        return await httpsJsonRequest(urlObj, payloadBuf, headers, {
+          socket: tunnelSock,
+          timeoutMs: remainingMs(),
+          signal,
+        });
+      } catch (proxyErr) {
+        if (signal?.aborted || proxyErr?.name === 'AbortError') {
+          throw createMiMoAbortError();
+        }
+        if (proxyErr?.status) {
+          throw proxyErr;
+        }
+        // fall through to fetch fallback only on network error
       } finally {
         if (tunnelSock) {
           try { tunnelSock.destroy(); } catch {}
@@ -201,9 +370,23 @@ export async function postMiMoChatCompletion(body, { timeoutMs = 25000, apiKey: 
       }
     }
 
-    // 最终 fetch 回退
+    if (signal?.aborted) {
+      throw createMiMoAbortError();
+    }
+    const fetchTimeout = remainingMs();
+    if (fetchTimeout <= 300) {
+      throw directErr;
+    }
+
+    // 最终 fetch 回退（仅网络错误且仍有剩余时间预算时触发）
     const controller = new AbortController();
-    const timer = setTimeout(() => controller.abort(), timeoutMs);
+    let timedOut = false;
+    const onExternalAbort = () => controller.abort(createMiMoAbortError());
+    signal?.addEventListener?.('abort', onExternalAbort, { once: true });
+    const timer = setTimeout(() => {
+      timedOut = true;
+      controller.abort(new Error(`MiMo fetch timed out after ${fetchTimeout}ms`));
+    }, fetchTimeout);
     try {
       const res = await fetch(endpoint, {
         method: 'POST',
@@ -218,13 +401,22 @@ export async function postMiMoChatCompletion(body, { timeoutMs = 25000, apiKey: 
       });
       if (!res.ok) {
         const errText = await res.text().catch(() => '');
-        throw new Error(`MiMo fetch HTTP ${res.status}: ${errText.slice(0, 200)}`);
+        const httpErr = new Error(`MiMo fetch HTTP ${res.status}: ${errText.slice(0, 200)}`);
+        httpErr.status = res.status;
+        throw httpErr;
       }
       return await res.json();
     } catch (fetchErr) {
+      if (signal?.aborted) throw createMiMoAbortError();
+      if (timedOut) {
+        const te = new Error(`MiMo fetch timed out after ${fetchTimeout}ms`);
+        te.code = 'ETIMEDOUT';
+        throw te;
+      }
       throw directErr?.message ? directErr : fetchErr;
     } finally {
       clearTimeout(timer);
+      signal?.removeEventListener?.('abort', onExternalAbort);
     }
   }
 }

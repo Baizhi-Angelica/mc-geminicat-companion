@@ -118,7 +118,8 @@ import java.util.concurrent.ThreadLocalRandom;
 
 public final class GeminiVillageWandPlugin extends JavaPlugin implements Listener {
 
-    private static final String BOT_BASE_URL = "http://127.0.0.1:8766";
+    private static final int BOT_BRIDGE_PORT = 8766;
+    private static final String BOT_BASE_URL = "http://127.0.0.1:" + BOT_BRIDGE_PORT;
     private static final String GUI_TITLE = "§6✦ 千年村庄 · 营造与升级总览 ✦";
     private static final String WAND_DISPLAY_NAME = "§6✦ 千年村庄·营造权杖 ✦";
     private static final String MARVEL_WAND_DISPLAY_NAME = "§d✦ 诺曼奇观·巴黎圣母院专属权杖 ✦";
@@ -140,7 +141,7 @@ public final class GeminiVillageWandPlugin extends JavaPlugin implements Listene
     );
     private static final long CATALOG_CACHE_TTL_MS = 10_000L;
     private static final long CONFIRM_WINDOW_MS = 12_000L;
-    private static final int PREVIEW_MAX_TICKS = 240; // 12 seconds at 20 TPS
+    private static final int PREVIEW_MAX_TICKS = (int) (CONFIRM_WINDOW_MS / 50L); // 240 ticks = 12 seconds at 20 TPS
     private static final int MAX_HOLOGRAM_BLOCKS = 650;
     private static final int MAX_MARVEL_HOLOGRAM_BLOCKS = 900;
     private static final Transformation HOLOGRAM_TRANSFORM = new Transformation(
@@ -169,6 +170,7 @@ public final class GeminiVillageWandPlugin extends JavaPlugin implements Listene
     private static final int DEFAULT_SPAWN_PROTECTION_RADIUS = 32;
     private static final int DEFAULT_BUILDING_BUFFER = 8;
     private static final int MARVEL_BUILDING_BUFFER = 12;
+    private static final int NOTRE_DAME_ADJACENCY_MARGIN = 2;
     private static final double CREEPER_REPEL_RADIUS = 10.0;
     private static final double CREEPER_FLEE_SPEED = 1.35;
     private static final long SHOP_RESTOCK_INTERVAL_MS = 3_600_000L;
@@ -198,7 +200,9 @@ public final class GeminiVillageWandPlugin extends JavaPlugin implements Listene
     private final Map<UUID, PreviewState> activePreviews = new ConcurrentHashMap<>();
     private final Map<UUID, TextDisplay> activeEmoteDisplays = new ConcurrentHashMap<>();
     private final Map<UUID, BukkitTask> activeEmoteTasks = new ConcurrentHashMap<>();
+    private final Map<UUID, String> activeEmoteIds = new ConcurrentHashMap<>();
     private final Map<UUID, Long> activeOfferFoodUntil = new ConcurrentHashMap<>();
+    private final Set<UUID> claimOfferInFlight = ConcurrentHashMap.newKeySet();
     private final Map<UUID, Long> maidInteractCooldowns = new ConcurrentHashMap<>();
     private int creeperPathTickCounter = 0;
     private final Set<UUID> demolishModePlayers = ConcurrentHashMap.newKeySet();
@@ -296,7 +300,9 @@ public final class GeminiVillageWandPlugin extends JavaPlugin implements Listene
             if (td != null && td.isValid()) td.remove();
         }
         activeEmoteDisplays.clear();
+        activeEmoteIds.clear();
         activeOfferFoodUntil.clear();
+        claimOfferInFlight.clear();
         demolishModePlayers.clear();
         playerGuiLayouts.clear();
         playerGuiPages.clear();
@@ -474,10 +480,12 @@ public final class GeminiVillageWandPlugin extends JavaPlugin implements Listene
         if (prevDisplay != null && prevDisplay.isValid()) {
             prevDisplay.remove();
         }
+        activeEmoteIds.put(uid, emoteId);
+        final long offerUntilMs = "offer_food".equals(emoteId)
+                ? (System.currentTimeMillis() + durationTicks * 50L)
+                : 0L;
         if ("offer_food".equals(emoteId)) {
-            activeOfferFoodUntil.put(uid, System.currentTimeMillis() + durationTicks * 50L);
-        } else {
-            activeOfferFoodUntil.remove(uid);
+            activeOfferFoodUntil.put(uid, offerUntilMs);
         }
 
         Location spawnLoc = target.getLocation().add(0.0, 2.35, 0.0);
@@ -526,8 +534,9 @@ public final class GeminiVillageWandPlugin extends JavaPlugin implements Listene
                     if (taskRef[0] != null) {
                         activeEmoteTasks.remove(uid, taskRef[0]);
                     }
+                    activeEmoteIds.remove(uid, emoteId);
                     if ("offer_food".equals(emoteId)) {
-                        activeOfferFoodUntil.remove(uid);
+                        activeOfferFoodUntil.remove(uid, offerUntilMs);
                     }
                     cancel();
                     return;
@@ -944,23 +953,22 @@ public final class GeminiVillageWandPlugin extends JavaPlugin implements Listene
         }
 
         long now = System.currentTimeMillis();
-        Long offerUntil = activeOfferFoodUntil.get(targetBot.getUniqueId());
+        final UUID botUid = targetBot.getUniqueId();
+        final UUID playerUid = player.getUniqueId();
+        final String playerName = player.getName();
+        final String botName = targetBot.getName();
+        Long offerUntil = activeOfferFoodUntil.get(botUid);
+        if (offerUntil != null && now > offerUntil) {
+            activeOfferFoodUntil.remove(botUid, offerUntil);
+            offerUntil = null;
+        }
         if (offerUntil != null && now <= offerUntil && !player.isSneaking()) {
-            activeOfferFoodUntil.remove(targetBot.getUniqueId());
             event.setCancelled(true);
-            maidInteractCooldowns.put(player.getUniqueId(), now);
-            // Cancel active offer_food bubble
-            BukkitTask prevTask = activeEmoteTasks.remove(targetBot.getUniqueId());
-            if (prevTask != null) prevTask.cancel();
-            TextDisplay prevDisplay = activeEmoteDisplays.remove(targetBot.getUniqueId());
-            if (prevDisplay != null && prevDisplay.isValid()) prevDisplay.remove();
-            // Cute feedback
-            Location botLoc = targetBot.getLocation();
-            targetBot.getWorld().spawnParticle(Particle.HEART, botLoc.clone().add(0.0, 2.0, 0.0), 8, 0.4, 0.25, 0.4, 0.02);
-            targetBot.getWorld().playSound(botLoc, Sound.ENTITY_CAT_PURREOW, 0.8f, 1.3f);
-            targetBot.getWorld().playSound(player.getLocation(), Sound.ENTITY_ITEM_PICKUP, 0.7f, 1.15f);
-            player.sendActionBar("§d♡ 接过了 " + targetBot.getName() + " 双手奉上的美味~");
-            notifyBotMaidInteraction("claim_offer", player.getName(), "", false);
+            if (!claimOfferInFlight.add(botUid)) {
+                return;
+            }
+            maidInteractCooldowns.put(playerUid, now);
+            claimOfferFromBotAsync(playerUid, playerName, botUid, botName);
             return;
         }
 
@@ -1098,6 +1106,93 @@ public final class GeminiVillageWandPlugin extends JavaPlugin implements Listene
         });
     }
 
+    private static boolean isClaimedResponse(String body) {
+        if (body == null || body.isBlank()) {
+            return false;
+        }
+        try {
+            JsonElement el = JsonParser.parseString(body);
+            if (el.isJsonObject()) {
+                JsonObject obj = el.getAsJsonObject();
+                if (obj.has("claimed") && !obj.get("claimed").isJsonNull()) {
+                    JsonElement claimedEl = obj.get("claimed");
+                    if (claimedEl.isJsonPrimitive()) {
+                        if (claimedEl.getAsJsonPrimitive().isBoolean()) {
+                            return claimedEl.getAsBoolean();
+                        }
+                        return "true".equalsIgnoreCase(claimedEl.getAsString().trim());
+                    }
+                }
+            }
+        } catch (Exception ignored) {
+        }
+        String compact = body.replaceAll("\\s+", "").toLowerCase(Locale.ROOT);
+        return compact.contains("\"claimed\":true");
+    }
+
+    private void claimOfferFromBotAsync(UUID playerUid, String playerName, UUID botUid, String botName) {
+        JsonObject payload = new JsonObject();
+        payload.addProperty("kind", "claim_offer");
+        payload.addProperty("player", playerName != null ? playerName : "");
+        payload.addProperty("itemName", "");
+        payload.addProperty("alcoholic", false);
+        Bukkit.getScheduler().runTaskAsynchronously(this, () -> {
+            boolean claimed = false;
+            try {
+                HttpRequest req = HttpRequest.newBuilder()
+                        .uri(URI.create(BOT_BASE_URL + "/maid/interaction"))
+                        .timeout(Duration.ofSeconds(3))
+                        .header("Content-Type", "application/json; charset=utf-8")
+                        .POST(HttpRequest.BodyPublishers.ofString(gson.toJson(payload), StandardCharsets.UTF_8))
+                        .build();
+                HttpResponse<String> resp = httpClient.send(req, HttpResponse.BodyHandlers.ofString(StandardCharsets.UTF_8));
+                if (resp != null && resp.statusCode() >= 200 && resp.statusCode() < 300) {
+                    claimed = isClaimedResponse(resp.body());
+                }
+            } catch (Exception ignored) {
+                claimed = false;
+            }
+            if (!isEnabled()) {
+                claimOfferInFlight.remove(botUid);
+                return;
+            }
+            final boolean wasClaimed = claimed;
+            try {
+                Bukkit.getScheduler().runTask(this, () -> {
+                    claimOfferInFlight.remove(botUid);
+                    activeOfferFoodUntil.remove(botUid);
+                    if (!isEnabled() || !wasClaimed) {
+                        return;
+                    }
+                    if ("offer_food".equals(activeEmoteIds.get(botUid))) {
+                        activeEmoteIds.remove(botUid, "offer_food");
+                        BukkitTask prevTask = activeEmoteTasks.remove(botUid);
+                        if (prevTask != null) {
+                            prevTask.cancel();
+                        }
+                        TextDisplay prevDisplay = activeEmoteDisplays.remove(botUid);
+                        if (prevDisplay != null && prevDisplay.isValid()) {
+                            prevDisplay.remove();
+                        }
+                    }
+                    Player onlinePlayer = Bukkit.getPlayer(playerUid);
+                    Player onlineBot = Bukkit.getPlayer(botUid);
+                    if (onlineBot != null && onlineBot.isOnline()) {
+                        Location botLoc = onlineBot.getLocation();
+                        onlineBot.getWorld().spawnParticle(Particle.HEART, botLoc.clone().add(0.0, 2.0, 0.0), 8, 0.4, 0.25, 0.4, 0.02);
+                        onlineBot.getWorld().playSound(botLoc, Sound.ENTITY_CAT_PURREOW, 0.8f, 1.3f);
+                    }
+                    if (onlinePlayer != null && onlinePlayer.isOnline()) {
+                        onlinePlayer.getWorld().playSound(onlinePlayer.getLocation(), Sound.ENTITY_ITEM_PICKUP, 0.7f, 1.15f);
+                        onlinePlayer.sendActionBar("§d♡ 接过了 " + botName + " 双手奉上的美味~");
+                    }
+                });
+            } catch (Exception ignored) {
+                claimOfferInFlight.remove(botUid);
+            }
+        });
+    }
+
     @EventHandler
     public void onPlayerJoin(PlayerJoinEvent event) {
         Player player = event.getPlayer();
@@ -1152,7 +1247,9 @@ public final class GeminiVillageWandPlugin extends JavaPlugin implements Listene
         if (emoteDisplay != null && emoteDisplay.isValid()) {
             emoteDisplay.remove();
         }
+        activeEmoteIds.remove(uid);
         activeOfferFoodUntil.remove(uid);
+        claimOfferInFlight.remove(uid);
         demolishModePlayers.remove(uid);
         playerGuiLayouts.remove(uid);
         playerGuiPages.remove(uid);
@@ -1293,9 +1390,16 @@ public final class GeminiVillageWandPlugin extends JavaPlugin implements Listene
             }
             if (isNotreDameRegion(demolishRegion)) {
                 clearPreview(player.getUniqueId());
-                player.playSound(player.getLocation(), Sound.ENTITY_VILLAGER_NO, 0.8f, 0.9f);
-                player.sendActionBar("§c巴黎圣母院是世界奇观，不可拆除！");
-                player.sendMessage("§6[营造权杖] §c巴黎圣母院是世界奇观，不可拆除！");
+                notifyNotreDameProtected(player, "巴黎圣母院是世界奇观，不可拆除！");
+                return;
+            }
+            if (intersectsProtectedNotreDame(
+                    clicked.getWorld(),
+                    demolishRegion.minX(), demolishRegion.minY(), demolishRegion.minZ(),
+                    demolishRegion.maxX(), demolishRegion.maxY(), demolishRegion.maxZ(),
+                    NOTRE_DAME_ADJACENCY_MARGIN)) {
+                clearPreview(player.getUniqueId());
+                notifyNotreDameProtected(player, "该建筑紧邻巴黎圣母院保护区，为防止拆除波及世界奇观已拦截！");
                 return;
             }
             if (existing != null
@@ -1315,6 +1419,15 @@ public final class GeminiVillageWandPlugin extends JavaPlugin implements Listene
         // 优先检测是否右键点击了已建成建筑本体：直接进入升级确认流程，避免弹出所选其他蓝图的新建预览
         ProtectedRegion hitRegion = findExistingBuildingAt(clicked);
         if (hitRegion != null) {
+            if (!isNotreDameRegion(hitRegion) && intersectsProtectedNotreDame(
+                    clicked.getWorld(),
+                    hitRegion.minX(), hitRegion.minY(), hitRegion.minZ(),
+                    hitRegion.maxX(), hitRegion.maxY(), hitRegion.maxZ(),
+                    NOTRE_DAME_ADJACENCY_MARGIN)) {
+                clearPreview(player.getUniqueId());
+                notifyNotreDameProtected(player, "该建筑紧邻巴黎圣母院保护区，为防止升级施工波及世界奇观已拦截！");
+                return;
+            }
             if (existing != null
                     && hitRegion.id().equals(existing.upgradeRegionId())
                     && (now - existing.timestampMs()) <= CONFIRM_WINDOW_MS) {
@@ -1347,10 +1460,31 @@ public final class GeminiVillageWandPlugin extends JavaPlugin implements Listene
                 && existing.anchor().getWorld() != null
                 && existing.anchor().getWorld().equals(anchor.getWorld())
                 && existing.anchor().distanceSquared(anchor) <= 9.0) {
+            int[] confirmBox = computeBoundingBox(existing.anchor(), bp, existing.lookDir(), existing.doorFacing());
+            if (intersectsProtectedNotreDame(
+                    existing.anchor().getWorld(),
+                    confirmBox[0], confirmBox[2], confirmBox[4],
+                    confirmBox[1], confirmBox[3], confirmBox[5],
+                    NOTRE_DAME_ADJACENCY_MARGIN)) {
+                clearPreview(player.getUniqueId());
+                notifyNotreDameProtected(player, "建造范围过近或重叠巴黎圣母院保护区（需保留至少 " + NOTRE_DAME_ADJACENCY_MARGIN + " 格间距），已取消开工！");
+                return;
+            }
             clearPreview(player.getUniqueId());
             player.playSound(player.getLocation(), Sound.ENTITY_PLAYER_LEVELUP, 0.7f, 1.3f);
             player.sendActionBar("§a✔ 已确认开工/升级指令，正在通知猫猫建筑师...");
             sendBuildOrUpgradeAction(player, bp, existing.anchor(), existing.lookDir(), existing.doorFacing());
+            return;
+        }
+
+        int[] previewBox = computeBoundingBox(anchor, bp, lookDir, doorFacing);
+        if (!NOTRE_DAME_ID.equalsIgnoreCase(bp.id) && intersectsProtectedNotreDame(
+                anchor.getWorld(),
+                previewBox[0], previewBox[2], previewBox[4],
+                previewBox[1], previewBox[3], previewBox[5],
+                NOTRE_DAME_ADJACENCY_MARGIN)) {
+            clearPreview(player.getUniqueId());
+            notifyNotreDameProtected(player, "建造范围过近或重叠巴黎圣母院保护区（需保留至少 " + NOTRE_DAME_ADJACENCY_MARGIN + " 格间距），请换一处空地！");
             return;
         }
 
@@ -1731,7 +1865,18 @@ public final class GeminiVillageWandPlugin extends JavaPlugin implements Listene
     }
 
     private void sendUpgradeBuildingAction(Player player, ProtectedRegion region, Location clickedLoc) {
-        String worldName = clickedLoc != null && clickedLoc.getWorld() != null ? clickedLoc.getWorld().getName() : region.world();
+        World targetWorld = clickedLoc != null && clickedLoc.getWorld() != null
+                ? clickedLoc.getWorld()
+                : Bukkit.getWorld(region.world());
+        if (!isNotreDameRegion(region) && intersectsProtectedNotreDame(
+                targetWorld,
+                region.minX(), region.minY(), region.minZ(),
+                region.maxX(), region.maxY(), region.maxZ(),
+                NOTRE_DAME_ADJACENCY_MARGIN)) {
+            notifyNotreDameProtected(player, "该建筑紧邻巴黎圣母院保护区，为防止升级施工波及世界奇观已拦截！");
+            return;
+        }
+        String worldName = targetWorld != null ? targetWorld.getName() : region.world();
         JsonObject payload = new JsonObject();
         payload.addProperty("action", "upgrade_building");
         payload.addProperty("player", player.getName());
@@ -1819,19 +1964,78 @@ public final class GeminiVillageWandPlugin extends JavaPlugin implements Listene
                 || name.contains("巴黎圣母院");
     }
 
+    private boolean intersectsProtectedNotreDame(
+            World world,
+            int rawMinX,
+            int rawMinY,
+            int rawMinZ,
+            int rawMaxX,
+            int rawMaxY,
+            int rawMaxZ,
+            int margin
+    ) {
+        if (world == null) {
+            return false;
+        }
+        int minX = Math.min(rawMinX, rawMaxX);
+        int maxX = Math.max(rawMinX, rawMaxX);
+        int minY = Math.min(rawMinY, rawMaxY);
+        int maxY = Math.max(rawMinY, rawMaxY);
+        int minZ = Math.min(rawMinZ, rawMaxZ);
+        int maxZ = Math.max(rawMinZ, rawMaxZ);
+        int m = Math.max(0, margin);
+        String worldName = world.getName();
+        for (ProtectedRegion region : protectedRegions.values()) {
+            if (!isNotreDameRegion(region)) {
+                continue;
+            }
+            if (region.world() == null || !region.world().equalsIgnoreCase(worldName)) {
+                continue;
+            }
+            boolean overlapX = maxX >= (region.minX() - m) && minX <= (region.maxX() + m);
+            boolean overlapY = maxY >= (region.minY() - m) && minY <= (region.maxY() + m);
+            boolean overlapZ = maxZ >= (region.minZ() - m) && minZ <= (region.maxZ() + m);
+            if (overlapX && overlapY && overlapZ) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    private void notifyNotreDameProtected(Player player, String message) {
+        if (player != null && player.isOnline()) {
+            player.playSound(player.getLocation(), Sound.ENTITY_VILLAGER_NO, 0.8f, 0.9f);
+            player.sendActionBar("§c" + message);
+            player.sendMessage("§6[营造权杖] §c" + message);
+        }
+    }
+
     private void sendDemolishBuildingAction(Player player, ProtectedRegion region, Location clickedLoc) {
         if (isNotreDameRegion(region)) {
+            notifyNotreDameProtected(player, "巴黎圣母院是世界奇观，不可拆除！");
+            return;
+        }
+        World initialWorld = clickedLoc != null && clickedLoc.getWorld() != null
+                ? clickedLoc.getWorld()
+                : Bukkit.getWorld(region.world());
+        if (initialWorld == null) {
             if (player != null && player.isOnline()) {
                 player.playSound(player.getLocation(), Sound.ENTITY_VILLAGER_NO, 0.8f, 0.9f);
-                player.sendActionBar("§c巴黎圣母院是世界奇观，不可拆除！");
-                player.sendMessage("§6[营造权杖] §c巴黎圣母院是世界奇观，不可拆除！");
+                player.sendMessage("§c[营造权杖] 拆除「" + region.name() + "」失败：目标世界「" + region.world() + "」未加载，已中止拆除。");
             }
             return;
         }
-        World targetWorld = clickedLoc != null && clickedLoc.getWorld() != null
-                ? clickedLoc.getWorld()
-                : Bukkit.getWorld(region.world());
-        String worldName = targetWorld != null ? targetWorld.getName() : region.world();
+        if (intersectsProtectedNotreDame(
+                initialWorld,
+                region.minX(), region.minY(), region.minZ(),
+                region.maxX(), region.maxY(), region.maxZ(),
+                NOTRE_DAME_ADJACENCY_MARGIN)) {
+            notifyNotreDameProtected(player, "该建筑紧邻巴黎圣母院保护区，为防止拆除波及世界奇观已拦截！");
+            return;
+        }
+        final UUID targetWorldUid = initialWorld.getUID();
+        final String worldName = initialWorld.getName();
+        final UUID playerUid = player.getUniqueId();
 
         JsonObject payload = new JsonObject();
         payload.addProperty("action", "demolish_building");
@@ -1917,24 +2121,42 @@ public final class GeminiVillageWandPlugin extends JavaPlugin implements Listene
                         } catch (Exception ignored) {
                         }
 
+                        World liveWorld = Bukkit.getWorld(targetWorldUid);
+                        if (liveWorld == null) {
+                            liveWorld = Bukkit.getWorld(worldName);
+                        }
+                        if (liveWorld == null) {
+                            Player onlinePlayer = Bukkit.getPlayer(playerUid);
+                            if (onlinePlayer != null && onlinePlayer.isOnline()) {
+                                onlinePlayer.playSound(onlinePlayer.getLocation(), Sound.ENTITY_VILLAGER_NO, 0.8f, 0.9f);
+                                onlinePlayer.sendMessage("§c[营造权杖] 拆除「" + region.name() + "」失败：目标世界「" + worldName + "」未加载或已卸载，未执行方块清理与保护区移除。");
+                            }
+                            return;
+                        }
+                        if (intersectsProtectedNotreDame(
+                                liveWorld,
+                                minX, Math.min(minY, grassY), minZ,
+                                maxX, Math.max(maxY, grassY) + 2, maxZ,
+                                NOTRE_DAME_ADJACENCY_MARGIN)) {
+                            Player onlinePlayer = Bukkit.getPlayer(playerUid);
+                            notifyNotreDameProtected(onlinePlayer, "拆除范围紧邻或重叠巴黎圣母院保护区，已中止方块清理以保护世界奇观！");
+                            return;
+                        }
+
                         protectedRegions.remove(region.id());
                         saveProtectedRegions();
                         if (shopBuildings.remove(region.id()) != null) {
                             saveShopBuildings();
                         }
 
-                        Runnable notifyDone = () -> {
-                            if (player.isOnline()) {
-                                player.playSound(player.getLocation(), Sound.BLOCK_BELL_USE, 0.8f, 0.85f);
-                                player.sendMessage("§6[营造权杖] §a已彻底拆除「" + region.name() + "」并将该区域恢复为草地（已自动关闭拆除模式，保护区已解除）。");
-                            }
-                        };
-
-                        if (targetWorld != null) {
-                            demolishAreaToGrass(targetWorld, minX, minY, minZ, maxX, maxY, maxZ, grassY, notifyDone);
-                        } else {
-                            notifyDone.run();
-                        }
+                        demolishAreaToGrass(
+                                liveWorld,
+                                minX, minY, minZ,
+                                maxX, maxY, maxZ,
+                                grassY,
+                                playerUid,
+                                region.name()
+                        );
                     });
                 });
     }
@@ -1952,17 +2174,63 @@ public final class GeminiVillageWandPlugin extends JavaPlugin implements Listene
         };
     }
 
-    private static void clearContainerIfPresent(Block block) {
+    private static void rescueContainerContentsIfPresent(
+            Block block,
+            int grassY,
+            Set<UUID> preservedDropIds,
+            int[] rescuedStats
+    ) {
         if (!isPossibleContainer(block.getType())) {
             return;
         }
         BlockState state = block.getState(false);
         if (state instanceof Container container) {
-            container.getInventory().clear();
+            Inventory inv = container.getInventory();
+            List<ItemStack> nonEmptyItems = new ArrayList<>();
+            for (ItemStack item : inv.getContents()) {
+                if (item != null && !item.getType().isAir() && item.getAmount() > 0) {
+                    nonEmptyItems.add(item.clone());
+                }
+            }
+            inv.clear();
+            if (!nonEmptyItems.isEmpty()) {
+                rescuedStats[0]++;
+                World world = block.getWorld();
+                Location dropLoc = new Location(
+                        world,
+                        block.getX() + 0.5,
+                        Math.max(block.getY(), grassY + 1) + 0.25,
+                        block.getZ() + 0.5
+                );
+                for (ItemStack item : nonEmptyItems) {
+                    Item dropped = world.dropItemNaturally(dropLoc, item);
+                    preservedDropIds.add(dropped.getUniqueId());
+                    rescuedStats[1]++;
+                }
+            }
         }
     }
 
-    private void demolishAreaToGrass(World world, int rawMinX, int rawMinY, int rawMinZ, int rawMaxX, int rawMaxY, int rawMaxZ, int grassY, Runnable onComplete) {
+    private void demolishAreaToGrass(
+            World world,
+            int rawMinX,
+            int rawMinY,
+            int rawMinZ,
+            int rawMaxX,
+            int rawMaxY,
+            int rawMaxZ,
+            int grassY,
+            UUID playerUid,
+            String regionName
+    ) {
+        if (world == null || Bukkit.getWorld(world.getUID()) == null) {
+            Player onlinePlayer = playerUid != null ? Bukkit.getPlayer(playerUid) : null;
+            if (onlinePlayer != null && onlinePlayer.isOnline()) {
+                onlinePlayer.playSound(onlinePlayer.getLocation(), Sound.ENTITY_VILLAGER_NO, 0.8f, 0.9f);
+                onlinePlayer.sendMessage("§c[营造权杖] 拆除「" + regionName + "」失败：目标世界未加载，未执行方块清理。");
+            }
+            return;
+        }
         int minX = Math.min(rawMinX, rawMaxX);
         int maxX = Math.max(rawMinX, rawMaxX);
         int minY = Math.min(rawMinY, rawMaxY);
@@ -1975,6 +2243,10 @@ public final class GeminiVillageWandPlugin extends JavaPlugin implements Listene
         int fillBottomY = Math.max(world.getMinHeight(), Math.min(minY, grassY));
         int fillTopY = Math.min(world.getMaxHeight() - 1, grassY);
 
+        final UUID worldUid = world.getUID();
+        final String worldName = world.getName();
+        final Set<UUID> preservedDropIds = new HashSet<>();
+        final int[] rescuedStats = new int[2]; // [0] = non-empty containers, [1] = item stacks
         final int blocksPerTick = 2500;
         new BukkitRunnable() {
             int phase = (clearTopY >= clearBottomY) ? 0 : ((fillBottomY <= fillTopY) ? 1 : 2);
@@ -1991,14 +2263,23 @@ public final class GeminiVillageWandPlugin extends JavaPlugin implements Listene
                     cancel();
                     return;
                 }
+                if (Bukkit.getWorld(worldUid) == null) {
+                    cancel();
+                    Player onlinePlayer = playerUid != null ? Bukkit.getPlayer(playerUid) : null;
+                    if (onlinePlayer != null && onlinePlayer.isOnline()) {
+                        onlinePlayer.playSound(onlinePlayer.getLocation(), Sound.ENTITY_VILLAGER_NO, 0.8f, 0.9f);
+                        onlinePlayer.sendMessage("§c[营造权杖] 拆除「" + regionName + "」中断：目标世界「" + worldName + "」已卸载，拆除未完成。");
+                    }
+                    return;
+                }
                 int processed = 0;
 
-                // 1) 从上到下分帧清空建筑本体与上方残留（先清空容器避免掉落满地物品）
+                // 1) 从上到下分帧清空建筑本体与上方残留（若遇非空容器则安全掉落物品，不静默销毁）
                 if (phase == 0) {
                     while (processed < blocksPerTick && cy >= clearBottomY) {
                         Block block = world.getBlockAt(cx, cy, cz);
                         if (!block.getType().isAir()) {
-                            clearContainerIfPresent(block);
+                            rescueContainerContentsIfPresent(block, grassY, preservedDropIds, rescuedStats);
                             block.setType(Material.AIR, false);
                         }
                         processed++;
@@ -2021,7 +2302,7 @@ public final class GeminiVillageWandPlugin extends JavaPlugin implements Listene
                 if (phase == 1) {
                     while (processed < blocksPerTick && fx <= maxX) {
                         Block block = world.getBlockAt(fx, fy, fz);
-                        clearContainerIfPresent(block);
+                        rescueContainerContentsIfPresent(block, grassY, preservedDropIds, rescuedStats);
                         if (fy < grassY) {
                             block.setType(Material.DIRT, false);
                         } else if (fy == grassY) {
@@ -2043,20 +2324,36 @@ public final class GeminiVillageWandPlugin extends JavaPlugin implements Listene
                     }
                 }
 
-                // 3) 清理区域内因拆除产生的零散掉落物
+                // 3) 仅清理严格位于建筑精确范围 [minX..maxX, minY..maxY, minZ..maxZ] 内的零散掉落物（不误删周边掉落物及安全抢救出的容器物品）
                 if (phase == 2) {
-                    BoundingBox box = BoundingBox.of(
-                            new Vector(minX - 2, fillBottomY - 2, minZ - 2),
-                            new Vector(maxX + 3, clearTopY + 3, maxZ + 3)
+                    BoundingBox exactBox = BoundingBox.of(
+                            new Vector(minX, minY, minZ),
+                            new Vector(maxX + 1, maxY + 1, maxZ + 1)
                     );
-                    for (Entity entity : world.getNearbyEntities(box)) {
+                    for (Entity entity : world.getNearbyEntities(exactBox)) {
                         if (entity instanceof Item dropped) {
-                            dropped.remove();
+                            if (preservedDropIds.contains(dropped.getUniqueId())) {
+                                continue;
+                            }
+                            Location itemLoc = dropped.getLocation();
+                            int ix = itemLoc.getBlockX();
+                            int iy = itemLoc.getBlockY();
+                            int iz = itemLoc.getBlockZ();
+                            if (ix >= minX && ix <= maxX
+                                    && iy >= minY && iy <= maxY
+                                    && iz >= minZ && iz <= maxZ) {
+                                dropped.remove();
+                            }
                         }
                     }
                     cancel();
-                    if (onComplete != null) {
-                        onComplete.run();
+                    Player onlinePlayer = playerUid != null ? Bukkit.getPlayer(playerUid) : null;
+                    if (onlinePlayer != null && onlinePlayer.isOnline()) {
+                        onlinePlayer.playSound(onlinePlayer.getLocation(), Sound.BLOCK_BELL_USE, 0.8f, 0.85f);
+                        onlinePlayer.sendMessage("§6[营造权杖] §a已彻底拆除「" + regionName + "」并将该区域恢复为草地（已自动关闭拆除模式，保护区已解除）。");
+                        if (rescuedStats[0] > 0) {
+                            onlinePlayer.sendMessage("§6[营造权杖] §e检测到 " + rescuedStats[0] + " 个非空容器，已安全掉落其中 " + rescuedStats[1] + " 组物品至原地（未销毁），请及时拾取！");
+                        }
                     }
                 }
             }
@@ -2310,6 +2607,14 @@ public final class GeminiVillageWandPlugin extends JavaPlugin implements Listene
 
     private void sendBuildOrUpgradeAction(Player player, BlueprintSummary bp, Location clickedAbove, String lookDir, String doorFacing) {
         int[] box = computeBoundingBox(clickedAbove, bp, lookDir, doorFacing);
+        if (!NOTRE_DAME_ID.equalsIgnoreCase(bp.id) && intersectsProtectedNotreDame(
+                clickedAbove.getWorld(),
+                box[0], box[2], box[4],
+                box[1], box[3], box[5],
+                NOTRE_DAME_ADJACENCY_MARGIN)) {
+            notifyNotreDameProtected(player, "建造范围过近或重叠巴黎圣母院保护区（需保留至少 " + NOTRE_DAME_ADJACENCY_MARGIN + " 格间距），已取消开工！");
+            return;
+        }
         String worldName = clickedAbove.getWorld() != null ? clickedAbove.getWorld().getName() : "world";
         JsonObject payload = new JsonObject();
         payload.addProperty("action", "build_or_upgrade");

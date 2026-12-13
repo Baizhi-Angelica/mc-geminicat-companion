@@ -159,26 +159,163 @@ export function matchFoodByQuery(query = '', culture = '') {
   return pickWeightedRandomFood(catalog);
 }
 
-function isMillenaireFoodItem(item, food, preSlotCounts = null) {
-  if (!item || item.name !== 'cooked_beef') return false;
-  if (hasCustomDataFlag(item, 'mill_food') || hasCustomDataFlag(item, food.id)) {
-    return true;
+function extractNbtStringField(obj, keys, depth = 0) {
+  if (!obj || typeof obj !== 'object' || depth > 6) return null;
+  if (obj.type === 'string' && typeof obj.value === 'string') return obj.value;
+  if (obj.type === 'compound' && obj.value && typeof obj.value === 'object') {
+    return extractNbtStringField(obj.value, keys, depth + 1);
   }
-  const disp = String(item.customName || item.displayName || '');
-  if (disp.includes(food.zhName) || disp.includes('千年美食') || disp.includes('千年饮品')) {
-    return true;
-  }
-  if (item.componentMap instanceof Map) {
-    const customName = item.componentMap.get('custom_name');
-    if (customName && JSON.stringify(customName).includes(food.zhName)) {
-      return true;
+  for (const key of keys) {
+    if (Object.prototype.hasOwnProperty.call(obj, key)) {
+      const val = obj[key];
+      if (typeof val === 'string' && val.trim()) return val.trim();
+      if (val && typeof val === 'object' && typeof val.value === 'string' && val.value.trim()) {
+        return val.value.trim();
+      }
     }
   }
-  if (preSlotCounts instanceof Map) {
-    const prevCount = preSlotCounts.get(item.slot) || 0;
-    return item.count > prevCount;
+  for (const [k, v] of Object.entries(obj)) {
+    if (k === 'data' || k === 'value' || k === 'custom_data' || k === 'minecraft:custom_data' || k === 'tag') {
+      const nested = extractNbtStringField(v, keys, depth + 1);
+      if (nested) return nested;
+    }
+  }
+  return null;
+}
+
+function extractMillFoodId(item) {
+  if (!item || typeof item !== 'object') return null;
+  const keys = ['mill_food_id', 'millFoodId'];
+  if (item.componentMap instanceof Map) {
+    const custom = item.componentMap.get('custom_data');
+    const found = extractNbtStringField(custom, keys);
+    if (found) return found;
+  }
+  if (Array.isArray(item.components)) {
+    for (const comp of item.components) {
+      if (comp?.type === 'custom_data') {
+        const found = extractNbtStringField(comp.data ?? comp, keys);
+        if (found) return found;
+      }
+    }
+  }
+  if (item.custom_data) {
+    const found = extractNbtStringField(item.custom_data, keys);
+    if (found) return found;
+  }
+  if (item.nbt) {
+    const found = extractNbtStringField(item.nbt, keys);
+    if (found) return found;
+  }
+  return null;
+}
+
+function extractItemDisplayText(item) {
+  const parts = [];
+  if (item?.customName) parts.push(String(item.customName));
+  if (item?.displayName) parts.push(String(item.displayName));
+  if (item?.componentMap instanceof Map) {
+    const customName = item.componentMap.get('custom_name');
+    if (customName) {
+      try {
+        parts.push(typeof customName === 'string' ? customName : JSON.stringify(customName));
+      } catch {
+        // ignore serialization error
+      }
+    }
+  }
+  if (Array.isArray(item?.components)) {
+    for (const comp of item.components) {
+      if (comp?.type === 'custom_name') {
+        try {
+          parts.push(JSON.stringify(comp.data ?? comp));
+        } catch {
+          // ignore
+        }
+      }
+    }
+  }
+  return parts.join(' ');
+}
+
+function computeItemSignature(item) {
+  if (!item) return '';
+  const foodId = extractMillFoodId(item) || '';
+  const disp = extractItemDisplayText(item);
+  return `${item.type ?? ''}|${item.name ?? ''}|${foodId}|${disp}`;
+}
+
+function snapshotInventory(bot) {
+  const snap = new Map();
+  for (const it of bot?.inventory?.items?.() ?? []) {
+    if (typeof it?.slot !== 'number') continue;
+    snap.set(it.slot, {
+      type: it.type,
+      count: it.count,
+      name: it.name,
+      signature: computeItemSignature(it),
+    });
+  }
+  return snap;
+}
+
+export function isMillenaireFoodItem(item, food) {
+  if (!item || !food || item.name !== 'cooked_beef') return false;
+  const targetId = String(food.id || '').trim().toLowerCase();
+  if (!targetId) return false;
+
+  const itemFoodId = extractMillFoodId(item);
+  if (itemFoodId) {
+    return itemFoodId.toLowerCase() === targetId;
+  }
+
+  if (hasCustomDataFlag(item, targetId)) {
+    return true;
+  }
+
+  const disp = extractItemDisplayText(item);
+  const zhName = String(food.zhName || '').trim();
+  const enName = String(food.enName || '').trim();
+  if (zhName && disp.includes(zhName)) {
+    return true;
+  }
+  if (enName && disp.toLowerCase().includes(enName.toLowerCase())) {
+    return true;
   }
   return false;
+}
+
+function computeAddedFoodSlots(items, food, preInventory) {
+  const added = [];
+  for (const it of items ?? []) {
+    if (typeof it?.slot !== 'number') continue;
+    if (!isMillenaireFoodItem(it, food)) continue;
+    const sig = computeItemSignature(it);
+    const prev = preInventory instanceof Map ? preInventory.get(it.slot) : null;
+    let addedCount = 0;
+    let prevCount = 0;
+    if (!prev) {
+      addedCount = it.count;
+      prevCount = 0;
+    } else if (prev.name === it.name && prev.signature === sig) {
+      prevCount = prev.count;
+      addedCount = Math.max(0, it.count - prev.count);
+    } else {
+      // Slot contents were replaced by this specific food
+      addedCount = it.count;
+      prevCount = 0;
+    }
+    if (addedCount > 0) {
+      added.push({
+        slot: it.slot,
+        item: it,
+        addedCount,
+        prevCount,
+        signature: sig,
+      });
+    }
+  }
+  return added;
 }
 
 function resolveOwnerTarget(bot, ownerName) {
@@ -242,27 +379,22 @@ export async function giftMillenaireFood(
     }
   };
 
-  const preSlotCounts = new Map();
-  for (const it of bot.inventory?.items?.() ?? []) {
-    if (it.name === 'cooked_beef') {
-      preSlotCounts.set(it.slot, it.count);
-    }
-  }
+  const preInventory = snapshotInventory(bot);
 
   bot.chat(`/millfood ${bot.username} ${food.id} ${count}`);
 
-  let foodItems = [];
+  let addedSlots = [];
   const deadline = Date.now() + 1300;
   while (Date.now() < deadline) {
     checkAborted(signal);
     const items = bot.inventory?.items?.() ?? [];
-    foodItems = items.filter((it) => isMillenaireFoodItem(it, food, preSlotCounts));
-    const totalReceived = foodItems.reduce((sum, it) => sum + Math.max(0, it.count - (preSlotCounts.get(it.slot) || 0)), 0);
+    addedSlots = computeAddedFoodSlots(items, food, preInventory);
+    const totalReceived = addedSlots.reduce((sum, entry) => sum + entry.addedCount, 0);
     if (totalReceived >= count) break;
-    if (foodItems.length > 0 && Date.now() > deadline - 450) break;
+    if (addedSlots.length > 0 && Date.now() > deadline - 450) break;
     await sleepWithAbort(60, signal);
   }
-  const foodItem = foodItems[0] || null;
+  const foodItem = addedSlots[0]?.item || null;
 
   if (!foodItem) {
     // 若背包已满未能收到，直接发到主人背包作为兜底
@@ -281,20 +413,35 @@ export async function giftMillenaireFood(
 
   const clearDuplicateBotFood = () => {
     try {
-      let clearedSlots = 0;
-      const liveFoodItems = (bot.inventory?.items?.() ?? []).filter((it) => isMillenaireFoodItem(it, food));
-      for (const it of liveFoodItems) {
-        if (typeof it.slot !== 'number') continue;
-        if (it.slot >= 36 && it.slot <= 44) {
-          bot.chat(`/minecraft:item replace entity ${bot.username} hotbar.${it.slot - 36} with minecraft:air`);
-          clearedSlots += 1;
-        } else if (it.slot >= 9 && it.slot <= 35) {
-          bot.chat(`/minecraft:item replace entity ${bot.username} inventory.${it.slot - 9} with minecraft:air`);
-          clearedSlots += 1;
+      const liveItems = bot.inventory?.items?.() ?? [];
+      const liveBySlot = new Map(liveItems.map((it) => [it.slot, it]));
+      let remaining = count;
+
+      for (const entry of addedSlots) {
+        if (remaining <= 0) break;
+        const live = liveBySlot.get(entry.slot);
+        if (!live || !isMillenaireFoodItem(live, food)) continue;
+        const toRemove = Math.min(entry.addedCount, live.count, remaining);
+        if (toRemove <= 0) continue;
+
+        if (entry.prevCount === 0 && live.count === toRemove) {
+          if (live.slot >= 36 && live.slot <= 44) {
+            bot.chat(`/minecraft:item replace entity ${bot.username} hotbar.${live.slot - 36} with minecraft:air`);
+            remaining -= toRemove;
+          } else if (live.slot >= 9 && live.slot <= 35) {
+            bot.chat(`/minecraft:item replace entity ${bot.username} inventory.${live.slot - 9} with minecraft:air`);
+            remaining -= toRemove;
+          }
+        } else if (live.count > toRemove) {
+          // Stacked onto pre-existing identical food: only clear exact addedCount for THIS specific mill_food_id
+          const liveFoodId = extractMillFoodId(live);
+          if (liveFoodId && liveFoodId.toLowerCase() === String(food.id).toLowerCase()) {
+            bot.chat(
+              `/minecraft:clear ${bot.username} minecraft:cooked_beef[minecraft:custom_data~{mill_food_id:"${food.id}"}] ${toRemove}`
+            );
+            remaining -= toRemove;
+          }
         }
-      }
-      if (clearedSlots === 0) {
-        bot.chat(`/minecraft:clear ${bot.username} minecraft:cooked_beef[minecraft:custom_data={mill_food:1b}] ${count}`);
       }
     } catch {
       // ignore cleanup error
@@ -476,20 +623,31 @@ export async function giftMillenaireFood(
       };
     }
 
-    // 10秒内未右键领取 -> 丢出本次发放的全部匹配槽位（兼容多份耐久食物 maxStackSize=1 占用多格的情况）
-    const targetSlots = new Set(foodItems.map((it) => it.slot));
-    const toToss = (bot.inventory?.items?.() ?? []).filter(
-      (it) => it.name === 'cooked_beef' && (targetSlots.has(it.slot) || isMillenaireFoodItem(it, food, preSlotCounts))
-    );
-    const tossList = toToss.length ? toToss : [foodItem];
-    for (const stackToToss of tossList) {
+    // 10秒内未右键领取 -> 仅丢出本次新增的精确槽位与数量（绝不误丢背包里原有的其它食物）
+    const liveItems = bot.inventory?.items?.() ?? [];
+    const liveBySlot = new Map(liveItems.map((it) => [it.slot, it]));
+    let remainingToToss = count;
+    const tossEntries = [];
+    for (const entry of addedSlots) {
+      if (remainingToToss <= 0) break;
+      const live = liveBySlot.get(entry.slot);
+      if (!live || !isMillenaireFoodItem(live, food)) continue;
+      const toTossCount = Math.min(entry.addedCount, live.count, remainingToToss);
+      if (toTossCount <= 0) continue;
+      tossEntries.push({ live, toTossCount });
+      remainingToToss -= toTossCount;
+    }
+
+    for (const { live, toTossCount } of tossEntries) {
       try {
-        if (typeof bot.tossStack === 'function') {
-          await bot.tossStack(stackToToss);
-        } else {
-          await bot.toss(stackToToss.type, stackToToss.metadata ?? null, stackToToss.count);
+        if (toTossCount === live.count && typeof bot.tossStack === 'function') {
+          await bot.tossStack(live);
+        } else if (typeof bot.toss === 'function') {
+          await bot.toss(live.type, live.metadata ?? null, toTossCount);
+        } else if (toTossCount === live.count && typeof bot.tossStack === 'function') {
+          await bot.tossStack(live);
         }
-        if (tossList.length > 1) {
+        if (tossEntries.length > 1) {
           await sleepWithAbort(160, signal);
         }
       } catch (err) {
