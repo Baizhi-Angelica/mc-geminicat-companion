@@ -2,7 +2,7 @@
 /**
  * 综合系统验收脚本（bot/scripts/verify_all_systems.mjs）
  * 用法：
- *   node bot/scripts/verify_all_systems.mjs [--live-mimo | --skip-live-mimo]
+ *   node bot/scripts/verify_all_systems.mjs [--skip-live-mimo | --live-mimo] [--temp-dir DIR] [--assets-root DIR]
  */
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
@@ -12,7 +12,8 @@ import os from 'node:os';
 import path from 'node:path';
 import { createRequire } from 'node:module';
 import { fileURLToPath } from 'node:url';
-import dotenv from 'dotenv';
+import { parseArgs } from 'node:util';
+import { renderFirstPersonPng } from '../src/visionVlm.js';
 import minecraftData from 'minecraft-data';
 import { Vec3 } from 'vec3';
 
@@ -100,15 +101,44 @@ const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
 const BOT_ROOT = path.resolve(__dirname, '..');
 const PROJECT_ROOT = path.resolve(BOT_ROOT, '..');
-const COMPANION_ROOT = path.resolve(PROJECT_ROOT, '..');
+const { values: args } = parseArgs({ options: {
+  'skip-live-mimo': { type: 'boolean' },
+  'live-mimo': { type: 'boolean' },
+  isolated: { type: 'boolean' }, // Isolation is always enabled.
+  'temp-dir': { type: 'string' },
+  'assets-root': { type: 'string' },
+} });
+const runLiveMimo = args['live-mimo'] && !args['skip-live-mimo'];
+const assetsRoot = args['assets-root'] && path.resolve(args['assets-root']);
 
-const envFilePath = path.join(PROJECT_ROOT, '.env');
-if (fs.existsSync(envFilePath)) {
-  dotenv.config({ path: envFilePath });
+// Ignore inherited DATA_DIR. Only remove the unique child we create, never a user-supplied directory.
+function checkTempParent(dir) {
+  const forbidden = [path.join(PROJECT_ROOT, 'data'), ...[PROJECT_ROOT, path.dirname(PROJECT_ROOT)]
+    .flatMap(root => ['paper_server_1.21.11', '开玩点这里'].map(name => path.join(root, name)))];
+  for (const root of forbidden) {
+    const rel = path.relative(root, dir);
+    if (!rel || (!path.isAbsolute(rel) && rel.split(path.sep)[0] !== '..')) {
+      throw new Error('Refusing to use a player or installation directory for verification');
+    }
+  }
 }
 
-const args = new Set(process.argv.slice(2));
-const runLiveMimo = args.has('--skip-live-mimo') ? false : true;
+const tempParent = path.resolve(args['temp-dir'] || os.tmpdir());
+checkTempParent(tempParent);
+let ancestor = tempParent;
+while (!fs.existsSync(ancestor)) {
+  if (path.dirname(ancestor) === ancestor) throw new Error('Temporary directory root is unavailable');
+  ancestor = path.dirname(ancestor);
+}
+checkTempParent(path.resolve(fs.realpathSync(ancestor), path.relative(ancestor, tempParent)));
+fs.mkdirSync(tempParent, { recursive: true });
+const tempRoot = fs.mkdtempSync(path.join(tempParent, 'geminicat-verify-'));
+const dataDir = path.join(tempRoot, 'data');
+process.env.DATA_DIR = dataDir;
+process.env.COMPANION_ENV_FILE = path.join(tempRoot, 'test.env');
+process.env.PAPER_DIR = path.join(tempRoot, 'paper');
+if (!runLiveMimo) process.env.MIMO_API_KEY = 'offline-fixture';
+fs.mkdirSync(dataDir);
 
 const require = createRequire(import.meta.url);
 
@@ -127,6 +157,25 @@ function collectJsFiles(dir) {
   return out;
 }
 
+// File-backed output also works on Windows hosts that restrict child-process pipes.
+function runCheck(command, argv, options = {}) {
+  const out = path.join(tempRoot, 'child.out');
+  const err = path.join(tempRoot, 'child.err');
+  const stdout = fs.openSync(out, 'w');
+  const stderr = fs.openSync(err, 'w');
+  let result;
+  try {
+    result = spawnSync(command, argv, {
+      windowsHide: true, timeout: 15000, ...options, stdio: ['ignore', stdout, stderr],
+    });
+  } finally {
+    fs.closeSync(stdout);
+    fs.closeSync(stderr);
+  }
+  if (result.error) throw result.error;
+  return { status: result.status, stdout: fs.readFileSync(out, 'utf8'), stderr: fs.readFileSync(err, 'utf8') };
+}
+
 function checkSyntaxAll() {
   const files = [
     ...collectJsFiles(path.join(BOT_ROOT, 'src')),
@@ -135,7 +184,7 @@ function checkSyntaxAll() {
   assert.ok(files.length >= 10, `Expected >=10 JS files, got ${files.length}`);
   const failed = [];
   for (const f of files) {
-    const res = spawnSync(process.execPath, ['--check', f], { encoding: 'utf-8' });
+    const res = runCheck(process.execPath, ['--check', f]);
     if (res.status !== 0) {
       failed.push({ file: path.relative(PROJECT_ROOT, f), error: (res.stderr || res.stdout || '').trim() });
     }
@@ -547,7 +596,7 @@ function checkBlueprintsAndRotation() {
 }
 
 async function checkBuilderAuthorityAndPersistence() {
-  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'geminicat-builder-verify-'));
+  const tmpDir = fs.mkdtempSync(path.join(tempRoot, 'geminicat-builder-verify-'));
   try {
     const buildingsPath = path.join(tmpDir, 'village_buildings.json');
     const builder = createMillenaireBuilder({ buildingsPath });
@@ -696,7 +745,7 @@ async function checkBuilderAuthorityAndPersistence() {
 
 function checkClientAssetsAndShaders() {
   const clientRoot = path.join(
-    COMPANION_ROOT,
+    assetsRoot,
     '开玩点这里',
     '.minecraft',
     'versions',
@@ -728,8 +777,7 @@ function checkClientAssetsAndShaders() {
     'options.txt missing auto-enabled Millenaire_Heritage_1.21.11.zip'
   );
   const paperGlobalCandidates = [
-    path.join(PROJECT_ROOT, 'paper_server_1.21.11', 'config', 'paper-global.yml'),
-    path.join(COMPANION_ROOT, 'paper_server_1.21.11', 'config', 'paper-global.yml'),
+    path.join(assetsRoot, 'paper_server_1.21.11', 'config', 'paper-global.yml'),
   ];
   const paperGlobalYml = paperGlobalCandidates.find((p) => fs.existsSync(p));
   assert.ok(paperGlobalYml, 'Missing paper_server_1.21.11/config/paper-global.yml');
@@ -751,18 +799,18 @@ function checkRequiredJars() {
   const targets = [
     {
       name: 'GeminiVillageWand.jar',
-      file: path.join(COMPANION_ROOT, 'paper_server_1.21.11', 'plugins', 'GeminiVillageWand.jar'),
+      file: path.join(assetsRoot, 'paper_server_1.21.11', 'plugins', 'GeminiVillageWand.jar'),
       minBytes: 10 * 1024,
     },
     {
       name: 'voicechat-bukkit-2.6.27.jar',
-      file: path.join(COMPANION_ROOT, 'paper_server_1.21.11', 'plugins', 'voicechat-bukkit-2.6.27.jar'),
+      file: path.join(assetsRoot, 'paper_server_1.21.11', 'plugins', 'voicechat-bukkit-2.6.27.jar'),
       minBytes: 500 * 1024,
     },
     {
       name: 'voicechat-fabric-1.21.11-2.6.27.jar',
       file: path.join(
-        COMPANION_ROOT,
+        assetsRoot,
         '开玩点这里',
         '.minecraft',
         'versions',
@@ -938,7 +986,7 @@ async function checkOpKitManager() {
 }
 
 function checkStructuredMemory() {
-  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'geminicat-mem-verify-'));
+  const tmpDir = fs.mkdtempSync(path.join(tempRoot, 'geminicat-mem-verify-'));
   try {
     const smPath = path.join(tmpDir, 'structured_memory.json');
     const legacyPath = path.join(tmpDir, 'memory.json');
@@ -1654,6 +1702,12 @@ async function checkBackupApiProviders() {
         }
         glmRetryWithoutThinking = true;
         res.writeHead(200, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ choices: [{ message: { content: '{"action":"chat","say":"ok"}' } }] }));
+        return;
+      }
+
+      if (req.url === '/glm-reasoning-only/chat/completions' && req.method === 'POST') {
+        res.writeHead(200, { 'Content-Type': 'application/json' });
         res.end(
           JSON.stringify({
             choices: [{ message: { content: '', reasoning_content: '{"action":"chat","args":{},"say":"ok","memory":""}' } }],
@@ -1721,6 +1775,14 @@ async function checkBackupApiProviders() {
     assert.equal(glmFallback.ok, true);
     assert.equal(glmRetryWithoutThinking, true);
 
+    const reasoningOnly = await testProviderConnection('glm', {
+      apiKey: 'mock-glm-key',
+      baseUrl: `http://127.0.0.1:${port}/glm-reasoning-only`,
+      model: 'glm-5.4',
+    });
+    assert.equal(reasoningOnly.ok, false);
+    assert.match(reasoningOnly.error, /Invalid or empty JSON/);
+
     const customFullUrl = await testProviderConnection('custom', {
       apiKey: 'mock-custom-key',
       baseUrl: `http://127.0.0.1:${port}/custom-direct/chat/completions`,
@@ -1741,7 +1803,8 @@ async function checkBackupApiProviders() {
       glmDefaultModel: glmDef.model,
       geminiDefaultModel: geminiDef.model,
       glmThinkingDisabledVerified: glmReceivedThinkingDisabled,
-      glmRetryAndReasoningFallbackVerified: glmRetryWithoutThinking,
+      glmRetryWithoutThinking,
+      reasoningOnlyRejected: !reasoningOnly.ok,
       customFullEndpointVerified: customFullUrl.ok,
       geminiHydrogenVerified: geminiReceivedHeaderKey && geminiReceivedHydrogen,
     };
@@ -2127,7 +2190,7 @@ async function checkCategorizedChestsAndGear() {
   assert.equal(classifyItemCategory('cobblestone'), 'blocks');
   assert.equal(inferChestCategory({ oak_log: 32, spruce_log: 16, cobblestone: 4 }), 'wood');
 
-  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'geminicat-warehouse-'));
+  const tmpDir = fs.mkdtempSync(path.join(tempRoot, 'geminicat-warehouse-'));
   try {
     const bs = new BaseStateManager(path.join(tmpDir, 'base_state.json'));
     const oreChestPos = new Vec3(2, 64, 0);
@@ -2151,7 +2214,10 @@ async function checkCategorizedChestsAndGear() {
         blocksByName: { chest: { id: 54 }, barrel: { id: 55 } },
       },
       findBlocks: () => [oreChestPos, woodChestPos],
-      blockAt: (p) => ({ name: 'chest', position: p }),
+      blockAt: (p) => {
+        const isChest = p.equals(oreChestPos) || p.equals(woodChestPos);
+        return { name: isChest ? 'chest' : 'air', boundingBox: isChest ? 'block' : 'empty', position: p };
+      },
       inventory: { items: () => [...bag] },
       openContainer: async (blk) => {
         const chestTag = blk.position.equals(oreChestPos) ? 'ores_chest' : 'wood_chest';
@@ -2220,14 +2286,438 @@ async function checkCategorizedChestsAndGear() {
   }
 }
 
+function runNodeProbe(source, env = {}) {
+  return runCheck(process.execPath, ['--input-type=module', '-e', source], {
+    cwd: BOT_ROOT,
+    env: { ...process.env, ...env },
+  });
+}
+
+async function checkRuntimeIsolation() {
+  const custom = path.join(dataDir, 'blueprints');
+  fs.mkdirSync(custom);
+  fs.writeFileSync(path.join(custom, 'fixture.json'), JSON.stringify({
+    id: 'audit_fixture', blocks: [{ name: 'stone' }],
+  }));
+  const hasFixture = builder => builder.getCatalogSummaries().some(bp => bp.id === 'audit_fixture');
+  const buildingsPath = path.join(dataDir, 'village_buildings.json');
+  assert.ok(hasFixture(createMillenaireBuilder({ buildingsPath })));
+  assert.ok(!hasFixture(createMillenaireBuilder({ buildingsPath, customBlueprintsDir: path.join(tempRoot, 'other') })));
+  fs.unlinkSync(path.join(custom, 'fixture.json'));
+
+  const render = await renderFirstPersonPng({
+    entity: { position: new Vec3(0, 64, 0) }, entities: {}, blockAt: () => null,
+  }, { width: 160, height: 90 });
+  assert.equal(render.path, path.join(dataDir, 'last_vision.png'));
+
+  // Simulate conflicting file settings. The process environment must win on every reload.
+  fs.writeFileSync(process.env.COMPANION_ENV_FILE, 'DATA_DIR=wrong\nPANEL_PORT=1\nBOT_CONTROL_PORT=1\n');
+  const panel = runNodeProbe(`
+    import http from 'node:http';
+    import fs from 'node:fs';
+    import assert from 'node:assert/strict';
+    const listen = http.Server.prototype.listen;
+    http.Server.prototype.listen = function(port, host) {
+      assert.equal(port, 18781);
+      return listen.call(this, 0, host, async () => {
+        const res = await fetch('http://127.0.0.1:' + this.address().port + '/api/last_vision.png');
+        assert.equal(res.status, 200);
+        assert.deepEqual(Buffer.from(await res.arrayBuffer()), fs.readFileSync(process.env.EXPECTED_PNG));
+        for (const action of ['start_build','build_new','upgrade_nearest','build_marvel','demolition_receipt']) {
+          const blocked = await fetch('http://127.0.0.1:' + this.address().port + '/api/control', {
+            method:'POST', body:JSON.stringify({ action:'wand_action', wandPayload:{ action } }),
+          });
+          assert.equal(blocked.status,400);
+          assert.equal((await blocked.json()).ok,false);
+        }
+        this.close();
+      });
+    };
+    await import('../panel/server.js');
+  `, { PANEL_PORT: '18781', EXPECTED_PNG: render.path });
+  assert.equal(panel.status, 0, panel.stderr);
+  return { customBlueprints: true, visionAndPanel: true, envOverrides: true };
+}
+
+async function checkBotLifecycle() {
+  const file = path.join(dataDir, 'running_pids.json');
+  const previous = '\uFEFF' + JSON.stringify({ gatekeeper: 123, bot: 456 });
+  fs.writeFileSync(file, previous);
+  const occupied = http.createServer();
+  await new Promise(resolve => occupied.listen(0, '127.0.0.1', resolve));
+  const env = { BOT_CONTROL_PORT: String(occupied.address().port), MC_PORT: '25566', MC_HOST: '127.0.0.1' };
+  // Exercise the real control server and exit hooks. Never open a Minecraft connection.
+  const probe = `
+    import mineflayer from 'mineflayer';
+    import fs from 'node:fs';
+    import path from 'node:path';
+    import assert from 'node:assert/strict';
+    mineflayer.createBot = opts => {
+      console.log('MC_CREATE_CALLED');
+      const file = path.join(process.env.DATA_DIR, 'running_pids.json');
+      const records = JSON.parse(fs.readFileSync(file, 'utf8'));
+      assert.equal(records.bot, process.pid);
+      assert.equal(records.botPort, Number(process.env.BOT_CONTROL_PORT));
+      assert.equal(records.gatekeeper, 123);
+      assert.equal(opts.port, 25566);
+      if (process.env.TEST_REPLACED === 'yes') {
+        fs.writeFileSync(file, JSON.stringify({ ...records, bot: 789 }));
+      }
+      process.exit(0);
+    };
+    await import('./src/index.js');
+  `;
+  try {
+    const conflict = runNodeProbe(probe, env);
+    assert.equal(conflict.status, 1, conflict.stderr);
+    assert.match(conflict.stderr, /EADDRINUSE/);
+    assert.doesNotMatch(conflict.stdout, /MC_CREATE_CALLED/);
+    assert.equal(fs.readFileSync(file, 'utf8'), previous);
+  } finally {
+    await new Promise(resolve => occupied.close(resolve));
+  }
+  for (const replaced of ['no', 'yes']) {
+    const started = runNodeProbe(probe, { ...env, TEST_REPLACED: replaced });
+    assert.equal(started.status, 0, started.stderr);
+    assert.match(started.stdout, /MC_CREATE_CALLED/);
+    const records = JSON.parse(fs.readFileSync(file, 'utf8'));
+    assert.equal(records.gatekeeper, 123);
+    assert.equal(records.bot, replaced === 'yes' ? 789 : undefined);
+  }
+  assert.ok(fs.existsSync(path.join(dataDir, 'bot.log')));
+  return { occupiedPortBlocksLogin: true, pidBom: true, ownPidCleanup: true, successorPreserved: true };
+}
+
+async function checkConstructionSafety() {
+  const root = fs.mkdtempSync(path.join(tempRoot, 'audit71-'));
+  const catalogPath = path.join(root, 'catalog.json');
+  const marvelBlueprintPath = path.join(root, 'marvel.json');
+  const blocks = Array.from({ length: 100 }, (_, i) => ({ name: 'stone', x: i % 10, y: 0, z: Math.floor(i / 10) }));
+  const small = { id: 'hut', levels: [{ level: 0, blocks }, { level: 1, blocks: [{ name: 'bricks' }] }] };
+  fs.writeFileSync(catalogPath, JSON.stringify([small, {
+    id: 'paired', blocks: [
+      { name: 'oak_door', props: { facing: 'north', half: 'lower' } },
+      { name: 'oak_door', y: 1, props: { facing: 'north', half: 'upper' } },
+      { name: 'red_bed', x: 1, props: { facing: 'east', part: 'foot' } },
+      { name: 'red_bed', x: 2, props: { facing: 'east', part: 'head' } },
+    ],
+  }]));
+  fs.writeFileSync(marvelBlueprintPath, JSON.stringify({ ...small, id: 'norman_notre_dame' }));
+  const buildingsPath = path.join(root, 'buildings.json');
+  const anchor = { x: 0, y: 64, z: 0 };
+  const fixture = { id: 'hut@0,64,0', blueprintId: 'hut', name: 'hut', anchor, width: 10, height: 1, depth: 10, level: 0, facing: 'north' };
+  const writes = [], regions = [], landmarks = [], cells = new Map();
+  const key = p => [p.x,p.y,p.z].join(',');
+  let failAt = 0, attempts = 0, missing = '', preview = 0;
+  const bot = {
+    entity: {}, game: { dimension: 'overworld' },
+    blockAt(p) {
+      if (key(p) === missing) return null;
+      const name = cells.get(key(p)) || (p.y < 64 ? 'dirt' : 'air');
+      return { name, position: p, boundingBox: name === 'air' ? 'empty' : 'block' };
+    },
+    chat(cmd) {
+      writes.push(cmd);
+      const m = cmd.match(/run minecraft:setblock (-?\d+) (-?\d+) (-?\d+) minecraft:(\w+)/);
+      if (m && ++attempts !== failAt) cells.set(m.slice(1,4).join(','), m[4]);
+    },
+  };
+  const options = { bot, catalogPath, buildingsPath, marvelBlueprintPath, getStepDelayMs: () => 0,
+    onRegionChange: (...args) => regions.push(args), structuredMemory: { removeLandmark: lm => landmarks.push(lm) } };
+  const reload = () => createMillenaireBuilder(options);
+  function reset(buildings = [], activeJob = null) {
+    writes.length = regions.length = attempts = failAt = 0;
+    cells.clear();
+    missing = '';
+    fs.writeFileSync(buildingsPath, JSON.stringify({ buildings, activeJob }));
+    return reload();
+  }
+  const request = (x = 0) => ({
+    action: 'build_new', blueprintId: 'hut', world: 'world', player: 'Owner', facing: 'north', lookDir: 'south',
+    wandAuthorized: true, previewAt: Date.now(), previewId: String(++preview), anchor: { ...anchor, x },
+    clickedPos: { x: x + 5, y: 65, z: -1 }, box: { minX: x, maxX: x+9, minY:64, maxY:64, minZ:0, maxZ:9 },
+  });
+  const accept = async (builder, req) => {
+    const registered = await builder.registerPreview(req);
+    return registered.ok ? builder.startBuild(req) : registered;
+  };
+  // AUD-01, AUD-07. No defaults, click drift, implicit upgrades or stale confirmations.
+  let builder = reset();
+  assert.equal((await builder.startBuild(request())).ok, false);
+  for (const invalid of [{ blueprintId: 'hu' }, { anchor: null }, { box: null }, { clickedPos: null },
+    { world: null }, { previewAt: Date.now()-12001 }, { facing: '' }, { action: 'build_or_upgrade' }]) {
+    assert.equal((await accept(builder, { ...request(), ...invalid })).ok, false);
+  }
+  const drift = request();
+  assert.ok((await builder.registerPreview(drift)).ok);
+  assert.equal((await builder.startBuild({ ...drift, anchor: { ...anchor, x:1 } })).ok, false);
+  assert.equal(writes.length + regions.length, 0);
+  for (const distance of [0,1,2,3,4]) {
+    builder = reset([fixture]);
+    const result = await accept(builder, request(9+distance));
+    assert.equal(result.ok, distance > 0, result.message);
+    if (distance) assert.equal(JSON.parse(fs.readFileSync(buildingsPath)).activeJob.isUpgrade, false);
+  }
+  builder = reset([fixture]);
+  const upgrade = { ...request(), action:'upgrade_building', clickedPos: anchor, buildingId: fixture.id };
+  assert.equal((await accept(builder, { ...upgrade, buildingId:'stale' })).ok, false);
+  cells.set('0,64,0','diamond_block');
+  assert.equal((await accept(builder, upgrade)).reason, 'foreign_block');
+  cells.set('0,64,0','stone');
+  assert.ok((await accept(builder, upgrade)).ok);
+  assert.equal(builder.getStatus().activeJob.level, 1);
+
+  // AUD-02. Full footprint, unloaded cells, and both halves of paired placements.
+  builder = reset();
+  for (const name of ['chest','barrel','red_shulker_box','white_bed','blast_furnace','hopper']) {
+    cells.set('9,64,9',name);
+    const result = await accept(builder, request());
+    assert.equal(result.reason, 'protected_block');
+    assert.match(result.message, /9,64,9/);
+  }
+  cells.clear();
+  missing = '9,64,9';
+  assert.equal((await accept(builder, request())).reason, 'unloaded');
+  assert.equal(writes.length, 0);
+  for (const pos of ['0,65,0','2,64,0']) {
+    builder = reset();
+    const paired = { ...request(), blueprintId:'paired', clickedPos:{ x:1,y:65,z:-1 },
+      box:{ minX:0,maxX:2,minY:64,maxY:65,minZ:0,maxZ:0 } };
+    const result = await accept(builder, paired);
+    assert.ok(result.ok,result.message);
+    cells.set(pos,'chest');
+    assert.equal((await builder.resumeBuild()).ok, false);
+    assert.equal(writes.length, 0);
+  }
+
+  // Inject a container after scanning, during physical preparation.
+  builder = reset();
+  assert.ok((await accept(builder, request())).ok);
+  bot.lookAt = async () => cells.set('0,64,0','barrel');
+  assert.equal((await builder.resumeBuild()).reason,'repair');
+  assert.equal(builder.getStatus().activeJob.placed,0);
+  assert.ok(!writes.some(cmd => cmd.includes('setblock')));
+  delete bot.lookAt;
+
+  // AUD-03. The Bot cannot mutate crate contents. Only Paper can acknowledge ownership and cleanup.
+  const java = fs.readFileSync(path.join(PROJECT_ROOT, 'paper_plugin_wand/src/main/java/com/geminicat/wand/GeminiVillageWandPlugin.java'), 'utf8');
+  const crate = java.slice(java.indexOf('private void handleConstructionCrate'),java.indexOf('private boolean handleMillProtectCommand'));
+  assert.match(crate, /owner\.equals\(crate\.getPersistentDataContainer/);
+  assert.match(crate, /job\.equals\(stack\.getPersistentDataContainer[^\n]+\) \{\s*inv\.setItem\(slot, null\)/);
+  assert.match(crate, /if \(inv\.isEmpty\(\)\) \{\s*block\.setType\(Material\.AIR/);
+  assert.doesNotMatch(crate, /\.clear\(/);
+  const demolition = java.slice(java.indexOf('private void demolishAreaToGrass'),java.indexOf('private void renderBoundingParticles'));
+  assert.doesNotMatch(demolition, /getNearbyEntities|maxY\(\)\s*\+|dropItem/);
+  assert.match(demolition, /!holder\.getInventory\(\)\.isEmpty/);
+  const tc = { primary: anchor, world:'world', dimension:'overworld', jobId:'box-job', placedByJob:true };
+  for (const result of ['private','replaced']) {
+    builder = reset([], { id:'hut', jobId:tc.jobId, anchor, tempChest:tc, dimension:'overworld' });
+    bot.isTempChestPos = builder.isTempChestPos;
+    bot.registry = { blocksByName: { barrel:{ id:1 } } };
+    bot.findBlocks = () => [new Vec3(0,64,0)];
+    assert.equal((await depositMacro(bot)).reason, 'no_chest');
+    bot.game.dimension = 'the_nether';
+    assert.equal(builder.isTempChestPos(anchor), false);
+    await builder.cancelBuild();
+    bot.game.dimension = 'overworld';
+    missing = key(anchor);
+    builder = reload();
+    builder.retryChestCleanup();
+    assert.equal(writes.length, 0);
+    missing = '';
+    builder.retryChestCleanup();
+    assert.deepEqual(writes, ['/millprotect crate cleanup box-job world 0 64 0']);
+    assert.ok(builder.confirmChestCleanup({ ...tc, result }).ok);
+    assert.equal(reload().isTempChestPos(anchor), false);
+  }
+
+  // AUD-04. Lost prepare response, restart, unload, stale receipt, duplicate delivery.
+  builder = reset([fixture]);
+  const target = { buildingId:fixture.id, world:'world' };
+  assert.equal((await builder.removeBuilding({ ...target, buildingId:'missing', targetPos:anchor })).ok, false);
+  const blocked = createMillenaireBuilder({ ...options, baseState:{ getSharedChests: () => [{ ...anchor, items:{ diamond:1 } }] } });
+  assert.equal((await blocked.removeBuilding(target)).reason, 'non_empty_containers');
+  const first = await builder.removeBuilding(target);
+  assert.equal(first.bounds.maxY, 64);
+  builder = reload();
+  assert.equal(builder.getStatus().buildings[0].status, 'demolishing');
+  assert.deepEqual(await builder.removeBuilding(target), first);
+  assert.equal(builder.confirmDemolition({ ...first, completed:false, message:'world unloaded' }).ok, false);
+  const retry = await builder.removeBuilding(target);
+  assert.equal(builder.confirmDemolition({ ...first, completed:true }).ok, false);
+  assert.equal(reload().getStatus().buildings.length, 1);
+  assert.equal(landmarks.length + writes.length, 0);
+  for (let i=0; i<2; i++) assert.ok(reload().confirmDemolition({ ...retry, completed:true }).ok);
+  assert.equal(landmarks.length, 1);
+  assert.equal(reload().getStatus().buildings.length, 0);
+
+  // AUD-05. Acceptance must survive lost HTTP response, reload, pause and duplicate clicks.
+  builder = reset();
+  const marvel = { ...request(), action:'build_marvel', blueprintId:'norman_notre_dame', marvelWandAuthorized:true };
+  bot.game.dimension = 'the_nether';
+  assert.equal((await accept(builder, marvel)).reason,'wrong_dimension');
+  bot.game.dimension = 'overworld';
+  fs.renameSync(buildingsPath, buildingsPath + '.old');
+  fs.mkdirSync(buildingsPath);
+  assert.equal((await accept(builder, marvel)).reason, 'persistence_failed');
+  fs.rmdirSync(buildingsPath);
+  assert.equal(regions.length,0);
+  const accepted = await accept(builder, marvel);
+  assert.ok(accepted.accepted && accepted.jobId);
+  assert.equal((await builder.startBuild(marvel)).ok,false);
+  assert.equal(regions[0][0].temporary,true);
+  builder = reload();
+  builder.pauseBuild();
+  assert.equal((await accept(builder, request())).reason,'job_conflict');
+  assert.equal(reload().getStatus().activeJob.jobId,accepted.jobId);
+  assert.ok((await builder.cancelBuild()).cancelled);
+  assert.deepEqual(regions.at(-1), [null, accepted.jobId]);
+  assert.equal(writes.at(-1), '/millprotect refund ' + accepted.jobId);
+  assert.equal(reload().getStatus().activeJob, null);
+  builder = reset();
+  const normal = await accept(builder, request());
+  await builder.cancelBuild();
+  assert.deepEqual(regions.at(-1),[null, normal.jobId]);
+
+  // AUD-08. Real command path, no packet on the injected failure, then replay from disk.
+  for (const nth of [10,32,100]) {
+    builder = reset();
+    failAt = nth;
+    assert.ok((await accept(builder,request())).accepted);
+    const failed = await builder.resumeBuild();
+    assert.equal(failed.reason,'repair',failed.message);
+    const job = JSON.parse(fs.readFileSync(buildingsPath)).activeJob;
+    assert.equal(job.placed, nth-1, failed.message);
+    assert.equal(job.completedKeys.filter(k => k.startsWith('p1:')).length, nth-1);
+    assert.equal(builder.getStatus().buildings.length,0);
+    const repaired = await reload().resumeBuild();
+    assert.ok(repaired.ok,repaired.message);
+    assert.equal(cells.size,100);
+    assert.equal(attempts,101);
+  }
+  // Losing an earlier verified block must prevent completion and invalidate its saved key.
+  builder = reset();
+  assert.ok((await accept(builder,request())).ok);
+  const chat = bot.chat;
+  bot.chat = cmd => {
+    chat(cmd);
+    if (attempts === 100) cells.delete('0,64,0');
+  };
+  assert.equal((await builder.resumeBuild()).reason,'repair');
+  assert.equal(reload().getStatus().activeJob.placed,99);
+  assert.equal(builder.getStatus().buildings.length,0);
+  bot.chat = chat;
+  assert.ok((await reload().resumeBuild()).ok);
+  assert.equal(cells.size,100);
+  return { preview:true, protectedCells:true, crateIsolation:true, demolitionReceipts:true,
+    marvelRecovery:true, placementRetries:[10,32,100], selectionDistances:[0,1,2,3,4] };
+}
+
+function checkWindowsLaunchers() {
+  if (process.platform !== 'win32') return { skipped: true };
+  const root = path.join(tempRoot, 'mock repo');
+  fs.mkdirSync(root);
+  for (const name of ['start_all', 'start_bot', 'start_gatekeeper', 'launch_everything', 'stop_everything']) {
+    fs.copyFileSync(path.join(PROJECT_ROOT, name + '.ps1'), path.join(root, name + '.ps1'));
+  }
+  const script = String.raw`
+    $ErrorActionPreference = 'Stop'
+    foreach ($file in Get-ChildItem -Filter '*.ps1') {
+      $errors = $null
+      $null = [Management.Automation.Language.Parser]::ParseFile($file.FullName, [ref]$null, [ref]$errors)
+      if ($errors) { throw $errors[0] }
+    }
+    # Load just the real shutdown functions. No service discovery, process termination or sockets.
+    $source = [IO.File]::ReadAllText((Join-Path $PWD 'stop_everything.ps1'))
+    $code = $source.Substring($source.IndexOf('function Set-ShutdownStage'), $source.IndexOf('function Stop-RecordedService') - $source.IndexOf('function Set-ShutdownStage'))
+    . ([scriptblock]::Create($code))
+    $java = [pscustomobject]@{ ExitCode=0; Exits=$true }
+    $java | Add-Member ScriptMethod WaitForExit { param($ms) return $this.Exits -and $ms -ge 120000 }
+    function Test-ShutdownFixture($delay, $reply, $exitExpected, $success) {
+        $java.Exits = $exitExpected
+        $stream = [IO.MemoryStream]::new()
+        $out = [IO.MemoryStream]::new()
+        $mock = [IO.BinaryWriter]::new($stream)
+        Send-RconPacket $mock 1 2 ''
+        if ($null -ne $reply) { Send-RconPacket $mock 2 0 $reply }
+        $stream.Position = 0
+        $reader = [IO.BinaryReader]::new($stream)
+        $writer = [IO.BinaryWriter]::new($out)
+        $script:elapsed = 0
+        $script:stage = ''
+        $ok = $false
+        try {
+            Invoke-PaperShutdown $reader $writer 'fixture' $java
+            $ok = $true
+        } catch { if ($success) { throw } }
+        $commands = [Text.Encoding]::UTF8.GetString($out.ToArray())
+        if ($ok -ne $success -or ($ok -and $script:stage -ne 'paper_exited')) { throw "unexpected shutdown result $delay" }
+        if (($commands.Contains('stop')) -ne ($reply -eq 'Saved the game')) { throw 'unconfirmed save allowed stop' }
+        if ($reply -and $script:elapsed -ne $delay) { throw 'save wait bypassed' }
+    }
+    $realRead = (Get-Command Read-RconReply).ScriptBlock
+    function Read-RconReply($Reader, $Id, $Type) {
+        if ($Id -eq 2) {
+            if ($script:stage -ne 'waiting_save') { throw 'wrong stage' }
+            $script:elapsed += $delay
+        }
+        & $realRead $Reader $Id $Type
+    }
+    foreach ($seconds in @(5,30,120)) { Test-ShutdownFixture $seconds 'Saved the game' $true $true }
+    Test-ShutdownFixture 180 $null $false $false
+    Test-ShutdownFixture 1 'Save failed' $true $false
+    Test-ShutdownFixture 30 'Saved the game' $false $false
+    if ($source -match 'Stop-Process.+-Force|taskkill' -or $source -notmatch 'ReceiveTimeout = 180000') { throw 'unsafe timeout' }
+    . .\start_all.ps1
+    Initialize-CompanionRuntime
+    if ($env:BOT_CONTROL_PORT -ne '18768' -or $env:GATEKEEPER_PORT -ne '18767') { throw 'port override' }
+    $local = Join-Path $PWD 'paper_server_1.21.11'
+    $peer = Join-Path (Split-Path -Parent $PWD) 'paper_server_1.21.11'
+    foreach ($dir in @($peer, $local)) {
+      New-Item -ItemType Directory -Path $dir | Out-Null
+      New-Item -ItemType File -Path (Join-Path $dir 'server.properties') | Out-Null
+      if ((Get-CompanionPaperDirectory) -ne $dir) { throw 'layout resolution' }
+    }
+    $env:PAPER_DIR = $peer
+    if ((Get-CompanionPaperDirectory) -ne $peer) { throw 'explicit paper path' }
+    $entry = Join-Path $PWD 'bot\src\index.js'
+    $self = Get-Process -Id $PID
+    Set-CompanionProcessRecord 'bot' $self 18768
+    $records = Get-CompanionRecords
+    $sample = [pscustomobject]@{ProcessId=$PID; CreationDate=$self.StartTime; Name='node.exe'; CommandLine=('node "' + $entry + '"')}
+    if (!(Test-CompanionProcess $records 'bot' $sample 18768 $entry)) { throw 'valid PID rejected' }
+    if (Test-CompanionProcess $records 'bot' $sample 18769 $entry) { throw 'wrong port accepted' }
+    if (Test-CompanionProcess $records 'bot' $sample 18768 ($entry + '.other')) { throw 'wrong entry accepted' }
+    $sample.CreationDate = $self.StartTime.AddSeconds(30)
+    if (Test-CompanionProcess $records 'bot' $sample 18768 $entry) { throw 'reused PID accepted' }
+    Set-CompanionProcessRecord 'gatekeeper' $self 18767
+    Clear-CompanionProcessRecord 'bot' $PID 18769
+    if ((Get-CompanionRecords).bot -ne $PID) { throw 'other port cleared' }
+    Clear-CompanionProcessRecord 'bot' $PID 18768
+    if ((Get-CompanionRecords).gatekeeper -ne $PID) { throw 'other process cleared' }
+    Clear-CompanionProcessRecord 'gatekeeper' $PID 18767
+    if (Test-Path -LiteralPath (Join-Path $env:DATA_DIR 'running_pids.json')) { throw 'stale records' }
+  `;
+  const result = runCheck('powershell.exe', ['-NoProfile', '-ExecutionPolicy', 'Bypass', '-Command', script], {
+    cwd: root,
+    env: { ...process.env, PAPER_DIR: '', PAPER_SERVER_DIR: '', BOT_CONTROL_PORT: '18768', GATEKEEPER_PORT: '18767' },
+  });
+  assert.equal(result.status, 0, result.stderr || result.error?.message);
+  return { aud06: { saveSeconds: [5,30,120], disconnect: true, pendingExit: true }, syntax: 5, layouts: 2, rejectsReusedPid: true, checksPortAndEntry: true, pidCleanup: true };
+}
+
 async function main() {
-  const report = { ok: true, checks: {} };
+  const report = { ok: true, isolated: true, dataDir, checks: {} };
   try {
     report.checks.syntax = checkSyntaxAll();
+    report.checks.aud21 = await checkRuntimeIsolation();
+    report.checks.aud22 = await checkBotLifecycle();
+    report.checks.windowsLaunchers = checkWindowsLaunchers();
+    report.checks.issue71 = await checkConstructionSafety();
     report.checks.blueprintsAndRotation = checkBlueprintsAndRotation();
     report.checks.builderAuthorityAndPersistence = await checkBuilderAuthorityAndPersistence();
-    report.checks.jars = checkRequiredJars();
-    report.checks.clientAssetsAndShaders = checkClientAssetsAndShaders();
+    report.checks.jars = assetsRoot ? checkRequiredJars() : { skipped: true };
+    report.checks.clientAssetsAndShaders = assetsRoot ? checkClientAssetsAndShaders() : { skipped: true };
     report.checks.opKitManager = await checkOpKitManager();
     report.checks.structuredMemory = checkStructuredMemory();
     report.checks.voiceEchoFilter = checkVoiceEchoFilter();
@@ -2247,14 +2737,15 @@ async function main() {
     } else {
       report.checks.liveMiMo = { skipped: true };
     }
-    console.log(JSON.stringify(report, null, 2));
-    process.exit(0);
   } catch (err) {
     report.ok = false;
     report.error = err?.stack || err?.message || String(err);
-    console.error(JSON.stringify(report, null, 2));
-    process.exit(1);
+  } finally {
+    fs.rmSync(tempRoot, { recursive: true, force: true, maxRetries: 3 });
+    report.tempRemoved = !fs.existsSync(tempRoot);
   }
+  console[report.ok ? 'log' : 'error'](JSON.stringify(report, null, 2));
+  process.exit(report.ok ? 0 : 1);
 }
 
-main();
+await main();

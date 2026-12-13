@@ -80,10 +80,12 @@ try {
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
 const PROJECT_ROOT = path.resolve(__dirname, '..', '..');
-dotenv.config({ path: path.join(PROJECT_ROOT, '.env') });
+dotenv.config({ path: path.resolve(PROJECT_ROOT, process.env.COMPANION_ENV_FILE || '.env') });
+const DATA_DIR = path.resolve(PROJECT_ROOT, process.env.DATA_DIR || 'data');
+const buildingsPath = path.join(DATA_DIR, 'village_buildings.json');
 
 // 同步输出日志到 data/bot.log 方便排查行为细节
-const BOT_LOG_PATH = path.join(PROJECT_ROOT, 'data', 'bot.log');
+const BOT_LOG_PATH = path.join(DATA_DIR, 'bot.log');
 fs.mkdirSync(path.dirname(BOT_LOG_PATH), { recursive: true });
 for (const level of ['log', 'warn', 'error']) {
   const orig = console[level].bind(console);
@@ -103,6 +105,9 @@ const { plugin: pvp } = pvpPkg;
 
 const GATEKEEPER_URL = `http://${process.env.GATEKEEPER_HOST || '127.0.0.1'}:${process.env.GATEKEEPER_PORT || 8765}`;
 const BOT_CONTROL_PORT = Number(process.env.BOT_CONTROL_PORT || 8766);
+if (!Number.isInteger(BOT_CONTROL_PORT) || BOT_CONTROL_PORT < 1 || BOT_CONTROL_PORT > 65535) {
+  throw new Error('Invalid BOT_CONTROL_PORT');
+}
 const OWNER_USERNAME = (process.env.OWNER_USERNAME || '').trim();
 
 function isEnvFlagEnabled(name, defaultEnabled = true) {
@@ -208,13 +213,13 @@ let lastVisionAt = null;
 let lastVisionDesc = null;
 
 const structuredMemory = new StructuredMemoryManager(
-  path.join(PROJECT_ROOT, 'data', 'structured_memory.json'),
-  path.join(PROJECT_ROOT, 'data', 'memory.json')
+  path.join(DATA_DIR, 'structured_memory.json'),
+  path.join(DATA_DIR, 'memory.json')
 );
-const ctx = new SandwichContextManager(path.join(PROJECT_ROOT, 'data', 'memory.json'), {
+const ctx = new SandwichContextManager(path.join(DATA_DIR, 'memory.json'), {
   structuredMemory,
 });
-const baseState = new BaseStateManager(path.join(PROJECT_ROOT, 'data', 'base_state.json'));
+const baseState = new BaseStateManager(path.join(DATA_DIR, 'base_state.json'));
 
 function isSharedChestsEnabled() {
   if (!featureFlags.sharedChestEnabled) return false;
@@ -1514,51 +1519,21 @@ function startBotSession() {
           signal,
         });
 
-      case 'build': {
-        if (!millenaireBuilder) return { ok: false, reason: 'builder_not_ready' };
-        if (args._wandAuthorized !== true) {
-          if (triggerEvent?.type === 'chat') {
-            const targetPlayer = args.player || defaultSender || getOnlineOwnerName() || OWNER_USERNAME;
-            if (targetPlayer) {
-              bot.chat(`/execute as ${targetPlayer} run wand`);
-            }
-            safeChat('新建筑需要你用「营造权杖 (/wand)」右键地面选址预览并二次右键确认开工，猫猫才好动工不误拆你原来的房子喵~');
-          }
-          return { ok: false, reason: 'wand_authorization_required' };
-        }
-        buildPauseReason = null;
-        return await millenaireBuilder.startBuild({
-          blueprintId: args.blueprintId || args.blueprint || args.id || 'norman_lumberman',
-          anchor: args.anchor,
-          facing: args.facing || 'north',
-          level: clampIntArg(args.level, 0, 0, 10),
-          player: args.player || defaultSender,
-          wandAuthorized: true,
-          signal,
-        });
-      }
-
+      case 'build':
       case 'upgrade_building': {
-        if (!millenaireBuilder) return { ok: false, reason: 'builder_not_ready' };
-        const authorized =
-          args._wandAuthorized === true ||
-          (triggerEvent?.type === 'chat' && isOwner(defaultSender));
-        if (!authorized) {
-          return { ok: false, reason: 'upgrade_authorization_required' };
+        if (triggerEvent?.type === 'chat') {
+          const target = defaultSender || getOnlineOwnerName();
+          if (target) bot.chat(`/execute as ${target} run wand`);
+          safeChat('请持权杖右键空地新建或右键指定建筑升级，预览后12秒内再次右键确认。');
         }
-        buildPauseReason = null;
-        return await millenaireBuilder.upgradeBuilding({
-          player: args.player || defaultSender,
-          targetPos: args.targetPos || args.anchor,
-          signal,
-        });
+        return { ok: false, reason: 'wand_authorization_required' };
       }
 
       case 'give_wand': {
         const targetPlayer = args.player || defaultSender || getOnlineOwnerName() || OWNER_USERNAME;
         if (!targetPlayer) return { ok: false, reason: 'no_player' };
         bot.chat(`/execute as ${targetPlayer} run wand`);
-        safeChat('已给你发放 ✦ 千年村庄·营造权杖 ✦ 啦！右键地面预览，8秒内再右键确认开工，潜行右键打开蓝图菜单喵~');
+        safeChat('已给你发放 ✦ 千年村庄·营造权杖 ✦ 啦！右键地面预览，12秒内再右键确认开工，潜行右键打开蓝图菜单喵~');
         return { ok: true };
       }
 
@@ -1603,7 +1578,7 @@ function startBotSession() {
         const vis = await describeSceneWithVlm(bot, {
           question: args.question || triggerEvent?.message || '看看周围',
           targetPos,
-          outPath: path.join(PROJECT_ROOT, 'data', 'last_vision.png'),
+          outPath: path.join(DATA_DIR, 'last_vision.png'),
           snapshot: ctx.latestSnapshot,
         });
         if (!isSessionActive() || signal?.aborted) {
@@ -2063,25 +2038,10 @@ function startBotSession() {
         return;
       }
       bot.chat(`/execute as ${actor} run wand`);
-      safeChat('给你递上 ✦ 千年村庄·营造权杖 ✦ 啦！右键地面预览，8秒内再右键确认开工，潜行右键打开蓝图菜单喵~');
+      safeChat('给你递上 ✦ 千年村庄·营造权杖 ✦ 啦！右键地面预览，12秒内再右键确认开工，潜行右键打开蓝图菜单喵~');
       bodyLanguage?.trigger('nod');
     } else if (intent === 'upgrade_building') {
-      if (!millenaireBuilder) {
-        safeChat('建筑管理器还没准备好呢，稍等一下喵~');
-        return;
-      }
-      const res = await runExclusiveTask('upgrade_building', (signal) =>
-        millenaireBuilder.upgradeBuilding({ player: actor, signal })
-      );
-      if (res && !res.ok && res.reason !== 'cancelled' && res.reason !== 'paused') {
-        safeChat(
-          res.reason === 'already_max_level'
-            ? '附近这座建筑已经是最高等级啦喵~'
-            : res.reason === 'no_built_buildings' || res.reason === 'no_building_nearby'
-              ? '附近好像没有已登记的可升级村庄建筑呀~'
-              : `暂时没法升级建筑（${res.reason}）~`
-        );
-      }
+      safeChat('请持营造权杖右键要升级的建筑，预览后12秒内再次右键确认。');
     } else if (intent === 'pause_build') {
       const res = millenaireBuilder?.pauseBuild({ reason: 'manual' });
       if (res?.ok) {
@@ -2103,11 +2063,7 @@ function startBotSession() {
       }
     } else if (intent === 'cancel_build') {
       const res = await millenaireBuilder?.cancelBuild();
-      if (res?.cancelled) {
-        safeChat('已停止当前建造并清理好临时箱、脚手架与余料啦~');
-      } else {
-        safeChat('当前没有正在进行的建造任务~');
-      }
+      safeChat(res?.message || '当前没有施工任务。');
     } else if (intent === 'gift_food') {
       if (!foodGifter) {
         safeChat('我还在准备村庄小厨房，稍等一下下喵~');
@@ -2157,7 +2113,7 @@ function startBotSession() {
       const vis = await describeSceneWithVlm(bot, {
         question: meta?.message || '看看周围',
         targetPos,
-        outPath: path.join(PROJECT_ROOT, 'data', 'last_vision.png'),
+        outPath: path.join(DATA_DIR, 'last_vision.png'),
         snapshot: ctx.latestSnapshot,
       });
       if (vis.ok) {
@@ -2785,14 +2741,14 @@ function startBotSession() {
         return { ok: false, error: 'Bot 当前离线或正在休息中' };
       }
       const player = payload.player || getOnlineOwnerName() || OWNER_USERNAME;
-      const anchor = payload.anchor || null;
-      const facing = payload.facing || 'north';
-      const blueprintId = payload.blueprintId || payload.blueprint || 'norman_lumberman';
-
       if (action === 'give_wand') {
-        if (!player || !bot?.entity) return { ok: false, error: 'Bot 或玩家不在线' };
-        bot.chat(`/execute as ${player} run wand`);
-        return { ok: true, message: `已向 ${player} 发放营造权杖！` };
+        if (!player || !bot?.entity) return { ok: false, message: 'Bot 或玩家不在线' };
+        const id = payload.blueprintId;
+        if (!millenaireBuilder?.getCatalogSummaries().some(bp => bp.id === id) || !/^[\w.-]+$/.test(id)) {
+          return { ok: false, message: '请选择有效的蓝图。' };
+        }
+        bot.chat(`/execute as ${player} run wand ${id}`);
+        return { ok: true, message: '请持权杖右键空地新建或右键建筑升级，预览后12秒内再次右键确认。' };
       }
 
       if (action === 'gift_food') {
@@ -2837,310 +2793,22 @@ function startBotSession() {
       }
 
       if (action === 'cancel_build' || action === 'stop') {
-        const r = await millenaireBuilder.cancelBuild();
-        return { ok: true, cancelled: r.cancelled, message: r.cancelled ? '已停止建造并清理临时施工箱、脚手架与余料。' : '当前没有施工任务。' };
+        return millenaireBuilder.cancelBuild();
       }
 
-      const findBuildingAtPos = (buildings, pos, padXZ = 1, padY = 2) => {
-        if (!pos || !Array.isArray(buildings) || !buildings.length) return null;
-        const ax = Number(pos.x);
-        const ay = Number(pos.y ?? 64);
-        const az = Number(pos.z);
-        if (!Number.isFinite(ax) || !Number.isFinite(az)) return null;
-        let best = null;
-        let bestDist = Infinity;
-        for (const b of buildings) {
-          const ba = b.anchor || { x: 0, y: 0, z: 0 };
-          const w = Math.max(1, Number(b.width || 10));
-          const h = Math.max(1, Number(b.height || 8));
-          const d = Math.max(1, Number(b.depth || 10));
-          const inFootprint =
-            ax >= ba.x - padXZ &&
-            ax <= ba.x + w - 1 + padXZ &&
-            az >= ba.z - padXZ &&
-            az <= ba.z + d - 1 + padXZ &&
-            ay >= ba.y - padY &&
-            ay <= ba.y + h - 1 + padY + 1;
-          if (!inFootprint) continue;
-          const cx = ba.x + w / 2;
-          const cy = ba.y + h / 2;
-          const cz = ba.z + d / 2;
-          const dist = Math.hypot(ax - cx, ay - cy, az - cz);
-          if (dist < bestDist) {
-            bestDist = dist;
-            best = b;
-          }
+      if (action === 'demolish_building') return millenaireBuilder.removeBuilding(payload);
+      if (action === 'demolition_receipt') return millenaireBuilder.confirmDemolition(payload);
+      if (action === 'crate_receipt') return millenaireBuilder.confirmChestCleanup(payload);
+      if (['build_new', 'build_marvel', 'upgrade_building'].includes(action)) {
+        const { previewOnly, ...request } = payload;
+        if (previewOnly === true) return millenaireBuilder.registerPreview(request);
+        const accepted = await millenaireBuilder.startBuild(request);
+        if (accepted.ok) {
+          buildPauseReason = null;
+          runExclusiveTask('wand_build', signal => millenaireBuilder.resumeBuild({ signal }))
+            .catch(err => safeChat(`施工中断，已保留断点：${err.message}`));
         }
-        return best;
-      };
-
-      const startMatchedBuildingUpgrade = (targetBuilding, catalogAll, worldName) => {
-        const bpMeta = catalogAll.find((c) => c.id === targetBuilding.blueprintId);
-        const maxLevel = Number(bpMeta?.maxLevel ?? targetBuilding.maxLevel ?? 0);
-        const currentLevel = Number(targetBuilding.level || 0);
-        if (currentLevel >= maxLevel) {
-          return {
-            ok: false,
-            reason: 'already_max_level',
-            message: `「${targetBuilding.name}」已达到最高等级 Lv.${currentLevel}，无需继续升级（如需新建请远离已有建筑再右键空地）。`,
-          };
-        }
-        const protectedRegion = {
-          id: targetBuilding.id || `${targetBuilding.blueprintId}@${targetBuilding.anchor.x},${targetBuilding.anchor.y},${targetBuilding.anchor.z}`,
-          name: targetBuilding.name,
-          world: worldName,
-          minX: targetBuilding.anchor.x,
-          minY: targetBuilding.anchor.y,
-          minZ: targetBuilding.anchor.z,
-          maxX: targetBuilding.anchor.x + Math.max(1, Number(targetBuilding.width || 8)) - 1,
-          maxY: targetBuilding.anchor.y + Math.max(1, Number(targetBuilding.height || 8)) - 1,
-          maxZ: targetBuilding.anchor.z + Math.max(1, Number(targetBuilding.depth || 8)) - 1,
-          buffer: targetBuilding.marvel ? 12 : 8,
-        };
-        registerProtectedRegionInPaper(protectedRegion, worldName);
-        runExclusiveTask('wand_upgrade', (signal) =>
-          millenaireBuilder.upgradeBuilding({
-            player,
-            buildingId: targetBuilding.id,
-            targetPos: targetBuilding.anchor,
-            signal,
-          })
-        ).catch(() => {});
-        return {
-          ok: true,
-          mode: 'upgrade',
-          protectedRegion,
-          message: `检测到已建「${targetBuilding.name}」，已启动升至 Lv.${currentLevel + 1}！`,
-        };
-      };
-
-      if (action === 'upgrade_building') {
-        const st = millenaireBuilder.getStatus();
-        const catalogAll = millenaireBuilder.getCatalogSummaries({ includeHidden: true });
-        const worldName = String(payload.world || 'world');
-        const checkPos = payload.clickedPos || anchor;
-        const targetBuilding =
-          (payload.buildingId && st.buildings.find((b) => b.id === payload.buildingId)) ||
-          findBuildingAtPos(st.buildings, checkPos, 1, 2) ||
-          findBuildingAtPos(st.buildings, checkPos, 3, 4);
-        if (!targetBuilding) {
-          return {
-            ok: false,
-            reason: 'no_building_nearby',
-            message: '未找到对应的已建成建筑（若该建筑仍在施工中，请先等待完工后再升级）。',
-          };
-        }
-        return startMatchedBuildingUpgrade(targetBuilding, catalogAll, worldName);
-      }
-
-      if (action === 'demolish_building') {
-        const res = await millenaireBuilder.removeBuilding({
-          buildingId: payload.buildingId,
-          targetPos: payload.clickedPos || anchor,
-        });
-        if (!res?.ok) {
-          if (res?.reason === 'building_not_found' || res?.reason === 'no_built_buildings') {
-            try {
-              const staleRes = structuredMemory?.removeLandmark?.({
-                name: payload.name || payload.buildingName || '',
-                pos: payload.clickedPos || anchor,
-                category: 'village_building',
-                radius: 12,
-              });
-              if (staleRes?.removedCount > 0) {
-                console.log(
-                  `[Wand] 清理了 ${staleRes.removedCount} 个未登记建筑的残留地标: ${staleRes.removed.map((lm) => lm.name).join('、')}`
-                );
-              }
-            } catch {
-              // ignore stale landmark cleanup error
-            }
-          }
-          return {
-            ok: false,
-            reason: res?.reason || 'building_not_found',
-            message: '村庄名册里未找到该已建成建筑（若仅剩保护区，插件仍会协助清理地形）。',
-          };
-        }
-        safeChat(`已帮你拆除「${res.building.name}」并把地面恢复成草地啦喵~`);
-        return {
-          ok: true,
-          mode: 'demolish',
-          buildingId: res.building.id,
-          name: res.building.name,
-          bounds: res.bounds,
-          message: `已拆除「${res.building.name}」并还原为草地！`,
-        };
-      }
-
-      if (action === 'upgrade_nearest') {
-        const st = millenaireBuilder.getStatus();
-        if (!st.buildings.length) {
-          return { ok: false, message: '目前还没有已建成的村庄建筑可以升级。' };
-        }
-        runExclusiveTask('wand_upgrade', (signal) =>
-          millenaireBuilder.upgradeBuilding({ player, targetPos: anchor, signal })
-        ).catch(() => {});
-        return { ok: true, message: '已收到升级指令，猫猫正在检查附近建筑并准备扩建！' };
-      }
-
-      // 兼容尚未重编的旧版 Paper 插件（旧公式 groundLevel + 1 会把带底座/地下室的锚点抬高 1 格）
-      const normalizeWandAnchorAndBox = (rawAnchor, rawBox, clickedPos, groundLevel) => {
-        const gl = Number.isFinite(Number(groundLevel)) ? Number(groundLevel) : -1;
-        const nextAnchor = rawAnchor ? { ...rawAnchor } : null;
-        const nextBox = rawBox ? { ...rawBox } : null;
-        if (
-          nextAnchor &&
-          clickedPos &&
-          Number.isFinite(Number(clickedPos.y)) &&
-          Number.isFinite(Number(nextAnchor.y)) &&
-          gl < 0
-        ) {
-          const clickedY = Math.floor(Number(clickedPos.y));
-          const expectedY = clickedY + computeGroundYOffset(gl);
-          const legacyY = clickedY + Math.min(0, gl + 1);
-          if (Math.floor(Number(nextAnchor.y)) === legacyY && legacyY !== expectedY) {
-            const deltaY = expectedY - legacyY;
-            nextAnchor.y = expectedY;
-            if (nextBox) {
-              if (Number.isFinite(Number(nextBox.minY))) nextBox.minY = Number(nextBox.minY) + deltaY;
-              if (Number.isFinite(Number(nextBox.maxY))) nextBox.maxY = Number(nextBox.maxY) + deltaY;
-            }
-          }
-        }
-        return { anchor: nextAnchor, box: nextBox };
-      };
-
-      if (action === 'build_marvel') {
-        if (payload.marvelWandAuthorized !== true || blueprintId !== 'norman_notre_dame') {
-          return {
-            ok: false,
-            error: 'marvel_wand_required',
-            message: '需要屠龙唯一专属「诺曼奇观·巴黎圣母院」奇观权杖才能启动建造！',
-          };
-        }
-        const catalogAll = millenaireBuilder.getCatalogSummaries({ includeHidden: true });
-        const marvelBp = catalogAll.find((c) => c.id === 'norman_notre_dame');
-        if (!marvelBp) {
-          return { ok: false, error: 'marvel_blueprint_missing', message: '找不到奇观蓝图 norman_notre_dame' };
-        }
-        const worldName = String(payload.world || 'world');
-        const normalizedMarvel = normalizeWandAnchorAndBox(anchor, payload.box, payload.clickedPos, marvelBp.ground_level);
-        const resolvedAnchor = normalizedMarvel.anchor || { x: 0, y: 64, z: 0 };
-        const box = normalizedMarvel.box;
-        const rotSwap = facing === 'east' || facing === 'west';
-        const rotW = rotSwap ? marvelBp.depth : marvelBp.width;
-        const rotD = rotSwap ? marvelBp.width : marvelBp.depth;
-        const protectedRegion = {
-          id: `${marvelBp.id}@${resolvedAnchor.x},${resolvedAnchor.y},${resolvedAnchor.z}`,
-          name: marvelBp.name,
-          world: worldName,
-          minX: box ? Number(box.minX) : resolvedAnchor.x,
-          minY: box ? Number(box.minY) : resolvedAnchor.y,
-          minZ: box ? Number(box.minZ) : resolvedAnchor.z,
-          maxX: box ? Number(box.maxX) : resolvedAnchor.x + Math.max(1, rotW) - 1,
-          maxY: box ? Number(box.maxY) : resolvedAnchor.y + Math.max(1, marvelBp.height) - 1,
-          maxZ: box ? Number(box.maxZ) : resolvedAnchor.z + Math.max(1, rotD) - 1,
-          buffer: 12,
-        };
-        registerProtectedRegionInPaper(protectedRegion, worldName);
-        runExclusiveTask('wand_marvel_build', (signal) =>
-          millenaireBuilder.startBuild({
-            blueprintId: 'norman_notre_dame',
-            anchor: normalizedMarvel.anchor || anchor,
-            facing,
-            level: 0,
-            player,
-            wandAuthorized: true,
-            marvelWandAuthorized: true,
-            signal,
-          })
-        ).catch(() => {});
-        safeChat('✨ 屠龙者激活了唯一奇观权杖！猫猫开始为「诺曼奇观·巴黎圣母院」(48×53×112) 奠基开工啦喵！');
-        return {
-          ok: true,
-          mode: 'build_marvel',
-          blueprintId: 'norman_notre_dame',
-          protectedRegion,
-          message: `已启动「诺曼奇观·巴黎圣母院」建造（朝向 ${facing}，防爆缓冲 +12 格）！`,
-        };
-      }
-
-      if (action === 'build_or_upgrade' || action === 'start_build') {
-        if (blueprintId === 'norman_notre_dame') {
-          return {
-            ok: false,
-            error: 'marvel_wand_required',
-            message: '「诺曼奇观·巴黎圣母院」仅限屠龙唯一奇观权杖激活建造。',
-          };
-        }
-        const catalog = millenaireBuilder.getCatalogSummaries();
-        const catalogAll = millenaireBuilder.getCatalogSummaries({ includeHidden: true });
-        const st = millenaireBuilder.getStatus();
-        const worldName = String(payload.world || 'world');
-        const checkPos = payload.clickedPos || anchor;
-
-        if (action === 'build_or_upgrade' && checkPos && st.buildings.length) {
-          // 1) 优先检测是否直接点击了已有建筑本体：可升级则精准升级，已满级则直接拦截防止覆盖新建
-          const directHit = findBuildingAtPos(st.buildings, checkPos, 1, 2);
-          if (directHit) {
-            return startMatchedBuildingUpgrade(directHit, catalogAll, worldName);
-          }
-          // 2) 若在建筑周边 3 格容错范围内且该建筑仍可升级，则自动转为升级
-          const nearbyHit = findBuildingAtPos(st.buildings, checkPos, 3, 4);
-          if (nearbyHit) {
-            const bpMeta = catalogAll.find((c) => c.id === nearbyHit.blueprintId);
-            const maxLevel = Number(bpMeta?.maxLevel ?? nearbyHit.maxLevel ?? 0);
-            if (Number(nearbyHit.level || 0) < maxLevel) {
-              return startMatchedBuildingUpgrade(nearbyHit, catalogAll, worldName);
-            }
-          }
-        }
-
-        const bpMeta =
-          catalog.find((c) => c.id === blueprintId || c.name === blueprintId) || catalog[0];
-        if (!bpMeta) {
-          return { ok: false, message: `找不到蓝图 ${blueprintId}` };
-        }
-        const level = Number(payload.level || 0);
-        const normalizedBuild = normalizeWandAnchorAndBox(anchor, payload.box, payload.clickedPos, bpMeta.ground_level);
-        const box = normalizedBuild.box;
-        const resolvedAnchor = normalizedBuild.anchor || { x: 0, y: 64, z: 0 };
-        const protectedRegion = box
-          ? {
-              id: `${bpMeta.id}@${resolvedAnchor.x},${resolvedAnchor.y},${resolvedAnchor.z}`,
-              name: bpMeta.name,
-              world: worldName,
-              minX: Number(box.minX),
-              minY: Number(box.minY),
-              minZ: Number(box.minZ),
-              maxX: Number(box.maxX),
-              maxY: Number(box.maxY),
-              maxZ: Number(box.maxZ),
-              buffer: 8,
-            }
-          : null;
-        if (protectedRegion) {
-          registerProtectedRegionInPaper(protectedRegion, worldName);
-        }
-        runExclusiveTask('wand_build', (signal) =>
-          millenaireBuilder.startBuild({
-            blueprintId: bpMeta.id,
-            anchor: normalizedBuild.anchor || anchor,
-            facing,
-            level,
-            player,
-            wandAuthorized: true,
-            signal,
-          })
-        ).catch(() => {});
-        return {
-          ok: true,
-          mode: 'build',
-          blueprintId: bpMeta.id,
-          protectedRegion,
-          message: `猫猫开始建造「${bpMeta.name}」Lv.${level}（朝向 ${facing}）！`,
-        };
+        return accepted;
       }
 
       return { ok: false, error: `Unknown wand action: ${action}` };
@@ -3196,7 +2864,7 @@ function startBotSession() {
       if (!isSessionActive()) {
         return { ok: false, error: 'Bot 当前离线或正在休息中' };
       }
-      const outPath = path.join(PROJECT_ROOT, 'data', 'last_vision.png');
+      const outPath = path.join(DATA_DIR, 'last_vision.png');
       if (describe === false) {
         const ren = await renderFirstPersonPng(bot, { targetPos, outPath });
         if (ren.ok) lastVisionAt = new Date().toISOString();
@@ -3492,12 +3160,17 @@ function startBotSession() {
 
     if (sessionEnded || !isBotConnected()) return;
     millenaireBuilder = createMillenaireBuilder({
+      buildingsPath,
       bot,
       baseState,
       structuredMemory,
       say: safeChat,
       bodyLanguage,
       getStepDelayMs: () => runtimeConfig.buildStepDelayMs,
+      onRegionChange: (spec, finishedJobId) => {
+        if (spec) registerProtectedRegionInPaper(spec);
+        if (finishedJobId && isSessionActive()) bot.chat(`/millprotect remove site-${finishedJobId}`);
+      },
       onBuildComplete: ({ blueprint, building }) => {
         if (!isSessionActive()) return;
         if (building) {
@@ -3511,6 +3184,7 @@ function startBotSession() {
       },
     });
     if (sessionEnded || !isBotConnected()) return;
+    bot.isTempChestPos = millenaireBuilder.isTempChestPos;
     ctx.setMillenaireBuilder(millenaireBuilder);
 
     miningPartner?.stop();
@@ -3589,6 +3263,8 @@ function startBotSession() {
     scheduleSessionTimeout(() => {
       if (shuttingDown || !isSessionActive() || !bot.entity || !millenaireBuilder) return;
       if (!isOverworld(bot)) return;
+      millenaireBuilder.retryChestCleanup();
+      millenaireBuilder.syncCancelledMarvel();
       const specs = millenaireBuilder.getProtectedRegionSpecs?.() || [];
       for (const sp of specs) {
         registerProtectedRegionInPaper(sp, 'world');
@@ -4257,6 +3933,8 @@ function startBotSession() {
       }
       if (shuttingDown || !isSessionActive() || !bot.entity || !millenaireBuilder) return;
       if (isOverworld(bot)) {
+        millenaireBuilder.retryChestCleanup();
+        millenaireBuilder.syncCancelledMarvel();
         const specs = millenaireBuilder.getProtectedRegionSpecs?.() || [];
         for (const sp of specs) {
           registerProtectedRegionInPaper(sp, 'world');
@@ -4370,7 +4048,30 @@ function readJsonBody(req) {
   });
 }
 
-// 启动本地控制面板通信桥（仅监听 127.0.0.1:8766）
+// Publish only after listen succeeds. A stale process must never unregister its successor.
+function updateBotPid(register) {
+  const file = path.join(DATA_DIR, 'running_pids.json');
+  let records = {};
+  try {
+    records = JSON.parse(fs.readFileSync(file, 'utf8').replace(/^\uFEFF/, ''));
+  } catch (err) {
+    if (err.code !== 'ENOENT') throw err;
+  }
+  if (register) {
+    records.bot = process.pid;
+    records.botPort = BOT_CONTROL_PORT;
+    records.botStarted = Date.now() - Math.round(process.uptime() * 1000);
+  } else {
+    if (records.bot !== process.pid) return;
+    delete records.bot;
+    delete records.botPort;
+    delete records.botStarted;
+  }
+  const temp = `${file}.${process.pid}.tmp`;
+  fs.writeFileSync(temp, JSON.stringify(records, null, 2));
+  fs.renameSync(temp, file);
+}
+
 function startBotControlServer() {
   const server = http.createServer(async (req, res) => {
     const urlPath = (req.url || '/').split('?')[0];
@@ -4397,7 +4098,7 @@ function startBotControlServer() {
       try {
         let blueprints = activeSessionApi ? activeSessionApi.getCatalog() : [];
         if (!blueprints.length) {
-          const fallbackBuilder = createMillenaireBuilder({ baseState, structuredMemory });
+          const fallbackBuilder = createMillenaireBuilder({ baseState, structuredMemory, buildingsPath });
           blueprints = fallbackBuilder.getCatalogSummaries();
         }
         res.writeHead(200);
@@ -4421,7 +4122,7 @@ function startBotControlServer() {
         };
         let preview = activeSessionApi ? await activeSessionApi.getPreviewBlocks(opts) : null;
         if (!preview) {
-          const fallbackBuilder = createMillenaireBuilder({ baseState, structuredMemory });
+          const fallbackBuilder = createMillenaireBuilder({ baseState, structuredMemory, buildingsPath });
           preview = await fallbackBuilder.getPreviewBlocks(opts);
         }
         res.writeHead(preview?.ok ? 200 : 400);
@@ -4638,9 +4339,21 @@ function startBotControlServer() {
   });
 
   server.on('error', (err) => {
-    console.warn(`[BotControl] 端口 ${BOT_CONTROL_PORT} 监听提示:`, err.message);
+    console.error(`[BotControl] 端口 ${BOT_CONTROL_PORT} 监听失败:`, err.message);
+    process.exit(1);
   });
   server.listen(BOT_CONTROL_PORT, '127.0.0.1', () => {
+    if (shuttingDown) return;
+    try {
+      updateBotPid(true);
+      process.once('exit', () => {
+        try { updateBotPid(false); } catch (err) { console.warn('[BotControl] PID cleanup:', err.message); }
+      });
+      startBotSession();
+    } catch (err) {
+      console.error('[BotControl] Startup failed:', err);
+      process.exit(1);
+    }
     console.log(`[BotControl] 本地控制桥已就绪: http://127.0.0.1:${BOT_CONTROL_PORT}`);
   });
   return server;
@@ -4676,5 +4389,3 @@ for (const sig of ['SIGINT', 'SIGTERM']) {
     forceExitTimer.unref?.();
   });
 }
-
-startBotSession();

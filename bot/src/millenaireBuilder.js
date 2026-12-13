@@ -6,6 +6,7 @@
  * - Stage A（清场与地基修补）-> Stage B（Pass 1 主体结构蛇形逐格施工）-> Stage C（Pass 2 门/床/火把/容器并注册共享箱子）
  * - 静默 OP 补料（带 vanishing_curse + geminicat_build:1b）并在完工/取消后彻底清理残留建材
  */
+import { randomUUID } from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -25,7 +26,6 @@ const PROJECT_ROOT = path.resolve(BOT_ROOT, '..');
 
 const DEFAULT_CATALOG_PATH = path.join(BOT_ROOT, 'blueprints', 'millenaire_catalog.json');
 const DEFAULT_MARVEL_BLUEPRINT_PATH = path.join(BOT_ROOT, 'blueprints', 'norman_notre_dame.json');
-const DEFAULT_CUSTOM_BLUEPRINTS_DIR = path.join(PROJECT_ROOT, 'data', 'blueprints');
 const DEFAULT_BUILDINGS_PATH = path.join(PROJECT_ROOT, 'data', 'village_buildings.json');
 
 const CARDINAL_TO_INDEX = { north: 0, east: 1, south: 2, west: 3 };
@@ -342,13 +342,10 @@ function isProtectedClearingBlock(blockName) {
   const short = stripNamespace(blockName);
   if (!short) return false;
   return (
-    short.includes('chest') ||
-    short === 'barrel' ||
+    isContainerBlockName(short) || ['decorated_pot', 'lectern', 'jukebox', 'beehive', 'bee_nest', 'campfire', 'soul_campfire'].includes(short) ||
     short.endsWith('_bed') ||
-    short.includes('furnace') ||
     short.includes('spawner') ||
-    short === 'crafting_table' ||
-    short.endsWith('shulker_box')
+    short === 'crafting_table'
   );
 }
 
@@ -1042,12 +1039,15 @@ export function createMillenaireBuilder({
   bodyLanguage,
   getStepDelayMs,
   onBuildComplete,
+  onRegionChange,
   catalogPath = DEFAULT_CATALOG_PATH,
   marvelBlueprintPath = DEFAULT_MARVEL_BLUEPRINT_PATH,
-  customBlueprintsDir = DEFAULT_CUSTOM_BLUEPRINTS_DIR,
+  customBlueprintsDir = path.resolve(PROJECT_ROOT, process.env.DATA_DIR || 'data', 'blueprints'),
   buildingsPath = DEFAULT_BUILDINGS_PATH,
 } = {}) {
   const catalogMap = new Map();
+  const previews = new Map();
+  let originalGrid = null;
   let buildingLock = false;
   let paused = false;
   let activeAbortController = null;
@@ -1131,6 +1131,9 @@ export function createMillenaireBuilder({
       return {
         version: Number(parsed.version) || 1,
         buildings: normalizedBuildings,
+        receipts: parsed.receipts || [],
+        cancelledMarvelId: parsed.cancelledMarvelId,
+        pendingChests: parsed.pendingChests || [],
         activeJob: normalizedActiveJob,
         updatedAt: parsed.updatedAt || null,
       };
@@ -1372,6 +1375,9 @@ export function createMillenaireBuilder({
       activeJob: job
         ? {
             id: job.id,
+            jobId: job.jobId,
+            world: job.world,
+            lastError: job.lastError,
             name: job.name,
             level: job.level,
             placed: job.placed,
@@ -1392,20 +1398,16 @@ export function createMillenaireBuilder({
   }
 
   function isTempChestPos(pos) {
-    const tc = store.activeJob?.tempChest;
-    if (!tc || !pos) return false;
-    const x = Math.floor(Number(pos.x));
-    const y = Math.floor(Number(pos.y));
-    const z = Math.floor(Number(pos.z));
-    const hitPrimary = tc.primary && tc.primary.x === x && tc.primary.y === y && tc.primary.z === z;
-    const hitSecondary = tc.secondary && tc.secondary.x === x && tc.secondary.y === y && tc.secondary.z === z;
-    return Boolean(hitPrimary || hitSecondary);
+    if (!pos) return false;
+    return [store.activeJob?.tempChest, ...(store.pendingChests || [])].some(tc =>
+      tc && getRecordDimension(tc) === getCurrentBotDimension() && (tc.world || 'world') === liveWorld() &&
+      [tc.primary, tc.secondary].some(p => samePos(p, pos)));
   }
 
-  function isInsideExistingBuilding(wx, wy, wz, pad = 1, { includeActiveJob = false } = {}) {
+  function isInsideExistingBuilding(wx, wy, wz, pad = 1, { includeActiveJob = false, except = null } = {}) {
     for (const b of store.buildings) {
       const a = b.anchor;
-      if (!a) continue;
+      if (b === except || !a || getRecordDimension(b) !== getCurrentBotDimension() || (b.world || 'world') !== liveWorld()) continue;
       const w = b.width || 8;
       const h = b.height || 8;
       const d = b.depth || 8;
@@ -1450,7 +1452,7 @@ export function createMillenaireBuilder({
   function getResumableJob() {
     const job = store.activeJob;
     if (!job || !job.id || !job.anchor) return null;
-    if (job.pausedReason === 'manual') return null;
+    if (['manual', 'repair'].includes(job.pausedReason)) return null;
     return job;
   }
 
@@ -1479,7 +1481,8 @@ export function createMillenaireBuilder({
         const rotW = steps % 2 === 1 ? bp.depth : bp.width;
         const rotD = steps % 2 === 1 ? bp.width : bp.depth;
         specs.push({
-          id: `${job.id}@${job.anchor.x},${job.anchor.y},${job.anchor.z}`,
+          id: `site-${job.jobId || job.id}`,
+          temporary: true,
           name: job.name || job.id,
           minX: job.anchor.x,
           minY: job.anchor.y,
@@ -1494,78 +1497,53 @@ export function createMillenaireBuilder({
     return specs;
   }
 
+  const jobTag = jobId => `PublicBukkitValues:{"geminivillagewand:geminicat_build":"${jobId}"}`;
+
   async function cleanupBuildMaterials() {
-    if (!bot?.username) return;
-    ensureCommandFeedbackDisabled(bot);
+    const id = store.activeJob?.jobId;
+    if (id && bot?.username) bot.chat(`/minecraft:clear ${bot.username} *[minecraft:custom_data~{ ${jobTag(id)} }]`);
+  }
 
-    const buildItemNames = new Set();
-    const held = [...(bot.inventory?.items?.() ?? [])];
-    if (bot.inventory?.slots?.[45]) held.push(bot.inventory.slots[45]);
-    for (const item of held) {
-      if (hasBuildTag(item)) {
-        buildItemNames.add(stripNamespace(item.name));
-      }
-    }
+  // Paper verifies the tile PDC and item PDC on its main thread. Never clear a coordinate by itself.
+  function crateCommand(action, tc) {
+    const p = tc.primary;
+    if (tc.dimension !== getCurrentBotDimension() || tc.world !== liveWorld() ||
+        !bot?.blockAt?.(new Vec3(p.x,p.y,p.z))) return;
+    bot.chat(`/millprotect crate ${action} ${tc.jobId} ${tc.world} ${p.x} ${p.y} ${p.z}`);
+  }
 
-    try {
-      bot.chat(`/minecraft:clear ${bot.username} *[minecraft:custom_data~{geminicat_build:1b}]`);
-    } catch {
-      // ignore
-    }
-    for (const itemName of buildItemNames) {
-      try {
-        bot.chat(`/minecraft:clear ${bot.username} minecraft:${itemName}[minecraft:custom_data={geminicat_build:1b}]`);
-      } catch {
-        // ignore
-      }
-    }
-    await sleep(150);
+  function syncCancelledMarvel() {
+    if (store.cancelledMarvelId) bot?.chat?.(`/millprotect refund ${store.cancelledMarvelId}`);
+  }
+
+  function retryChestCleanup() {
+    for (const tc of store.pendingChests || []) crateCommand('cleanup', tc);
+  }
+
+  function confirmChestCleanup({ jobId, world, result }) {
+    const pending = store.pendingChests || [];
+    const tc = pending.find(c => c.jobId === jobId && c.world === world);
+    if (!tc || !['removed','private','replaced'].includes(result)) return fail('unknown_chest','施工箱回执无效。');
+    if (result !== 'removed') say?.(`${coord(tc.primary)} 有私人物品或箱体已变更，已保留，请检查取回。`);
+    store.pendingChests = pending.filter(c => c !== tc);
+    if (!saveStore()) store.pendingChests = pending;
+    return { ok: true };
   }
 
   async function cleanupTempChestAndMaterials() {
-    const trackedList = Array.isArray(store.activeJob?.placedTempChests)
-      ? store.activeJob.placedTempChests.filter(
-          (p) => p && Number.isFinite(Number(p.x)) && Number.isFinite(Number(p.y)) && Number.isFinite(Number(p.z))
-        )
-      : [];
-    const tc = store.activeJob?.tempChest;
-    const targets = trackedList.length
-      ? trackedList
-      : (tc?.placedByJob ? [tc.primary, tc.secondary].filter(Boolean) : []);
-
-    if (targets.length && bot?.username) {
-      ensureCommandFeedbackDisabled(bot);
-      for (const pos of targets) {
-        const blk = bot.blockAt?.(new Vec3(pos.x, pos.y, pos.z));
-        if (blk && (blk.name === 'chest' || blk.name === 'trapped_chest')) {
-          try {
-            bot.chat(`/minecraft:data merge block ${pos.x} ${pos.y} ${pos.z} {Items:[]}`);
-          } catch {
-            // ignore
-          }
-        }
+    const job = store.activeJob;
+    const tc = job?.tempChest;
+    if (tc && tc.jobId === job.jobId && tc.jobId && tc.placedByJob) {
+      (store.pendingChests ||= []).push(tc);
+      job.tempChest = null;
+      if (!saveStore()) {
+        store.pendingChests.pop();
+        job.tempChest = tc;
+        throw new Error('无法保存待清理施工箱。');
       }
-      await sleep(100);
-      for (const pos of targets) {
-        const blk = bot.blockAt?.(new Vec3(pos.x, pos.y, pos.z));
-        if (blk && (blk.name === 'chest' || blk.name === 'trapped_chest')) {
-          try {
-            bot.chat(`/minecraft:setblock ${pos.x} ${pos.y} ${pos.z} minecraft:air replace`);
-          } catch {
-            // ignore
-          }
-        }
-      }
-      if (store.activeJob) {
-        store.activeJob.tempChest = null;
-        store.activeJob.placedTempChests = [];
-        saveStore();
-      }
-      await sleep(120);
-    } else if (store.activeJob && (store.activeJob.tempChest || store.activeJob.placedTempChests?.length)) {
-      store.activeJob.tempChest = null;
-      store.activeJob.placedTempChests = [];
-      saveStore();
+      retryChestCleanup();
+    } else if (tc) {
+      say?.('旧施工箱没有归属标记，已保留，请自行检查。');
     }
     await cleanupBuildMaterials();
   }
@@ -1598,11 +1576,11 @@ export function createMillenaireBuilder({
     for (const sc of list) {
       const pos = new Vec3(sc.x, sc.y, sc.z);
       const blk = bot?.blockAt?.(pos);
-      if (blk && !['ladder', 'oak_planks', 'scaffolding', 'air'].includes(blk.name)) {
+      if (!blk || !['ladder', 'oak_planks', 'scaffolding'].includes(blk.name)) {
         continue;
       }
       try {
-        bot?.chat?.(`/minecraft:setblock ${sc.x} ${sc.y} ${sc.z} minecraft:air replace`);
+        replaceChecked(pos, 'minecraft:air');
       } catch {
         // ignore
       }
@@ -1698,48 +1676,33 @@ export function createMillenaireBuilder({
 
   async function ensureTempConstructionChest(plan, anchor, signal) {
     checkAborted(signal);
-    const existing = store.activeJob?.tempChest;
-    if (existing?.primary && existing?.placedByJob) {
-      const blk = bot?.blockAt?.(new Vec3(existing.primary.x, existing.primary.y, existing.primary.z));
-      if (blk && (blk.name === 'chest' || blk.name === 'trapped_chest')) {
-        return existing;
-      }
+    const job = store.activeJob;
+    if (job.tempChest) return job.tempChest.jobId === job.jobId ? job.tempChest : null;
+    const spot = chooseTempChestPlacement(plan, anchor, job.dimension);
+    if (!spot) return null;
+    // Single barrel prevents merging with a player's adjacent chest.
+    const tc = { jobId: job.jobId, world: job.world, dimension: job.dimension, placedByJob: true,
+      primary: { x: spot.x, y: spot.surfaceY, z: spot.z } };
+    job.tempChest = tc;
+    if (!saveStore()) {
+      job.tempChest = null;
+      throw new Error('无法记录施工箱归属。');
     }
-
-    const jobDim = getRecordDimension(store.activeJob);
-    const spot = chooseTempChestPlacement(plan, anchor, jobDim);
-    if (!spot) {
-      console.warn('[MillenaireBuilder] 找不到安全且已加载的临时施工箱位置，回退至无箱施工模式');
-      return null;
-    }
-    const py = spot.surfaceY;
-    ensureCommandFeedbackDisabled(bot);
-    bot.chat(`/minecraft:setblock ${spot.x} ${py + 1} ${spot.z} minecraft:air replace`);
-    bot.chat(`/minecraft:setblock ${spot.x2} ${py + 1} ${spot.z2} minecraft:air replace`);
-    bot.chat(`/minecraft:setblock ${spot.x} ${py} ${spot.z} minecraft:chest[facing=${spot.facing},type=${spot.type1}] replace`);
-    bot.chat(`/minecraft:setblock ${spot.x2} ${py} ${spot.z2} minecraft:chest[facing=${spot.facing},type=${spot.type2}] replace`);
-    await sleep(220);
-
-    const primaryPos = { x: spot.x, y: py, z: spot.z };
-    const secondaryPos = { x: spot.x2, y: py, z: spot.z2 };
-    const tc = {
-      primary: primaryPos,
-      secondary: secondaryPos,
-      facing: spot.facing,
-      placedByJob: true,
-    };
-    if (store.activeJob) {
-      store.activeJob.tempChest = tc;
-      store.activeJob.placedTempChests = [primaryPos, secondaryPos];
-      saveStore();
-    }
+    crateCommand('create', tc);
     return tc;
+  }
+
+  function isJobItem(item) {
+    const raw = item.componentMap?.get('custom_data') || item.components?.find(c => c.type === 'custom_data');
+    const data = raw?.data ?? raw ?? item.custom_data;
+    const tag = data?.type ? nbt.simplify(data) : data;
+    return hasBuildTag(item) && tag?.PublicBukkitValues?.['geminivillagewand:geminicat_build'] === store.activeJob?.jobId;
   }
 
   function getBotBuildInventoryCounts() {
     const counts = new Map();
     for (const item of bot?.inventory?.items?.() ?? []) {
-      if (hasBuildTag(item)) {
+      if (isJobItem(item)) {
         counts.set(item.name, (counts.get(item.name) || 0) + item.count);
       }
     }
@@ -1758,7 +1721,7 @@ export function createMillenaireBuilder({
     for (const [name, qty] of targets) {
       if (qty <= 0) continue;
       try {
-        bot.chat(`/minecraft:clear ${bot.username} minecraft:${name}[minecraft:custom_data={geminicat_build:1b}] ${qty}`);
+        bot.chat(`/minecraft:clear ${bot.username} minecraft:${name}[minecraft:custom_data~{ ${jobTag(store.activeJob.jobId)} }] ${qty}`);
       } catch {
         // ignore
       }
@@ -1767,12 +1730,6 @@ export function createMillenaireBuilder({
     }
   }
 
-  /**
-   * 临时施工箱分批/按层补料（严防背包溢出）：
-   * 1. 先检查当前层所需建材与背包余量，保留 >= 4 个空槽位
-   * 2. 若背包空间紧张，先把暂时用不到的 geminicat_build 建材存回施工箱
-   * 3. 通过 /minecraft:item replace block 写入施工箱空槽，再由 Bot 开箱取走当前批所需物料
-   */
   async function restockLayerFromTempChest(neededMap, tempChest, signal, { consumedMap = null } = {}) {
     checkAborted(signal);
     if (!bot?.username || !neededMap || !neededMap.size) return;
@@ -1796,124 +1753,9 @@ export function createMillenaireBuilder({
       return;
     }
 
-    const tcPos = tempChest?.primary ? new Vec3(tempChest.primary.x, tempChest.primary.y, tempChest.primary.z) : null;
-    if (tcPos) {
-      try {
-        if (bot.entity?.position && bot.entity.position.distanceTo(tcPos.offset(0.5, 0.5, 0.5)) > 4.2) {
-          await gotoWithAbort(bot, new GoalNear(tcPos.x, tcPos.y, tcPos.z, 2), {
-            allowClearFoliage: true,
-            timeoutMs: 8000,
-            thinkTimeout: 1200,
-            stuckTimeoutMs: 2200,
-            signal,
-          });
-        }
-      } catch (err) {
-        if (err?.name === 'AbortError' || signal?.aborted) throw err;
-      }
-
-      const chestBlk = bot.blockAt(tcPos);
-      if (chestBlk && (chestBlk.name === 'chest' || chestBlk.name === 'trapped_chest')) {
-        let container = null;
-        try {
-          container = await bot.openContainer(chestBlk);
-          await sleep(180);
-
-          // 若背包空位 < 6，先存回本层不需要的施工建材腾空间（仅安全存入不存在同类型未标记玩家物资的建材）
-          if (getBotFreeInventorySlots() < 6) {
-            const invItems = bot.inventory?.items?.() ?? [];
-            const untaggedTypes = new Set(
-              invItems.filter((it) => !hasBuildTag(it)).map((it) => it.type)
-            );
-            for (const item of invItems) {
-              if (!hasBuildTag(item)) continue;
-              if (neededMap.has(item.name)) continue;
-              if (untaggedTypes.has(item.type)) continue;
-              try {
-                await container.deposit(item.type, null, item.count);
-              } catch {
-                break;
-              }
-            }
-          }
-
-          // 统计施工箱当前已存施工物料
-          const chestCapacity = Number(container.inventoryStart || 27);
-          const chestHave = new Map();
-          const freeChestSlots = [];
-          for (let s = 0; s < chestCapacity; s++) {
-            const slotItem = container.slots?.[s];
-            if (!slotItem) {
-              freeChestSlots.push(s);
-            } else if (hasBuildTag(slotItem)) {
-              chestHave.set(slotItem.name, (chestHave.get(slotItem.name) || 0) + slotItem.count);
-            }
-          }
-
-          // 将施工箱里缺失的本层所需物料按槽位直接写入箱子（primary: 0..26, secondary: 27..53）
-          let slotCursor = 0;
-          let wroteAny = false;
-          for (const { itemName, missing } of missingFromBot) {
-            const inChest = chestHave.get(itemName) || 0;
-            let toStock = Math.max(0, missing - inChest);
-            const maxStack = getItemMaxStack(itemName);
-            while (toStock > 0 && slotCursor < freeChestSlots.length) {
-              const globalSlot = freeChestSlots[slotCursor++];
-              const qty = Math.min(toStock, maxStack);
-              const targetBox = globalSlot < 27 ? tempChest.primary : (tempChest.secondary || tempChest.primary);
-              const localSlot = globalSlot < 27 ? globalSlot : globalSlot - 27;
-              bot.chat(
-                `/minecraft:item replace block ${targetBox.x} ${targetBox.y} ${targetBox.z} container.${localSlot} with minecraft:${itemName}[minecraft:enchantments={"minecraft:vanishing_curse":1},minecraft:custom_data={geminicat_build:1b}] ${qty}`
-              );
-              toStock -= qty;
-              wroteAny = true;
-              await sleep(45);
-            }
-          }
-          if (wroteAny) {
-            await sleep(240);
-          }
-
-          // 从施工箱取出当前层需要但背包不够的物料，严格保留 >= 4 空槽防溢出
-          for (const { itemName, missing } of missingFromBot) {
-            freeSlots = getBotFreeInventorySlots();
-            if (freeSlots <= 4) break;
-            const maxStack = getItemMaxStack(itemName);
-            const maxWithdrawBySlots = Math.max(0, (freeSlots - 4) * maxStack);
-            const targetPull = Math.min(missing, maxWithdrawBySlots);
-            if (targetPull <= 0) continue;
-
-            const chestItems = typeof container.containerItems === 'function'
-              ? container.containerItems()
-              : (container.slots || []).slice(0, chestCapacity).filter(Boolean);
-            const matching = chestItems.filter((it) => it.name === itemName);
-            let remainingPull = targetPull;
-            for (const stack of matching) {
-              if (remainingPull <= 0 || getBotFreeInventorySlots() <= 4) break;
-              const take = Math.min(remainingPull, stack.count);
-              try {
-                await container.withdraw(stack.type, null, take);
-                remainingPull -= take;
-              } catch {
-                break;
-              }
-            }
-          }
-          return;
-        } catch (err) {
-          if (err?.name === 'AbortError' || signal?.aborted) throw err;
-        } finally {
-          if (container) {
-            try {
-              await sleep(180);
-              container.close();
-              await sleep(180);
-            } catch {
-              // ignore
-            }
-          }
-        }
-      }
+    if (tempChest && freeSlots < 6) {
+      crateCommand('stash', tempChest);
+      await sleep(180);
     }
 
     // 兜底：若施工箱不可达，仍严格按空槽位限流补给（绝不溢出背包）
@@ -1926,7 +1768,7 @@ export function createMillenaireBuilder({
       while (rem > 0) {
         const qty = Math.min(rem, maxBatch);
         bot.chat(
-          `/minecraft:give ${bot.username} minecraft:${itemName}[minecraft:enchantments={"minecraft:vanishing_curse":1},minecraft:custom_data={geminicat_build:1b}] ${qty}`
+          `/minecraft:give ${bot.username} minecraft:${itemName}[minecraft:enchantments={"minecraft:vanishing_curse":1},minecraft:custom_data={${jobTag(store.activeJob.jobId)}}] ${qty}`
         );
         rem -= qty;
         await sleep(55);
@@ -1938,17 +1780,17 @@ export function createMillenaireBuilder({
   async function equipBuildItem(blockName, { tempChest = null, signal = null, consumedMap = null } = {}) {
     const itemName = mapBlockToItemName(blockName);
     if (!itemName) return null;
-    let found = bot.inventory?.items?.().find((i) => i.name === itemName);
+    let found = bot.inventory?.items?.().find((i) => i.name === itemName && isJobItem(i));
     if (!found && bot.username) {
       const needMap = new Map([[itemName, Math.min(32, getItemMaxStack(itemName))]]);
       await restockLayerFromTempChest(needMap, tempChest, signal, { consumedMap });
-      found = bot.inventory?.items?.().find((i) => i.name === itemName);
+      found = bot.inventory?.items?.().find((i) => i.name === itemName && isJobItem(i));
     }
     if (found) {
       try {
         await bot.equip(found, 'hand');
       } catch {
-        // ignore equip race
+        return null;
       }
     }
     return found || null;
@@ -1963,7 +1805,7 @@ export function createMillenaireBuilder({
     if (!botPos) return false;
 
     const dyFromAnchor = worldPos.y - anchor.y;
-    if (dyFromAnchor >= 3 && botPos.distanceTo(worldPos.offset(0.5, 0.5, 0.5)) > 5.2) {
+    if (!store.activeJob?.isUpgrade && dyFromAnchor >= 3 && botPos.distanceTo(worldPos.offset(0.5, 0.5, 0.5)) > 5.2) {
       // 在建筑外围找离目标点最近的可落脚点搭设临时脚手架柱+梯子
       const perimeterSpots = [];
       for (let x = anchor.x - 1; x <= anchor.x + plan.rotWidth; x++) {
@@ -2004,8 +1846,8 @@ export function createMillenaireBuilder({
         for (let y = anchor.y; y <= targetTopY; y++) {
           checkAborted(signal);
           const colBlk = bot.blockAt(new Vec3(chosen.x, y, chosen.z));
-          if (!colBlk || CLEAR_REPLACEABLE_UNDERFOOT.has(colBlk.name)) {
-            bot.chat(`/minecraft:setblock ${chosen.x} ${y} ${chosen.z} minecraft:oak_planks replace`);
+          if (colBlk && CLEAR_REPLACEABLE_UNDERFOOT.has(colBlk.name)) {
+            replaceChecked(colBlk.position, 'minecraft:oak_planks', signal);
             const k = `${chosen.x},${y},${chosen.z}`;
             if (!existingKeys.has(k)) {
               scaffolds.push({ x: chosen.x, y, z: chosen.z, kind: 'plank' });
@@ -2015,8 +1857,8 @@ export function createMillenaireBuilder({
           const lx = chosen.x + chosen.ladderDx;
           const lz = chosen.z + chosen.ladderDz;
           const ladBlk = bot.blockAt(new Vec3(lx, y, lz));
-          if (!ladBlk || CLEAR_REPLACEABLE_UNDERFOOT.has(ladBlk.name)) {
-            bot.chat(`/minecraft:setblock ${lx} ${y} ${lz} minecraft:ladder[facing=${chosen.facing}] replace`);
+          if (ladBlk && CLEAR_REPLACEABLE_UNDERFOOT.has(ladBlk.name)) {
+            replaceChecked(ladBlk.position, `minecraft:ladder[facing=${chosen.facing}]`, signal);
             const lk = `${lx},${y},${lz}`;
             if (!existingKeys.has(lk)) {
               scaffolds.push({ x: lx, y, z: lz, kind: 'ladder' });
@@ -2062,6 +1904,50 @@ export function createMillenaireBuilder({
     return true;
   }
 
+  function checkedBlock(pos) {
+    const job = store.activeJob;
+    if (!job || bot._client?.ended || getCurrentBotDimension() !== job.dimension || liveWorld() !== job.world) {
+      throw new Error(`施工世界已变化 ${coord(pos)}`);
+    }
+    const block = bot.blockAt(pos);
+    if (!block) throw new Error(`区块未加载 ${coord(pos)}`);
+    if (isProtectedClearingBlock(block.name) || isMillenaireCustomNoteBlock(block)) {
+      throw new Error(`受保护方块 ${block.name} ${coord(pos)}`);
+    }
+    if (job.isUpgrade && !AIR_NAMES.has(block.name) && !matchesOriginal(pos)) {
+      throw new Error(`原建筑方块已变化 ${coord(pos)}`);
+    }
+    return block;
+  }
+
+  function replaceChecked(pos, target, signal) {
+    checkAborted(signal);
+    const block = checkedBlock(pos);
+    // Compare again on the server, after the network round trip.
+    const xyz = `${pos.x} ${pos.y} ${pos.z}`;
+    bot.chat(`/minecraft:execute if block ${xyz} minecraft:${block.name} run minecraft:setblock ${xyz} ${target} replace`);
+  }
+
+  function taskMatches(task) {
+    const job = store.activeJob;
+    if (job && (bot._client?.ended || job.dimension !== getCurrentBotDimension() || liveWorld() !== job.world)) return false;
+    if (task.isAirCarve) return AIR_NAMES.has(bot.blockAt(new Vec3(task.wx, task.wy, task.wz))?.name);
+    return isBlockMatchingTarget(bot, new Vec3(task.wx, task.wy, task.wz), task.name, task.props);
+  }
+
+  async function verifyPlacement(task, signal) {
+    for (let i = 0; i < 12; i++) {
+      checkAborted(signal);
+      if (taskMatches(task)) return true;
+      await sleep(50);
+    }
+    return false;
+  }
+
+  function requirePlacement(ok, task) {
+    if (!ok) throw new Error(`落块未确认 ${task.name} (${task.wx},${task.wy},${task.wz})，请检查后续建。`);
+  }
+
   async function placeSingleBlockTask(
     task,
     stepDelayMs,
@@ -2073,8 +1959,8 @@ export function createMillenaireBuilder({
 
     if (task.isAirCarve) {
       const curBlk = bot.blockAt(worldPos);
-      if (!curBlk || AIR_NAMES.has(curBlk.name)) return true;
-      if (isProtectedClearingBlock(curBlk.name) || isMillenaireCustomNoteBlock(curBlk)) return true;
+      if (curBlk && AIR_NAMES.has(curBlk.name)) return true;
+      checkedBlock(worldPos);
       if (plan && anchor) {
         await ensureReachableForBuild(worldPos, plan, anchor, signal);
       } else {
@@ -2084,17 +1970,17 @@ export function createMillenaireBuilder({
         await bot.lookAt(worldPos.offset(0.5, 0.5, 0.5), true);
         if (bot.canDigBlock(curBlk) && bot.entity.position.distanceTo(worldPos) <= 4.6) {
           await equipBestToolForBlock(bot, curBlk, { baseState });
-          await bot.dig(curBlk, true);
+          await bot.dig(checkedBlock(worldPos), true);
         } else {
           bot.swingArm('right');
-          bot.chat(`/minecraft:setblock ${task.wx} ${task.wy} ${task.wz} minecraft:air replace`);
+          replaceChecked(worldPos, 'minecraft:air', signal);
         }
       } catch {
-        bot.chat(`/minecraft:setblock ${task.wx} ${task.wy} ${task.wz} minecraft:air replace`);
+        replaceChecked(worldPos, 'minecraft:air', signal);
       }
       if (stats) stats.airCarved = (stats.airCarved || 0) + 1;
       if (stepDelayMs > 0) await sleep(Math.min(stepDelayMs, 90));
-      return true;
+      return verifyPlacement(task, signal);
     }
 
     if (isBlockMatchingTarget(bot, worldPos, task.name, task.props)) {
@@ -2107,7 +1993,8 @@ export function createMillenaireBuilder({
     } else {
       await walkToReachable(bot, worldPos, signal);
     }
-    await equipBuildItem(task.name, { tempChest, signal, consumedMap });
+    checkedBlock(worldPos);
+    const equipped = await equipBuildItem(task.name, { tempChest, signal, consumedMap });
 
     const isCustomNoteBlock =
       stripNamespace(task.name) === 'note_block' &&
@@ -2136,9 +2023,9 @@ export function createMillenaireBuilder({
     let placedPhysically = false;
     const canTryPlainPhysical = isPlainStateFreeCube(task.name, task.props);
     const canTryVerticalLog = !canTryPlainPhysical && isVerticalAxisLogOrWood(task.name, task.props);
-    if (!isCustomNoteBlock && preferPhysicalCube && (canTryPlainPhysical || canTryVerticalLog)) {
-      const existing = bot.blockAt(worldPos);
-      const spaceReady = !existing || CLEAR_REPLACEABLE_UNDERFOOT.has(existing.name);
+    if (equipped && !isCustomNoteBlock && preferPhysicalCube && (canTryPlainPhysical || canTryVerticalLog)) {
+      const existing = checkedBlock(worldPos);
+      const spaceReady = CLEAR_REPLACEABLE_UNDERFOOT.has(existing.name);
       const adj = spaceReady
         ? (canTryVerticalLog ? findVerticalSolidNeighbor(bot, worldPos) : findAdjacentSolidNeighbor(bot, worldPos))
         : null;
@@ -2164,7 +2051,8 @@ export function createMillenaireBuilder({
         ? { ...task.props, powered: task.props.powered ?? 'true' }
         : task.props;
       const targetStr = formatSetblockTarget(task.name, effectiveProps);
-      bot.chat(`/minecraft:setblock ${task.wx} ${task.wy} ${task.wz} ${targetStr} replace`);
+      replaceChecked(worldPos, targetStr, signal);
+      if (!await verifyPlacement(task, signal)) return false;
 
       const usedItem = mapBlockToItemName(task.name);
       const short = stripNamespace(task.name);
@@ -2188,7 +2076,7 @@ export function createMillenaireBuilder({
     if (stepDelayMs > 0) {
       await sleep(stepDelayMs);
     }
-    return true;
+    return taskMatches(task);
   }
 
   async function runStageClearingAndFoundation(bp, plan, anchor, completedSet, signal, { tempChest = null, consumedMap = null, stats = null } = {}) {
@@ -2231,9 +2119,8 @@ export function createMillenaireBuilder({
           ) {
             continue;
           }
-          const blk = bot.blockAt(new Vec3(wx, wy, wz));
-          if (!blk || AIR_NAMES.has(blk.name)) continue;
-          if (isProtectedClearingBlock(blk.name) || isMillenaireCustomNoteBlock(blk)) continue;
+          const blk = checkedBlock(new Vec3(wx, wy, wz));
+          if (AIR_NAMES.has(blk.name)) continue;
 
           const target = plan.allGrid.get(`${dx},${dy},${dz}`);
           if (wy < surfaceY && !target) {
@@ -2248,15 +2135,17 @@ export function createMillenaireBuilder({
             await bot.lookAt(blk.position.offset(0.5, 0.5, 0.5), true);
             if (bot.canDigBlock(blk) && bot.entity.position.distanceTo(blk.position) <= 4.6) {
               await equipBestToolForBlock(bot, blk, { baseState });
-              await bot.dig(blk, true);
+              await bot.dig(checkedBlock(blk.position), true);
             } else {
               bot.swingArm('right');
-              bot.chat(`/minecraft:setblock ${wx} ${wy} ${wz} minecraft:air replace`);
+              replaceChecked(blk.position, 'minecraft:air', signal);
             }
           } catch (err) {
             if (err?.name === 'AbortError' || signal?.aborted) throw err;
-            bot.chat(`/minecraft:setblock ${wx} ${wy} ${wz} minecraft:air replace`);
+            replaceChecked(blk.position, 'minecraft:air', signal);
           }
+          const cleared = { wx, wy, wz, name: 'minecraft:air', isAirCarve: true };
+          requirePlacement(await verifyPlacement(cleared, signal), cleared);
           if (stepDelayMs > 0) await sleep(Math.min(stepDelayMs, 90));
         }
       }
@@ -2280,7 +2169,8 @@ export function createMillenaireBuilder({
         let lowestGapDepth = 0;
         for (let depth = 1; depth <= 6; depth++) {
           const cur = bot.blockAt(new Vec3(wx, anchor.y - depth, wz));
-          if (cur && !CLEAR_REPLACEABLE_UNDERFOOT.has(cur.name) && cur.boundingBox === 'block') {
+          if (!cur) throw new Error(`地基未加载 (${wx},${wz})`);
+          if (!CLEAR_REPLACEABLE_UNDERFOOT.has(cur.name) && cur.boundingBox === 'block') {
             break;
           }
           lowestGapDepth = depth;
@@ -2300,12 +2190,13 @@ export function createMillenaireBuilder({
         for (let depth = lowestGapDepth; depth >= 1; depth--) {
           const wy = anchor.y - depth;
           const fillName = depth === 1 ? topFillName : 'minecraft:cobblestone';
-          await placeSingleBlockTask(
-            { wx, wy, wz, name: fillName, props: {} },
+          const fill = { wx, wy, wz, name: fillName, props: {} };
+          requirePlacement(await placeSingleBlockTask(
+            fill,
             Math.min(stepDelayMs, 80),
             signal,
             { preferPhysicalCube: true, tempChest, consumedMap, stats }
-          );
+          ), fill);
         }
         completedSet.add(key);
       }
@@ -2334,22 +2225,24 @@ export function createMillenaireBuilder({
         const maxAllowedY = surfaceY + ringDist;
         for (let wy = surfaceY + 5; wy > maxAllowedY; wy--) {
           const blk = bot.blockAt(new Vec3(wx, wy, wz));
-          if (!blk || AIR_NAMES.has(blk.name)) continue;
+          if (!blk) throw new Error(`区块未加载 (${wx},${wy},${wz})`);
+          if (AIR_NAMES.has(blk.name)) continue;
           if (!NATURAL_TERRAIN_BLENDING.has(blk.name)) break;
           if (isProtectedClearingBlock(blk.name) || isMillenaireCustomNoteBlock(blk)) break;
           try {
             await walkToReachable(bot, blk.position, signal);
             if (bot.canDigBlock(blk) && bot.entity.position.distanceTo(blk.position) <= 4.6) {
               await equipBestToolForBlock(bot, blk, { baseState });
-              await bot.dig(blk, true);
+              await bot.dig(checkedBlock(blk.position), true);
             } else {
-              bot.chat(`/minecraft:setblock ${wx} ${wy} ${wz} minecraft:air replace`);
+              replaceChecked(blk.position, 'minecraft:air', signal);
             }
           } catch (err) {
             if (err?.name === 'AbortError' || signal?.aborted) throw err;
-            bot.chat(`/minecraft:setblock ${wx} ${wy} ${wz} minecraft:air replace`);
+            replaceChecked(blk.position, 'minecraft:air', signal);
           }
-          await sleep(40);
+          const cleared = { wx, wy, wz, name: 'minecraft:air', isAirCarve: true };
+          requirePlacement(await verifyPlacement(cleared, signal), cleared);
         }
 
         // 2) 对紧贴建筑 1 格的深坑做阶梯渐变补土（避免门口/墙边踩空）
@@ -2357,7 +2250,8 @@ export function createMillenaireBuilder({
           let gapDepth = 0;
           for (let depth = 1; depth <= 4; depth++) {
             const cur = bot.blockAt(new Vec3(wx, surfaceY - depth, wz));
-            if (cur && !CLEAR_REPLACEABLE_UNDERFOOT.has(cur.name) && cur.boundingBox === 'block') {
+            if (!cur) throw new Error(`地基未加载 (${wx},${wz})`);
+            if (!CLEAR_REPLACEABLE_UNDERFOOT.has(cur.name) && cur.boundingBox === 'block') {
               break;
             }
             gapDepth = depth;
@@ -2366,12 +2260,13 @@ export function createMillenaireBuilder({
             for (let depth = gapDepth; depth >= 1; depth--) {
               const wy = surfaceY - depth;
               const fillName = depth === 1 ? 'minecraft:grass_block' : 'minecraft:dirt';
-              await placeSingleBlockTask(
-                { wx, wy, wz, name: fillName, props: {} },
+              const fill = { wx, wy, wz, name: fillName, props: {} };
+              requirePlacement(await placeSingleBlockTask(
+                fill,
                 Math.min(stepDelayMs, 70),
                 signal,
                 { preferPhysicalCube: depth > 1, tempChest, consumedMap, stats }
-              );
+              ), fill);
             }
           }
         }
@@ -2447,44 +2342,36 @@ export function createMillenaireBuilder({
         const consumedMap = new Map();
 
         const defaultStats = { physicalPlaced: 0, setblockFallback: 0, airCarved: 0, skippedExisting: 0 };
-        if (!isResumingSame) {
-          store.activeJob = {
-            id: bp.id,
-            name: bp.name,
-            level: targetLevel,
-            isUpgrade: Boolean(isUpgrade),
-            dimension: 'overworld',
-            placed: 0,
-            total: plan.total,
-            phase: isUpgrade ? 'pass1' : 'clearing',
-            currentLayer: 0,
-            blockIndex: 0,
-            anchor: { ...anchor },
-            facing,
-            tempChest: null,
-            placedTempChests: [],
-            scaffolds: [],
-            stats: { ...defaultStats },
-            paused: false,
-            pausedReason: null,
-            completedKeys: [],
-            startedAt: new Date().toISOString(),
-            updatedAt: new Date().toISOString(),
-          };
-          saveStore();
-        } else {
-          store.activeJob.dimension = getRecordDimension(store.activeJob);
-          store.activeJob.paused = false;
-          store.activeJob.pausedReason = null;
-          store.activeJob.total = plan.total;
-          if (!Array.isArray(store.activeJob.scaffolds)) store.activeJob.scaffolds = [];
-          if (!Array.isArray(store.activeJob.placedTempChests)) store.activeJob.placedTempChests = [];
-          if (!store.activeJob.stats || typeof store.activeJob.stats !== 'object') {
-            store.activeJob.stats = { ...defaultStats };
+        if (!isResumingSame) return fail('job_changed', '任务已变更。');
+        const job = store.activeJob;
+        job.jobId ||= randomUUID();
+        job.world ||= 'world';
+        const previous = isUpgrade && store.buildings.find(b => b.id === job.buildingId ||
+          (!job.buildingId && b.blueprintId === bp.id && samePos(b.anchor, anchor)));
+        if (isUpgrade && (!previous || previous.status === 'demolishing')) throw new Error('升级目标已失效。');
+        const reconcile = () => {
+          const verified = new Set();
+          for (const [prefix, tasks] of [['p1', plan.pass1], ['p2', plan.pass2]]) {
+            for (const t of tasks) {
+              const key = `${prefix}:${t.dx},${t.dy},${t.dz}`;
+              if (completedSet.has(key) && taskMatches(t)) verified.add(key);
+            }
           }
-          saveStore();
-        }
-        const stats = store.activeJob.stats;
+          completedSet = new Set([...completedSet].filter(k => !/^p[12]:/.test(k) || verified.has(k)));
+          job.completedKeys = [...completedSet];
+          job.placed = verified.size;
+        };
+        reconcile();
+        const scan = scanSite(bp, plan, job, previous);
+        if (!scan.ok) throw new Error(scan.message);
+        delete job.lastError;
+        job.paused = false;
+        job.pausedReason = null;
+        job.total = plan.total;
+        if (!Array.isArray(job.scaffolds)) job.scaffolds = [];
+        if (!job.stats || typeof job.stats !== 'object') job.stats = defaultStats;
+        if (!saveStore()) throw new Error('无法保存施工断点。');
+        const stats = job.stats;
 
         const milestonesHit = new Set();
         const maybeEmitMilestone = (placedCount, totalCount) => {
@@ -2500,7 +2387,7 @@ export function createMillenaireBuilder({
 
         ensureCommandFeedbackDisabled(bot);
 
-        // 工地旁放置临时施工大箱子（防背包溢出）
+        // 工地旁放置带任务标记的临时物料桶
         const tempChest = await ensureTempConstructionChest(plan, anchor, signal);
 
         // Stage A：全新建造时执行清场、地基填补与外围渐变修坡（断点续建若已完成 Stage A 则跳过，避免毁掉已放方块）
@@ -2559,14 +2446,14 @@ export function createMillenaireBuilder({
               globalPass1Idx += 1;
               continue;
             }
-            await placeSingleBlockTask(task, resolveStepDelay(bp), signal, {
+            requirePlacement(await placeSingleBlockTask(task, resolveStepDelay(bp), signal, {
               preferPhysicalCube: true,
               tempChest,
               consumedMap,
               plan,
               anchor,
               stats,
-            });
+            }), task);
             completedSet.add(key);
             placedTotal += 1;
             globalPass1Idx += 1;
@@ -2618,51 +2505,31 @@ export function createMillenaireBuilder({
           const isDoorLower = short.endsWith('_door') && task.props?.half === 'lower';
           const isPairedFirstHalf = isBedFoot || isDoorLower;
 
-          await placeSingleBlockTask(task, isPairedFirstHalf ? 0 : resolveStepDelay(bp), signal, {
-            preferPhysicalCube: false,
-            tempChest,
-            consumedMap,
-            plan,
-            anchor,
-            stats,
-          });
+          if (isPairedFirstHalf) {
+            const [dx,dz] = { north:[0,-1], south:[0,1], east:[1,0], west:[-1,0] }[task.props.facing] || [0,0];
+            const pair = plan.allGrid.get(isDoorLower
+              ? `${task.dx},${task.dy+1},${task.dz}`
+              : `${task.dx+dx},${task.dy},${task.dz+dz}`);
+            if (!pair || pair.name !== task.name || (isDoorLower ? pair.props.half !== 'upper' : pair.props.part !== 'head')) {
+              throw new Error(`门或床蓝图缺少配对方块 (${task.wx},${task.wy},${task.wz})`);
+            }
+            // Validate both cells before issuing either command. Avoid a tick between halves.
+            const halves = [task, pair].filter(t => !taskMatches(t));
+            for (const t of halves) checkedBlock(new Vec3(t.wx,t.wy,t.wz));
+            for (const t of halves) replaceChecked(new Vec3(t.wx,t.wy,t.wz), formatSetblockTarget(t.name,t.props), signal);
+            const verified = await Promise.all([task, pair].map(t => verifyPlacement(t, signal)));
+            if (verified[0]) completedSet.add(key);
+            if (verified[1]) completedSet.add(`p2:${pair.dx},${pair.dy},${pair.dz}`);
+            requirePlacement(verified[0], task);
+            requirePlacement(verified[1], pair);
+            stats.setblockFallback += halves.length;
+          } else {
+            requirePlacement(await placeSingleBlockTask(task, resolveStepDelay(bp), signal, {
+              preferPhysicalCube: false, tempChest, consumedMap, plan, anchor, stats,
+            }), task);
+          }
           completedSet.add(key);
           placedTotal += 1;
-
-          // 对床与门：零延迟紧接着按精确朝向落位配对的 head / upper，避免相邻床串位或单半块被服务端刷新掉落
-          if (isPairedFirstHalf) {
-            const BED_HEAD_OFFSETS = {
-              north: [0, -1],
-              south: [0, 1],
-              east: [1, 0],
-              west: [-1, 0],
-            };
-            const pairTask = plan.pass2.find((candidate) => {
-              if (stripNamespace(candidate.name) !== short) return false;
-              if (isDoorLower) {
-                return candidate.wx === task.wx && candidate.wz === task.wz && candidate.wy === task.wy + 1;
-              }
-              const bf = normalizeFacing(task.props?.facing || 'north');
-              const [hdx, hdz] = BED_HEAD_OFFSETS[bf] || [0, -1];
-              return (
-                candidate.wy === task.wy &&
-                candidate.wx === task.wx + hdx &&
-                candidate.wz === task.wz + hdz &&
-                candidate.props?.part === 'head'
-              );
-            });
-            if (pairTask) {
-              const pairKey = `p2:${pairTask.dx},${pairTask.dy},${pairTask.dz}`;
-              if (!completedSet.has(pairKey)) {
-                const pairTargetStr = formatSetblockTarget(pairTask.name, pairTask.props);
-                bot.chat(`/minecraft:setblock ${pairTask.wx} ${pairTask.wy} ${pairTask.wz} ${pairTargetStr} replace`);
-                if (stats) stats.setblockFallback = (stats.setblockFallback || 0) + 1;
-                completedSet.add(pairKey);
-                const delayMs = resolveStepDelay(bp);
-                if (delayMs > 0) await sleep(Math.min(delayMs, 90));
-              }
-            }
-          }
 
           store.activeJob.placed = placedTotal;
           store.activeJob.currentLayer = Number(task.dy || 0);
@@ -2680,6 +2547,11 @@ export function createMillenaireBuilder({
         // 完工拆除脚手架 + 清理临时施工箱与余料 & 更新 village_buildings.json
         await cleanupScaffolds();
         await cleanupTempChestAndMaterials();
+        checkAborted(signal);
+        reconcile();
+        if (job.placed !== plan.total || [...plan.allGrid.values()].some(t => !taskMatches(t))) {
+          throw new Error('完工复核发现缺口，已保留断点，请续建修复。');
+        }
 
         const maxLevel = bp.levels.reduce((m, l) => Math.max(m, Number(l.level || 0)), 0);
         const recordIdx = store.buildings.findIndex(
@@ -2699,6 +2571,7 @@ export function createMillenaireBuilder({
           category: bp.category,
           marvel: Boolean(bp.marvel),
           dimension: recordDimension,
+          world: job.world,
           ground_level: Number.isFinite(Number(bp.ground_level)) ? Number(bp.ground_level) : -1,
           shop: bp.shop || '',
           shopSummary: bp.shopSummary || '',
@@ -2713,12 +2586,18 @@ export function createMillenaireBuilder({
           updatedAt: new Date().toISOString(),
         };
 
+        const before = [...store.buildings];
         if (recordIdx >= 0) store.buildings[recordIdx] = record;
         else store.buildings.push(record);
 
         const finalStats = { ...stats };
         store.activeJob = null;
-        saveStore();
+        if (!saveStore()) {
+          store.activeJob = job;
+          store.buildings = before;
+          throw new Error('完工记录写入失败，保留施工断点。');
+        }
+        onRegionChange?.(getProtectedRegionSpecs().find(r => r.id === record.id), job.jobId);
 
         console.log(
           `[MillenaireBuilder] 「${bp.name}」Lv.${targetLevel} 施工统计: physicalPlaced=${finalStats.physicalPlaced}, setblockFallback=${finalStats.setblockFallback}, airCarved=${finalStats.airCarved}, skippedExisting=${finalStats.skippedExisting}`
@@ -2743,24 +2622,17 @@ export function createMillenaireBuilder({
 
         return { ok: true, building: record, placed: placedTotal, total: plan.total, stats: finalStats };
       } catch (err) {
-        if (err?.name === 'AbortError' || signal.aborted) {
-          if (paused && store.activeJob) {
-            store.activeJob.paused = true;
-            store.activeJob.completedKeys = [...completedSet];
-            store.activeJob.updatedAt = new Date().toISOString();
-            saveStore();
-            return { ok: false, reason: 'paused', activeJob: getStatus().activeJob };
-          }
-          // 非暂停而是取消：清理脚手架、临时箱和余料
-          await cleanupScaffolds();
-          await cleanupTempChestAndMaterials();
-          store.activeJob = null;
-          saveStore();
-          return { ok: false, reason: 'cancelled' };
-        }
-        console.error('[MillenaireBuilder] 建造异常:', err.message);
-        await cleanupBuildMaterials();
-        return { ok: false, reason: err.message };
+        const job = store.activeJob;
+        if (!job) throw err;
+        paused = true;
+        job.paused = true;
+        job.pausedReason ||= signal.aborted ? 'interrupted' : 'repair';
+        job.completedKeys = [...completedSet];
+        job.placed = job.completedKeys.filter(k => /^p[12]:/.test(k)).length;
+        job.lastError = signal.aborted ? null : err.message;
+        if (!saveStore()) say?.('断点写入失败，请检查磁盘。');
+        if (job.lastError) say?.(`施工暂停：${job.lastError}`);
+        return fail(signal.aborted ? 'paused' : 'repair', job.lastError || '施工已暂停。');
       } finally {
         if (externalSignal) {
           externalSignal.removeEventListener('abort', onExternalAbort);
@@ -2782,226 +2654,157 @@ export function createMillenaireBuilder({
     }
   }
 
-  function resolveAnchorPos(anchor, player) {
-    if (anchor && Number.isFinite(Number(anchor.x)) && Number.isFinite(Number(anchor.z))) {
-      return {
-        x: Math.floor(Number(anchor.x)),
-        y: Math.floor(Number(anchor.y ?? bot?.entity?.position?.y ?? 64)),
-        z: Math.floor(Number(anchor.z)),
-      };
-    }
-    const pEnt = player ? bot?.players?.[player]?.entity : null;
-    if (pEnt?.position) {
-      const yaw = Number(pEnt.yaw || 0);
-      return {
-        x: Math.floor(pEnt.position.x - Math.sin(yaw) * 4),
-        y: Math.floor(pEnt.position.y),
-        z: Math.floor(pEnt.position.z - Math.cos(yaw) * 4),
-      };
-    }
-    const bPos = bot?.entity?.position;
-    if (bPos) {
-      return {
-        x: Math.floor(bPos.x + 2),
-        y: Math.floor(bPos.y),
-        z: Math.floor(bPos.z + 2),
-      };
-    }
-    return { x: 0, y: 64, z: 0 };
-  }
+  const fail = (reason, message) => ({ ok: false, reason, message });
+  const validPos = p => p && [p.x, p.y, p.z].every(Number.isSafeInteger);
+  const samePos = (a, b) => validPos(a) && validPos(b) && a.x === b.x && a.y === b.y && a.z === b.z;
+  const sameBox = (a, b) => a && Object.keys(b).every(k => a[k] === b[k]);
+  const coord = p => `(${p.x},${p.y},${p.z})`;
+  const liveWorld = () => bot?.game?.worldName || 'world';
 
-  async function startBuild({
-    blueprintId,
-    anchor,
-    facing = 'north',
-    level = 0,
-    player,
-    signal,
-    wandAuthorized = false,
-    marvelWandAuthorized = false,
-  } = {}) {
-    await initialCustomReady;
-    if (!wandAuthorized) {
-      return { ok: false, reason: 'wand_authorization_required', blueprintId };
+  function validateSite(request) {
+    const { action, buildingId, blueprintId, world, anchor, clickedPos, facing, lookDir, box } = request;
+    if (!bot?.entity || bot._client?.ended) return fail('bot_offline', '猫猫未上线。');
+    if (world !== liveWorld() || normalizeDimension(bot.game?.dimension, '') !== 'overworld') {
+      return fail('wrong_dimension', '猫猫和工地必须位于同一主世界。');
     }
-    const bp = findBlueprint(blueprintId);
-    if (!bp) {
-      return { ok: false, reason: 'unknown_blueprint', blueprintId };
+    if (!validPos(anchor) || !validPos(clickedPos)) return fail('invalid_anchor', '缺少有效的选址坐标。');
+    const isUpgrade = action === 'upgrade_building';
+    const existing = isUpgrade && store.buildings.find(b => b.id === buildingId);
+    if (isUpgrade && (!existing || existing.status === 'demolishing' || !samePos(existing.anchor, anchor)
+        || getRecordDimension(existing) !== 'overworld' || (existing.world || 'world') !== world)) {
+      return fail('building_not_found', '升级目标已变更或正在拆除，请重新选址。');
     }
-    if (bp.marvel === true && !marvelWandAuthorized) {
-      return { ok: false, reason: 'marvel_wand_required', blueprintId: bp.id };
-    }
-    const maxLevel = bp.levels.reduce((m, l) => Math.max(m, Number(l.level || 0)), 0);
-    const targetLevel = Math.max(0, Math.min(maxLevel, Number(level) || 0));
-    const currentDim = getCurrentBotDimension();
-    if (currentDim !== 'overworld') {
-      return {
-        ok: false,
-        reason: 'wrong_dimension',
-        currentDimension: currentDim,
-        requiredDimension: 'overworld',
-        message: `只能在主世界（overworld）建造村庄建筑，当前处于 ${currentDim} 喵~`,
-      };
-    }
-    const resolvedAnchor = resolveAnchorPos(anchor, player);
-    const resolvedFacing = normalizeFacing(facing);
-    if (!isProtectedNotreDame(null, bp.id, bp.id)) {
-      const plannedBounds = computePlannedBounds(bp, resolvedAnchor, resolvedFacing);
-      if (intersectsProtectedNotreDame(plannedBounds, currentDim, 2)) {
-        return {
-          ok: false,
-          reason: 'notre_dame_protected',
-          message: '规划建造区域与受保护的巴黎圣母院奇观相邻/重叠，已拒绝施工喵~',
-        };
+    const bp = catalogMap.get(isUpgrade ? existing.blueprintId : blueprintId);
+    if (!bp) return fail('unknown_blueprint', '蓝图不存在，请重新选择。');
+    const direction = isUpgrade ? existing.facing : facing;
+    if (!Object.hasOwn(CARDINAL_TO_INDEX, direction)) return fail('invalid_facing', '朝向无效。');
+    const bounds = computePlannedBounds(bp, anchor, direction);
+    if (!sameBox(box, bounds)) return fail('invalid_bounds', '边界与蓝图不符，请重新预览。');
+    const level = isUpgrade ? Number(existing.level) + 1 : 0;
+    if (!bp.levels.some(l => l.level === level)) return fail('invalid_level', '没有可施工的蓝图等级。');
+    if (isUpgrade) {
+      if (clickedPos.x < bounds.minX || clickedPos.x > bounds.maxX || clickedPos.y < bounds.minY ||
+          clickedPos.y > bounds.maxY || clickedPos.z < bounds.minZ || clickedPos.z > bounds.maxZ) {
+        return fail('wrong_target', '点击位置不在指定建筑内。');
+      }
+    } else {
+      if (buildingId || lookDir !== oppositeFacing(facing) || action !== (bp.marvel ? 'build_marvel' : 'build_new')
+          || (bp.marvel && (!request.marvelWandAuthorized || store.buildings.some(b => b.blueprintId === bp.id)))) {
+        return fail('wrong_action', '操作与蓝图类型不匹配，或奇观已存在。');
+      }
+      const w = bounds.maxX - anchor.x + 1, d = bounds.maxZ - anchor.z + 1;
+      const dx = lookDir === 'east' ? 1 : lookDir === 'west' ? -w : -Math.floor(w / 2);
+      const dz = lookDir === 'south' ? 1 : lookDir === 'north' ? -d : -Math.floor(d / 2);
+      if (!samePos(anchor, { x: clickedPos.x + dx, y: clickedPos.y + computeGroundYOffset(bp.ground_level), z: clickedPos.z + dz })) {
+        return fail('wrong_target', '锚点与点击位置不符，请重新选址。');
       }
     }
-
-    if (activeAbortController) {
-      activeAbortController.abort();
-    }
-    await waitForActiveJobIdle();
-    if (signal?.aborted || !bot?.entity || bot?._client?.ended) {
-      return { ok: false, reason: 'aborted' };
-    }
-
-    // 若存在上一座未清理的脚手架或临时箱，先清理再开工
-    if (store.activeJob) {
-      await cleanupScaffolds();
-      await cleanupTempChestAndMaterials();
-    }
-
-    store.activeJob = null;
-    saveStore();
-
-    return await executeConstructionJob({
-      bp,
-      anchor: resolvedAnchor,
-      facing: resolvedFacing,
-      targetLevel,
-      isUpgrade: false,
-      externalSignal: signal,
-    });
+    return { ok: true, bp, existing, level, direction, bounds };
   }
 
-  async function upgradeBuilding({ player, buildingId, targetPos, signal } = {}) {
+  // Paper sends the first click separately. Bind the second click to the exact preview and player.
+  async function registerPreview(request) {
     await initialCustomReady;
-    if (!store.buildings.length) {
-      return { ok: false, reason: 'no_built_buildings' };
+    const now = Date.now();
+    for (const [id, p] of previews) {
+      if (now > p.expires || p.player === request.player) previews.delete(id);
     }
+    if (!request.player || !request.previewId || !Number.isSafeInteger(request.previewAt) ||
+        request.previewAt > now || now - request.previewAt > 12000) return fail('expired_preview', '预览已过期，请重新预览。');
+    const site = validateSite(request);
+    if (!site.ok) return site;
+    previews.set(request.previewId, { player: request.player, expires: request.previewAt + 12000,
+      data: JSON.stringify(request), level: site.level, bp: site.bp });
+    return { ok: true };
+  }
 
-    let matched = buildingId
-      ? store.buildings.find((b) => b.id === buildingId) || null
-      : null;
-
-    let refPos = null;
-    if (!matched) {
-      if (targetPos && Number.isFinite(Number(targetPos.x)) && Number.isFinite(Number(targetPos.z))) {
-        refPos = new Vec3(Number(targetPos.x), Number(targetPos.y ?? 64), Number(targetPos.z));
-      } else if (Array.isArray(targetPos) && targetPos.length >= 3) {
-        refPos = new Vec3(Number(targetPos[0]), Number(targetPos[1]), Number(targetPos[2]));
-      } else if (player && bot?.players?.[player]?.entity?.position) {
-        refPos = bot.players[player].entity.position;
-      } else if (bot?.entity?.position) {
-        refPos = bot.entity.position;
-      }
+  function scanSite(bp, plan, job, existing) {
+    const { anchor, facing } = job;
+    const bounds = computePlannedBounds(bp, anchor, facing);
+    if (!validPos(anchor) || !Object.hasOwn(CARDINAL_TO_INDEX, facing) || job.world !== liveWorld() ||
+        job.dimension !== getCurrentBotDimension()) return fail('invalid_site', '断点世界或坐标无效。');
+    const minHeight = bot.game.minY ?? -64;
+    const maxHeight = minHeight + (bot.game.height ?? 384);
+    if (bounds.minY < minHeight || bounds.maxY >= maxHeight || [bounds.minX,bounds.maxX,bounds.minZ,bounds.maxZ].some(n => Math.abs(n) >= 30000000)) {
+      return fail('world_bounds', '施工范围超出世界边界。');
     }
-
-    if (!matched && refPos) {
-      matched = store.buildings.find((b) => {
-        const a = b.anchor || { x: 0, y: 0, z: 0 };
-        const w = b.width || 10;
-        const h = b.height || 8;
-        const d = b.depth || 10;
-        return (
-          refPos.x >= a.x - 3 &&
-          refPos.x <= a.x + w + 3 &&
-          refPos.z >= a.z - 3 &&
-          refPos.z <= a.z + d + 3 &&
-          refPos.y >= a.y - 3 &&
-          refPos.y <= a.y + h + 4
-        );
-      });
-
-      if (!matched) {
-        let bestDist = Infinity;
-        for (const b of store.buildings) {
-          const center = new Vec3(
-            (b.anchor?.x || 0) + (b.width || 8) / 2,
-            b.anchor?.y || 64,
-            (b.anchor?.z || 0) + (b.depth || 8) / 2
-          );
-          const dist = refPos.distanceTo(center);
-          if (dist <= 20 && dist < bestDist) {
-            bestDist = dist;
-            matched = b;
+    if (!plan.total || [...plan.allGrid.values()].some(t => ![t.dx,t.dy,t.dz].every(Number.isSafeInteger) ||
+        t.dx < 0 || t.dy < 0 || t.dz < 0 || t.wx > bounds.maxX || t.wy > bounds.maxY || t.wz > bounds.maxZ)) {
+      return fail('invalid_plan', '蓝图为空或存在越界方块。');
+    }
+    if (!bp.marvel && intersectsProtectedNotreDame(bounds)) return fail('notre_dame_protected', '工地靠近圣母院保护区。');
+    originalGrid = existing ? buildTransformedPlan(bp, { anchor, facing, targetLevel: existing.level, isUpgrade: false }).allGrid : null;
+    const surfaceY = anchor.y - plan.groundYOffset;
+    const completed = new Set(job.completedKeys);
+    const pad = existing ? 0 : 2;
+    for (let x = bounds.minX - pad; x <= bounds.maxX + pad; x++) {
+      for (let z = bounds.minZ - pad; z <= bounds.maxZ + pad; z++) {
+        const edge = x < bounds.minX || x > bounds.maxX || z < bounds.minZ || z > bounds.maxZ;
+        const dx = x - anchor.x, dz = z - anchor.z;
+        const floor = !existing && plan.allGrid.has(`${dx},0,${dz}`);
+        const low = edge ? surfaceY - 4 : anchor.y - (floor ? 6 : 0);
+        for (let y = edge ? surfaceY + 5 : bounds.maxY; y >= low; y--) {
+          const pos = new Vec3(x, y, z);
+          if (edge && (isInsideExistingBuilding(x,y,z,0) || isTempChestPos(pos))) continue;
+          if (!edge && isInsideExistingBuilding(x,y,z,0,{ except: existing })) return fail('overlap', `与已有建筑重叠 ${coord(pos)}，请重新选址。`);
+          const block = bot.blockAt(pos);
+          if (!block) return fail('unloaded', `工地未加载 ${coord(pos)}，请靠近后重试。`);
+          const key = `${dx},${y-anchor.y},${dz}`;
+          const task = plan.allGrid.get(key);
+          const match = task && isBlockMatchingTarget(bot, pos, task.name, task.props);
+          if (isProtectedClearingBlock(block.name) || isMillenaireCustomNoteBlock(block)) {
+            const unchanged = existing && (!task || match) && matchesOriginal(pos, anchor);
+            if (!unchanged && !(match && completed.has(`p${isPass2Block(task.name) ? 2 : 1}:${key}`))) {
+              return fail('protected_block', `工地有受保护方块 ${block.name} ${coord(pos)}。`);
+            }
           }
+          if (existing && task && !match && !AIR_NAMES.has(block.name) && !matchesOriginal(pos, anchor)) {
+            return fail('foreign_block', `升级位置已被其他方块占用 ${coord(pos)}。`);
+          }
+          if (!edge && y < anchor.y && block.boundingBox === 'block' && !CLEAR_REPLACEABLE_UNDERFOOT.has(block.name)) break;
         }
       }
-    } else if (!matched) {
-      matched = store.buildings[store.buildings.length - 1];
     }
+    return { ok: true };
+  }
 
-    if (!matched) {
-      return { ok: false, reason: 'no_building_nearby' };
-    }
+  function matchesOriginal(pos, a = store.activeJob?.anchor) {
+    const old = originalGrid?.get(`${pos.x-a.x},${pos.y-a.y},${pos.z-a.z}`);
+    return old && isBlockMatchingTarget(bot, pos, old.name, old.props);
+  }
 
-    const bp = findBlueprint(matched.blueprintId);
-    if (!bp) {
-      return { ok: false, reason: 'blueprint_not_found', blueprintId: matched.blueprintId };
+  async function startBuild(request = {}) {
+    await initialCustomReady;
+    if (!request.wandAuthorized) return fail('wand_authorization_required', '请用权杖选址预览。');
+    if (catalogMap.get(request.blueprintId)?.marvel && !request.marvelWandAuthorized) return fail('marvel_wand_required', '需要专属奇观权杖。');
+    const { previewId, anchor, world } = request;
+    const preview = previews.get(previewId);
+    previews.delete(previewId);
+    if (!preview || preview.expires < Date.now() || preview.data !== JSON.stringify(request)) {
+      return fail('invalid_preview', '预览失效或选址已变更，请重新预览。');
     }
-
-    const targetDim = getRecordDimension(matched);
-    const currentDim = getCurrentBotDimension();
-    if (currentDim !== targetDim) {
-      return {
-        ok: false,
-        reason: 'wrong_dimension',
-        currentDimension: currentDim,
-        requiredDimension: targetDim,
-        message: `当前维度（${currentDim}）与目标建筑维度（${targetDim}）不一致，无法升级喵~`,
-      };
+    if (store.activeJob || buildingLock || store.buildings.some(b => b.status === 'demolishing')) return fail('job_conflict', '有未完成的施工任务，请先续建或明确取消。');
+    const site = validateSite(request);
+    if (!site.ok) return site;
+    const { bp, existing, direction, level } = site;
+    if (preview.level !== level || preview.bp !== bp) return fail('stale_blueprint', '蓝图或建筑等级已变更。');
+    const job = {
+      id: bp.id, name: bp.name, jobId: randomUUID(), world, dimension: 'overworld', player: request.player,
+      anchor: { ...anchor }, facing: direction, level, isUpgrade: Boolean(existing), buildingId: existing?.id,
+      phase: 'accepted', placed: 0, completedKeys: [], startedAt: new Date().toISOString(),
+    };
+    const plan = buildTransformedPlan(bp, { anchor, facing: direction, targetLevel: level, isUpgrade: job.isUpgrade });
+    job.total = plan.total;
+    const scan = scanSite(bp, plan, job, existing);
+    if (!scan.ok) return scan;
+    store.activeJob = job;
+    if (!saveStore()) {
+      store.activeJob = null;
+      return fail('persistence_failed', '无法保存施工断点，未受理。');
     }
-
-    const nextLevel = Number(matched.level || 0) + 1;
-    const hasNext = bp.levels.some((l) => Number(l.level) === nextLevel);
-    if (!hasNext) {
-      return { ok: false, reason: 'already_max_level', building: matched };
-    }
-
-    if (!isProtectedNotreDame(matched)) {
-      const upgradeBounds = computePlannedBounds(bp, matched.anchor, normalizeFacing(matched.facing));
-      if (intersectsProtectedNotreDame(upgradeBounds, targetDim, 2)) {
-        return {
-          ok: false,
-          reason: 'notre_dame_protected',
-          message: '升级扩建区域与受保护的巴黎圣母院奇观相邻/重叠，已拒绝施工喵~',
-        };
-      }
-    }
-
-    if (activeAbortController) {
-      activeAbortController.abort();
-    }
-    await waitForActiveJobIdle();
-    if (signal?.aborted || !bot?.entity || bot?._client?.ended) {
-      return { ok: false, reason: 'aborted' };
-    }
-
-    if (store.activeJob) {
-      await cleanupScaffolds();
-      await cleanupTempChestAndMaterials();
-    }
-    store.activeJob = null;
-    saveStore();
-
-    return await executeConstructionJob({
-      bp,
-      anchor: matched.anchor,
-      facing: normalizeFacing(matched.facing),
-      targetLevel: nextLevel,
-      isUpgrade: true,
-      externalSignal: signal,
-    });
+    paused = false;
+    onRegionChange?.(getProtectedRegionSpecs().at(-1));
+    return { ok: true, accepted: true, jobId: job.jobId, previewId, message: `已受理「${bp.name}」Lv.${level}，断点已保存。` };
   }
 
   function pauseBuild({ reason = 'manual' } = {}) {
@@ -3042,7 +2845,10 @@ export function createMillenaireBuilder({
         message: `当前维度（${currentDim}）与续建任务维度（${targetDim}）不一致，已阻止续建喵~`,
       };
     }
-    const bp = findBlueprint(job.id);
+    if (!validPos(job.anchor) || !Object.hasOwn(CARDINAL_TO_INDEX, job.facing) || (job.world || 'world') !== liveWorld()) {
+      return fail('invalid_site', '施工断点世界、朝向或锚点无效。');
+    }
+    const bp = catalogMap.get(job.id);
     if (!bp) {
       return { ok: false, reason: 'blueprint_not_found', blueprintId: job.id };
     }
@@ -3050,7 +2856,7 @@ export function createMillenaireBuilder({
     return await executeConstructionJob({
       bp,
       anchor: job.anchor,
-      facing: normalizeFacing(job.facing),
+      facing: job.facing,
       targetLevel: Number(job.level || 0),
       isUpgrade: Boolean(job.isUpgrade),
       externalSignal: signal,
@@ -3058,17 +2864,27 @@ export function createMillenaireBuilder({
   }
 
   async function cancelBuild() {
-    paused = false;
-    const hadJob = Boolean(buildingLock || store.activeJob);
-    if (activeAbortController) {
-      activeAbortController.abort();
-    }
+    const job = store.activeJob;
+    if (!job) return { ok: true, cancelled: false, message: '当前没有施工任务。' };
+    const marvel = job.id === 'norman_notre_dame';
+    if (marvel && !job.jobId) return fail('legacy_marvel', '旧版奇观没有任务标识，请保留断点续建。');
+    pauseBuild({ reason: 'manual' });
     await waitForActiveJobIdle();
+    if (store.activeJob !== job) return fail('job_changed', '任务已变更。');
     await cleanupScaffolds();
     await cleanupTempChestAndMaterials();
+    const lastRefund = store.cancelledMarvelId;
+    if (marvel) store.cancelledMarvelId = job.jobId;
     store.activeJob = null;
-    saveStore();
-    return { ok: true, cancelled: hadJob };
+    if (!saveStore()) {
+      store.cancelledMarvelId = lastRefund;
+      store.activeJob = job;
+      return fail('persistence_failed', '取消写入失败，保留断点。');
+    }
+    paused = false;
+    onRegionChange?.(null, job.jobId);
+    if (marvel) syncCancelledMarvel();
+    return { ok: true, cancelled: true, message: '已取消施工，无法核实的箱体会保留。' };
   }
 
   function formatBlockStateString(name, props) {
@@ -3147,7 +2963,7 @@ export function createMillenaireBuilder({
       resolvedLevel = nextLevel;
       isUpgrade = true;
     } else {
-      bp = findBlueprint(blueprintId);
+      bp = catalogMap.get(blueprintId);
       if (!bp) {
         return { ok: false, reason: 'unknown_blueprint', blocks: [] };
       }
@@ -3338,44 +3154,16 @@ export function createMillenaireBuilder({
     return found;
   }
 
-  async function removeBuilding({ buildingId, blueprintId, targetPos, force = false } = {}) {
+  async function removeBuilding({ buildingId, world, blueprintId } = {}) {
     await initialCustomReady;
-    if (isProtectedNotreDame(null, buildingId, blueprintId)) {
-      return { ok: false, reason: 'notre_dame_protected', message: '巴黎圣母院是世界奇观，不可拆除喵~' };
+    const candidate = store.buildings.find(b => b.id === buildingId);
+    if (!candidate) return fail('building_not_found', '名册未找到指定建筑，未修改世界。');
+    if (world !== (candidate.world || 'world') || world !== liveWorld()) return fail('wrong_world', '拆除世界不匹配。');
+    if (store.activeJob) return fail('job_conflict', '有未完成的施工任务，无法拆除。');
+    if (candidate.status === 'demolishing' && !candidate.operation) return fail('invalid_operation', '缺少待拆除任务标识。');
+    if (![candidate.width,candidate.height,candidate.depth].every(n => Number.isSafeInteger(n) && n > 0)) {
+      return fail('invalid_bounds', '建筑边界记录不完整。');
     }
-    if (!store.buildings.length) {
-      return { ok: false, reason: 'no_built_buildings' };
-    }
-
-    let idx = buildingId
-      ? store.buildings.findIndex((b) => b.id === buildingId)
-      : -1;
-
-    if (idx < 0 && targetPos && Number.isFinite(Number(targetPos.x)) && Number.isFinite(Number(targetPos.z))) {
-      const rx = Number(targetPos.x);
-      const ry = Number(targetPos.y ?? 64);
-      const rz = Number(targetPos.z);
-      idx = store.buildings.findIndex((b) => {
-        const a = b.anchor || { x: 0, y: 0, z: 0 };
-        const w = Math.max(1, Number(b.width || 10));
-        const h = Math.max(1, Number(b.height || 8));
-        const d = Math.max(1, Number(b.depth || 10));
-        return (
-          rx >= a.x - 1 &&
-          rx <= a.x + w &&
-          rz >= a.z - 1 &&
-          rz <= a.z + d &&
-          ry >= a.y - 2 &&
-          ry <= a.y + h + 2
-        );
-      });
-    }
-
-    if (idx < 0) {
-      return { ok: false, reason: 'building_not_found' };
-    }
-
-    const candidate = store.buildings[idx];
     if (isProtectedNotreDame(candidate, buildingId, blueprintId)) {
       return { ok: false, reason: 'notre_dame_protected', message: '巴黎圣母院是世界奇观，不可拆除喵~' };
     }
@@ -3397,7 +3185,7 @@ export function createMillenaireBuilder({
       };
     }
 
-    const bp = findBlueprint(candidate.blueprintId);
+    const bp = catalogMap.get(candidate.blueprintId);
     const groundLevel = Number.isFinite(Number(candidate.ground_level))
       ? Number(candidate.ground_level)
       : (Number.isFinite(Number(bp?.ground_level)) ? Number(bp.ground_level) : -1);
@@ -3423,48 +3211,52 @@ export function createMillenaireBuilder({
       };
     }
 
+    if (candidate.status === 'demolishing') return candidate.operation;
     // Scan for non-empty player containers before demolishing
     const nonEmptyContainers = scanNonEmptyContainersInBounds(bounds);
-    if (nonEmptyContainers.length > 0 && force !== true) {
+    if (nonEmptyContainers.length > 0) {
       return {
         ok: false,
         reason: 'non_empty_containers',
         containers: nonEmptyContainers,
-        message: `检测到建筑内有 ${nonEmptyContainers.length} 个非空玩家容器，已中止拆除以保护物品（如需强制拆除请传入 force: true）喵~`,
+        message: `检测到非空容器 ${coord(nonEmptyContainers[0])}，请先取回物品。`,
       };
     }
 
-    // Execute demolish/clear FIRST; only remove building record & landmarks AFTER demolish succeeds
-    try {
-      if (
-        store.activeJob &&
-        store.activeJob.anchor &&
-        candidate.anchor &&
-        store.activeJob.anchor.x === candidate.anchor.x &&
-        store.activeJob.anchor.y === candidate.anchor.y &&
-        store.activeJob.anchor.z === candidate.anchor.z
-      ) {
-        await cancelBuild();
-      }
-      if (typeof bot?.chat === 'function') {
-        ensureCommandFeedbackDisabled(bot);
-        const stepY = Math.max(
-          1,
-          Math.floor(32000 / Math.max(1, (bounds.maxX - bounds.minX + 1) * (bounds.maxZ - bounds.minZ + 1)))
-        );
-        for (let y = bounds.minY; y <= bounds.maxY; y += stepY) {
-          const yEnd = Math.min(bounds.maxY, y + stepY - 1);
-          bot.chat(`/minecraft:fill ${bounds.minX} ${y} ${bounds.minZ} ${bounds.maxX} ${yEnd} ${bounds.maxZ} minecraft:air replace`);
-        }
-      }
-    } catch (err) {
-      console.error('[MillenaireBuilder] 执行拆除指令失败，已保留建筑名册与地标以供恢复:', err.message);
-      return { ok: false, reason: 'demolish_failed', error: err.message };
+    const operation = { ok: true, operationId: randomUUID(), world, buildingId, bounds };
+    candidate.status = 'demolishing';
+    candidate.operation = operation;
+    if (!saveStore()) {
+      delete candidate.status;
+      delete candidate.operation;
+      return fail('persistence_failed', '拆除请求保存失败。');
     }
+    return operation;
+  }
 
-    const removed = store.buildings.splice(idx, 1)[0];
-    saveStore();
-
+  function confirmDemolition({ operationId, buildingId, world, completed, message }) {
+    const matches = r => r?.operationId === operationId && r.buildingId === buildingId && r.world === world;
+    if (store.receipts?.some(matches)) return { ok: true, operationId, completed: true };
+    const idx = store.buildings.findIndex(b => b.status === 'demolishing' && matches(b.operation));
+    if (idx < 0) return fail('invalid_receipt', '拆除回执与待处理任务不匹配。');
+    const removed = store.buildings[idx];
+    const { bounds } = removed.operation;
+    if (completed !== true) {
+      const operation = removed.operation;
+      delete removed.operation;
+      delete removed.status;
+      if (!saveStore()) Object.assign(removed, { operation, status: 'demolishing' });
+      return fail('demolition_failed', message || '拆除中断，已保留名册。');
+    }
+    store.buildings.splice(idx,1);
+    (store.receipts ||= []).push({ operationId, buildingId, world });
+    if (!saveStore()) {
+      store.buildings.splice(idx,0,removed);
+      store.receipts.pop();
+      return fail('persistence_failed', '拆除回执写入失败，请重试。');
+    }
+    const candidateDim = getRecordDimension(removed);
+    const bp = catalogMap.get(removed.blueprintId);
     try {
       const lmRes = structuredMemory?.removeLandmark?.({
         buildingId: removed.id,
@@ -3474,7 +3266,7 @@ export function createMillenaireBuilder({
         pos: removed.anchor,
         bounds,
         category: 'village_building',
-        radius: 8,
+        radius: 0,
       });
       if (lmRes?.removedCount > 0) {
         console.log(
@@ -3509,12 +3301,12 @@ export function createMillenaireBuilder({
           const cz = Number(chest.z);
           if (!Number.isFinite(cx) || !Number.isFinite(cy) || !Number.isFinite(cz)) continue;
           if (
-            cx >= bounds.minX - 1 &&
-            cx <= bounds.maxX + 1 &&
-            cy >= bounds.minY - 1 &&
-            cy <= bounds.maxY + 1 &&
-            cz >= bounds.minZ - 1 &&
-            cz <= bounds.maxZ + 1
+            cx >= bounds.minX &&
+            cx <= bounds.maxX &&
+            cy >= bounds.minY &&
+            cy <= bounds.maxY &&
+            cz >= bounds.minZ &&
+            cz <= bounds.maxZ
           ) {
             baseState.removeSharedChest({ x: cx, y: cy, z: cz });
             removedChests++;
@@ -3528,8 +3320,7 @@ export function createMillenaireBuilder({
       console.warn('[MillenaireBuilder] 清理拆除建筑内共享箱子失败:', err.message);
     }
 
-    console.log(`[MillenaireBuilder] 已从村庄名册移除建筑「${removed.name}」(${removed.id})，还原地表高度 grassY=${grassY}`);
-    return { ok: true, building: removed, bounds };
+    return { ok: true, operationId, completed: true };
   }
 
   return {
@@ -3543,11 +3334,15 @@ export function createMillenaireBuilder({
     chooseTempChestPlacement,
     isTempChestPos,
     startBuild,
-    upgradeBuilding,
+    registerPreview,
     removeBuilding,
     pauseBuild,
     resumeBuild,
     cancelBuild,
     cleanupBuildMaterials,
+    retryChestCleanup,
+    syncCancelledMarvel,
+    confirmChestCleanup,
+    confirmDemolition,
   };
 }

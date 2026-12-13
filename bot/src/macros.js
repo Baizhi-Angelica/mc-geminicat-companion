@@ -2257,7 +2257,7 @@ function findNearbyChestBlocks(bot, radius = 24) {
   const positions = bot.findBlocks({ matching: chestIds, maxDistance: radius, count: 10 });
   const origin = bot.entity.position;
   positions.sort((a, b) => a.distanceTo(origin) - b.distanceTo(origin));
-  return positions.map((p) => bot.blockAt(p)).filter(Boolean);
+  return positions.filter(p => !bot.isTempChestPos?.(p)).map(p => bot.blockAt(p)).filter(Boolean);
 }
 
 /** 带超时保护的容器打开封装，防止 mineflayer 默认 20s windowOpen 卡死并抛出未捕获异常 */
@@ -2271,6 +2271,9 @@ async function openContainerWithTimeout(
   let timer = null;
   let onAbort = null;
 
+  if (bot.isTempChestPos?.(block?.position)) {
+    return { container: null, timedOut: false, error: new Error('施工箱不参与仓储') };
+  }
   const openFn = typeof bot?.[opener] === 'function' ? bot[opener].bind(bot) : null;
   if (!openFn) {
     return { container: null, timedOut: false, error: new Error(`Missing bot.${opener}`) };

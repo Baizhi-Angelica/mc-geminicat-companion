@@ -327,3 +327,13 @@ def score_threat(req: ThreatRequest):
         "hostiles": len(hostiles),
         "latency_ms": round((time.perf_counter() - t0) * 1000.0, 2),
     }
+
+
+if __name__ == "__main__":
+    import uvicorn
+
+    uvicorn.run(
+        app,
+        host=os.environ.get("GATEKEEPER_HOST") or "127.0.0.1",
+        port=int(os.environ.get("GATEKEEPER_PORT") or "8765"),
+    )

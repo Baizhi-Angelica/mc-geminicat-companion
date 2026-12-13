@@ -20,7 +20,7 @@ const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
 const BOT_ROOT = path.resolve(__dirname, '..');
 const PROJECT_ROOT = path.resolve(BOT_ROOT, '..');
-const DEFAULT_OUT_PATH = path.join(PROJECT_ROOT, 'data', 'last_vision.png');
+const defaultOutPath = () => path.resolve(PROJECT_ROOT, process.env.DATA_DIR || 'data', 'last_vision.png');
 const MILLENAIRE_BLOCKS_PATH = path.join(BOT_ROOT, 'blueprints', 'millenaire_blocks_registry.json');
 
 const MILLENAIRE_BLOCK_COLORS = (() => {
@@ -1329,7 +1329,7 @@ function buildCameraBasis(yaw, pitch) {
 /** 纯 JS 3D DDA 第一人称渲染 PNG */
 export async function renderFirstPersonPng(
   bot,
-  { width = 640, height = 360, targetPos = null, outPath = DEFAULT_OUT_PATH } = {}
+  { width = 640, height = 360, targetPos = null, outPath = defaultOutPath() } = {}
 ) {
   const t0 = Date.now();
   if (!bot?.entity?.position) {
@@ -2066,7 +2066,7 @@ export async function renderFirstPersonPng(
   visibleEntities.sort((a, b) => a.dist - b.dist);
 
   const pngBuf = await encodeRgbPng(rgb, W, H);
-  const resolvedOutPath = path.resolve(outPath || DEFAULT_OUT_PATH);
+  const resolvedOutPath = path.resolve(outPath || defaultOutPath());
   fs.mkdirSync(path.dirname(resolvedOutPath), { recursive: true });
   const tmpOutPath = `${resolvedOutPath}.tmp`;
   fs.writeFileSync(tmpOutPath, pngBuf);
@@ -2092,7 +2092,7 @@ export async function renderFirstPersonPng(
 /** 渲染第一人称视野并调用 Xiaomi mimo-v2.6-flash 生成猫娘场景描述（失败时回退结构化描述） */
 export async function describeSceneWithVlm(
   bot,
-  { question = '看看周围', targetPos = null, outPath = DEFAULT_OUT_PATH, snapshot = null } = {}
+  { question = '看看周围', targetPos = null, outPath = defaultOutPath(), snapshot = null } = {}
 ) {
   const render = await renderFirstPersonPng(bot, { width: 640, height: 360, targetPos, outPath });
   if (!render.ok) {

@@ -654,11 +654,10 @@
         </div>
         <div style="display:flex;gap:8px;flex-wrap:wrap;align-items:center;margin-bottom:10px">
           <select id="wand-blueprint-select" style="flex:1;min-width:220px;padding:7px 10px;border-radius:9px;background:var(--slot-bg);border:1px solid #372f54;color:var(--text);font-size:12.5px">
-            <option value="norman_lumberman">加载蓝图目录中...</option>
+            <option value="">加载蓝图目录中...</option>
           </select>
-          <button class="btn sm primary" onclick="sendWandControl('give_wand')">🪄 发放营造权杖</button>
-          <button class="btn sm" onclick="sendWandControl('start_build')">🏗️ 建造所选</button>
-          <button class="btn sm" onclick="sendWandControl('upgrade_nearest')">▲ 升级最近建筑</button>
+          <button class="btn sm primary" onclick="sendWandControl('give_wand')">🪄 选择蓝图并领取权杖</button>
+          <span>持权杖右键空地新建，或右键指定建筑升级。预览后 12 秒内再次右键同一位置确认。</span>
           <button class="btn sm" onclick="sendWandControl('pause_resume_build')">⏸ 暂停/继续</button>
           <button class="btn sm danger" onclick="sendWandControl('cancel_build')">✖ 取消施工</button>
           <button class="btn sm" onclick="sendControl({action:'wand_action', wandPayload:{action:'gift_food'}})">🍲 送一份千年美食（牛肚/炖肉）</button>
@@ -1554,8 +1553,8 @@ function renderVillageVoiceMemory(data, b, config) {
   if (job) {
     const placed = Number(job.placed || 0);
     const total = Math.max(1, Number(job.total || 1));
-    const pct = Math.min(100, Math.round((placed / total) * 100));
-    document.getElementById('village-job-label').textContent = `🔨 ${job.name || job.id} · Lv.${job.level ?? 0} (${job.phase || '施工中'})`;
+    const pct = Math.min(99, Math.floor((placed / total) * 100));
+    document.getElementById('village-job-label').textContent = `🔨 ${job.name || job.id} · Lv.${job.level ?? 0} (${job.lastError || job.phase || '施工中'})`;
     document.getElementById('village-job-pct').textContent = `${placed} / ${total} (${pct}%)`;
     document.getElementById('village-job-bar').style.width = `${pct}%`;
   } else {
@@ -1620,7 +1619,8 @@ function reloadVisionPreview() {
 }
 
 function sendWandControl(action) {
-  const bpId = document.getElementById('wand-blueprint-select')?.value || 'norman_lumberman';
+  const bpId = document.getElementById('wand-blueprint-select')?.value;
+  if (action === 'give_wand' && !bpId) return showToast('请先选择有效蓝图');
   sendControl({
     action: 'wand_action',
     wandPayload: { action, blueprintId: bpId },
@@ -1884,7 +1884,17 @@ if (visionImg) {
 let latestVersionInfo = null;
 
 async function stopStackAndExit() {
-  clearInterval(refreshTimerId);
+  const stages = { checking: '核对服务进程', stopping_services: '关闭伴随服务', connecting: '连接 Paper',
+    auth: '验证 RCON', request_save: '请求存档', waiting_save: '等待存档回执', request_stop: '请求停服',
+    waiting_exit: '等待 Paper 退出', paper_exited: '核对退出状态' };
+  const poll = setInterval(async () => {
+    try {
+      const res = await fetch('/api/control', { method: 'POST', headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ action: 'shutdown_status' }) });
+      const { stage } = await res.json();
+      if (btn?.disabled && stages[stage]) btn.textContent = '⏳ ' + stages[stage];
+    } catch {}
+  }, 1500);
   const btn = document.getElementById('btn-stop-stack');
   if (btn) {
     btn.disabled = true;
@@ -1898,13 +1908,15 @@ async function stopStackAndExit() {
       body: JSON.stringify({ action: 'stop_stack', exitPanel: true }),
     });
     const data = await res.json();
-    showToast('✅ ' + (data.message || '全部服务已安全关闭，面板即将退出！'), 6000);
+    if (!res.ok || !data.ok || !data.exitingPanel) throw new Error(data.message || '未确认退出，面板将保留');
+    clearInterval(refreshTimerId);
+    showToast('✅ ' + data.message, 6000);
     setTimeout(() => {
       try { window.close(); } catch {}
       document.body.innerHTML =
         '<div style="min-height:100vh;display:flex;flex-direction:column;align-items:center;justify-content:center;background:#120f24;color:#f5d0fe;font-family:sans-serif;gap:12px;padding:24px;text-align:center;">' +
         '<div style="font-size:44px;">🌙</div>' +
-        '<h2 style="margin:0;">私服、猫猫 Bot 与控制面板已全部安全存档并退出</h2>' +
+        '<h2 style="margin:0;">已确认私服与伴随服务离线</h2>' +
         '<p style="margin:0;color:#cbd5e1;font-size:14px;">你现在可以放心关闭此窗口啦~ 下次游玩双击 0_GeminiCat控制面板.bat 即可重启。</p>' +
         '</div>';
     }, 1400);
@@ -1914,6 +1926,8 @@ async function stopStackAndExit() {
       btn.disabled = false;
       btn.textContent = '⏹ 一键关服退出';
     }
+  } finally {
+    clearInterval(poll);
   }
 }
 
