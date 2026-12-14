@@ -200,6 +200,8 @@ MILLENAIRE_TARGETS = [
     },
     {
         "id": "japanese_peasant",
+        "shop": "peasant",
+        "shopSummary": "食物类 6-10个/小时 (和风乌冬面/烤鱿鱼/清酒)",
         "name": "和风农家町屋",
         "culture": "japanese",
         "icon": "BAMBOO",
@@ -208,6 +210,8 @@ MILLENAIRE_TARGETS = [
     },
     {
         "id": "japanese_lookout",
+        "shop": "lookout",
+        "shopSummary": "装备类 1-2个/小时 (和风太刀/和风大弓/卫队铠甲)",
         "name": "和风木造望楼",
         "culture": "japanese",
         "icon": "LANTERN",
@@ -216,6 +220,8 @@ MILLENAIRE_TARGETS = [
     },
     {
         "id": "byzantine_architect",
+        "shop": "architect",
+        "shopSummary": "装饰方块类 64个/小时 (拜占庭陶瓦/红金马赛克/彩绘壁画)",
         "name": "拜占庭建筑师邸宅",
         "culture": "byzantines",
         "icon": "BRICKS",
@@ -232,6 +238,8 @@ MILLENAIRE_TARGETS = [
     },
     {
         "id": "byzantine_taverna",
+        "shop": "taverna",
+        "shopSummary": "食物类 6-10个/小时 (拜占庭烤肉/菲达奶酪/皇室葡萄酒)",
         "name": "拜占庭马赛克酒馆",
         "culture": "byzantines",
         "icon": "CHEST",
@@ -240,6 +248,8 @@ MILLENAIRE_TARGETS = [
     },
     {
         "id": "indian_sculptor",
+        "shop": "sculptor",
+        "shopSummary": "装饰方块类 64个/小时 (拉杰普特雕花白砖/浅蓝彩砖/红赭砂岩)",
         "name": "拉杰普特雕花白砖工坊",
         "culture": "indian",
         "icon": "CHISELED_SANDSTONE",

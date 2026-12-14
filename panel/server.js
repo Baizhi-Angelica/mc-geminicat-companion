@@ -499,13 +499,15 @@ function sendSseHeartbeat() {
   if (sseClients.size === 0) stopSseBackgroundLoops();
 }
 
-function extractTaskPayload(botState, ts) {
+export function extractTaskPayload(botState, ts) {
   const b = botState || {};
   return {
     ts: ts || Date.now(),
     isBusy: Boolean(b.isBusy),
     isPlanning: Boolean(b.isPlanning),
     activePlan: b.activePlan || null,
+    continuousWork: b.continuousWork || null,
+    restCycle: b.restCycle || null,
     villageBuilding: Boolean(b.village?.building),
     villagePaused: Boolean(b.village?.paused),
     villageJob: b.village?.activeJob || null,

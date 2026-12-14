@@ -165,6 +165,28 @@ export function isDuplicateTranscript(transcript, recentAccepted, nowMs = Date.n
   return false;
 }
 
+// 普通转写只保留最新一条待办。停止、回家无需等待当前处理器。
+export function createTranscriptDispatcher(handle) {
+  let running = false;
+  let pending = null;
+  async function dispatch(item) {
+    if (item.meta.priority) return handle(item);
+    pending = item;
+    if (running) return;
+    running = true;
+    try {
+      while (pending) {
+        const current = pending;
+        pending = null;
+        await handle(current);
+      }
+    } finally {
+      running = false;
+    }
+  }
+  return { dispatch, clear: () => { pending = null; } };
+}
+
 function parseSecretPacket(buf) {
   let offset = 0;
   const need = (n) => {
@@ -288,14 +310,19 @@ function sleep(ms) {
   return new Promise((resolve) => setTimeout(resolve, ms));
 }
 
+export function resolveVoiceSpeaker(bot, senderUuid) {
+  const id = normalizeUuidHex(senderUuid);
+  if (!id) return null;
+  return Object.values(bot.players ?? {}).find(p => p?.username && p.username !== bot.username &&
+    (normalizeUuidHex(p.uuid) === id || normalizeUuidHex(p.entity?.uuid) === id)) || null;
+}
+
 export function attachVoiceChatClient(
   bot,
   {
-    ownerUsername = '',
     isEnabled = () => true,
     getHearDistance = () => Number(process.env.VOICE_HEAR_MAX_DISTANCE || 20),
     getSpeakDistance = () => Number(process.env.VOICE_SPEAK_MAX_DISTANCE || 32),
-    getOwnerName = () => ownerUsername,
     getMoodStyle = () => '甜美俏皮、自然温柔的二次元猫娘少女',
     getTtsConfig = () => ({}),
     getEpoch = () => 0,
@@ -304,6 +331,8 @@ export function attachVoiceChatClient(
     duplicateWindowMs = Number(process.env.VOICE_DUPLICATE_WINDOW_MS || 4000),
     transcribeFn = transcribePcm48k,
     onTranscript = async () => {},
+    isPriorityTranscript = () => false,
+    isWorking = () => false,
     onStateChange = () => {},
   } = {}
 ) {
@@ -331,28 +360,17 @@ export function attachVoiceChatClient(
   let lastSpokenAt = null;
   let lastSpeechEndedAt = 0;
   const recentTranscripts = [];
-  const recentAcceptedTranscripts = [];
   const recentSpoken = [];
 
-  // 入站语音缓冲与打断检测状态
-  let utteranceFrames = [];
-  let utteranceSampleCount = 0;
-  let utteranceSpeechFrames = 0;
-  let silenceFlushTimer = null;
-  let bargeInActiveMs = 0;
-  let lastHeardOwnerName = null;
-  let lastHeardDist = 0;
-  let transcribing = false;
-  let dispatchingTranscript = false;
-  let pendingTranscriptItem = null;
+  // 两人交叠说话时，解码状态、断句计时和重复检测都跟随说话人。
+  const speakers = new Map();
+  const transcripts = createTranscriptDispatcher(handleTranscript);
 
   let opusEncoder = null;
-  let opusDecoder = null;
   if (OpusScriptCtor) {
     try {
       const appVoip = OpusScriptCtor.Application?.VOIP ?? 2048;
       opusEncoder = new OpusScriptCtor(SAMPLE_RATE, CHANNELS, appVoip);
-      opusDecoder = new OpusScriptCtor(SAMPLE_RATE, CHANNELS, appVoip);
     } catch (err) {
       lastError = `OpusScript init failed: ${err.message}`;
       console.warn('[VoiceChat] OpusScript 初始化失败:', err.message);
@@ -422,66 +440,20 @@ export function attachVoiceChatClient(
     }
   }
 
-  function resolveOwnerMatch(senderUuidHex) {
-    const preferred = String(getOwnerName?.() || ownerUsername || '').trim();
-    const players = Object.values(bot.players ?? {}).filter((p) => p && p.username !== bot.username);
-
-    for (const p of players) {
-      const pUuidHex = normalizeUuidHex(p.uuid || p.entity?.uuid);
-      if (pUuidHex && pUuidHex === senderUuidHex) {
-        if (
-          !preferred ||
-          preferred === 'YourMainMCName' ||
-          p.username.toLowerCase() === preferred.toLowerCase()
-        ) {
-          return { username: p.username, entity: p.entity || null };
-        }
-      }
-    }
-
-    // 兜底检查已加载实体
-    if (preferred && preferred !== 'YourMainMCName') {
-      const p = players.find((pl) => pl.username.toLowerCase() === preferred.toLowerCase());
-      if (p?.entity) {
-        const eHex = normalizeUuidHex(p.entity.uuid || p.uuid);
-        if (eHex === senderUuidHex) {
-          return { username: p.username, entity: p.entity };
-        }
-      }
-    }
-    return null;
+  function resetAllSpeakers() {
+    for (const stream of speakers.values()) resetUtteranceBuffer(stream);
   }
 
-  function getOwnerEntityAndDist() {
-    const name = String(getOwnerName?.() || ownerUsername || '').trim();
-    let ownerPlayer = null;
-    if (name && name !== 'YourMainMCName') {
-      ownerPlayer =
-        bot.players?.[name] ||
-        Object.values(bot.players ?? {}).find((p) => p?.username?.toLowerCase() === name.toLowerCase()) ||
-        null;
-    } else {
-      ownerPlayer = Object.values(bot.players ?? {}).find((p) => p?.username !== bot.username) || null;
-    }
-    const ent = ownerPlayer?.entity || null;
-    if (!ent?.position || !bot.entity?.position) {
-      return { entity: ent, dist: Infinity, username: ownerPlayer?.username || name };
-    }
-    return {
-      entity: ent,
-      dist: bot.entity.position.distanceTo(ent.position),
-      username: ownerPlayer?.username || name,
-    };
-  }
-
-  function resetUtteranceBuffer() {
-    utteranceFrames = [];
-    utteranceSampleCount = 0;
-    utteranceSpeechFrames = 0;
-    bargeInActiveMs = 0;
-    if (silenceFlushTimer) {
-      clearTimeout(silenceFlushTimer);
-      silenceFlushTimer = null;
+  function resetUtteranceBuffer(stream) {
+    stream.priorityOnly = false;
+    stream.flushPending = false;
+    stream.utteranceFrames = [];
+    stream.utteranceSampleCount = 0;
+    stream.utteranceSpeechFrames = 0;
+    stream.bargeInActiveMs = 0;
+    if (stream.silenceFlushTimer) {
+      clearTimeout(stream.silenceFlushTimer);
+      stream.silenceFlushTimer = null;
     }
   }
 
@@ -507,8 +479,8 @@ export function attachVoiceChatClient(
 
   function invalidatePendingTranscripts(reason = 'invalidated') {
     voiceSessionEpoch += 1;
-    resetUtteranceBuffer();
-    pendingTranscriptItem = null;
+    resetAllSpeakers();
+    transcripts.clear();
     return voiceSessionEpoch;
   }
 
@@ -520,54 +492,48 @@ export function attachVoiceChatClient(
     return true;
   }
 
-  async function flushUtteranceBuffer() {
-    if (silenceFlushTimer) {
-      clearTimeout(silenceFlushTimer);
-      silenceFlushTimer = null;
+  async function flushUtteranceBuffer(stream) {
+    if (stream.silenceFlushTimer) {
+      clearTimeout(stream.silenceFlushTimer);
+      stream.silenceFlushTimer = null;
     }
-    bargeInActiveMs = 0;
+    stream.bargeInActiveMs = 0;
 
     if (stopped || (typeof isAcceptingInput === 'function' && !isAcceptingInput())) {
-      utteranceFrames = [];
-      utteranceSampleCount = 0;
-      utteranceSpeechFrames = 0;
+      resetUtteranceBuffer(stream);
       return;
     }
 
-    const activeSpeechFrames = utteranceSpeechFrames;
+    const activeSpeechFrames = stream.utteranceSpeechFrames;
     if (
-      !utteranceFrames.length ||
-      utteranceSampleCount < Math.floor(SAMPLE_RATE * 0.32) ||
+      !stream.utteranceFrames.length ||
+      stream.utteranceSampleCount < Math.floor(SAMPLE_RATE * (isWorking() ? 0.14 : 0.32)) ||
       activeSpeechFrames < 5
     ) {
-      utteranceFrames = [];
-      utteranceSampleCount = 0;
-      utteranceSpeechFrames = 0;
+      resetUtteranceBuffer(stream);
       return;
     }
-    if (transcribing) {
-      utteranceFrames = [];
-      utteranceSampleCount = 0;
-      utteranceSpeechFrames = 0;
+    if (stream.transcribing) {
+      // 前一句仍在识别时，保留刚说完的下一句（尤其是“停下”）。
+      stream.flushPending = true;
       return;
     }
 
     const captureSessionEpoch = voiceSessionEpoch;
     const captureExternalEpoch = typeof getEpoch === 'function' ? getEpoch() : 0;
 
-    const combined = new Int16Array(utteranceSampleCount);
+    const combined = new Int16Array(stream.utteranceSampleCount);
     let writePos = 0;
-    for (const f of utteranceFrames) {
+    for (const f of stream.utteranceFrames) {
       combined.set(f, writePos);
       writePos += f.length;
     }
-    const speakerName = lastHeardOwnerName || getOwnerName?.() || ownerUsername || 'Player';
-    const speakerDist = lastHeardDist;
+    const speakerName = stream.username;
+    const speakerDist = stream.lastHeardDist;
 
-    utteranceFrames = [];
-    utteranceSampleCount = 0;
-    utteranceSpeechFrames = 0;
-    transcribing = true;
+    const onlyInterrupts = stream.priorityOnly;
+    resetUtteranceBuffer(stream);
+    stream.transcribing = true;
 
     let text = '';
     try {
@@ -577,7 +543,8 @@ export function attachVoiceChatClient(
       console.warn('[VoiceChat] 语音转写失败:', err.message);
       return;
     } finally {
-      transcribing = false;
+      stream.transcribing = false;
+      if (stream.flushPending) queueMicrotask(() => flushUtteranceBuffer(stream).catch(() => {}));
     }
 
     if (!text) return;
@@ -587,26 +554,29 @@ export function attachVoiceChatClient(
     }
 
     const nowMs = Date.now();
+    const priority = isPriorityTranscript(text);
+    if (onlyInterrupts && !priority) return;
+    if (priority && speaking) interruptSpeech('player_barge_in');
     if (
-      process.env.VOICE_ECHO_GUARD_ENABLED !== 'false' &&
+      !priority && process.env.VOICE_ECHO_GUARD_ENABLED !== 'false' &&
       isLikelyEchoTranscript(text, recentSpoken, nowMs, echoWindowMs)
     ) {
       console.log(`[VoiceChat] 忽略回声/重复播报内容: "${text}"`);
       return;
     }
 
-    if (isDuplicateTranscript(text, recentAcceptedTranscripts, nowMs, duplicateWindowMs)) {
+    if (!priority && isDuplicateTranscript(text, stream.recentAcceptedTranscripts, nowMs, duplicateWindowMs)) {
       console.log(`[VoiceChat] 忽略重复语音转写: "${text}"`);
       return;
     }
 
-    recentAcceptedTranscripts.push({
+    stream.recentAcceptedTranscripts.push({
       text,
       norm: normalizeEchoText(text),
       ts: nowMs,
     });
-    while (recentAcceptedTranscripts.length > 12) {
-      recentAcceptedTranscripts.shift();
+    while (stream.recentAcceptedTranscripts.length > 12) {
+      stream.recentAcceptedTranscripts.shift();
     }
 
     lastTranscript = text;
@@ -620,46 +590,24 @@ export function attachVoiceChatClient(
     if (recentTranscripts.length > 10) recentTranscripts.shift();
     emitState();
 
-    dispatchTranscriptAsync(speakerName, text, speakerDist, {
-      sessionEpoch: captureSessionEpoch,
-      externalEpoch: captureExternalEpoch,
+    void transcripts.dispatch({
+      speakerName, text, speakerDist,
+      meta: { priority, sessionEpoch: captureSessionEpoch, externalEpoch: captureExternalEpoch },
     });
   }
 
-  function dispatchTranscriptAsync(speakerName, text, speakerDist, meta = {}) {
-    const item = { speakerName, text, speakerDist, meta };
-    if (dispatchingTranscript) {
-      pendingTranscriptItem = item;
-      return;
+  async function handleTranscript({ speakerName, text, speakerDist, meta }) {
+    if (!isTranscriptContextValid(meta.sessionEpoch, meta.externalEpoch)) return;
+    try {
+      await onTranscript(speakerName, text, speakerDist, meta);
+    } catch (err) {
+      lastError = 'Transcript handler failed: ' + err.message;
+      console.warn('[VoiceChat] 语音消息处理失败:', err.message);
     }
-    dispatchingTranscript = true;
-    (async () => {
-      let current = item;
-      try {
-        while (current && !stopped) {
-          const cSessionEpoch = current.meta?.sessionEpoch ?? voiceSessionEpoch;
-          const cExternalEpoch = current.meta?.externalEpoch ?? (typeof getEpoch === 'function' ? getEpoch() : 0);
-          if (isTranscriptContextValid(cSessionEpoch, cExternalEpoch)) {
-            try {
-              await onTranscript(current.speakerName, current.text, current.speakerDist, current.meta);
-            } catch (err) {
-              lastError = `Transcript handler failed: ${err.message}`;
-              console.warn('[VoiceChat] 语音消息处理失败:', err.message);
-            }
-          } else {
-            console.log(`[VoiceChat] 丢弃队列中的过期语音指令: "${current.text}"`);
-          }
-          current = pendingTranscriptItem;
-          pendingTranscriptItem = null;
-        }
-      } finally {
-        dispatchingTranscript = false;
-      }
-    })();
   }
 
   function handlePlayerSound(payloadBuf) {
-    if (!isEnabled?.() || !opusDecoder) return;
+    if (!isEnabled?.() || !opusEncoder) return;
     const pkt = parsePlayerSoundPacket(payloadBuf);
     if (!pkt) return;
 
@@ -670,12 +618,12 @@ export function attachVoiceChatClient(
       return;
     }
 
-    const matched = resolveOwnerMatch(senderHex);
+    const matched = resolveVoiceSpeaker(bot, senderHex);
     if (!matched) return;
 
     const botPos = bot.entity?.position;
-    const ownerPos = matched.entity?.position;
-    const dist = botPos && ownerPos ? botPos.distanceTo(ownerPos) : Infinity;
+    const speakerPos = matched.entity?.position;
+    const dist = botPos && speakerPos ? botPos.distanceTo(speakerPos) : Infinity;
 
     const maxDist = pkt.whispering
       ? Number(process.env.VOICE_WHISPER_DISTANCE || 8)
@@ -686,24 +634,35 @@ export function attachVoiceChatClient(
       return;
     }
 
-    lastHeardOwnerName = matched.username;
-    lastHeardDist = dist;
+    let stream = speakers.get(senderHex);
+    if (!stream) {
+      stream = {
+        username: matched.username, recentAcceptedTranscripts: [],
+        decoder: new OpusScriptCtor(SAMPLE_RATE, CHANNELS, OpusScriptCtor.Application?.VOIP ?? 2048),
+      };
+      resetUtteranceBuffer(stream);
+      speakers.set(senderHex, stream);
+    }
+    stream.lastHeardDist = dist;
 
     const echoGuardEnabled = process.env.VOICE_ECHO_GUARD_ENABLED !== 'false';
     const echoTailMs = Math.max(0, Number(process.env.VOICE_ECHO_TAIL_MS || 1400));
     const bargeInEnabled = process.env.VOICE_BARGE_IN_ENABLED === 'true';
+    const echoWindow = echoGuardEnabled && (speaking || (lastSpeechEndedAt > 0 && Date.now() - lastSpeechEndedAt < echoTailMs));
+    // 工作播报期间也听取简短的停止、回家指令，其他转写仍受回声过滤。
+    const listenForInterrupt = echoWindow && isWorking();
 
     if (!pkt.opusBytes || pkt.opusBytes.length === 0) {
-      if (echoGuardEnabled && (speaking || (lastSpeechEndedAt > 0 && Date.now() - lastSpeechEndedAt < echoTailMs))) {
+      if (echoWindow && !listenForInterrupt) {
         return;
       }
-      flushUtteranceBuffer().catch(() => {});
+      flushUtteranceBuffer(stream).catch(() => {});
       return;
     }
 
     let decodedBuf;
     try {
-      decodedBuf = opusDecoder.decode(pkt.opusBytes);
+      decodedBuf = stream.decoder.decode(pkt.opusBytes);
     } catch {
       return;
     }
@@ -718,59 +677,62 @@ export function attachVoiceChatClient(
     const frameCopy = new Int16Array(samples);
     const rms = computeInt16Rms(frameCopy);
 
-    if (echoGuardEnabled) {
+    if (listenForInterrupt) {
+      stream.priorityOnly = true;
+    } else if (echoGuardEnabled) {
       if (speaking) {
         if (bargeInEnabled) {
           const bargeInRms = Number(process.env.VOICE_BARGE_IN_RMS || 2800);
           const bargeInMs = Number(process.env.VOICE_BARGE_IN_MS || 480);
           if (rms >= bargeInRms) {
-            bargeInActiveMs += 20;
-            if (bargeInActiveMs >= bargeInMs) {
+            stream.bargeInActiveMs += 20;
+            if (stream.bargeInActiveMs >= bargeInMs) {
               interruptSpeech('player_barge_in');
             } else {
               return;
             }
           } else {
-            bargeInActiveMs = Math.max(0, bargeInActiveMs - 10);
+            stream.bargeInActiveMs = Math.max(0, stream.bargeInActiveMs - 10);
             return;
           }
         } else {
-          bargeInActiveMs = 0;
+          stream.bargeInActiveMs = 0;
           return;
         }
       } else if (lastSpeechEndedAt > 0 && Date.now() - lastSpeechEndedAt < echoTailMs) {
-        bargeInActiveMs = 0;
+        stream.bargeInActiveMs = 0;
         return;
       }
     } else {
       // 回声保护关闭时保留传统打断逻辑
       if (rms >= 280) {
-        bargeInActiveMs += 20;
-        if (speaking && bargeInActiveMs >= 240) {
+        stream.bargeInActiveMs += 20;
+        if (speaking && stream.bargeInActiveMs >= 240) {
           interruptSpeech('player_barge_in');
         }
       } else {
-        bargeInActiveMs = Math.max(0, bargeInActiveMs - 10);
+        stream.bargeInActiveMs = Math.max(0, stream.bargeInActiveMs - 10);
       }
     }
 
+    if (stream.utteranceSampleCount >= SAMPLE_RATE * 12) return;
     const minSpeechRms = Number(process.env.VOICE_MIN_SPEECH_RMS || 320);
     if (rms >= minSpeechRms) {
-      utteranceSpeechFrames += 1;
+      stream.utteranceSpeechFrames += 1;
     }
 
-    utteranceFrames.push(frameCopy);
-    utteranceSampleCount += frameCopy.length;
+    stream.utteranceFrames.push(frameCopy);
+    stream.utteranceSampleCount += frameCopy.length;
 
     // 最多缓冲 12 秒单句防止内存膨胀
-    if (utteranceSampleCount >= SAMPLE_RATE * 12) {
-      flushUtteranceBuffer().catch(() => {});
+    if (stream.utteranceSampleCount >= SAMPLE_RATE * 12) {
+      flushUtteranceBuffer(stream).catch(() => {});
       return;
     }
 
-    if (silenceFlushTimer) clearTimeout(silenceFlushTimer);
-    silenceFlushTimer = setTimeout(() => {
-      flushUtteranceBuffer().catch(() => {});
+    if (stream.silenceFlushTimer) clearTimeout(stream.silenceFlushTimer);
+    stream.silenceFlushTimer = setTimeout(() => {
+      flushUtteranceBuffer(stream).catch(() => {});
     }, 550);
   }
 
@@ -1011,9 +973,10 @@ export function attachVoiceChatClient(
 
     if (!urgent) {
       const maxSpeakDist = Number(getSpeakDistance?.() || process.env.VOICE_SPEAK_MAX_DISTANCE || 32);
-      const { entity, dist } = getOwnerEntityAndDist();
-      if (entity && dist > maxSpeakDist) {
-        return { ok: false, reason: 'owner_out_of_range' };
+      const listeners = Object.values(bot.players ?? {}).filter(p => p?.username !== bot.username && p?.entity?.position);
+      if (listeners.length && bot.entity?.position && !listeners.some(p =>
+        bot.entity.position.distanceTo(p.entity.position) <= maxSpeakDist)) {
+        return { ok: false, reason: 'listeners_out_of_range' };
       }
     }
 
@@ -1044,7 +1007,7 @@ export function attachVoiceChatClient(
       const pcm = ttsRes.pcm;
 
       speaking = true;
-      resetUtteranceBuffer();
+      resetAllSpeakers();
       spokenEntry = recordSpokenText(clean);
       lastSpokenAt = new Date().toISOString();
       emitState();
@@ -1134,16 +1097,12 @@ export function attachVoiceChatClient(
     voiceSessionEpoch += 1;
     activeSpeechToken += 1;
     speaking = false;
-    resetUtteranceBuffer();
-    pendingTranscriptItem = null;
+    resetAllSpeakers();
+    transcripts.clear();
 
     if (handshakeTimer) {
       clearTimeout(handshakeTimer);
       handshakeTimer = null;
-    }
-    if (silenceFlushTimer) {
-      clearTimeout(silenceFlushTimer);
-      silenceFlushTimer = null;
     }
     clearUdpTimers();
 
@@ -1157,9 +1116,11 @@ export function attachVoiceChatClient(
       udpSocket = null;
     }
     try { opusEncoder?.delete?.(); } catch {}
-    try { opusDecoder?.delete?.(); } catch {}
+    for (const stream of speakers.values()) {
+      try { stream.decoder.delete(); } catch {}
+    }
+    speakers.clear();
     opusEncoder = null;
-    opusDecoder = null;
     connected = false;
     handshakeStage = 'stopped';
   }

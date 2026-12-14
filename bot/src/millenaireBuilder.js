@@ -2704,7 +2704,7 @@ export function createMillenaireBuilder({
         say?.(`「${bp.name}」Lv.${targetLevel} 建造完成 100% 啦喵！快进去看看吧~`);
         if (typeof onBuildComplete === 'function') {
           try {
-            Promise.resolve(onBuildComplete({ blueprint: bp, building: record, isUpgrade: Boolean(isUpgrade), stats: finalStats })).catch(() => {});
+            Promise.resolve(onBuildComplete({ blueprint: bp, building: record, initiator: job.player, isUpgrade: Boolean(isUpgrade), stats: finalStats })).catch(() => {});
           } catch {
             // ignore onBuildComplete callback error
           }
@@ -3462,6 +3462,7 @@ export function createMillenaireBuilder({
   return {
     loadAllBlueprints,
     getCatalogSummaries,
+    isShopBlueprint: (id) => Boolean(catalogMap.get(id)?.shop),
     getPreviewBlocks,
     getStatus,
     getResumableJob,
