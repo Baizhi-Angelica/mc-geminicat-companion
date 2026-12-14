@@ -3462,6 +3462,7 @@ export function createMillenaireBuilder({
   return {
     loadAllBlueprints,
     getCatalogSummaries,
+    isShopBlueprint: (id) => Boolean(catalogMap.get(id)?.shop),
     getPreviewBlocks,
     getStatus,
     getResumableJob,

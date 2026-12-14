@@ -398,21 +398,17 @@ export function matchFoodByQuery(query = '', culture = '') {
 
 function extractNbtStringField(obj, keys, depth = 0) {
   if (!obj || typeof obj !== 'object' || depth > 6) return null;
-  if (obj.type === 'string' && typeof obj.value === 'string') return obj.value;
   if (obj.type === 'compound' && obj.value && typeof obj.value === 'object') {
     return extractNbtStringField(obj.value, keys, depth + 1);
   }
   for (const key of keys) {
     if (Object.prototype.hasOwnProperty.call(obj, key)) {
-      const val = obj[key];
-      if (typeof val === 'string' && val.trim()) return val.trim();
-      if (val && typeof val === 'object' && typeof val.value === 'string' && val.value.trim()) {
-        return val.value.trim();
-      }
+      const value = typeof obj[key] === 'string' ? obj[key] : obj[key]?.value;
+      if (typeof value === 'string' && value.trim()) return { key, id: value.trim() };
     }
   }
   for (const [k, v] of Object.entries(obj)) {
-    if (k === 'data' || k === 'value' || k === 'custom_data' || k === 'minecraft:custom_data' || k === 'tag') {
+    if (k === 'PublicBukkitValues' || k === 'data' || k === 'value' || k === 'custom_data' || k === 'minecraft:custom_data' || k === 'tag') {
       const nested = extractNbtStringField(v, keys, depth + 1);
       if (nested) return nested;
     }
@@ -420,17 +416,17 @@ function extractNbtStringField(obj, keys, depth = 0) {
   return null;
 }
 
-function extractMillFoodId(item) {
+function extractMillFoodTag(item) {
   if (!item || typeof item !== 'object') return null;
-  const keys = ['mill_food_id', 'millFoodId'];
+  const keys = ['geminicat:mill_food', 'mill_food_id', 'millFoodId'];
   if (item.componentMap instanceof Map) {
-    const custom = item.componentMap.get('custom_data');
+    const custom = item.componentMap.get('custom_data') ?? item.componentMap.get('minecraft:custom_data');
     const found = extractNbtStringField(custom, keys);
     if (found) return found;
   }
   if (Array.isArray(item.components)) {
     for (const comp of item.components) {
-      if (comp?.type === 'custom_data') {
+      if (comp?.type === 'custom_data' || comp?.type === 'minecraft:custom_data') {
         const found = extractNbtStringField(comp.data ?? comp, keys);
         if (found) return found;
       }
@@ -445,6 +441,10 @@ function extractMillFoodId(item) {
     if (found) return found;
   }
   return null;
+}
+
+function extractMillFoodId(item) {
+  return extractMillFoodTag(item)?.id ?? null;
 }
 
 function extractItemDisplayText(item) {
@@ -641,11 +641,11 @@ export async function giftMillenaireFood(
     }
   };
 
-  const deliverDirectWithConfirmation = async (targetRecipient, deliveredMode) => {
+  const deliverDirectWithConfirmation = async (targetRecipient, deliveredMode, quantity = count) => {
     const res = await executeMillFoodCommand(bot, {
       recipient: targetRecipient,
       food,
-      count,
+      count: quantity,
       timeoutMs: deliveryTimeoutMs,
       signal,
     });
@@ -659,7 +659,7 @@ export async function giftMillenaireFood(
         serverMessage: res.serverMessage || null,
         recipient: targetRecipient,
         food,
-        count,
+        count: quantity,
       };
     }
     return {
@@ -670,10 +670,20 @@ export async function giftMillenaireFood(
       recipient: res.recipient || targetRecipient,
       serverMessage: res.serverMessage || null,
       food,
-      count,
+      count: quantity,
     };
   };
 
+  // 预留展示用的槽位，避免 /millfood 把放不下的样品直接掉在脚边后又重复发放。
+  const directFallback = async () => {
+    const result = await deliverDirectWithConfirmation(owner.name, 'fallback_direct');
+    if (result.ok) {
+      say?.(buildWarmGiftLine(food, { reason, buildingName }));
+      recordFoodMemory('给 ' + result.recipient + ' 送了千年村庄特色料理「' + food.zhName + '」(' + reason + ')');
+    }
+    return result;
+  };
+  if (bot.inventory?.emptySlotCount?.() < (food.maxUses > 1 ? count : 1)) return directFallback();
   const preInventory = snapshotInventory(bot);
   let selfRejection = null;
   const onSelfMsg = (raw) => {
@@ -721,16 +731,7 @@ export async function giftMillenaireFood(
 
   const foodItem = addedSlots[0]?.item || null;
 
-  if (!foodItem) {
-    // 若背包已满未能收到，直接发到主人背包并等待服务端确认
-    const directRes = await deliverDirectWithConfirmation(owner.name, 'fallback_direct');
-    if (!directRes.ok) {
-      return directRes;
-    }
-    say?.(buildWarmGiftLine(food, { reason, buildingName }));
-    recordFoodMemory(`给 ${directRes.recipient} 送了千年村庄特色料理「${food.zhName}」(${reason})`);
-    return directRes;
-  }
+  if (!foodItem) return directFallback();
 
   const getOwnerTargetFresh = () => resolveOwnerTarget(bot, owner.name);
   const getOwnerEntityFresh = () => getOwnerTargetFresh().entity;
@@ -740,40 +741,41 @@ export async function giftMillenaireFood(
     return bot.entity.position.distanceTo(ent.position);
   };
 
+  // equip 可能移动整叠物品，保留原有份数，按签名和实际槽位重新定位本次增量。
+  const received = Math.min(count, addedSlots.reduce((n, entry) => n + entry.addedCount, 0));
+  let tossedCount = 0;
+  const liveGift = () => {
+    const items = bot.inventory.items();
+    const entries = [];
+    let remaining = received - tossedCount;
+    for (const entry of addedSlots) {
+      const live = items.find(it => it.slot === entry.slot && computeItemSignature(it) === entry.signature);
+      if (!live || remaining <= 0) continue;
+      const amount = Math.min(entry.addedCount, live.count - entry.prevCount, remaining);
+      if (amount <= 0) continue;
+      entries.push({ live, amount });
+      remaining -= amount;
+    }
+    return entries;
+  };
+
   const clearDuplicateBotFood = () => {
-    try {
-      const liveItems = bot.inventory?.items?.() ?? [];
-      const liveBySlot = new Map(liveItems.map((it) => [it.slot, it]));
-      let remaining = count;
-
-      for (const entry of addedSlots) {
-        if (remaining <= 0) break;
-        const live = liveBySlot.get(entry.slot);
-        if (!live || !isMillenaireFoodItem(live, food)) continue;
-        const toRemove = Math.min(entry.addedCount, live.count, remaining);
-        if (toRemove <= 0) continue;
-
-        if (entry.prevCount === 0 && live.count === toRemove) {
-          if (live.slot >= 36 && live.slot <= 44) {
-            bot.chat(`/minecraft:item replace entity ${bot.username} hotbar.${live.slot - 36} with minecraft:air`);
-            remaining -= toRemove;
-          } else if (live.slot >= 9 && live.slot <= 35) {
-            bot.chat(`/minecraft:item replace entity ${bot.username} inventory.${live.slot - 9} with minecraft:air`);
-            remaining -= toRemove;
-          }
-        } else if (live.count > toRemove) {
-          // Stacked onto pre-existing identical food: only clear exact addedCount for THIS specific mill_food_id
-          const liveFoodId = extractMillFoodId(live);
-          if (liveFoodId && liveFoodId.toLowerCase() === String(food.id).toLowerCase()) {
-            bot.chat(
-              `/minecraft:clear ${bot.username} minecraft:cooked_beef[minecraft:custom_data~{mill_food_id:"${food.id}"}] ${toRemove}`
-            );
-            remaining -= toRemove;
-          }
-        }
+    // 先清独立槽位，再按插件标记扣除混合堆叠的新增份数。
+    const stacked = new Map();
+    for (const { live, amount } of liveGift()) {
+      if (live.count === amount && live.slot >= 9 && live.slot <= 44) {
+        const slot = live.slot >= 36 ? 'hotbar.' + (live.slot - 36) : 'inventory.' + (live.slot - 9);
+        bot.chat('/minecraft:item replace entity ' + bot.username + ' ' + slot + ' with minecraft:air');
+      } else {
+        const tag = extractMillFoodTag(live);
+        if (tag?.id === food.id) stacked.set(tag.key, (stacked.get(tag.key) || 0) + amount);
       }
-    } catch {
-      // ignore cleanup error
+    }
+    for (const [key, amount] of stacked) {
+      const predicate = key === 'geminicat:mill_food'
+        ? 'PublicBukkitValues:{"geminicat:mill_food":"' + food.id + '"}'
+        : key + ':"' + food.id + '"';
+      bot.chat('/minecraft:clear ' + bot.username + ' minecraft:cooked_beef[minecraft:custom_data~{' + predicate + '}] ' + amount);
     }
   };
 
@@ -787,8 +789,7 @@ export async function giftMillenaireFood(
       });
       teleported = Boolean(tpRes?.teleported);
       if (!tpRes?.ok) {
-        clearDuplicateBotFood();
-        const remoteRes = await deliverDirectWithConfirmation(owner.name, 'remote_fallback');
+        const remoteRes = await deliverDirectWithConfirmation(owner.name, 'remote_fallback', received);
         if (!remoteRes.ok) {
           return remoteRes;
         }
@@ -801,8 +802,16 @@ export async function giftMillenaireFood(
     try {
       await bot.equip(foodItem, 'hand');
     } catch {
-      // ignore equip race
+      // 即使 equip 中途失败，也以背包同步后的槽位为准。
     }
+    const first = addedSlots[0];
+    const items = bot.inventory.items();
+    const heldSlot = bot.heldItem?.slot ?? (36 + bot.quickBarSlot);
+    const matches = items.filter(it => computeItemSignature(it) === first.signature);
+    const moved = matches.find(it => it.slot === first.slot && it.count > first.prevCount)
+      ?? matches.find(it => it.slot === heldSlot)
+      ?? matches.find(it => preInventory.get(it.slot)?.signature !== first.signature && !addedSlots.some(e => e.slot === it.slot));
+    if (moved) first.slot = moved.slot;
 
     const ownerEntity = getOwnerEntityFresh();
     if (ownerEntity?.position) {
@@ -828,8 +837,7 @@ export async function giftMillenaireFood(
 
     // 抛丢前再次确认主人在 6 格内，绝不往空地抛丢
     if (getOwnerDist() > 6) {
-      clearDuplicateBotFood();
-      const remoteRes = await deliverDirectWithConfirmation(owner.name, 'remote_fallback');
+      const remoteRes = await deliverDirectWithConfirmation(owner.name, 'remote_fallback', received);
       if (!remoteRes.ok) {
         return remoteRes;
       }
@@ -851,9 +859,6 @@ export async function giftMillenaireFood(
     // 车万女仆式 10 秒双手捧食互动窗口：记录预期收件人与截止时间，等待目标玩家右键领取，超时则温柔抛丢到地上
     const safeOfferMs = Math.max(200, Number(offerDurationMs) || 10000);
     const offerTicks = Math.max(20, Math.round(safeOfferMs / 50));
-    bodyLanguage?.trigger?.('offer_food', { force: true, durationTicks: offerTicks, recipient: owner.name });
-    say?.(`${buildWarmGiftLine(food, { reason, buildingName })}（右键猫猫就能直接接走哦~）`);
-
     let claimResult = { claimed: false, claimerName: '', reason: 'timeout' };
     let pendingOffer = null;
     try {
@@ -865,7 +870,7 @@ export async function giftMillenaireFood(
           intendedRecipient: owner.name,
           foodId: food.id,
           foodName: food.zhName,
-          count,
+          count: received,
           startedAt: offerStartedAt,
           expiresAt: offerDeadline,
           settled: false,
@@ -878,6 +883,8 @@ export async function giftMillenaireFood(
         activeFoodOffer = pendingOffer;
       });
 
+      bodyLanguage?.trigger?.('offer_food', { force: true, durationTicks: offerTicks, recipient: owner.name });
+      say?.(`${buildWarmGiftLine(food, { reason, buildingName })}（右键猫猫就能直接接走哦~）`);
       while (!pendingOffer.settled) {
         checkAborted(signal);
         const remainingMs = offerDeadline - Date.now();
@@ -894,15 +901,12 @@ export async function giftMillenaireFood(
           }
         }
 
-        if (pendingOffer.settled) {
-          claimResult = await claimPromise;
-          break;
-        }
+        if (pendingOffer.settled) break;
 
         const stepMs = Math.min(400, remainingMs);
         let timer = null;
         let onAbort = null;
-        const stepResult = await Promise.race([
+        await Promise.race([
           claimPromise,
           new Promise((resolve, reject) => {
             if (signal?.aborted) {
@@ -926,13 +930,10 @@ export async function giftMillenaireFood(
         ]);
         if (timer) clearTimeout(timer);
         if (onAbort) signal?.removeEventListener?.('abort', onAbort);
-
-        if (stepResult?.claimed) {
-          claimResult = stepResult;
-          break;
-        }
       }
+      if (pendingOffer.settled) claimResult = await claimPromise;
     } finally {
+      if (!activeFoodOffer || activeFoodOffer === pendingOffer) bodyLanguage?.closeFoodOffer?.();
       if (pendingOffer) {
         if (!pendingOffer.settled) {
           pendingOffer.settled = true;
@@ -948,13 +949,16 @@ export async function giftMillenaireFood(
       }
     }
 
+    checkAborted(signal);
+    if (claimResult.reason === 'superseded') return { ok: false, reason: 'superseded' };
     if (claimResult.claimed) {
       const claimer = claimResult.claimerName || owner.name;
       const claimDelivery = await deliverDirectWithConfirmation(
         claimer,
-        teleported ? 'tp_claimed_back' : 'claimed_by_right_click'
+        teleported ? 'tp_claimed_back' : 'claimed_by_right_click',
+        received
       );
-      clearDuplicateBotFood();
+
       if (!claimDelivery.ok) {
         bodyLanguage?.trigger?.('shake', { force: true });
         return {
@@ -965,7 +969,7 @@ export async function giftMillenaireFood(
       }
       bodyLanguage?.trigger?.('happy', { force: true });
       say?.(`嘿嘿，被${claimDelivery.recipient}亲手接走啦~ 趁热享用「${food.zhName}」喵 ♡`);
-      recordFoodMemory(`亲手双手奉上「${food.zhName}」×${count}，被 ${claimDelivery.recipient} 右键领走`);
+      recordFoodMemory(`亲手双手奉上「${food.zhName}」×${received}，被 ${claimDelivery.recipient} 右键领走`);
 
       if (teleported) {
         const claimedWaitMs = Math.min(waitAfterGiftMs, 2500);
@@ -987,7 +991,6 @@ export async function giftMillenaireFood(
     // 10秒内未右键领取 -> 先确认收件人仍在线且在附近，避免向离线/已远离玩家的空地抛丢并谎报成功
     const freshTarget = getOwnerTargetFresh();
     if (!freshTarget.online) {
-      clearDuplicateBotFood();
       return {
         ok: false,
         confirmed: false,
@@ -1002,8 +1005,7 @@ export async function giftMillenaireFood(
       };
     }
     if (getOwnerDist() > 6) {
-      clearDuplicateBotFood();
-      const remoteRes = await deliverDirectWithConfirmation(owner.name, 'remote_fallback');
+      const remoteRes = await deliverDirectWithConfirmation(owner.name, 'remote_fallback', received);
       if (!remoteRes.ok) {
         return { ...remoteRes, teleported, returnedBack };
       }
@@ -1012,54 +1014,28 @@ export async function giftMillenaireFood(
     }
 
     // 仅丢出本次新增的精确槽位与数量（绝不误丢背包里原有的其它食物）
-    const liveItems = bot.inventory?.items?.() ?? [];
-    const liveBySlot = new Map(liveItems.map((it) => [it.slot, it]));
-    let remainingToToss = count;
-    const tossEntries = [];
-    for (const entry of addedSlots) {
-      if (remainingToToss <= 0) break;
-      const live = liveBySlot.get(entry.slot);
-      if (!live || !isMillenaireFoodItem(live, food)) continue;
-      const toTossCount = Math.min(entry.addedCount, live.count, remainingToToss);
-      if (toTossCount <= 0) continue;
-      tossEntries.push({ live, toTossCount });
-      remainingToToss -= toTossCount;
-    }
-
-    let tossedCount = 0;
-    for (const { live, toTossCount } of tossEntries) {
-      try {
-        if (toTossCount === live.count && typeof bot.tossStack === 'function') {
+    try {
+      for (const { live, amount } of liveGift()) {
+        checkAborted(signal);
+        if (amount === live.count) {
           await bot.tossStack(live);
-          tossedCount += toTossCount;
-        } else if (typeof bot.toss === 'function') {
-          await bot.toss(live.type, live.metadata ?? null, toTossCount);
-          tossedCount += toTossCount;
+          tossedCount += amount;
+        } else {
+          // Mineflayer 的 toss(type) 可能选中普通牛排。使用指定槽位的单件丢弃操作。
+          for (let i = 0; i < amount; i++) {
+            await bot.clickWindow(live.slot, 0, 4);
+            tossedCount++;
+          }
         }
-        if (tossEntries.length > 1) {
-          await sleepWithAbort(160, signal);
-        }
-      } catch (err) {
-        if (err?.name === 'AbortError' || signal?.aborted) throw err;
-        // ignore transient toss race
       }
+    } catch (err) {
+      checkAborted(signal);
+      return { ok: false, confirmed: false, reason: 'toss_failed', error: err.message, count: tossedCount, food, recipient: owner.name };
     }
-
-    if (tossedCount <= 0) {
-      clearDuplicateBotFood();
-      return {
-        ok: false,
-        confirmed: false,
-        commandSubmitted: false,
-        reason: 'toss_failed',
-        recipient: owner.name,
-        error: '未能将食物丢出给玩家',
-        food,
-        count,
-        teleported,
-        returnedBack,
-      };
+    if (tossedCount !== received) {
+      return { ok: false, confirmed: false, reason: 'food_missing', count: tossedCount, food, recipient: owner.name };
     }
+    bodyLanguage?.trigger?.('offer', { force: true });
 
     recordFoodMemory(`亲手向 ${owner.name} 投喂了「${food.zhName}」×${tossedCount}`);
 
@@ -1083,6 +1059,7 @@ export async function giftMillenaireFood(
       returnedBack: teleported,
     };
   } finally {
+    if (tossedCount < received && !bot._client?.ended) clearDuplicateBotFood();
     if (teleported && !returnedBack && bot?._client && !bot._client.ended) {
       await backMacro(bot).catch(() => {});
     }

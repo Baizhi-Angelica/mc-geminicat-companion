@@ -424,6 +424,21 @@ export function parseMillGearServerMessage(rawText, { recipient = '', gearArg = 
 
   const recipientLower = String(recipient || '').trim().toLowerCase();
 
+  const failure = text.match(/\[MillGear\]\s*FAILED:\s*([\w-]+)/i);
+  if (failure) {
+    return { ok: false, confirmed: false, reason: failure[1], serverMessage: text };
+  }
+  const receipt = text.match(/\[MillGear\]\s*(OK(?:_DROPPED)?):\s*.+?\s*->\s*([^\s(（。!！]+)/i);
+  if (receipt) {
+    const target = receipt[2];
+    if (recipientLower && target.toLowerCase() !== recipientLower) return null;
+    const dropped = receipt[1].toUpperCase() === 'OK_DROPPED';
+    return {
+      ok: true, confirmed: true, recipient: target, dropped,
+      reason: dropped ? 'dropped' : 'confirmed', serverMessage: text,
+    };
+  }
+
   // 成功：§6[千年装备] §a已发放 §e<zhName> §7x<count> §a给 <targetName>。
   // 或：  §6[千年装备] §a已发放 §e<gearArg> §a系列共 §e<n> §a件装备给 <targetName>。
   const successMatch = text.match(/\[千年装备\]\s*已发放\s+.+?\s*给\s+([^\s。!！]+)/i);
@@ -477,14 +492,6 @@ function isRecipientOnline(bot, recipient, forBot = false) {
   );
 }
 
-function snapshotBotInventoryCount(bot) {
-  let total = 0;
-  for (const it of bot?.inventory?.items?.() ?? []) {
-    total += Number(it?.count || 0);
-  }
-  return total;
-}
-
 /**
  * 执行 /millgear 并等待服务端确认或错误回执，严格区分“指令已提交”与“实际发放确认”
  */
@@ -518,16 +525,13 @@ export async function executeMillGearCommand(
 
   const qty = Math.max(1, Math.min(16, Number(count || 1) || 1));
   const waitMs = Math.max(300, Math.min(10000, Number(timeoutMs) || 2500));
-  const preBotCount = forBot ? snapshotBotInventoryCount(bot) : 0;
 
   return await new Promise((resolve, reject) => {
     let settled = false;
     let timer = null;
-    let pollTimer = null;
 
     const cleanup = () => {
       if (timer) clearTimeout(timer);
-      if (pollTimer) clearInterval(pollTimer);
       bot.removeListener?.('messagestr', onMessageStr);
       bot.removeListener?.('message', onMessage);
       signal?.removeEventListener?.('abort', onAbort);
@@ -557,8 +561,9 @@ export async function executeMillGearCommand(
           ok: true,
           confirmed: true,
           commandSubmitted: true,
-          status: 'delivered',
-          reason: 'confirmed',
+          status: parsed.dropped ? 'dropped' : 'delivered',
+          dropped: Boolean(parsed.dropped),
+          reason: parsed.reason,
           recipient: parsed.recipient || cleanRecipient,
           serverMessage: parsed.serverMessage,
         });
@@ -587,22 +592,6 @@ export async function executeMillGearCommand(
     bot.on?.('messagestr', onMessageStr);
     bot.on?.('message', onMessage);
     signal?.addEventListener?.('abort', onAbort, { once: true });
-
-    if (forBot) {
-      pollTimer = setInterval(() => {
-        if (settled) return;
-        if (snapshotBotInventoryCount(bot) > preBotCount) {
-          finish({
-            ok: true,
-            confirmed: true,
-            commandSubmitted: true,
-            status: 'delivered',
-            reason: 'inventory_confirmed',
-            recipient: cleanRecipient,
-          });
-        }
-      }, 120);
-    }
 
     timer = setTimeout(() => {
       finish({
@@ -735,7 +724,13 @@ export async function giftMillenaireGear(
     };
   }
 
-  if (forBot) {
+  const message = execRes.dropped
+    ? '「' + resolved.label + '」发到 ' + recipient + ' 啦，背包放不下的装备掉在脚边了，记得捡起来喵~'
+    : '「' + resolved.label + '」已放入 ' + recipient + ' 的背包';
+  if (execRes.dropped) {
+    bodyLanguage?.trigger?.('offer');
+    say?.(message);
+  } else if (forBot) {
     await sleepWithAbort(300, signal);
     checkAborted(signal);
     await equipBestArmor(bot).catch(() => {});
@@ -761,7 +756,9 @@ export async function giftMillenaireGear(
     ok: true,
     confirmed: true,
     commandSubmitted: true,
-    status: 'delivered',
+    status: execRes.status,
+    dropped: execRes.dropped,
+    message,
     recipient: execRes.recipient || recipient,
     forBot: Boolean(forBot),
     gearArg: resolved.arg,

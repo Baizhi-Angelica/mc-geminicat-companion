@@ -1410,7 +1410,13 @@ function renderDashboard(data) {
   const planBadge = document.getElementById('plan-status-badge');
   const planGoal = document.getElementById('plan-goal');
   const planSteps = document.getElementById('plan-steps');
-  if (b.activePlan) {
+  if (b.continuousWork) {
+    const work = b.continuousWork;
+    planBadge.className = 'badge ok';
+    planBadge.textContent = work.returning ? '回家整理中' : '执行中';
+    planGoal.textContent = work.name + ' · ' + work.currentCount + '/' + work.targetStack;
+    planSteps.textContent = '随时说「停下」或「回家」即可中断';
+  } else if (b.activePlan) {
     planBadge.className = 'badge ok';
     planBadge.textContent = `执行中 ${b.activePlan.currentIndex + 1}/${b.activePlan.steps.length}`;
     planGoal.textContent = `🎯 正在执行：${b.activePlan.goal}`;
@@ -2352,6 +2358,7 @@ function connectSse() {
         isBusy: Boolean(task.isBusy),
         isPlanning: Boolean(task.isPlanning),
         activePlan: task.activePlan ?? null,
+        continuousWork: task.continuousWork ?? null,
         recentOutcomes: Array.isArray(task.recentOutcomes) ? task.recentOutcomes : latestData.botState.recentOutcomes,
         village: {
           ...(latestData.botState.village || {}),

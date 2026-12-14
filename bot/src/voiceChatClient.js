@@ -165,6 +165,28 @@ export function isDuplicateTranscript(transcript, recentAccepted, nowMs = Date.n
   return false;
 }
 
+// 普通转写只保留最新一条待办。停止、回家无需等待当前处理器。
+export function createTranscriptDispatcher(handle) {
+  let running = false;
+  let pending = null;
+  async function dispatch(item) {
+    if (item.meta.priority) return handle(item);
+    pending = item;
+    if (running) return;
+    running = true;
+    try {
+      while (pending) {
+        const current = pending;
+        pending = null;
+        await handle(current);
+      }
+    } finally {
+      running = false;
+    }
+  }
+  return { dispatch, clear: () => { pending = null; } };
+}
+
 function parseSecretPacket(buf) {
   let offset = 0;
   const need = (n) => {
@@ -304,6 +326,8 @@ export function attachVoiceChatClient(
     duplicateWindowMs = Number(process.env.VOICE_DUPLICATE_WINDOW_MS || 4000),
     transcribeFn = transcribePcm48k,
     onTranscript = async () => {},
+    isPriorityTranscript = () => false,
+    isWorking = () => false,
     onStateChange = () => {},
   } = {}
 ) {
@@ -343,8 +367,9 @@ export function attachVoiceChatClient(
   let lastHeardOwnerName = null;
   let lastHeardDist = 0;
   let transcribing = false;
-  let dispatchingTranscript = false;
-  let pendingTranscriptItem = null;
+  let flushPending = false;
+  let priorityOnly = false;
+  const transcripts = createTranscriptDispatcher(handleTranscript);
 
   let opusEncoder = null;
   let opusDecoder = null;
@@ -475,6 +500,8 @@ export function attachVoiceChatClient(
   }
 
   function resetUtteranceBuffer() {
+    priorityOnly = false;
+    flushPending = false;
     utteranceFrames = [];
     utteranceSampleCount = 0;
     utteranceSpeechFrames = 0;
@@ -508,7 +535,7 @@ export function attachVoiceChatClient(
   function invalidatePendingTranscripts(reason = 'invalidated') {
     voiceSessionEpoch += 1;
     resetUtteranceBuffer();
-    pendingTranscriptItem = null;
+    transcripts.clear();
     return voiceSessionEpoch;
   }
 
@@ -528,27 +555,22 @@ export function attachVoiceChatClient(
     bargeInActiveMs = 0;
 
     if (stopped || (typeof isAcceptingInput === 'function' && !isAcceptingInput())) {
-      utteranceFrames = [];
-      utteranceSampleCount = 0;
-      utteranceSpeechFrames = 0;
+      resetUtteranceBuffer();
       return;
     }
 
     const activeSpeechFrames = utteranceSpeechFrames;
     if (
       !utteranceFrames.length ||
-      utteranceSampleCount < Math.floor(SAMPLE_RATE * 0.32) ||
+      utteranceSampleCount < Math.floor(SAMPLE_RATE * (isWorking() ? 0.14 : 0.32)) ||
       activeSpeechFrames < 5
     ) {
-      utteranceFrames = [];
-      utteranceSampleCount = 0;
-      utteranceSpeechFrames = 0;
+      resetUtteranceBuffer();
       return;
     }
     if (transcribing) {
-      utteranceFrames = [];
-      utteranceSampleCount = 0;
-      utteranceSpeechFrames = 0;
+      // 前一句仍在识别时，保留刚说完的下一句（尤其是“停下”）。
+      flushPending = true;
       return;
     }
 
@@ -564,9 +586,8 @@ export function attachVoiceChatClient(
     const speakerName = lastHeardOwnerName || getOwnerName?.() || ownerUsername || 'Player';
     const speakerDist = lastHeardDist;
 
-    utteranceFrames = [];
-    utteranceSampleCount = 0;
-    utteranceSpeechFrames = 0;
+    const onlyInterrupts = priorityOnly;
+    resetUtteranceBuffer();
     transcribing = true;
 
     let text = '';
@@ -578,6 +599,7 @@ export function attachVoiceChatClient(
       return;
     } finally {
       transcribing = false;
+      if (flushPending) queueMicrotask(() => flushUtteranceBuffer().catch(() => {}));
     }
 
     if (!text) return;
@@ -587,15 +609,18 @@ export function attachVoiceChatClient(
     }
 
     const nowMs = Date.now();
+    const priority = isPriorityTranscript(text);
+    if (onlyInterrupts && !priority) return;
+    if (priority && speaking) interruptSpeech('player_barge_in');
     if (
-      process.env.VOICE_ECHO_GUARD_ENABLED !== 'false' &&
+      !priority && process.env.VOICE_ECHO_GUARD_ENABLED !== 'false' &&
       isLikelyEchoTranscript(text, recentSpoken, nowMs, echoWindowMs)
     ) {
       console.log(`[VoiceChat] 忽略回声/重复播报内容: "${text}"`);
       return;
     }
 
-    if (isDuplicateTranscript(text, recentAcceptedTranscripts, nowMs, duplicateWindowMs)) {
+    if (!priority && isDuplicateTranscript(text, recentAcceptedTranscripts, nowMs, duplicateWindowMs)) {
       console.log(`[VoiceChat] 忽略重复语音转写: "${text}"`);
       return;
     }
@@ -620,42 +645,20 @@ export function attachVoiceChatClient(
     if (recentTranscripts.length > 10) recentTranscripts.shift();
     emitState();
 
-    dispatchTranscriptAsync(speakerName, text, speakerDist, {
-      sessionEpoch: captureSessionEpoch,
-      externalEpoch: captureExternalEpoch,
+    void transcripts.dispatch({
+      speakerName, text, speakerDist,
+      meta: { priority, sessionEpoch: captureSessionEpoch, externalEpoch: captureExternalEpoch },
     });
   }
 
-  function dispatchTranscriptAsync(speakerName, text, speakerDist, meta = {}) {
-    const item = { speakerName, text, speakerDist, meta };
-    if (dispatchingTranscript) {
-      pendingTranscriptItem = item;
-      return;
+  async function handleTranscript({ speakerName, text, speakerDist, meta }) {
+    if (!isTranscriptContextValid(meta.sessionEpoch, meta.externalEpoch)) return;
+    try {
+      await onTranscript(speakerName, text, speakerDist, meta);
+    } catch (err) {
+      lastError = 'Transcript handler failed: ' + err.message;
+      console.warn('[VoiceChat] 语音消息处理失败:', err.message);
     }
-    dispatchingTranscript = true;
-    (async () => {
-      let current = item;
-      try {
-        while (current && !stopped) {
-          const cSessionEpoch = current.meta?.sessionEpoch ?? voiceSessionEpoch;
-          const cExternalEpoch = current.meta?.externalEpoch ?? (typeof getEpoch === 'function' ? getEpoch() : 0);
-          if (isTranscriptContextValid(cSessionEpoch, cExternalEpoch)) {
-            try {
-              await onTranscript(current.speakerName, current.text, current.speakerDist, current.meta);
-            } catch (err) {
-              lastError = `Transcript handler failed: ${err.message}`;
-              console.warn('[VoiceChat] 语音消息处理失败:', err.message);
-            }
-          } else {
-            console.log(`[VoiceChat] 丢弃队列中的过期语音指令: "${current.text}"`);
-          }
-          current = pendingTranscriptItem;
-          pendingTranscriptItem = null;
-        }
-      } finally {
-        dispatchingTranscript = false;
-      }
-    })();
   }
 
   function handlePlayerSound(payloadBuf) {
@@ -692,9 +695,12 @@ export function attachVoiceChatClient(
     const echoGuardEnabled = process.env.VOICE_ECHO_GUARD_ENABLED !== 'false';
     const echoTailMs = Math.max(0, Number(process.env.VOICE_ECHO_TAIL_MS || 1400));
     const bargeInEnabled = process.env.VOICE_BARGE_IN_ENABLED === 'true';
+    const echoWindow = echoGuardEnabled && (speaking || (lastSpeechEndedAt > 0 && Date.now() - lastSpeechEndedAt < echoTailMs));
+    // 工作播报期间也听取简短的停止、回家指令，其他转写仍受回声过滤。
+    const listenForInterrupt = echoWindow && isWorking();
 
     if (!pkt.opusBytes || pkt.opusBytes.length === 0) {
-      if (echoGuardEnabled && (speaking || (lastSpeechEndedAt > 0 && Date.now() - lastSpeechEndedAt < echoTailMs))) {
+      if (echoWindow && !listenForInterrupt) {
         return;
       }
       flushUtteranceBuffer().catch(() => {});
@@ -718,7 +724,9 @@ export function attachVoiceChatClient(
     const frameCopy = new Int16Array(samples);
     const rms = computeInt16Rms(frameCopy);
 
-    if (echoGuardEnabled) {
+    if (listenForInterrupt) {
+      priorityOnly = true;
+    } else if (echoGuardEnabled) {
       if (speaking) {
         if (bargeInEnabled) {
           const bargeInRms = Number(process.env.VOICE_BARGE_IN_RMS || 2800);
@@ -754,6 +762,7 @@ export function attachVoiceChatClient(
       }
     }
 
+    if (utteranceSampleCount >= SAMPLE_RATE * 12) return;
     const minSpeechRms = Number(process.env.VOICE_MIN_SPEECH_RMS || 320);
     if (rms >= minSpeechRms) {
       utteranceSpeechFrames += 1;
@@ -1135,7 +1144,7 @@ export function attachVoiceChatClient(
     activeSpeechToken += 1;
     speaking = false;
     resetUtteranceBuffer();
-    pendingTranscriptItem = null;
+    transcripts.clear();
 
     if (handshakeTimer) {
       clearTimeout(handshakeTimer);

@@ -10,6 +10,7 @@ import fs from 'node:fs';
 import http from 'node:http';
 import os from 'node:os';
 import path from 'node:path';
+import { EventEmitter } from 'node:events';
 import { createRequire } from 'node:module';
 import { fileURLToPath } from 'node:url';
 import { parseArgs } from 'node:util';
@@ -70,12 +71,13 @@ import {
   createRestCycleManager,
   DEFAULT_REST_REMINDER_MESSAGE,
 } from '../src/restScheduler.js';
-import { giftMillenaireFood } from '../src/millenaireFoods.js';
-import { EMOTE_PRESETS } from '../src/bodyLanguage.js';
+import { giftMillenaireFood, getActiveFoodOffer, claimActiveFoodOffer } from '../src/millenaireFoods.js';
+import { EMOTE_PRESETS, attachBodyLanguage } from '../src/bodyLanguage.js';
 import * as choresMod from '../src/chores.js';
 import {
   normalizeEchoText,
   isLikelyEchoTranscript,
+  createTranscriptDispatcher,
 } from '../src/voiceChatClient.js';
 import {
   getConfiguredBackupProviders,
@@ -199,7 +201,18 @@ function checkBlueprintsAndRotation() {
 
   const catalogPath = path.join(BOT_ROOT, 'blueprints', 'millenaire_catalog.json');
   const catalog = JSON.parse(fs.readFileSync(catalogPath, 'utf-8'));
-  assert.equal(catalog.length, 41, `Expected 41 blueprints, got ${catalog.length}`);
+  assert.equal(catalog.length, 41);
+  const plugin = fs.readFileSync(path.join(PROJECT_ROOT, 'paper_plugin_wand/src/main/java/com/geminicat/wand/GeminiVillageWandPlugin.java'), 'utf8');
+  const profiles = new Map([...plugin.matchAll(/new ShopProfile\(\s*"([^"]+)",\s*"[^"]+",\s*"[^"]+",\s*"([^"]+)"/g)]
+    .map(([, id, rate]) => [id, rate]));
+  const builder = createMillenaireBuilder({ buildingsPath: path.join(dataDir, 'shop-buildings.json') });
+  const shops = catalog.filter(bp => profiles.has(bp.id));
+  assert.equal(shops.length, 21);
+  for (const bp of catalog) {
+    assert.equal(Boolean(bp.shop), profiles.has(bp.id), bp.id);
+    assert.equal(builder.isShopBlueprint(bp.id), Boolean(bp.shop), bp.id);
+    if (bp.shop && bp.culture !== 'norman') assert.equal(bp.shopSummary, profiles.get(bp.id), bp.id);
+  }
 
   const blocksReg = JSON.parse(
     fs.readFileSync(path.join(BOT_ROOT, 'blueprints', 'millenaire_blocks_registry.json'), 'utf-8')
@@ -585,6 +598,7 @@ function checkBlueprintsAndRotation() {
     millBlocks: blocksReg.length,
     millFoods: foodsReg.length,
     totalBlocksChecked,
+    shops: shops.length,
     totalBedsPaired,
     normanBlueprints: normanBlueprints.length,
     normanPlansVerified,
@@ -1494,6 +1508,7 @@ async function checkGiftTeleportAndBack() {
       query: 'tripes',
       ownerName: 'OwnerPlayer',
       waitAfterGiftMs: 20,
+      offerDurationMs: 200,
     });
     assert.equal(foodRes.ok, true);
     assert.equal(foodRes.deliveredMode, 'tp_tossed_back');
@@ -2051,6 +2066,7 @@ async function checkNetherAndElytraSystems() {
 
   // 5. 鞘翅起飞自检与胸甲 <-> 鞘翅热切换
   const elytraBot = {
+    entity: { onGround: true, position: new Vec3(0, 64, 0) },
     username: 'GeminiCat',
     game: { dimension: 'overworld' },
     inventory: {
@@ -2085,12 +2101,43 @@ async function checkNetherAndElytraSystems() {
   assert.equal(swapBack.ok, true);
   assert.equal(elytraBot.inventory.slots[6]?.name, 'diamond_chestplate');
 
+  // 接近目标但仍在空中时，正常飞行、取消和超时都必须保留鞘翅。
+  for (const scenario of ['land', 'cancel', 'timeout']) {
+    const flying = Object.assign(new EventEmitter(), elytraBot);
+    const flight = createElytraFlightController(flying);
+    const abort = new AbortController();
+    Object.assign(flying.entity, { onGround: false, elytraFlying: true });
+    let approaches = 0;
+    flying.look = async () => {
+      if (flight.getStatus().phase !== ELYTRA_PHASES.LAND) return;
+      approaches++;
+      if (scenario === 'cancel') abort.abort();
+      if (scenario === 'land' && approaches === 2) flying.entity.onGround = true;
+    };
+    const result = await flight.flyTo({ x: 1, y: 63, z: 0, timeoutMs: scenario === 'timeout' ? 1 : 3000, signal: abort.signal });
+    if (scenario === 'land') {
+      assert.equal(approaches, 2);
+      assert.equal(result.arrived, true);
+    } else {
+      assert.equal(result.reason, scenario === 'cancel' ? 'aborted' : 'flight_timeout');
+      assert.equal(flight.getStatus().isFlying, true);
+      flying.emit('physicsTick');
+      assert.equal(flying.inventory.slots[6].name, 'elytra');
+      flying.entity.onGround = true;
+      flying.emit('physicsTick');
+      await Promise.resolve();
+    }
+    assert.equal(flying.listenerCount('physicsTick'), 0);
+    assert.equal(flying.inventory.slots[6].name, 'diamond_chestplate');
+  }
+
   return {
     ok: true,
     netherSleepBlocked: true,
     goldAndElytraPreserved: true,
     fireResDrank: drankPotion,
     elytraHotSwapVerified: true,
+    landingAndAbortVerified: true,
   };
 }
 
@@ -2147,6 +2194,7 @@ function checkEmoteAndCpmAssets() {
   const requiredEmotes = [
     'happy', 'starry', 'shy', 'sing', 'question', 'beg',
     'offer', 'offer_food', 'clean_ears', 'cry', 'angry', 'illness', 'sleepy',
+    'fed_happy', 'request_pet', 'request_hug', 'complain', 'peek',
   ];
   for (const id of requiredEmotes) {
     assert.ok(EMOTE_PRESETS[id], `Missing EMOTE_PRESETS entry: ${id}`);
@@ -2172,12 +2220,169 @@ function checkEmoteAndCpmAssets() {
     // Must end with END block (0x00 0x00) followed by 4-byte ChecksumOutputStream trailer (prevents client EOFException)
     assert.equal(raw[raw.length - 6], 0x00, `${b64File} missing END type byte before 4-byte CPM checksum`);
     assert.equal(raw[raw.length - 5], 0x00, `${b64File} missing END length byte before 4-byte CPM checksum`);
-    assert.ok(raw.includes(Buffer.from('offer_food')), `${b64File} must include exported offer_food gesture`);
+    for (const id of requiredEmotes) {
+      // CPM 将这些 ASCII ID 编码为长度前缀字符串，避免 offer 误匹配 offer_food。
+      const encoded = Buffer.concat([Buffer.from([id.length]), Buffer.from(id)]);
+      assert.ok(raw.includes(encoded), b64File + ' missing CPM gesture ' + id);
+    }
   }
   // Regression guard: ensure /maid/interaction triggerEmote is wired on sessionApi
   const indexSrc = fs.readFileSync(path.join(BOT_ROOT, 'src', 'index.js'), 'utf-8');
   assert.ok(indexSrc.includes('triggerEmote:'), 'sessionApi must expose triggerEmote for /maid/interaction');
   return { ok: true, emotesCount: requiredEmotes.length, b64SkinsVerified: 2 };
+}
+
+// 在隔离进程中启动真实 /control，替换游戏连接和耗时的采集动作。
+async function continuousWorkProbe() {
+  const { default: assert } = await import('node:assert/strict');
+  const { default: http } = await import('node:http');
+  const { registerHooks } = await import('node:module');
+  const { EventEmitter } = await import('node:events');
+  const { default: mineflayer } = await import('mineflayer');
+  const socket = http.createServer();
+  await new Promise(resolve => socket.listen(0, '127.0.0.1', resolve));
+  const port = socket.address().port;
+  await new Promise(resolve => socket.close(resolve));
+  process.env.BOT_CONTROL_PORT = String(port);
+  const bot = Object.assign(new EventEmitter(), {
+    username: 'GeminiCat', _client: {}, entity: {}, players: { Alice: { username: 'Alice' } },
+    loadPlugin() {}, chat() {}, inventory: { items: () => [] },
+    autoEat: { setOpts() {}, enableAuto() {} },
+  });
+  mineflayer.createBot = () => bot;
+  // 让初始化停在首次换装，以免加载实际语音、规划器和定时家务。
+  registerHooks({
+    load(url, context, next) {
+      if (url.endsWith('/src/macros.js') || url.endsWith('/src/chores.js')) {
+        const actions = url.endsWith('macros.js')
+          ? 'export const mineMacro = work, equipBestArmor = () => new Promise(() => {}), goHomeMacro = async () => ({ok:true});'
+          : 'export const runFishingChore = work;';
+        return { format: 'module', shortCircuit: true, source:
+          'export * from "' + url + '?real";' +
+          'function work(bot, {signal}) { bot.signal = signal; return new Promise(resolve => { bot.finish = resolve; }); }' + actions };
+      }
+      return next(url, context);
+    },
+  });
+  await import('./src/index.js');
+  await new Promise(resolve => setImmediate(resolve));
+  bot.emit('spawn');
+  const base = 'http://127.0.0.1:' + port;
+  async function control(command) {
+    const res = await fetch(base + '/control', {
+      method: 'POST', body: JSON.stringify({ action: 'quick_cmd', command }), signal: AbortSignal.timeout(2000),
+    });
+    const body = await res.json();
+    assert.equal(body.ok, true, JSON.stringify(body));
+    return body;
+  }
+  for (const [intent, mode, stop] of [['mine_wood', 'tree', 'stop_action'], ['mine_ore', 'mine', 'go_home'], ['start_fishing', 'fish', null]]) {
+    const response = await control(intent);
+    assert.match(response.message, /已开始/);
+    assert.equal(response.state.isBusy, true);
+    assert.equal(response.state.continuousWork.mode, mode);
+    assert.equal(bot.signal.aborted, false);
+    if (stop) {
+      const stopped = await control(stop);
+      assert.equal(bot.signal.aborted, true);
+      assert.equal(stopped.state.continuousWork, null);
+      assert.match(stopped.state.recentOutcomes.at(-1).summary, /中断/);
+    }
+    bot.finish({ ok: false, reason: 'no_water' });
+    await new Promise(resolve => setImmediate(resolve));
+  }
+  const state = await (await fetch(base + '/state')).json();
+  assert.equal(state.isBusy, false);
+  assert.equal(state.continuousWork, null);
+  assert.match(state.recentOutcomes.at(-1).summary, /结束.*钓鱼/);
+}
+
+async function checkContinuousWork() {
+  const probe = runNodeProbe('(' + continuousWorkProbe.toString() + ')().then(() => process.exit(0), err => { console.error(err); process.exit(1); });',
+    { OWNER_USERNAME: 'Alice', VOICE_ENABLED: 'false' });
+  assert.equal(probe.status, 0, probe.stderr || probe.stdout);
+  const calls = [];
+  let finish;
+  const queue = createTranscriptDispatcher(async ({ text }) => {
+    calls.push(text);
+    if (text === 'busy') await new Promise(resolve => { finish = resolve; });
+    else queue.clear();
+  });
+  const busy = queue.dispatch({ text: 'busy', meta: {} });
+  void queue.dispatch({ text: '过期待办', meta: {} });
+  void queue.dispatch({ text: '停', meta: { priority: true } });
+  void queue.dispatch({ text: '回家', meta: { priority: true } });
+  assert.deepEqual(calls, ['busy', '停', '回家']);
+  finish();
+  await busy;
+  assert.equal(calls.length, 3);
+  const { extractTaskPayload } = await import('../../panel/server.js');
+  const work = { mode: 'fish', currentCount: 3, targetStack: 64 };
+  assert.deepEqual(extractTaskPayload({ continuousWork: work }).continuousWork, work);
+  assert.equal(extractTaskPayload({}).continuousWork, null);
+  return { immediateAck: true, stopAndHome: true, outcome: true };
+}
+
+async function checkFoodOfferInteraction() {
+  for (const claim of [true, false]) {
+    for (const previous of [0, 3]) {
+      const food = {
+        name: 'cooked_beef', slot: 10, count: previous,
+        componentMap: new Map([['custom_data', { data: { type: 'compound', value: {
+          PublicBukkitValues: { type: 'compound', value: { 'geminicat:mill_food': { type: 'string', value: 'tripes' } } },
+        } } }]]),
+      };
+      const steak = { name: 'cooked_beef', slot: 9, count: 5 };
+      const events = [];
+      const bot = Object.assign(new EventEmitter(), {
+        username: 'GeminiCat', entity: { position: new Vec3(0, 64, 0) },
+        players: { Alice: { username: 'Alice', entity: { position: new Vec3(1, 64, 0) } } },
+        inventory: { items: () => food.count ? [steak, food] : [steak] },
+        async equip(item) {
+          assert.equal(item.slot, 10);
+          item.slot = 36;
+          this.heldItem = item;
+        },
+        async lookAt() {},
+        async tossStack(item) {
+          assert.equal(item.slot, 36);
+          assert.equal(item.count, 2);
+          item.count = 0;
+        },
+        async clickWindow(slot, button, mode) {
+          assert.deepEqual([slot, button, mode], [36, 0, 4]);
+          food.count--;
+        },
+        chat(msg) {
+          events.push(msg);
+          if (msg === '/millfood GeminiCat tripes 2') food.count += 2;
+          if (msg === '/millfood Alice tripes 2') this.emit('messagestr', '[千年美食] 已发放 牛肚 x2 给 Alice。');
+          if (msg === '/minecraft:item replace entity GeminiCat hotbar.0 with minecraft:air') food.count = 0;
+          if (msg.includes('PublicBukkitValues:{"geminicat:mill_food":"tripes"}') && msg.endsWith('] 2')) food.count -= 2;
+        },
+      });
+      const body = attachBodyLanguage(bot);
+      try {
+        const gift = giftMillenaireFood(bot, { query: 'tripes', ownerName: 'Alice', bodyLanguage: body, offerDurationMs: 300 });
+        await new Promise(resolve => setImmediate(resolve));
+        assert.equal(getActiveFoodOffer()?.count, 2);
+        body.trigger('shy', { force: true });
+        assert.equal(claimActiveFoodOffer('Bob'), false);
+        if (claim) assert.equal(claimActiveFoodOffer('Alice'), true);
+        const result = await gift;
+        assert.equal(result.deliveredMode, claim ? 'claimed_by_right_click' : 'tossed');
+        assert.equal(result.count, 2);
+        assert.equal(food.count, previous);
+        assert.equal(steak.count, 5);
+        assert.equal(getActiveFoodOffer(), null);
+        const emotes = events.filter(m => m.startsWith('/geminicat_emote')).map(m => m.split(' ').slice(2).join(' '));
+        assert.deepEqual(emotes, ['offer_food 20 Alice', 'offer_food 0', claim ? 'happy 64' : 'offer 50']);
+      } finally {
+        body.stop();
+      }
+    }
+  }
+  return { movedSlot: true, originalStackPreserved: true, claimAndTimeout: true };
 }
 
 async function checkCategorizedChestsAndGear() {
@@ -2256,15 +2461,20 @@ async function checkCategorizedChestsAndGear() {
     assert.equal(matchGearByQuery('诺曼骑士甲')?.arg, 'norman');
     assert.equal(matchGearByQuery('武士红甲')?.arg, 'japanese_red');
     assert.equal(matchGearByQuery('和风太刀')?.arg, 'japanese_tachi');
-    assert.equal(matchGearByQuery('inuit_trident')?.arg, 'inuit_trident');
+    assert.equal(matchGearByQuery('inuit_trident')?.arg, 'inuittrident');
 
     const sentChats = [];
-    const mockGearBot = {
+    let receipt = '§6[MillGear] §aOK: 拜占庭盔甲 x1 -> OwnerPlayer (已放入背包)';
+    const mockGearBot = Object.assign(new EventEmitter(), {
+      players: { OwnerPlayer: { username: 'OwnerPlayer' } },
       username: 'GeminiCat',
       entity: { position: new Vec3(0, 64, 0) },
       inventory: { items: () => [] },
-      chat: (msg) => sentChats.push(msg),
-    };
+      chat(msg) {
+        sentChats.push(msg);
+        if (msg.startsWith('/millgear ')) this.emit('messagestr', receipt);
+      },
+    });
     const gRes = await giftMillenaireGear(mockGearBot, {
       query: '拜占庭盔甲',
       targetName: 'OwnerPlayer',
@@ -2272,6 +2482,20 @@ async function checkCategorizedChestsAndGear() {
       say: () => {},
     });
     assert.equal(gRes.ok, true);
+    assert.equal(gRes.status, 'delivered');
+    const sendGear = () => giftMillenaireGear(mockGearBot, { query: '拜占庭盔甲', targetName: 'OwnerPlayer' });
+    receipt = '[MillGear] OK_DROPPED: 拜占庭盔甲 x1 -> OwnerPlayer (背包已满，掉落于脚下 4 件)';
+    const dropped = await sendGear();
+    assert.equal(dropped.status, 'dropped');
+    assert.match(dropped.message, /掉在脚边/);
+    assert.match(dropped.serverMessage, /掉落于脚下 4 件/);
+    receipt = '[MillGear] FAILED: partial_delivery | 向 OwnerPlayer 交付未完全成功';
+    const failed = await sendGear();
+    assert.equal(failed.ok, false);
+    assert.equal(failed.reason, 'partial_delivery');
+    receipt = '[千年装备] 已发放 拜占庭盔甲 x1 给 OwnerPlayer。';
+    assert.equal((await sendGear()).confirmed, true);
+    assert.equal(mockGearBot.listenerCount('messagestr'), 0);
     assert.equal(gRes.gearArg, 'byzantine');
     assert.ok(sentChats.some((c) => c === '/millgear OwnerPlayer byzantine 1'));
 
@@ -2745,7 +2969,7 @@ async function checkIssues77_72_73_75() {
   const { isPlannerRequestStale, getPlannerRequestSeq } = await import('../src/plannerBridge.js');
   const { createRestCycleManager } = await import('../src/restScheduler.js');
   const { isDuplicateTranscript, isLikelyEchoTranscript } = await import('../src/voiceChatClient.js');
-  const { parseMillFoodServerMessage, claimActiveFoodOffer } = await import('../src/millenaireFoods.js');
+  const { parseMillFoodServerMessage } = await import('../src/millenaireFoods.js');
   const { resolveGearQuery, parseMillGearServerMessage } = await import('../src/millenaireGear.js');
   const { resolveStartFallFlyingActionId, isEntityGliding } = await import('../src/elytraFlight.js');
   const { BaseStateManager } = await import('../src/baseState.js');
@@ -2759,21 +2983,24 @@ async function checkIssues77_72_73_75() {
   assert.equal(isDuplicateTranscript('帮我建房子', [{ text: '帮我建房子', ts: 1000 }], 2000, 5000), true);
   assert.equal(isLikelyEchoTranscript('好的主人我马上就来', [{ text: '好的主人，我马上就来！', ts: 1000 }], 2000, 6000), true);
 
-  const rest = createRestCycleManager({ enabled: true, activeMinutes: 1, restMinutes: 1 });
+  const rest = createRestCycleManager({ workDurationMs: 60000, restDurationMs: 60000 });
+  rest.markSessionOnline(1000);
   assert.equal(rest.getPhase(), 'online');
   assert.equal(rest.canAcceptCommands(), true);
-  assert.equal(rest.shouldTriggerRest({ isGuardMode: true, allowInterruptGuard: false, now: Date.now() + 120000 }), false);
-  assert.equal(rest.shouldTriggerRest({ isGuardMode: true, allowInterruptGuard: true, now: Date.now() + 120000 }), true);
-  rest.beginRestBreak('test', Date.now());
+  assert.equal(rest.shouldTriggerRest({ isGuardMode: true, allowInterruptGuard: false, now: 61000 }), false);
+  assert.equal(rest.shouldTriggerRest({ isGuardMode: true, allowInterruptGuard: true, now: 61000 }), true);
+  assert.equal(rest.beginRestTransition(), true);
+  rest.enterRest(61000);
   assert.equal(rest.getPhase(), 'resting');
   assert.equal(rest.canAcceptCommands(), false);
-  assert.equal(rest.beginReconnect(Date.now()), true);
-  assert.equal(rest.beginReconnect(Date.now()), false); // idempotent
+  assert.equal(rest.beginReconnect(120999).reason, 'rest_not_elapsed');
+  assert.equal(rest.beginReconnect(121000).ok, true);
+  assert.equal(rest.beginReconnect(121000).reason, 'already_reconnecting');
 
   // --- Issue #73: Food parse, Gear resolution, Elytra 1.21.11, Shared chest toggle, Landmarks ---
-  assert.equal(parseMillFoodServerMessage('[千年美食] 已发放 苹果酒 ×1 给 Alice').ok, true);
-  assert.equal(parseMillFoodServerMessage('[千年美食] 玩家 Alice 不在线').ok, false);
-  assert.equal(claimActiveFoodOffer('Bob').claimed, false);
+  assert.equal(parseMillFoodServerMessage('§6[千年美食] §a已发放 §e苹果酒 §7x1 §a给 Alice。').ok, true);
+  assert.equal(parseMillFoodServerMessage('§c找不到在线玩家: Alice').ok, false);
+  assert.equal(claimActiveFoodOffer('Bob'), false);
 
   const gExact = resolveGearQuery('诺曼阔剑');
   assert.equal(gExact.status, 'matched');
@@ -2781,6 +3008,7 @@ async function checkIssues77_72_73_75() {
   assert.equal(gUnknown.status, 'not_found');
   assert.equal(parseMillGearServerMessage('[MillGear] OK: 诺曼阔剑 x1 -> Alice (已放入背包)').ok, true);
   assert.equal(parseMillGearServerMessage('[MillGear] FAILED: target_offline | 目标玩家不在线').ok, false);
+  assert.equal(parseMillGearServerMessage('[MillGear] OK: 诺曼阔剑 x1 -> Bob', { recipient: 'Alice' }), null);
 
   assert.equal(resolveStartFallFlyingActionId({ protocolVersion: 774 }), 6);
   assert.equal(resolveStartFallFlyingActionId({ protocolVersion: 770 }), 8);
@@ -2848,6 +3076,8 @@ async function main() {
     report.checks.restCycleAndStability = checkRestCycleAndStability();
     report.checks.emoteAndCpmAssets = checkEmoteAndCpmAssets();
     report.checks.categorizedChestsAndGear = await checkCategorizedChestsAndGear();
+    report.checks.continuousWork = await checkContinuousWork();
+    report.checks.foodOfferInteraction = await checkFoodOfferInteraction();
     report.checks.giftTeleportAndBack = await checkGiftTeleportAndBack();
     report.checks.pluggableTts = await checkPluggableTtsProvider();
     report.checks.backupApiProviders = await checkBackupApiProviders();

@@ -329,8 +329,32 @@ export function createElytraFlightController(bot, { say, isOpKitEnabled, onPhase
     }
   };
 
-  /** 降落/取消后鞘翅 -> 胸甲热切回 */
+  // 取消或超时应立即释放控制权，胸甲恢复独立等到落地。
+  let waitingForGround = false;
+  function stopWaitingForGround() {
+    waitingForGround = false;
+    bot.removeListener?.('physicsTick', onLanding);
+    bot.removeListener?.('end', stopWaitingForGround);
+    bot.removeListener?.('death', stopWaitingForGround);
+  }
+  function onLanding() {
+    if (bot.entity?.onGround !== true) return;
+    stopWaitingForGround();
+    void restoreChestplateAfterLanding();
+  }
+
   const restoreChestplateAfterLanding = async () => {
+    if (bot.inventory?.slots?.[6]?.name !== 'elytra') return { ok: true, restored: null };
+    if (bot.entity?.onGround !== true) {
+      if (!waitingForGround && bot.entity && !bot._client?.ended) {
+        waitingForGround = true;
+        bot.on?.('physicsTick', onLanding);
+        bot.once?.('end', stopWaitingForGround);
+        bot.once?.('death', stopWaitingForGround);
+      }
+      return { ok: false, reason: 'awaiting_landing' };
+    }
+    stopWaitingForGround();
     try {
       const items = bot.inventory?.items?.() ?? [];
       if (savedChestplateName) {
@@ -374,7 +398,7 @@ export function createElytraFlightController(bot, { say, isOpKitEnabled, onPhase
     if (prevPromise) {
       await prevPromise.catch(() => {});
     }
-    if (internalAbort === prevAbort) {
+    if (prevAbort && internalAbort === prevAbort) {
       internalAbort = null;
       activeFlightPromise = null;
       active = false;
@@ -411,6 +435,8 @@ export function createElytraFlightController(bot, { say, isOpKitEnabled, onPhase
     if (active || activeFlightPromise) {
       await stop();
     }
+
+    if (waitingForGround) return { ok: false, reason: 'awaiting_landing' };
 
     const targetPos = new Vec3(
       Number(x),
@@ -507,18 +533,17 @@ export function createElytraFlightController(bot, { say, isOpKitEnabled, onPhase
           const yaw = computeYawToTarget(cur, targetPos);
           const glidingNow = isEntityGliding(bot);
 
+          const nearTarget = horizDist <= arrivalRadius && Math.abs(cur.y - targetPos.y) <= 3.5;
+          if (bot.entity.onGround === true) {
+            if (nearTarget) return { ok: true, arrived: true, boostsUsed, pos: { x: cur.x, y: cur.y, z: cur.z } };
+            setPhase(ELYTRA_PHASES.FAILED);
+            return { ok: false, reason: 'landed_off_target', boostsUsed };
+          }
           if (horizDist <= arrivalRadius) {
             setPhase(ELYTRA_PHASES.LAND);
             await bot.look?.(yaw, -0.35, true);
-            if (bot.entity.onGround || Math.abs(cur.y - targetPos.y) <= 3.5) {
-              return { ok: true, arrived: true, boostsUsed, pos: { x: cur.x, y: cur.y, z: cur.z } };
-            }
           } else if (!glidingNow) {
             // 服务端未处于滑翔态时立刻停止点火，尝试一次重新滑翔；若落地或超时则安全中止并恢复胸甲
-            if (bot.entity.onGround && phase !== ELYTRA_PHASES.LAND) {
-              setPhase(ELYTRA_PHASES.FAILED);
-              return { ok: false, reason: 'gliding_lost', boostsUsed };
-            }
             if (!glideLostSince) {
               glideLostSince = Date.now();
               sendStartFallFlying();
@@ -615,7 +640,8 @@ export function createElytraFlightController(bot, { say, isOpKitEnabled, onPhase
       return {
         phase,
         active,
-        isFlying: active,
+        isFlying: active || waitingForGround,
+        waitingForGround,
         isGliding: isEntityGliding(bot),
         target: activeTarget,
         savedChestplateName,

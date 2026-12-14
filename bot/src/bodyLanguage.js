@@ -14,7 +14,7 @@ function randRange(min, max) {
 }
 
 /**
- * 12 组移植自酒狐素材与原案的情景表情动作定义：
+ * 18 组移植自酒狐素材与原案的情景表情动作定义：
  * - 自动联动 Paper /geminicat_emote（头顶 TextDisplay 气泡 + 粒子）与 CPM 3D 骨骼动画
  * - 同时在 Mineflayer 端执行对应头部关键帧与身体节奏
  */
@@ -60,6 +60,9 @@ export function attachBodyLanguage(bot, opts = {}) {
   let performingGesture = false;
   let gestureEpoch = 0;
   let pendingTrigger = null;
+  let offeringFood = false;
+  let deferredEmote = null;
+  let replayAfter = 0;
   let controlsDirty = false;
 
   let lastEyeTrackAt = 0;
@@ -243,9 +246,8 @@ export function attachBodyLanguage(bot, opts = {}) {
     const now = Date.now();
     if (!force && now - lastEmoteCmdAt < 1000) return;
     lastEmoteCmdAt = now;
-    const safeTicks = Number.isFinite(Number(durationTicks))
-      ? Math.max(20, Math.round(Number(durationTicks)))
-      : 55;
+    const closing = emoteId === 'offer_food' && durationTicks === 0;
+    const safeTicks = closing ? 0 : Math.max(20, Math.round(Number(durationTicks) || 55));
     const safeRecipient = String(recipient || '').trim().replace(/[^a-zA-Z0-9_]/g, '');
     const suffix = safeRecipient ? ` ${safeRecipient}` : '';
     try {
@@ -374,6 +376,16 @@ export function attachBodyLanguage(bot, opts = {}) {
     }
   }
 
+  function closeFoodOffer() {
+    if (!offeringFood) return;
+    offeringFood = false;
+    gestureEpoch++;
+    if (pendingTrigger?.eventName === 'offer_food') pendingTrigger = null;
+    dispatchServerEmote('offer_food', 0, { force: true });
+    // 优先显示交付反馈，之后只补播最后一次互动。
+    replayAfter = Date.now() + 3500;
+  }
+
   function trigger(eventName, { force = false, durationTicks, recipient = '' } = {}) {
     if (stopped) return false;
     if (!SUPPORTED_EVENTS.has(eventName)) return false;
@@ -381,6 +393,15 @@ export function attachBodyLanguage(bot, opts = {}) {
     const enabled = isEnabled();
     // offer_food 负责驱动 Paper 端 10 秒右键领取美食窗口，不受日常卖萌肢体语言开关禁用影响
     if (!enabled && !isOfferFood) return false;
+    if (offeringFood && !isOfferFood) {
+      deferredEmote = { eventName, durationTicks };
+      return true;
+    }
+    if (isOfferFood) {
+      offeringFood = true;
+      gestureEpoch++;
+      pendingTrigger = null;
+    }
 
     const customDurationTicks = Number.isFinite(Number(durationTicks))
       ? Math.max(20, Math.round(Number(durationTicks)))
@@ -486,6 +507,13 @@ export function attachBodyLanguage(bot, opts = {}) {
       }
     }
 
+    if (offeringFood || now < replayAfter) return;
+    if (deferredEmote) {
+      const { eventName, durationTicks } = deferredEmote;
+      deferredEmote = null;
+      trigger(eventName, { force: true, durationTicks });
+      return;
+    }
     if (performingGesture || !isStrictlyIdle()) return;
 
     const botPos = bot.entity.position;
@@ -580,6 +608,7 @@ export function attachBodyLanguage(bot, opts = {}) {
 
   function stop() {
     if (stopped) return;
+    closeFoodOffer();
     stopped = true;
     gestureEpoch += 1;
     pendingTrigger = null;
@@ -594,5 +623,6 @@ export function attachBodyLanguage(bot, opts = {}) {
   return {
     stop,
     trigger,
+    closeFoodOffer,
   };
 }

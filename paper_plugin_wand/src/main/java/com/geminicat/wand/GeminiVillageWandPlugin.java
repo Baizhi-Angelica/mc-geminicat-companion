@@ -387,6 +387,20 @@ public final class GeminiVillageWandPlugin extends JavaPlugin implements Listene
         return true;
     }
 
+    // 领取回调、Bot 主动关闭与自然超时可能乱序到达，只结束同一次捧食。
+    private void closeFoodOffer(Player target, OfferFoodState offer) {
+        UUID uid = target.getUniqueId();
+        if (offer == null || !activeOfferFoods.remove(uid, offer)) return;
+        if (!activeEmoteIds.remove(uid, "offer_food")) return;
+        BukkitTask task = activeEmoteTasks.remove(uid);
+        if (task != null) task.cancel();
+        TextDisplay display = activeEmoteDisplays.remove(uid);
+        if (display != null && display.isValid()) display.remove();
+        if (target.isOnline() && (Bukkit.getPluginCommand("cpm") != null || findCpmPlugin() != null)) {
+            Bukkit.dispatchCommand(Bukkit.getConsoleSender(), "cpm animate " + target.getName() + " offer_food 0");
+        }
+    }
+
     private boolean handleGeminiCatEmoteCommand(CommandSender sender, String[] args) {
         if (args.length < 2) {
             return true;
@@ -396,6 +410,15 @@ public final class GeminiVillageWandPlugin extends JavaPlugin implements Listene
             return true;
         }
         String emoteId = args[1].toLowerCase(Locale.ROOT).trim();
+        OfferFoodState pending = activeOfferFoods.get(target.getUniqueId());
+        if ("offer_food".equals(emoteId) && args.length >= 3 && "0".equals(args[2])) {
+            closeFoodOffer(target, pending);
+            return true;
+        }
+        if (pending != null && !"offer_food".equals(emoteId)) {
+            if (System.currentTimeMillis() <= pending.expiresAtMs()) return true;
+            closeFoodOffer(target, pending);
+        }
         int durationTicks = 55;
         String intendedRecipient = "";
         if (args.length >= 3) {
@@ -578,6 +601,11 @@ public final class GeminiVillageWandPlugin extends JavaPlugin implements Listene
             public void run() {
                 step++;
                 if (!target.isOnline() || !display.isValid() || step >= maxSteps) {
+                    if (offerState != null) {
+                        closeFoodOffer(target, offerState);
+                        cancel();
+                        return;
+                    }
                     if (display.isValid()) {
                         display.remove();
                     }
@@ -586,9 +614,6 @@ public final class GeminiVillageWandPlugin extends JavaPlugin implements Listene
                         activeEmoteTasks.remove(uid, taskRef[0]);
                     }
                     activeEmoteIds.remove(uid, emoteId);
-                    if (offerState != null) {
-                        activeOfferFoods.remove(uid, offerState);
-                    }
                     if (hasCpm && target.isOnline()) {
                         try {
                             Bukkit.dispatchCommand(Bukkit.getConsoleSender(), "cpm animate " + target.getName() + " " + emoteId + " 0");
@@ -1034,7 +1059,7 @@ public final class GeminiVillageWandPlugin extends JavaPlugin implements Listene
         final String botName = targetBot.getName();
         OfferFoodState offer = activeOfferFoods.get(botUid);
         if (offer != null && now > offer.expiresAtMs()) {
-            activeOfferFoods.remove(botUid, offer);
+            closeFoodOffer(targetBot, offer);
             offer = null;
         }
         if (offer != null && now <= offer.expiresAtMs() && !player.isSneaking()) {
@@ -1292,18 +1317,7 @@ public final class GeminiVillageWandPlugin extends JavaPlugin implements Listene
                     Player onlineBot = Bukkit.getPlayer(botUid);
 
                     if (finalResult.claimed()) {
-                        activeOfferFoods.remove(botUid, offer);
-                        if ("offer_food".equals(activeEmoteIds.get(botUid))) {
-                            activeEmoteIds.remove(botUid, "offer_food");
-                            BukkitTask prevTask = activeEmoteTasks.remove(botUid);
-                            if (prevTask != null) {
-                                prevTask.cancel();
-                            }
-                            TextDisplay prevDisplay = activeEmoteDisplays.remove(botUid);
-                            if (prevDisplay != null && prevDisplay.isValid()) {
-                                prevDisplay.remove();
-                            }
-                        }
+                        if (onlineBot != null) closeFoodOffer(onlineBot, offer);
                         if (onlineBot != null && onlineBot.isOnline()) {
                             Location botLoc = onlineBot.getLocation();
                             onlineBot.getWorld().spawnParticle(Particle.HEART, botLoc.clone().add(0.0, 2.0, 0.0), 8, 0.4, 0.25, 0.4, 0.02);
@@ -1343,7 +1357,7 @@ public final class GeminiVillageWandPlugin extends JavaPlugin implements Listene
                         if (System.currentTimeMillis() <= offer.expiresAtMs()) {
                             offer.claimed().set(false);
                         } else {
-                            activeOfferFoods.remove(botUid, offer);
+                            if (onlineBot != null) closeFoodOffer(onlineBot, offer);
                         }
                         if (onlinePlayer != null && onlinePlayer.isOnline()) {
                             onlinePlayer.playSound(onlinePlayer.getLocation(), Sound.ENTITY_VILLAGER_NO, 0.7f, 0.9f);
@@ -1354,7 +1368,7 @@ public final class GeminiVillageWandPlugin extends JavaPlugin implements Listene
                     }
 
                     // 窗口已过期、已被领取或 Bot 端无待领取食物：清理本地状态并提示
-                    activeOfferFoods.remove(botUid, offer);
+                    if (onlineBot != null) closeFoodOffer(onlineBot, offer);
                     if (onlinePlayer != null && onlinePlayer.isOnline()) {
                         onlinePlayer.playSound(onlinePlayer.getLocation(), Sound.ENTITY_VILLAGER_NO, 0.6f, 1.0f);
                         onlinePlayer.sendActionBar("§e⌛ 食物领取窗口已结束或已被领走~");
@@ -2450,8 +2464,9 @@ public final class GeminiVillageWandPlugin extends JavaPlugin implements Listene
                 if (bp.groundLevel < -1) {
                     lore.add("§7含地下室结构 §8(ground_level=" + bp.groundLevel + ")");
                 }
-                if (bp.shopSummary != null && !bp.shopSummary.isBlank()) {
-                    lore.add("§6✦ 屋箱定时补货: §f" + bp.shopSummary);
+                String rate = getShopRateDescription(bp.id);
+                if (!rate.isBlank()) {
+                    lore.add("§6✦ 屋箱定时补货: §f" + rate);
                 }
                 lore.add(isSelected ? "§a▶ 当前已选中" : "§7点击选择此蓝图");
                 meta.setLore(lore);
@@ -2839,12 +2854,12 @@ public final class GeminiVillageWandPlugin extends JavaPlugin implements Listene
                 new BlueprintSummary("norman_watchtower", "诺曼瞭望哨塔", "norman", "TORCH", 9, 14, 9, 3, 3, -1, "extra", "", ""),
                 new BlueprintSummary("norman_fountain", "诺曼广场喷泉", "norman", "WATER_BUCKET", 7, 4, 7, 3, 0, -1, "extra", "", ""),
                 new BlueprintSummary("norman_farm", "诺曼农庄小屋", "norman", "WHEAT", 14, 8, 19, 3, 1, -1, "houses", "farm", "食物类 6-10个/小时 (面包/烤马铃薯/胡萝卜)"),
-                new BlueprintSummary("japanese_peasant", "和风农家町屋", "japanese", "BAMBOO", 12, 8, 11, 5, 0, -1, "houses", "", ""),
-                new BlueprintSummary("japanese_lookout", "和风木造望楼", "japanese", "LANTERN", 17, 9, 13, 3, 0, -1, "houses", "", ""),
-                new BlueprintSummary("byzantine_architect", "拜占庭建筑师邸宅", "byzantines", "BRICKS", 11, 11, 10, 5, 2, -1, "houses", "", ""),
+                new BlueprintSummary("japanese_peasant", "和风农家町屋", "japanese", "BAMBOO", 12, 8, 11, 5, 0, -1, "houses", "peasant", getShopRateDescription("japanese_peasant")),
+                new BlueprintSummary("japanese_lookout", "和风木造望楼", "japanese", "LANTERN", 17, 9, 13, 3, 0, -1, "houses", "lookout", getShopRateDescription("japanese_lookout")),
+                new BlueprintSummary("byzantine_architect", "拜占庭建筑师邸宅", "byzantines", "BRICKS", 11, 11, 10, 5, 2, -1, "houses", "architect", getShopRateDescription("byzantine_architect")),
                 new BlueprintSummary("mayan_house", "玛雅石雕民居", "mayan", "MOSSY_STONE_BRICKS", 8, 6, 11, 3, 2, -1, "houses", "", ""),
-                new BlueprintSummary("byzantine_taverna", "拜占庭马赛克酒馆", "byzantines", "CHEST", 19, 9, 22, 5, 3, -1, "houses", "", ""),
-                new BlueprintSummary("indian_sculptor", "拉杰普特雕花白砖工坊", "indian", "CHISELED_SANDSTONE", 10, 8, 10, 2, 2, -1, "houses", "", ""),
+                new BlueprintSummary("byzantine_taverna", "拜占庭马赛克酒馆", "byzantines", "CHEST", 19, 9, 22, 5, 3, -1, "houses", "taverna", getShopRateDescription("byzantine_taverna")),
+                new BlueprintSummary("indian_sculptor", "拉杰普特雕花白砖工坊", "indian", "CHISELED_SANDSTONE", 10, 8, 10, 2, 2, -1, "houses", "sculptor", getShopRateDescription("indian_sculptor")),
                 new BlueprintSummary("norman_small_house", "诺曼温馨小宅", "norman", "OAK_DOOR", 5, 8, 9, 1, 2, -1, "residential", "", ""),
                 new BlueprintSummary("norman_large_house", "诺曼市民大房子", "norman", "DARK_OAK_DOOR", 10, 15, 12, 1, 2, -7, "residential", "", ""),
                 new BlueprintSummary("norman_estate", "诺曼贵族大庄园", "norman", "GOLD_BLOCK", 18, 25, 18, 1, 1, -11, "residential", "", ""),
@@ -4010,15 +4025,14 @@ public final class GeminiVillageWandPlugin extends JavaPlugin implements Listene
             return true;
         }
         if (args.length == 0 || "list".equalsIgnoreCase(args[0]) || "status".equalsIgnoreCase(args[0])) {
+            long available = cachedCatalog.stream().map(BlueprintSummary::id).distinct()
+                    .filter(GeminiVillageWandPlugin::hasShopProfile).count();
             sender.sendMessage("§6[MillShop] §f已登记多文化商铺/工坊建筑: §a" + shopBuildings.size()
-                    + " §7(支持 " + SHOP_PROFILES.size() + " 种多文化商铺蓝图，按配置周期自动向屋内箱子补货)");
+                    + " §7(当前目录有 " + available + " 种商铺蓝图，按配置周期自动向屋内箱子补货)");
             long now = System.currentTimeMillis();
             for (ShopBuildingRecord rec : shopBuildings.values()) {
                 ShopProfile profile = getShopProfile(rec.blueprintId());
-                BlueprintSummary bp = findBlueprint(rec.blueprintId());
-                String rateDesc = (bp != null && bp.id().equals(rec.blueprintId()) && !bp.shopSummary().isBlank())
-                        ? bp.shopSummary()
-                        : getShopRateDescription(rec.blueprintId());
+                String rateDesc = getShopRateDescription(rec.blueprintId());
                 String cultureLabel = profile != null ? profile.culture() : "unsupported";
                 long intervalMs = profile != null ? profile.restockIntervalMs() : SHOP_RESTOCK_INTERVAL_MS;
                 String nextStr;
