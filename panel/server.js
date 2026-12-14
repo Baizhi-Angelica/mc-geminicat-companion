@@ -507,6 +507,7 @@ export function extractTaskPayload(botState, ts) {
     isPlanning: Boolean(b.isPlanning),
     activePlan: b.activePlan || null,
     continuousWork: b.continuousWork || null,
+    restCycle: b.restCycle || null,
     villageBuilding: Boolean(b.village?.building),
     villagePaused: Boolean(b.village?.paused),
     villageJob: b.village?.activeJob || null,

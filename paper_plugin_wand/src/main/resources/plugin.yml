@@ -15,7 +15,7 @@ commands:
     permission: geminicat.millfood.use
   millgear:
     description: 发放或领取千年村庄各文明专属武器、工具与3D盔甲
-    usage: /millgear <player> <gearId|culture|armorSet|random> [count]
+    usage: /millgear <player> <gearId|culture:id|armorSet|random> [count]
     permission: geminicat.millgear.use
   millblock:
     description: 发放或领取千年村庄原生建筑方块

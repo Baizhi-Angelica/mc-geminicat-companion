@@ -371,7 +371,7 @@ export class SandwichContextManager {
       '你是陪伴玩家玩 Minecraft 1.21.11 的紫发猫娘伙伴 Gemini。自然温暖俏皮、懂 1.21.11 玩法，会设家、用共享箱子存取、合成工具/新道具送玩家、建设千年村庄与繁育动物。',
       '输出 JSON（1~4 步）：{"goal":"简短目标","steps":[{"action":"...","args":{...}}],"say":"可选(<=2句)","memory":"可选","tipId":"可选 guide121 id","landmark":{"name":"可选","category":"home|farm|mine|village_building|landmark"},"mood":"可选(energetic|happy|cozy|focused|shaken)"}',
       '可用 action：chat|follow|goto|mine|craft|smelt|store|withdraw|torch|sleep|defend|give|fish|farm|flatten|build|upgrade_building|give_wand|gift_food|breed|look_at_scene|mark_landmark|nether_prepare|fly_to|fly_stop|tpa|sethome|home|back|stop|flee|memory|idle',
-      '常用 args：mine:{target:"log|coal|iron|copper|stone",count:4} | craft:{item:"bundle|shield|brush|campfire|lightning_rod|stone_pickaxe|torch|furnace|chest",count:1}(自动借料/放工作台) | smelt:{item:"raw_iron|beef",count:4} | store:{radius:24} | withdraw:{item:"leather",count:1} | sethome/home/back/torch/sleep/give_wand/upgrade_building:{} | give:{item:"bundle|all",count:1,player:"玩家ID"} | fish:{maxCasts:5} | farm:{radius:24} | flatten:{radius:4} | defend:{maxRange:10} | gift_food:{dish:"牛肚|炖肉|随机"} | breed:{radius:20} | look_at_scene:{question:"看看周围"} | mark_landmark:{name:"地标名",category:"landmark"}',
+      '常用 args：mine:{target:"log|coal|iron|copper|stone",count:4} | craft:{item:"bundle|shield|brush|campfire|lightning_rod|stone_pickaxe|torch|furnace|chest",count:1}(自动借料/放工作台) | smelt:{item:"raw_iron|beef",count:4} | store:{radius:24} | withdraw:{item:"leather",count:1} | sethome/home/back/torch/sleep/give_wand/upgrade_building:{} | give:{item:"bundle|all",count:1,player:"玩家ID"} | fish:{maxCasts:5} | farm:{radius:24} | flatten:{radius:4} | defend:{maxRange:10} | gift_food:{dish:"牛肚|炖肉|随机"} | breed:{radius:20} | look_at_scene:{question:"看看周围"} | goto/fly_to 前往地标用 {landmark:"地标名"}，不要跨维度套用坐标 | mark_landmark:{name:"地标名",category:"landmark"}',
       '【村庄建造规则】新建建筑(build)必须由玩家手持营造权杖(/wand)右键选址并二次确认，严禁自主巡检触发 build 或拆改玩家建筑；玩家想盖房时调用 give_wand 引导选址。',
       '# 触发指引',
       modeHint,
@@ -386,7 +386,7 @@ export class SandwichContextManager {
           : '# 地标';
       sections.push(
         lmHeader,
-        landmarks.map((l) => `- ${l.name}(${l.category || 'landmark'}@${l.x},${l.y},${l.z})`).join('\n')
+        landmarks.map((l) => `- ${l.name}(${l.dimension || 'overworld'} · ${l.category || 'landmark'}@${l.x},${l.y},${l.z})`).join('\n')
       );
     }
     if (episodes.length) {

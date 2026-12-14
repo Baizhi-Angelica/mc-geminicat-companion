@@ -2,9 +2,10 @@
  * 千年村庄特色美食与饮品投喂模块（bot/src/millenaireFoods.js）
  * - 加载 bot/blueprints/millenaire_foods_registry.json（20 道各文化传统料理与饮品）
  * - 支持关键词/文化匹配与招牌菜加权随机挑选
- * - 通过 /millfood 发给 Bot 后亲手装备、走到主人身边、对视丢出并附带温馨猫娘台词与记忆记录
+ * - 通过 /millfood 发给 Bot 后亲手装备、走到收件人身边、对视丢出并附带温馨猫娘台词与记忆记录
  * - 支持定时暖心投喂（低血量/黄昏雨天晚餐/日常惊喜）与新建筑落成庆贺（乔迁菜）
  */
+import { extractMillItemTag } from './millenaireItemTag.js';
 import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -396,51 +397,8 @@ export function matchFoodByQuery(query = '', culture = '') {
   return pickWeightedRandomFood(catalog);
 }
 
-function extractNbtStringField(obj, keys, depth = 0) {
-  if (!obj || typeof obj !== 'object' || depth > 6) return null;
-  if (obj.type === 'compound' && obj.value && typeof obj.value === 'object') {
-    return extractNbtStringField(obj.value, keys, depth + 1);
-  }
-  for (const key of keys) {
-    if (Object.prototype.hasOwnProperty.call(obj, key)) {
-      const value = typeof obj[key] === 'string' ? obj[key] : obj[key]?.value;
-      if (typeof value === 'string' && value.trim()) return { key, id: value.trim() };
-    }
-  }
-  for (const [k, v] of Object.entries(obj)) {
-    if (k === 'PublicBukkitValues' || k === 'data' || k === 'value' || k === 'custom_data' || k === 'minecraft:custom_data' || k === 'tag') {
-      const nested = extractNbtStringField(v, keys, depth + 1);
-      if (nested) return nested;
-    }
-  }
-  return null;
-}
-
 function extractMillFoodTag(item) {
-  if (!item || typeof item !== 'object') return null;
-  const keys = ['geminicat:mill_food', 'mill_food_id', 'millFoodId'];
-  if (item.componentMap instanceof Map) {
-    const custom = item.componentMap.get('custom_data') ?? item.componentMap.get('minecraft:custom_data');
-    const found = extractNbtStringField(custom, keys);
-    if (found) return found;
-  }
-  if (Array.isArray(item.components)) {
-    for (const comp of item.components) {
-      if (comp?.type === 'custom_data' || comp?.type === 'minecraft:custom_data') {
-        const found = extractNbtStringField(comp.data ?? comp, keys);
-        if (found) return found;
-      }
-    }
-  }
-  if (item.custom_data) {
-    const found = extractNbtStringField(item.custom_data, keys);
-    if (found) return found;
-  }
-  if (item.nbt) {
-    const found = extractNbtStringField(item.nbt, keys);
-    if (found) return found;
-  }
-  return null;
+  return extractMillItemTag(item, ['geminicat:mill_food', 'mill_food_id', 'millFoodId']);
 }
 
 function extractMillFoodId(item) {
@@ -598,11 +556,13 @@ export async function giftMillenaireFood(
     culture = '',
     reason = 'cozy',
     buildingName = '',
-    ownerName = '',
+    ownerName = '', // 兼容旧调用方
+    recipient = ownerName,
     say,
     bodyLanguage,
     structuredMemory,
     waitAfterGiftMs = 5000,
+    direct = false,
     offerDurationMs = 10000,
     deliveryTimeoutMs = 2500,
     signal,
@@ -618,14 +578,14 @@ export async function giftMillenaireFood(
     return { ok: false, confirmed: false, reason: 'no_food_catalog' };
   }
 
-  const owner = resolveOwnerTarget(bot, ownerName);
+  const owner = resolveOwnerTarget(bot, recipient);
   if (!owner.name || !owner.online) {
     return {
       ok: false,
       confirmed: false,
       commandSubmitted: false,
       reason: 'recipient_offline',
-      recipient: owner.name || String(ownerName || '').trim(),
+      recipient: owner.name || String(recipient || '').trim(),
       error: owner.name ? `收件人 ${owner.name} 当前不在线` : '没有在线的收件人',
       food,
     };
@@ -683,7 +643,7 @@ export async function giftMillenaireFood(
     }
     return result;
   };
-  if (bot.inventory?.emptySlotCount?.() < (food.maxUses > 1 ? count : 1)) return directFallback();
+  if (direct || bot.inventory?.emptySlotCount?.() < (food.maxUses > 1 ? count : 1)) return directFallback();
   const preInventory = snapshotInventory(bot);
   let selfRejection = null;
   const onSelfMsg = (raw) => {
@@ -835,7 +795,7 @@ export async function giftMillenaireFood(
       }
     }
 
-    // 抛丢前再次确认主人在 6 格内，绝不往空地抛丢
+    // 抛丢前再次确认收件人在 6 格内，绝不往空地抛丢
     if (getOwnerDist() > 6) {
       const remoteRes = await deliverDirectWithConfirmation(owner.name, 'remote_fallback', received);
       if (!remoteRes.ok) {
@@ -890,7 +850,7 @@ export async function giftMillenaireFood(
         const remainingMs = offerDeadline - Date.now();
         if (remainingMs <= 0) break;
 
-        // 持续轻轻面向主人，保证双手捧食正面朝向玩家
+        // 持续轻轻面向收件人，保证双手捧食正面朝向玩家
         const curOwner = getOwnerEntityFresh();
         if (curOwner?.position) {
           const curEyeTarget = curOwner.position.offset(0, (curOwner.height || 1.8) * 0.85, 0);
@@ -1098,12 +1058,16 @@ export function attachFoodGifter(
     }
   }
 
-  async function giftNow({ query = '', culture = '', reason = 'manual', buildingName = '', signal } = {}) {
+  async function giftNow({ recipient = '', direct = false, query = '', culture = '', reason = 'manual', buildingName = '', signal } = {}) {
     if (!isBotOnline()) {
       return { ok: false, reason: 'stopped' };
     }
-    if (giftingInProgress) {
-      return { ok: false, reason: 'already_gifting' };
+    if (direct || giftingInProgress) {
+      // 两人同时点单时，第二份直接入包，保留第一份的捧食窗口。
+      return giftMillenaireFood(bot, {
+        query, culture, reason, buildingName, recipient: recipient || getOwnerName?.(),
+        direct: true, say, structuredMemory, signal,
+      });
     }
     giftingInProgress = true;
     const controller = new AbortController();
@@ -1115,13 +1079,12 @@ export function attachFoodGifter(
       signal?.addEventListener?.('abort', onExternalAbort, { once: true });
     }
     try {
-      const ownerName = getOwnerName?.() || '';
       const res = await giftMillenaireFood(bot, {
         query,
         culture,
         reason,
         buildingName,
-        ownerName,
+        recipient: recipient || getOwnerName?.(),
         say,
         bodyLanguage,
         structuredMemory,
@@ -1145,12 +1108,12 @@ export function attachFoodGifter(
     }
   }
 
-  async function triggerHousewarmingGift(culture = '', buildingName = '') {
+  async function triggerHousewarmingGift(culture = '', buildingName = '', initiator = '') {
     if (!isBotOnline()) return { ok: false, reason: 'stopped' };
     if (isEnabled && !isEnabled()) return { ok: false, reason: 'disabled' };
-    const ownerName = getOwnerName?.() || '';
-    if (!ownerName) return { ok: false, reason: 'owner_offline' };
-    return await giftNow({ culture, reason: 'housewarming', buildingName });
+    const recipient = initiator && resolveOwnerTarget(bot, initiator).online ? initiator : getOwnerName?.();
+    if (!recipient) return { ok: false, reason: 'owner_offline' };
+    return giftNow({ recipient, culture, reason: 'housewarming', buildingName, direct: Boolean(isBusy?.()) });
   }
 
   async function maybeTriggerOccasionalGift() {
@@ -1197,6 +1160,7 @@ export function attachFoodGifter(
 
   return {
     giftNow,
+    isGifting: () => giftingInProgress,
     triggerHousewarmingGift,
     maybeTriggerOccasionalGift,
     stop,

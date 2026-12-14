@@ -384,6 +384,18 @@ export class StructuredMemoryManager {
     return entry;
   }
 
+  findLandmark(query, dimension) {
+    const name = String(query || '').trim().toLowerCase();
+    if (!name) return null;
+    const current = normalizeDim(dimension);
+    const matches = this.getLandmarks().filter(lm => lm.name?.toLowerCase().includes(name));
+    const local = matches.filter(lm => normalizeDim(lm.dimension) === current);
+    const candidates = local.length ? local : matches;
+    const landmark = candidates.find(lm => lm.name.toLowerCase() === name) || candidates[0];
+    if (!landmark) return null;
+    return { ...landmark, dimension: normalizeDim(landmark.dimension), crossDimension: !local.length };
+  }
+
   getLandmarks() {
     return [...this.data.landmarks];
   }

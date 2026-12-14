@@ -4831,7 +4831,7 @@ public final class GeminiVillageWandPlugin extends JavaPlugin implements Listene
             return true;
         }
         if (args.length < 2) {
-            sender.sendMessage("§6[MillGear] §cFAILED: invalid_usage | 用法: /millgear <player> <gearId|zhName|armorSet|culture|random> [count]");
+            sender.sendMessage("§6[MillGear] §cFAILED: invalid_usage | 用法: /millgear <player> <gearId|zhName|armorSet|culture:id|random> [count]");
             return true;
         }
         Player target = findOnlinePlayerStrict(args[0]);
@@ -4890,12 +4890,24 @@ public final class GeminiVillageWandPlugin extends JavaPlugin implements Listene
                             + exactByZh.size() + " 项 (" + preview + ")，请指定精确 ID。");
                     return true;
                 } else {
-                    // 3. 精确匹配 3D 盔甲套装 (equipmentAsset) 或文明 (culture)
-                    for (MillGearDef g : millGear) {
-                        boolean matchSet = g.equipmentAsset != null && !g.equipmentAsset.isEmpty() && g.equipmentAsset.equalsIgnoreCase(gearArg);
-                        boolean matchCulture = g.culture != null && !g.culture.isEmpty() && g.culture.equalsIgnoreCase(gearArg);
-                        if (matchSet || matchCulture) {
-                            matched.add(g);
+                    // 同名时裸 ID 指盔甲四件套，文明合集显式使用 culture:<id>。
+                    boolean collection = gearArg.startsWith("culture:");
+                    String cultureId = collection ? gearArg.substring("culture:".length()) : gearArg;
+                    if (!collection) {
+                        for (MillGearDef g : millGear) {
+                            if (gearArg.equalsIgnoreCase(g.equipmentAsset)) matched.add(g);
+                        }
+                    }
+                    if (!matched.isEmpty()) {
+                        Set<String> slots = new HashSet<>();
+                        for (MillGearDef g : matched) slots.add(g.slot);
+                        if (matched.size() != 4 || !slots.equals(Set.of("HEAD", "CHEST", "LEGS", "FEET"))) {
+                            sender.sendMessage("§6[MillGear] §cFAILED: invalid_armor_set | 套装部位不完整。");
+                            return true;
+                        }
+                    } else if (!cultureId.isBlank()) {
+                        for (MillGearDef g : millGear) {
+                            if (cultureId.equalsIgnoreCase(g.culture)) matched.add(g);
                         }
                     }
                     if (!matched.isEmpty()) {

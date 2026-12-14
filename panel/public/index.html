@@ -219,6 +219,10 @@
   }
   .quick-grid .btn { justify-content: center; padding: 6px 4px; font-size: 11.5px; }
 
+  .emote-grid { grid-template-columns: repeat(4, minmax(0, 1fr)); }
+  .emote-more summary { margin-top: 8px; cursor: pointer; font-size: 12px; color: var(--muted); }
+  .stage-badge { max-width: calc(100% - 120px); font-variant-numeric: tabular-nums; }
+
   /* Tabs */
   .tabs { display: flex; gap: 8px; margin-bottom: 14px; flex-wrap: wrap; }
   .tab {
@@ -526,6 +530,31 @@
       <button class="btn sm" onclick="quickCmd('go_home')">🚪 回基地</button>
       <button class="btn sm" onclick="quickCmd('stop_action')">✋ 原地停下</button>
     </div>
+    <div class="quick-grid emote-grid" aria-label="表情互动">
+      <button class="btn sm" data-emote="request_hug" onclick="quickCmd('emote_request_hug')">抱抱</button>
+      <button class="btn sm" data-emote="request_pet" onclick="quickCmd('emote_request_pet')">摸摸</button>
+      <button class="btn sm" data-emote="peek" onclick="quickCmd('emote_peek')">探头</button>
+      <button class="btn sm" data-emote="complain" onclick="quickCmd('emote_complain')">哼唧</button>
+    </div>
+    <details class="emote-more">
+      <summary>更多表情 · 共 18 套</summary>
+      <div class="quick-grid emote-grid">
+        <button class="btn sm" data-emote="happy" onclick="quickCmd('emote_happy')">笑一笑</button>
+        <button class="btn sm" data-emote="beg" onclick="quickCmd('emote_beg')">撒娇</button>
+        <button class="btn sm" data-emote="shy" onclick="quickCmd('emote_shy')">害羞</button>
+        <button class="btn sm" data-emote="starry" onclick="quickCmd('emote_starry')">星星眼</button>
+        <button class="btn sm" data-emote="sing" onclick="quickCmd('emote_sing')">哼歌</button>
+        <button class="btn sm" data-emote="question" onclick="quickCmd('emote_question')">歪头</button>
+        <button class="btn sm" data-emote="cry" onclick="quickCmd('emote_cry')">哭哭</button>
+        <button class="btn sm" data-emote="angry" onclick="quickCmd('emote_angry')">气鼓鼓</button>
+        <button class="btn sm" data-emote="offer" onclick="quickCmd('emote_offer')">递东西</button>
+        <button class="btn sm" data-emote="clean_ears" onclick="quickCmd('emote_clean_ears')">洗耳朵</button>
+        <button class="btn sm" data-emote="illness" onclick="quickCmd('emote_illness')">晕乎乎</button>
+        <button class="btn sm" data-emote="sleepy" onclick="quickCmd('emote_sleepy')">打瞌睡</button>
+        <button class="btn sm" data-emote="fed_happy" onclick="quickCmd('emote_fed_happy')">吃饱啦</button>
+        <button class="btn sm" data-emote="offer_food" onclick="quickCmd('gift_food')">捧食点餐</button>
+      </div>
+    </details>
   </section>
 
   <!-- Right Column: Tabbed Modules -->
@@ -1003,7 +1032,7 @@
 
 <script>
 const FEATURE_META = [
-  { key: 'autoTpOnJoin', title: '上线自动 TP 汇合', desc: '你一进服，2.5 秒后自动 /tpa 飞到你身边打招呼，并汇报离线期间干的活。' },
+  { key: 'autoTpOnJoin', title: '上线自动 TP 汇合', desc: '上线时打招呼并汇报进度，空闲且相距超过 18 格才发起 /tpa。' },
   { key: 'offlineBaseChores', title: '暂离离线留守看家', desc: '刚开服未进过游戏时暂停；进过服再下线后，她回基地继续帮你干杂活囤资源。' },
   { key: 'sharedChestEnabled', title: '共享箱子双向存取', desc: '自动发现你放的箱子/木桶，采完往里存，合成工具或 1.21 道具缺料时也会自己去借。' },
   { key: 'autoSethome', title: '自动 /sethome 认家', desc: '看到你摆好床或箱子+工作台后自动设家，你下矿没带她时她自己在家打理。' },
@@ -1073,6 +1102,8 @@ const ACTION_LABELS = {
 let activeBannerKey = null;
 
 function getActionLabel(actionKey) {
+  if (actionKey?.startsWith('quick_cmd:emote_')) return '表情互动';
+  if (actionKey === 'quick_cmd:gift_food') return '捧食点餐';
   return ACTION_LABELS[actionKey] || actionKey || '面板操作';
 }
 
@@ -1354,6 +1385,24 @@ function startIdleAnimation() {
 }
 
 /* ===== Data Polling & Rendering ===== */
+function restLabel(restCycle, elapsedSec = 0) {
+  if (restCycle?.phase === 'reconnecting') return '猫猫睡醒啦 · 正在上线';
+  if (restCycle?.phase !== 'resting') return '';
+  const left = Math.max(0, Math.ceil(Number(restCycle.remainingRestSec) || 0) - elapsedSec);
+  const mm = String(Math.floor(left / 60)).padStart(2, '0');
+  const ss = String(left % 60).padStart(2, '0');
+  return `猫猫午睡中 · ${mm}:${ss} 后回来`;
+}
+
+// SSE 在状态变化时校准秒数，两次推送之间由本地时钟补齐。
+let restSampleAt = 0;
+setInterval(() => {
+  const rest = latestData?.botState?.restCycle;
+  if (rest?.phase !== 'resting') return;
+  const elapsed = Math.max(0, Math.floor((Date.now() - restSampleAt) / 1000));
+  document.getElementById('stage-activity').textContent = restLabel(rest, elapsed);
+}, 1000);
+
 function renderDashboard(data) {
   latestData = data;
   const { services, botState: b, config, logs } = data;
@@ -1376,8 +1425,14 @@ function renderDashboard(data) {
     }
   }
 
-  document.getElementById('badge-mode').textContent = MODE_LABELS[b.companionMode] || b.companionMode;
-  document.getElementById('stage-activity').textContent = b.isPlanning
+  const resting = restLabel(b.restCycle);
+  if (resting) restSampleAt = data.ts || Date.now();
+  document.getElementById('badge-mode').textContent = resting
+    ? (b.restCycle.phase === 'resting' ? '午睡中' : '正在上线')
+    : MODE_LABELS[b.companionMode] || b.companionMode || '未上线';
+  document.getElementById('stage-activity').textContent = resting || (b.continuousWork
+    ? (b.continuousWork.returning ? '回家整理中' : '正在' + b.continuousWork.name)
+    : b.isPlanning
     ? '🧠 思考规划中...'
     : b.activePlan
       ? `🔨 ${b.activePlan.goal}`
@@ -1387,7 +1442,7 @@ function renderDashboard(data) {
           ? '⚔️ 护卫模式'
           : b.connected
             ? '✨ 在线待命'
-            : '⚪ 未上线';
+            : '⚪ 未上线');
 
   const hp = b.vitals?.hp ?? 20;
   const food = b.vitals?.food ?? 20;
@@ -1415,7 +1470,7 @@ function renderDashboard(data) {
     planBadge.className = 'badge ok';
     planBadge.textContent = work.returning ? '回家整理中' : '执行中';
     planGoal.textContent = work.name + ' · ' + work.currentCount + '/' + work.targetStack;
-    planSteps.textContent = '随时说「停下」或「回家」即可中断';
+    planSteps.textContent = (work.mode === 'mine' ? `矿物 ${work.oreCount ?? 0} · 石材 ${work.stoneCount ?? 0}  |  ` : '') + '随时说「停下」或「回家」即可中断';
   } else if (b.activePlan) {
     planBadge.className = 'badge ok';
     planBadge.textContent = `执行中 ${b.activePlan.currentIndex + 1}/${b.activePlan.steps.length}`;
@@ -1750,7 +1805,7 @@ function renderVillageVoiceMemory(data, b, config) {
   const landmarks = sm.landmarks || [];
   document.getElementById('mem-landmarks-list').innerHTML = landmarks.length
     ? landmarks.slice().reverse().map((lm) =>
-        `<div>📍 <b>${escapeHtml(lm.name)}</b> (${lm.x}, ${lm.y}, ${lm.z}) <span style="color:var(--muted)">[${escapeHtml(lm.category || 'landmark')}]</span></div>`
+        `<div>📍 <b>${escapeHtml(lm.name)}</b> ${escapeHtml(({ overworld: '主世界', the_nether: '下界', the_end: '末地' })[lm.dimension] || lm.dimension || '主世界')} (${lm.x}, ${lm.y}, ${lm.z}) <span style="color:var(--muted)">[${escapeHtml(lm.category || 'landmark')}]</span></div>`
       ).join('')
     : '<div style="color:var(--muted)">暂无永久地标（可说「记住这里叫…」保存）</div>';
 
@@ -2359,6 +2414,7 @@ function connectSse() {
         isPlanning: Boolean(task.isPlanning),
         activePlan: task.activePlan ?? null,
         continuousWork: task.continuousWork ?? null,
+        restCycle: task.restCycle ?? null,
         recentOutcomes: Array.isArray(task.recentOutcomes) ? task.recentOutcomes : latestData.botState.recentOutcomes,
         village: {
           ...(latestData.botState.village || {}),

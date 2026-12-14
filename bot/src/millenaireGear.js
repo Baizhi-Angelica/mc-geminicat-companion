@@ -5,7 +5,10 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { equipBestArmor, equipBestWeapon, sleepWithAbort } from './macros.js';
+import { sleepWithAbort } from './macros.js';
+import { isInNether } from './netherSurvival.js';
+import { isEntityGliding } from './elytraFlight.js';
+import { extractMillItemTag } from './millenaireItemTag.js';
 import { ensureCommandFeedbackDisabled } from './opKitManager.js';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
@@ -166,7 +169,7 @@ function formatCandidate(entry) {
   }
   if (entry.kind === 'culture_set') {
     return {
-      arg: entry.id,
+      arg: 'culture:' + entry.id,
       label: CULTURE_LABELS[entry.id] || `${entry.id} 文明全套装备`,
       isSet: true,
       matchKind: 'culture_set',
@@ -210,8 +213,8 @@ function buildAmbiguousResult(query, candidates) {
  * - { ok: false, status: 'not_found', arg: null, query, message }
  */
 export function resolveGearQuery(query = '') {
-  const { items, equipmentSets, itemsById, setsById, cultures } = loadGearRegistry();
-  const q = String(query || '').trim();
+  const { items, itemsById, setsById, cultures } = loadGearRegistry();
+  const q = String(query || '').trim().replace(/(?:文明)?合集$/, '文明');
   const qLower = q.toLowerCase();
   const qCompact = qLower.replace(/[\s_-]+/g, '');
 
@@ -285,15 +288,12 @@ export function resolveGearQuery(query = '') {
   }
 
   // 4. 精确匹配文明 ID（如 byzantines / japanese / mayan / inuit / norman / seljuk）
-  if (cultures.includes(qLower)) {
+  const culture = qLower.replace(/^culture:/, '');
+  if (cultures.includes(culture)) {
     return {
-      ok: true,
-      status: 'matched',
-      arg: qLower,
-      label: CULTURE_LABELS[qLower] || `${qLower} 文明全套装备`,
-      isSet: true,
-      matchKind: 'culture_set',
-      culture: qLower,
+      ok: true, status: 'matched', arg: 'culture:' + culture,
+      label: CULTURE_LABELS[culture] || `${culture} 文明全套装备`,
+      isSet: true, matchKind: 'culture_set', culture,
     };
   }
 
@@ -313,7 +313,7 @@ export function resolveGearQuery(query = '') {
       return {
         ok: true,
         status: 'matched',
-        arg: rule.culture,
+        arg: 'culture:' + rule.culture,
         label: CULTURE_LABELS[rule.culture] || `${rule.culture} 文明全套装备`,
         isSet: true,
         matchKind: 'culture_set',
@@ -622,6 +622,45 @@ export async function executeMillGearCommand(
   });
 }
 
+const ARMOR_DESTINATIONS = {
+  HEAD: ['head', 5], CHEST: ['torso', 6], LEGS: ['legs', 7], FEET: ['feet', 8],
+};
+
+function gearId(item) {
+  return extractMillItemTag(item, ['geminicat:mill_gear'])?.id;
+}
+
+export async function equipRequestedGear(bot, resolved, { signal, isFlying } = {}) {
+  const pieces = resolved.matchKind === 'armor_set'
+    ? getGearCatalog().filter(item => item.equipmentAsset === resolved.arg)
+    : [resolved.item];
+  const protectedSlots = [];
+  const requested = [];
+  for (const piece of pieces) {
+    checkAborted(signal);
+    const [dest, slot] = ARMOR_DESTINATIONS[piece.slot] || ['hand', null];
+    const worn = () => slot == null ? bot.heldItem : bot.inventory.slots[slot];
+    const matches = () => gearId(worn()) === piece.id;
+    requested.push({ id: piece.id, matches });
+    if (matches()) continue;
+    if (slot && isInNether(bot) && worn()?.name?.startsWith('golden_')) {
+      protectedSlots.push('下界金装');
+      continue;
+    }
+    if (dest === 'torso' && worn()?.name === 'elytra' &&
+        (isFlying?.() || isEntityGliding(bot) || bot.entity?.onGround === false)) {
+      protectedSlots.push('飞行鞘翅');
+      continue;
+    }
+    const candidate = bot.inventory.items().find(item => gearId(item) === piece.id);
+    if (candidate) await bot.equip(candidate, dest).catch(() => {}); // 以最终槽位为准
+  }
+  const missing = requested.filter(req => !req.matches()).map(req => req.id);
+  const total = resolved.matchKind === 'armor_set' ? 4 : 1;
+  const equipped = requested.length - missing.length;
+  return { complete: equipped === total, equipped, total, missing, protectedSlots: [...new Set(protectedSlots)] };
+}
+
 function checkAborted(signal) {
   if (signal?.aborted) {
     const err = new Error('Gear gift aborted');
@@ -638,6 +677,7 @@ export async function giftMillenaireGear(
   {
     query = '',
     targetName = '',
+    isFlying,
     forBot = false,
     count = 1,
     timeoutMs = 2500,
@@ -724,24 +764,29 @@ export async function giftMillenaireGear(
     };
   }
 
-  const message = execRes.dropped
+  let outfit = null;
+  let message = execRes.dropped
     ? '「' + resolved.label + '」发到 ' + recipient + ' 啦，背包放不下的装备掉在脚边了，记得捡起来喵~'
     : '「' + resolved.label + '」已放入 ' + recipient + ' 的背包';
   if (execRes.dropped) {
     bodyLanguage?.trigger?.('offer');
     say?.(message);
-  } else if (forBot) {
+  } else if (forBot && resolved.matchKind !== 'culture_set') {
     await sleepWithAbort(300, signal);
-    checkAborted(signal);
-    await equipBestArmor(bot).catch(() => {});
-    await equipBestWeapon(bot).catch(() => {});
-    bodyLanguage?.trigger?.('celebrate');
-    say?.(`噔噔~ 猫猫换上千年村庄「${resolved.label}」啦！战斗力和颜值双双拉满喵~`);
-    structuredMemory?.addEpisode?.(`换上了千年村庄「${resolved.label}」`, {
-      title: '千年换装',
-      mood: 'happy',
-      persistToLongTerm: false,
-    });
+    outfit = await equipRequestedGear(bot, resolved, { signal, isFlying });
+    if (outfit.complete) {
+      message = `噔噔~ 猫猫换上千年村庄「${resolved.label}」啦！`;
+      bodyLanguage?.trigger?.('celebrate');
+      structuredMemory?.addEpisode?.(`换上了千年村庄「${resolved.label}」`, {
+        title: '千年换装', mood: 'happy', persistToLongTerm: false,
+      });
+    } else {
+      const kept = outfit.protectedSlots.length ? '，保留了' + outfit.protectedSlots.join('和') : '';
+      message = `「${resolved.label}」已收到，实际穿戴 ${outfit.equipped}/${outfit.total} 件${kept}，没能全部换上喵~`;
+    }
+    say?.(message);
+  } else if (forBot) {
+    say?.(message + '，想穿哪套可以再告诉我喵~');
   } else {
     bodyLanguage?.trigger?.('offer');
     say?.(`已从千年村庄军械库取出「${resolved.label}」发到 ${execRes.recipient || recipient} 背包里啦，快试穿看看喵~`);
@@ -756,7 +801,8 @@ export async function giftMillenaireGear(
     ok: true,
     confirmed: true,
     commandSubmitted: true,
-    status: execRes.status,
+    status: outfit && !outfit.complete ? 'partial_equip' : execRes.status,
+    outfit,
     dropped: execRes.dropped,
     message,
     recipient: execRes.recipient || recipient,
