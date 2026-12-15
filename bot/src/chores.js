@@ -162,10 +162,10 @@ function findNewRareCatches(bot, beforeMap) {
   return rares;
 }
 
-async function moveNear(bot, pos, range = 2, signal, { allowParkour = true } = {}) {
+async function moveNear(bot, pos, range = 2, signal, { allowParkour = true, canOpenDoors = true } = {}) {
   await gotoWithAbort(bot, new GoalNear(pos.x, pos.y, pos.z, range), {
     allowClearFoliage: false,
-    canOpenDoors: true,
+    canOpenDoors,
     allowParkour,
     timeoutMs: 8000,
     thinkTimeout: 1500,
@@ -819,6 +819,8 @@ export async function breedAnimalsMacro(bot, { radius = 20, signal } = {}) {
   const fedIds = new Set();
   const fedSpecies = {};
 
+  const OUTSIDE_FEED_REACH = 4.2;
+
   for (const animal of candidates.slice(0, 12)) {
     checkAborted(signal);
     const live = bot.entities?.[animal.id] ?? animal;
@@ -831,17 +833,52 @@ export async function breedAnimalsMacro(bot, { radius = 20, signal } = {}) {
     if (!foodItem) continue;
 
     try {
-      if (bot.entity.position.distanceTo(live.position) > 2.8) {
-        await moveNear(bot, live.position, 2, signal);
+      // 先手持对应食物再靠近护栏外，可吸引圈内牛羊主动凑近栅栏；严禁开门/翻越进入畜栏防卡死
+      await bot.equip(foodItem, 'hand');
+
+      if (bot.entity.position.distanceTo(live.position) > 3.5) {
+        try {
+          await moveNear(bot, live.position, 3, signal, {
+            allowParkour: false,
+            canOpenDoors: false,
+          });
+        } catch (moveErr) {
+          if (moveErr.name === 'AbortError') throw moveErr;
+          // 即使无法走到 3 格内，若当前站在护栏外已进入 4.2 格交互距离，仍尝试隔栏喂食
+          const curAfterMove = bot.entities?.[live.id] ?? live;
+          if (
+            !curAfterMove?.position ||
+            bot.entity.position.distanceTo(curAfterMove.position) > OUTSIDE_FEED_REACH
+          ) {
+            throw moveErr;
+          }
+        }
       }
+
+      const liveNow = bot.entities?.[live.id] ?? live;
+      if (!liveNow?.position || liveNow.isValid === false) continue;
+      if (bot.entity.position.distanceTo(liveNow.position) > OUTSIDE_FEED_REACH) {
+        consecutiveUnreachable += 1;
+        hadUnreachable = true;
+        console.log(`[Chore:breed] ${species} 在护栏内较远处无法隔栏够到，跳过`);
+        if (consecutiveUnreachable >= 3) {
+          console.log('[Chore:breed] 护栏外已无可够到的动物，结束本次喂食');
+          if (fed === 0) {
+            return { ok: false, reason: 'no_reachable_animals', fed: 0, animals: fedSpecies };
+          }
+          break;
+        }
+        continue;
+      }
+
       const refreshedFood = findFeedItem(foods);
       if (!refreshedFood) continue;
 
       await bot.equip(refreshedFood, 'hand');
-      const eyeOffset = Number.isFinite(live.height) ? live.height * 0.7 : 0.7;
-      await bot.lookAt(live.position.offset(0, eyeOffset, 0), true);
-      await bot.activateEntity(live);
-      fedIds.add(live.id);
+      const eyeOffset = Number.isFinite(liveNow.height) ? liveNow.height * 0.7 : 0.7;
+      await bot.lookAt(liveNow.position.offset(0, eyeOffset, 0), true);
+      await bot.activateEntity(liveNow);
+      fedIds.add(liveNow.id);
       fed += 1;
       consecutiveUnreachable = 0;
       fedSpecies[species] = (fedSpecies[species] || 0) + 1;
@@ -854,7 +891,7 @@ export async function breedAnimalsMacro(bot, { radius = 20, signal } = {}) {
         consecutiveUnreachable += 1;
         hadUnreachable = true;
         if (consecutiveUnreachable >= 3) {
-          console.log('[Chore:breed] 连续 3 只动物不可达，提前结束繁殖');
+          console.log('[Chore:breed] 连续 3 只动物在护栏外不可达，结束本次喂食');
           if (fed === 0) {
             return { ok: false, reason: 'no_reachable_animals', fed: 0, animals: fedSpecies };
           }

@@ -325,14 +325,18 @@ function readRecentLogs(limit = 22) {
 
 function buildPublicTtsConfig(env) {
   return getPublicTtsStatus({
-    enabled: isEnvFlagEnabled(env.TTS_ENABLED, false),
-    provider: (env.TTS_PROVIDER || 'disabled').trim().toLowerCase(),
+    enabled: isEnvFlagEnabled(env.TTS_ENABLED, true),
+    provider: (env.TTS_PROVIDER || 'mori_animalese').trim().toLowerCase(),
     baseUrl: (env.TTS_BASE_URL || '').trim(),
     apiKey: (env.TTS_API_KEY || '').trim(),
     model: (env.TTS_MODEL || '').trim(),
     voice: (env.TTS_VOICE || '').trim(),
     format: (env.TTS_FORMAT || 'wav').trim().toLowerCase(),
     sampleRate: Number(env.TTS_SAMPLE_RATE || 24000) || 24000,
+    moriPreset: (env.TTS_MORI_PRESET || 'peppy').trim().toLowerCase(),
+    moriSpeed: Number(env.TTS_MORI_SPEED || 60) || 60,
+    moriPitch: Number(env.TTS_MORI_PITCH || 95) || 95,
+    moriVolume: env.TTS_MORI_VOLUME !== undefined && env.TTS_MORI_VOLUME !== '' ? Number(env.TTS_MORI_VOLUME) : 75,
   });
 }
 
@@ -759,7 +763,7 @@ export async function buildDashboardPayload() {
         eventChatter: isEnvFlagEnabled(env.EVENT_CHATTER, true),
         smoothFollow: isEnvFlagEnabled(env.SMOOTH_FOLLOW, true),
         voiceChat: isEnvFlagEnabled(env.VOICE_ENABLED, true),
-        ttsOutput: isEnvFlagEnabled(env.TTS_ENABLED, false),
+        ttsOutput: isEnvFlagEnabled(env.TTS_ENABLED, true),
         opSelfKit: isEnvFlagEnabled(env.OP_SELF_KIT, true),
         miningPartner: isEnvFlagEnabled(env.MINING_PARTNER, true),
         millenaireFoodGift: isEnvFlagEnabled(env.MILLENAIRE_FOOD_GIFT, true),
@@ -1312,7 +1316,19 @@ async function handlePanelRequest(req, res, serverRef) {
           envPatch.TTS_ENABLED = ttsCfg.enabled ? 'true' : 'false';
         }
         if (ttsCfg.provider !== undefined) {
-          envPatch.TTS_PROVIDER = String(ttsCfg.provider || 'disabled').trim().toLowerCase() || 'disabled';
+          envPatch.TTS_PROVIDER = String(ttsCfg.provider || 'mori_animalese').trim().toLowerCase() || 'mori_animalese';
+        }
+        if (ttsCfg.moriPreset !== undefined) {
+          envPatch.TTS_MORI_PRESET = String(ttsCfg.moriPreset || 'peppy').trim().toLowerCase() || 'peppy';
+        }
+        if (Number.isFinite(Number(ttsCfg.moriSpeed))) {
+          envPatch.TTS_MORI_SPEED = String(Math.max(60, Math.min(160, Math.round(Number(ttsCfg.moriSpeed)))));
+        }
+        if (Number.isFinite(Number(ttsCfg.moriPitch))) {
+          envPatch.TTS_MORI_PITCH = String(Math.max(70, Math.min(140, Math.round(Number(ttsCfg.moriPitch)))));
+        }
+        if (Number.isFinite(Number(ttsCfg.moriVolume))) {
+          envPatch.TTS_MORI_VOLUME = String(Math.max(0, Math.min(100, Math.round(Number(ttsCfg.moriVolume)))));
         }
         if (ttsCfg.baseUrl !== undefined) {
           envPatch.TTS_BASE_URL = String(ttsCfg.baseUrl).trim();

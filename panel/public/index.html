@@ -680,52 +680,75 @@
       <!-- Pluggable TTS Provider Configuration -->
       <div class="card">
         <div class="card-title">
-          <span>🔊 可替换 TTS 语音接口配置（预留接口）</span>
+          <span>🔊 语音播报与 TTS 配置（默认内置动森语）</span>
           <div style="display:flex;gap:8px;align-items:center">
-            <span class="badge" id="tts-status-badge">已关闭（默认）</span>
+            <span class="badge ok" id="tts-status-badge">已就绪 · 动森语音 (peppy)</span>
             <label class="switch" title="开启或关闭语音播报输出（不影响 ASR 语音识别）">
-              <input type="checkbox" id="tts-enabled" />
+              <input type="checkbox" id="tts-enabled" checked />
               <span class="slider"></span>
             </label>
           </div>
         </div>
         <div style="font-size:11.5px;color:var(--muted);margin-bottom:10px;line-height:1.45">
-          默认关闭小米 MiMo TTS 语音播报（仍保留游戏内玩家语音识别 ASR）。你可以随时开启并切换为本地 FishSpeech / CosyVoice / GPT-SoVITS 等 OpenAI 兼容接口或自定义 HTTP TTS。
+          默认开启内置 <b>Mori 动森语音</b>（零素材、零外部 API、MIT 开源，默认元气 60% 语速 / 95% 音高 / 75% 音量），也可随时切换为本地 FishSpeech / CosyVoice / GPT-SoVITS、自定义 HTTP 接口或小米 MiMo Mia。
         </div>
         <div class="form-grid">
-          <div class="field">
+          <div class="field" style="grid-column:1 / -1">
             <label>TTS 提供方 (Provider)</label>
-            <select id="tts-provider">
-              <option value="disabled">disabled — 已关闭（默认）</option>
+            <select id="tts-provider" onchange="syncTtsProviderFields()">
+              <option value="mori_animalese">mori_animalese — 内置 Mori 动森语音（零素材 · 默认开启）</option>
+              <option value="disabled">disabled — 关闭语音播报（仅保留 ASR 听写）</option>
               <option value="openai_compatible">openai_compatible — OpenAI 兼容接口 (FishSpeech / CosyVoice / GPT-SoVITS / OpenAI)</option>
               <option value="http_custom">http_custom — 自定义 HTTP JSON / WAV 接口</option>
               <option value="mimo">mimo — 小米 MiMo Mia</option>
             </select>
           </div>
-          <div class="field">
+          <div class="field tts-mori-field">
+            <label>动森声线预设 (Preset)</label>
+            <select id="tts-mori-preset">
+              <option value="peppy">peppy — 元气（默认 · 485 Hz）</option>
+              <option value="hagemi">hagemi — 哈基米（430 Hz）</option>
+              <option value="normal">normal — 普通（395 Hz）</option>
+              <option value="lazy">lazy — 悠闲（325 Hz）</option>
+              <option value="cranky">cranky — 暴躁（255 Hz）</option>
+            </select>
+          </div>
+          <div class="field tts-mori-field">
+            <label>动森语速 (60% - 160%)</label>
+            <input type="number" id="tts-mori-speed" min="60" max="160" step="5" value="60" />
+          </div>
+          <div class="field tts-mori-field">
+            <label>动森音高 (70% - 140%)</label>
+            <input type="number" id="tts-mori-pitch" min="70" max="140" step="5" value="95" />
+          </div>
+          <div class="field tts-mori-field">
+            <label>动森音量 (0% - 100%)</label>
+            <input type="number" id="tts-mori-volume" min="0" max="100" step="5" value="75" />
+          </div>
+          <div class="field tts-ext-field">
             <label>Base URL</label>
             <input id="tts-base-url" placeholder="http://127.0.0.1:9880/v1/audio/speech" />
           </div>
-          <div class="field">
+          <div class="field tts-ext-field">
             <label>Model</label>
             <input id="tts-model" placeholder="tts-1 / fish-speech / cosyvoice" />
           </div>
-          <div class="field">
+          <div class="field tts-ext-field">
             <label>Voice</label>
             <input id="tts-voice" placeholder="自定义音色名或 ID" />
           </div>
-          <div class="field">
+          <div class="field tts-ext-field">
             <label>音频格式 (Format)</label>
             <select id="tts-format">
               <option value="wav">wav（推荐，自动识别采样率）</option>
               <option value="pcm">pcm（Int16LE 原始流）</option>
             </select>
           </div>
-          <div class="field">
+          <div class="field tts-ext-field">
             <label>采样率 (Sample Rate，仅 raw pcm 使用)</label>
             <input type="number" id="tts-sample-rate" min="8000" max="96000" step="1000" value="24000" />
           </div>
-          <div class="field" style="grid-column:1 / -1">
+          <div class="field tts-ext-field" style="grid-column:1 / -1">
             <label>API Key <span id="tts-key-status" style="color:var(--muted)">(未配置密钥)</span></label>
             <input type="password" id="tts-api-key" placeholder="留空保持不变，不回显密钥" />
           </div>
@@ -1666,13 +1689,18 @@ function renderDashboard(data) {
     document.getElementById('param-build-delay').value = rc.buildStepDelayMs ?? config.buildStepDelayMs ?? 140;
 
     const tts = data.ttsConfig || config.ttsConfig || b.tts || {};
-    document.getElementById('tts-enabled').checked = Boolean(tts.enabled);
-    document.getElementById('tts-provider').value = tts.provider || 'disabled';
+    document.getElementById('tts-enabled').checked = tts.enabled !== undefined ? Boolean(tts.enabled) : true;
+    document.getElementById('tts-provider').value = tts.provider || 'mori_animalese';
+    document.getElementById('tts-mori-preset').value = tts.moriPreset || 'peppy';
+    document.getElementById('tts-mori-speed').value = tts.moriSpeed ?? 60;
+    document.getElementById('tts-mori-pitch').value = tts.moriPitch ?? 95;
+    document.getElementById('tts-mori-volume').value = tts.moriVolume ?? 75;
     document.getElementById('tts-base-url').value = tts.baseUrl || '';
     document.getElementById('tts-model').value = tts.model || '';
     document.getElementById('tts-voice').value = tts.voice || '';
     document.getElementById('tts-format').value = tts.format || 'wav';
     document.getElementById('tts-sample-rate').value = tts.sampleRate || 24000;
+    syncTtsProviderFields();
   }
 }
 
@@ -1692,10 +1720,12 @@ function renderVillageVoiceMemory(data, b, config) {
   if (ttsBadge) {
     if (!tts.enabled || tts.provider === 'disabled') {
       ttsBadge.className = 'badge';
-      ttsBadge.textContent = '已关闭（默认）';
+      ttsBadge.textContent = '已关闭';
     } else if (tts.ready) {
       ttsBadge.className = 'badge ok';
-      ttsBadge.textContent = `已就绪 · ${tts.provider}`;
+      ttsBadge.textContent = tts.provider === 'mori_animalese'
+        ? `已就绪 · 动森语音 (${tts.moriPreset || 'peppy'})`
+        : `已就绪 · ${tts.provider}`;
     } else {
       ttsBadge.className = 'badge warn';
       ttsBadge.textContent = `未就绪 · 请填写 Base URL`;
@@ -1984,9 +2014,26 @@ async function toggleFeature(key, enabled) {
   }
 }
 
+function syncTtsProviderFields() {
+  const sel = document.getElementById('tts-provider');
+  if (!sel) return;
+  const isMori = sel.value === 'mori_animalese';
+  const isExt = sel.value === 'openai_compatible' || sel.value === 'http_custom' || sel.value === 'mimo';
+  document.querySelectorAll('.tts-mori-field').forEach((el) => {
+    el.style.display = isMori ? '' : 'none';
+  });
+  document.querySelectorAll('.tts-ext-field').forEach((el) => {
+    el.style.display = isExt ? '' : 'none';
+  });
+}
+
 async function saveTtsSettings() {
   const enabled = Boolean(document.getElementById('tts-enabled').checked);
   const provider = document.getElementById('tts-provider').value;
+  const moriPreset = document.getElementById('tts-mori-preset').value || 'peppy';
+  const moriSpeed = Math.max(60, Math.min(160, Math.round(Number(document.getElementById('tts-mori-speed').value) || 60)));
+  const moriPitch = Math.max(70, Math.min(140, Math.round(Number(document.getElementById('tts-mori-pitch').value) || 95)));
+  const moriVolume = Math.max(0, Math.min(100, Math.round(Number(document.getElementById('tts-mori-volume').value) ?? 75)));
   const baseUrl = document.getElementById('tts-base-url').value.trim();
   const model = document.getElementById('tts-model').value.trim();
   const voice = document.getElementById('tts-voice').value.trim();
@@ -1999,6 +2046,10 @@ async function saveTtsSettings() {
     ttsConfig: {
       enabled,
       provider,
+      moriPreset,
+      moriSpeed,
+      moriPitch,
+      moriVolume,
       baseUrl,
       model,
       voice,
