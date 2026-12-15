@@ -1,10 +1,11 @@
 ﻿#Requires -Version 5.1
+param([switch]$ForUpdate)
 [Console]::OutputEncoding = [System.Text.UTF8Encoding]::new()
 $Host.UI.RawUI.WindowTitle = "MC Gemini Companion 一键安全关闭"
 . (Join-Path $PSScriptRoot 'start_all.ps1')
 Initialize-CompanionRuntime
 $paperDir = Get-CompanionPaperDirectory
-$records = Get-CompanionRecords
+$records = if ($ForUpdate) { [pscustomobject]@{} } else { Get-CompanionRecords }
 $stage = 'checking'
 function Set-ShutdownStage($Name) {
     $script:stage = $Name
@@ -76,7 +77,20 @@ function Invoke-PaperShutdown($ReadStream, $WriteStream, $Password, $JavaProcess
 }
 
 function Stop-RecordedService($Name, $Port, $Entry) {
-    $proc = Get-CompanionProcess $records $Name $Port $Entry
+    if ($ForUpdate) {
+        # Do not read or clear the runtime ledger during updates. Require both
+        # the expected listener and this checkout's absolute entry point.
+        if (!(Test-CompanionPort '127.0.0.1' $Port)) { return }
+        $owners = @(Get-NetTCPConnection -State Listen -LocalPort $Port |
+            Select-Object -ExpandProperty OwningProcess -Unique)
+        if ($owners.Count -ne 1) { throw "$Name listener is ambiguous" }
+        $proc = Get-CimInstance Win32_Process -Filter "ProcessId = $($owners[0])"
+        $exe = if ($Name -eq 'gatekeeper') { 'python.exe' } else { 'node.exe' }
+        $pattern = '(?:^|[\s"])' + [regex]::Escape($Entry) + '(?:"|\s|$)'
+        if ($proc.Name -ne $exe -or $proc.CommandLine -notmatch $pattern) { throw "$Name identity mismatch" }
+    } else {
+        $proc = Get-CompanionProcess $records $Name $Port $Entry
+    }
     if ($proc) {
         if ($Name -eq 'gatekeeper') {
             Get-CimInstance Win32_Process -Filter "ParentProcessId = $($proc.ProcessId) AND Name = 'python.exe'" |
@@ -136,9 +150,13 @@ try {
         } finally { $client.Dispose() }
     }
     if (Test-CompanionPort '127.0.0.1' $paperPort) { throw 'Paper port still occupied' }
-    Clear-CompanionProcessRecord 'bot' $records.bot $env:BOT_CONTROL_PORT
-    Clear-CompanionProcessRecord 'gatekeeper' $records.gatekeeper $env:GATEKEEPER_PORT
-    Clear-CompanionProcessRecord 'paper' $records.paper $env:MC_PORT
+    if ($ForUpdate) {
+        Stop-RecordedService 'panel' $env:PANEL_PORT (Join-Path $PSScriptRoot 'panel\server.js')
+    } else {
+        Clear-CompanionProcessRecord 'bot' $records.bot $env:BOT_CONTROL_PORT
+        Clear-CompanionProcessRecord 'gatekeeper' $records.gatekeeper $env:GATEKEEPER_PORT
+        Clear-CompanionProcessRecord 'paper' $records.paper $env:MC_PORT
+    }
     if ($java.Count) { Set-ShutdownStage 'confirmed' }
     else { Set-ShutdownStage 'already_offline' }
 } catch {

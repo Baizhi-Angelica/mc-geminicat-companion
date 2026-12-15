@@ -3064,7 +3064,7 @@ function checkWindowsLaunchers() {
   if (process.platform !== 'win32') return { skipped: true };
   const root = path.join(tempRoot, 'mock repo');
   fs.mkdirSync(root);
-  for (const name of ['start_all', 'start_bot', 'start_gatekeeper', 'launch_everything', 'stop_everything']) {
+  for (const name of ['start_all', 'start_bot', 'start_gatekeeper', 'launch_everything', 'stop_everything', 'update']) {
     fs.copyFileSync(path.join(PROJECT_ROOT, name + '.ps1'), path.join(root, name + '.ps1'));
   }
   const script = String.raw`
