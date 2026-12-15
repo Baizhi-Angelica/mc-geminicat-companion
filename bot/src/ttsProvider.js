@@ -120,16 +120,8 @@ export function getTtsConfig(overrides = {}) {
     }
   }
 
-  const rawEnabled =
-    cleanOverrides.enabled !== undefined
-      ? cleanOverrides.enabled
-      : process.env.TTS_ENABLED === undefined || String(process.env.TTS_ENABLED).trim() === ''
-        ? true
-        : String(process.env.TTS_ENABLED).trim().toLowerCase() !== 'false';
-  const enabled =
-    typeof rawEnabled === 'string'
-      ? rawEnabled.trim().toLowerCase() === 'true'
-      : Boolean(rawEnabled);
+  const rawEnabled = cleanOverrides.enabled ?? process.env.TTS_ENABLED ?? true;
+  const enabled = !['false', '0', 'off', 'no'].includes(String(rawEnabled).trim().toLowerCase());
 
   const rawProvider = String(
     cleanOverrides.provider ?? (process.env.TTS_PROVIDER || 'mori_animalese')
@@ -169,7 +161,7 @@ export function getTtsConfig(overrides = {}) {
     Math.min(140, Math.round(Number.isFinite(moriPitchRaw) ? moriPitchRaw : MORI_DEFAULT_SETTINGS.pitch))
   );
   const moriVolumeRaw = Number(
-    cleanOverrides.moriVolume ?? process.env.TTS_MORI_VOLUME ?? MORI_DEFAULT_SETTINGS.volume
+    cleanOverrides.moriVolume ?? (process.env.TTS_MORI_VOLUME?.trim() || MORI_DEFAULT_SETTINGS.volume)
   );
   const moriVolume = Math.max(
     0,
@@ -177,7 +169,7 @@ export function getTtsConfig(overrides = {}) {
   );
 
   return {
-    enabled,
+    enabled: enabled && provider !== 'disabled',
     provider,
     baseUrl: String(cleanOverrides.baseUrl ?? process.env.TTS_BASE_URL ?? '').trim(),
     apiKey: String(cleanOverrides.apiKey ?? process.env.TTS_API_KEY ?? '').trim(),
@@ -194,6 +186,24 @@ export function getTtsConfig(overrides = {}) {
     moriPitch,
     moriVolume,
   };
+}
+
+// 试听只临时启用本次选中的音色，不修改全局开关或保存凭据。
+export function getTtsPreviewConfig(payload, live = getTtsConfig()) {
+  const draft = payload.ttsConfig ?? payload;
+  const provider = draft.provider ?? draft.ttsProvider;
+  const cfg = getTtsConfig({
+    ...live,
+    ...draft,
+    provider: provider ?? live.provider,
+    enabled: provider ? true : live.enabled,
+    apiKey: draft.apiKey?.trim() || live.apiKey,
+  });
+  if (cfg.baseUrl !== live.baseUrl) {
+    cfg.apiKey = draft.apiKey?.trim() || '';
+    cfg.extraHeadersJson = '';
+  }
+  return cfg;
 }
 
 /** 返回脱敏后的 TTS 状态（绝不返回 apiKey 原文） */
@@ -297,6 +307,9 @@ export async function synthesizeTtsPcm48k(text, { moodStyle, configOverride } = 
 
   try {
     if (cfg.provider === 'mori_animalese') {
+      if (!cfg.moriVolume) {
+        return { ok: false, pcm: null, reason: 'mori_volume_zero', provider: cfg.provider };
+      }
       const pcm = synthesizeMoriAnimalesePcm48k(cleanText, {
         preset: cfg.moriPreset,
         speed: cfg.moriSpeed,

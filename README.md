@@ -157,7 +157,7 @@ cd mc-geminicat-companion
 - **双 3D 立体猫娘皮肤（CPM）+ 12 套互动表情 + 视觉隐藏护甲**：控制面板一键切换 **3D 设定星空裙 / 3D 星空和服 / 原版 2D Slim 皮肤**；Paper 端 `/geminicat_emote` 与 CPM 12 套表情动画联动；支持**直接右键食物喂给猫猫**与**潜行右键摸头互动**；默认对玩家视觉隐藏 Bot 护甲（`/geminicat_hidearmor`），穿全套防具也不遮挡皮肤外观。
 - **下界守护与鞘翅飞行**：下界自动穿戴金装防猪灵、落岩浆/着火 OP 自动抗火保命与传送门记忆；鞘翅自动穿戴起飞、烟花加速、胸甲热切与飞行零摔落保护。
 - **生存搭档与通用递归合成**：下矿自动补插火把、岩浆深坑预警与农场繁殖；通用配方树递归合成并联动分类共享箱借料；持续工作模式攒满一整组自动汇报回家整理。
-- **3D 近距离语音与按需第一人称视觉**：原生接入 Simple Voice Chat 2.6.27 UDP 加密语音（可热切 OpenAI 兼容 / 自定义 HTTP / 小米 MiMo TTS，默认关闭外发 TTS 仅开 ASR）；支持「看看这个」按需第一人称体素渲染与场景点评，以及三分仓结构化记忆（永久地标 / 共同经历 / 情绪）。
+- **3D 近距离语音与按需第一人称视觉** 支持 Simple Voice Chat 2.6.27。默认使用本地 Mori 动森语音播报，无需密钥。玩家语音识别使用 MiMo。说「看看这个」可触发第一人称体素渲染与场景点评。结构化记忆分为永久地标、共同经历和情绪。
 - **拟人化劳逸结合**：连续工作 1 小时且空闲时温馨提醒喝水护眼，自动保存建造进度、`/home` 后真·离线休息 10 分钟再上线恢复陪伴。
 
 ---
@@ -182,7 +182,8 @@ flowchart TD
 ### 进阶子系统技术细节
 
 - **OP 随身装备库与 64 铁自动晋级（`opKitManager.js`）**：开启 `OP_SELF_KIT=true` 后自带基础工具/弓箭/钓竿，个人装备均附带 `vanishing_curse` 与 `geminicat_personal` 标记（不爆装、不误存共享箱、不误丢）；共享箱与背包铁储量满 `IRON_UPGRADE_THRESHOLD=64` 自动解锁全套铁装备。
-- **Simple Voice Chat 与可替换 TTS（`voiceChatClient.js` + `ttsProvider.js`）**：UDP AES-128-GCM 加密与 48kHz Opus 编解码，20 格 3D 空间听觉门限（低语 8 格），内置扬声器回声防护与 Barge-in 打断；默认 `TTS_ENABLED=false`、`TTS_PROVIDER=disabled`，可热切 `openai_compatible`（FishSpeech / CosyVoice / GPT-SoVITS / OpenAI）、`http_custom` 或 `mimo`。
+- **Simple Voice Chat 与可替换 TTS** 默认 `TTS_ENABLED=true`、`TTS_PROVIDER=mori_animalese`。旧配置保留原开关。在面板选择 Mori 会勾选播报开关，点「试听当前 TTS」即可在本机听到未保存的音色。点「保存 TTS 接口配置」后，在线 Bot 即时生效。也可选 `openai_compatible`、`http_custom` 或 `mimo`。
+  - 游戏内需开启 3D 近距离语音（`VOICE_ENABLED=true`），确认面板显示 UDP 已连接，玩家安装并连接 Simple Voice Chat，靠近猫猫后点「游戏内试播」。语音采用 AES-128-GCM 加密和 48 kHz 单声道 Opus，每帧 20 ms。猫猫默认能听到 20 格内的玩家，低语限 8 格。
 - **通用递归合成（`recursiveCraft.js`）**：自动展开 Minecraft 1.21.11 配方树递归补齐中间产物，缺工作台自动寻找或临时放置，并分批从共享箱借料。
 - **三分结构化记忆 & 按需视觉（`structuredMemory.js` + `visionVlm.js`）**：`data/structured_memory.json` 分别持久化永久地标册、最近 40 条共同经历与 15 分钟自然回落的情绪状态；按需触发纯 JS 3D DDA 异步光线投射渲染 640×360 PNG 到 `data/last_vision.png`（原子落盘）并交由 VLM 点评。
 - **1.21.11 回归向导（`guide121.js`）**：按发育阶段科普收纳袋、盾牌、营火、烟熏炉/高炉、避雷针、考古刷、狼铠、望远镜、自动合成器、试炼密室、苍白花园、快乐恶魂等，材料足够时现场合成送礼。
@@ -211,7 +212,7 @@ mc-geminicat-companion/
 │   ├── millenaireFoods.js    # 千年村庄特色菜肴与酒类主动投喂（自动 TP->5秒->/back）
 │   ├── millenaireGear.js     # 千年村庄 49 件文化装备与 7 套 3D 盔甲管理
 │   ├── mimoSpeech.js         # 小米 MiMo ASR 语音识别与多模态/Mia TTS 底层模块
-│   ├── ttsProvider.js        # 可替换 TTS 语音合成抽象层（默认 disabled，支持 OpenAI/HTTP/MiMo 热切）
+│   ├── ttsProvider.js        # 可替换 TTS 语音合成抽象层（默认 Mori，支持 OpenAI/HTTP/MiMo 热切）
 │   ├── miningPartner.js      # 下矿搭档（低光插火把、岩浆深坑预警、动物繁殖）
 │   ├── netherSurvival.js     # 下界安全探索（金装防猪灵、掉岩浆 OP 自动抗火、安全回程）
 │   ├── opKitManager.js       # OP 随身装备保护与满 64 铁自动晋级全套铁装备

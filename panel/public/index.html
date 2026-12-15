@@ -647,7 +647,8 @@
             <div class="meta-row"><span>最近一次识别</span><b id="voice-last-asr">暂无语音输入</b></div>
           </div>
           <div style="margin-top:10px;display:flex;gap:8px;align-items:center;flex-wrap:wrap">
-            <button class="btn sm primary" onclick="sendControl({action:'voice_test'})">🔊 试听 TTS 语音</button>
+            <button class="btn sm primary" onclick="previewTts()">🔊 试听 TTS 语音</button>
+            <button class="btn sm" onclick="sendControl({action:'voice_test', ttsConfig:readTtsSettings()})">游戏内试播</button>
             <span style="font-size:11px;color:var(--muted)" id="voice-error-note"></span>
           </div>
           <div style="margin-top:10px">
@@ -684,18 +685,18 @@
           <div style="display:flex;gap:8px;align-items:center">
             <span class="badge ok" id="tts-status-badge">已就绪 · 动森语音 (peppy)</span>
             <label class="switch" title="开启或关闭语音播报输出（不影响 ASR 语音识别）">
-              <input type="checkbox" id="tts-enabled" checked />
+              <input type="checkbox" id="tts-enabled" checked onchange="setTtsEnabled(this.checked)" />
               <span class="slider"></span>
             </label>
           </div>
         </div>
         <div style="font-size:11.5px;color:var(--muted);margin-bottom:10px;line-height:1.45">
-          默认开启内置 <b>Mori 动森语音</b>（零素材、零外部 API、MIT 开源，默认元气 60% 语速 / 95% 音高 / 75% 音量），也可随时切换为本地 FishSpeech / CosyVoice / GPT-SoVITS、自定义 HTTP 接口或小米 MiMo Mia。
+          内置 <b>Mori 动森语音</b> 无需密钥。试听直接播放当前表单的音色，保存后应用到游戏。游戏内播报还需开启 3D 近距离语音并连接 Simple Voice Chat。
         </div>
         <div class="form-grid">
           <div class="field" style="grid-column:1 / -1">
             <label>TTS 提供方 (Provider)</label>
-            <select id="tts-provider" onchange="syncTtsProviderFields()">
+            <select id="tts-provider" onchange="syncTtsProviderFields(true)">
               <option value="mori_animalese">mori_animalese — 内置 Mori 动森语音（零素材 · 默认开启）</option>
               <option value="disabled">disabled — 关闭语音播报（仅保留 ASR 听写）</option>
               <option value="openai_compatible">openai_compatible — OpenAI 兼容接口 (FishSpeech / CosyVoice / GPT-SoVITS / OpenAI)</option>
@@ -755,7 +756,7 @@
         </div>
         <div style="margin-top:12px;display:flex;gap:8px;flex-wrap:wrap;align-items:center">
           <button class="btn primary" onclick="saveTtsSettings()">💾 保存 TTS 接口配置（热生效）</button>
-          <button class="btn sm" onclick="sendControl({action:'voice_test'})">🔊 试听当前 TTS</button>
+          <button class="btn sm" onclick="previewTts()">🔊 试听当前 TTS</button>
         </div>
       </div>
 
@@ -1067,8 +1068,8 @@ const FEATURE_META = [
   { key: 'bodyLanguage', title: '活人感肢体语言', desc: '空闲时自动眼神追踪、四处张望、响应连续蹲起礼仪、点头摇头与出货蹦跳（绝不打断寻路/挖矿）。' },
   { key: 'eventChatter', title: '事件轻度搭话', desc: '主人掉血/阵亡、下雨打雷、日落天亮时按冷却与概率本地猫娘搭话（零模型消耗）。' },
   { key: 'smoothFollow', title: '近距离平滑跟随', desc: '跟随与护卫模式 16 格内使用视线射线平滑移动，远距/大高差/卡住自动无缝切回 A* 寻路。' },
-  { key: 'voiceChat', title: '🎙️ 游戏内 3D 近距离语音 (Mia)', desc: '靠近 20 格内说话通过小米 mimo-v2.5-asr 识别，走远无效；猫猫以 Mia 音色 3D 空间语音回复，支持紧急打断与插话。' },
-  { key: 'ttsOutput', title: '🔊 语音播报输出 (可替换 TTS)', desc: '默认关闭（不影响玩家语音输入识别 ASR）；开启并配置兼容接口或小米 MiMo 后即可游戏内 3D 语音播报。' },
+  { key: 'voiceChat', title: '🎙️ 游戏内 3D 近距离语音', desc: '游戏内收听和播报需要连接 Simple Voice Chat。玩家语音识别使用 MiMo，Mori 播报无需密钥。' },
+  { key: 'ttsOutput', title: '🔊 语音播报输出 (可替换 TTS)', desc: '默认使用 Mori 动森语音。关闭播报不影响玩家语音输入识别。' },
   { key: 'opSelfKit', title: '⚔️ OP 随身工具 & 64 铁自动铁套', desc: '自带基础石质工具+弓箭+钓竿（带消失诅咒不爆给玩家）；共享仓库铁满 64 个后自动解锁全套铁装备。' },
   { key: 'miningPartner', title: '⛏️ 下矿搭档（自动插火把+危险预警）', desc: '跟随下矿光照不足 <7 自动补插火把，提前预警前方岩浆与深坑，并支持喂食繁殖动物。' },
   { key: 'millenaireFoodGift', title: '🍲 千年村庄特色美食投喂', desc: '主人低血量、黄昏雨天或新建筑完工时，猫猫会亲自端来诺曼炖牛肚、因纽特炖肉等 20 道村庄名菜投喂。' },
@@ -1720,7 +1721,10 @@ function renderVillageVoiceMemory(data, b, config) {
   if (ttsBadge) {
     if (!tts.enabled || tts.provider === 'disabled') {
       ttsBadge.className = 'badge';
-      ttsBadge.textContent = '已关闭';
+      ttsBadge.textContent = '游戏播报已关闭';
+    } else if (tts.provider === 'mori_animalese' && tts.moriVolume === 0) {
+      ttsBadge.className = 'badge warn';
+      ttsBadge.textContent = 'Mori 音量为 0';
     } else if (tts.ready) {
       ttsBadge.className = 'badge ok';
       ttsBadge.textContent = tts.provider === 'mori_animalese'
@@ -1741,8 +1745,8 @@ function renderVillageVoiceMemory(data, b, config) {
   const vConnBadge = document.getElementById('voice-conn-badge');
   const vSpeakBadge = document.getElementById('voice-speak-badge');
   if (vConnBadge) {
-    vConnBadge.className = 'badge ' + (v.connected ? 'ok' : v.enabled === false ? '' : 'warn');
-    vConnBadge.textContent = v.connected ? 'UDP 已连接' : v.enabled === false ? '已关闭' : '等待语音连接';
+    vConnBadge.className = 'badge ' + (v.enabled === false ? '' : v.connected ? 'ok' : 'warn');
+    vConnBadge.textContent = v.enabled === false ? '游戏语音已关闭' : v.connected ? 'UDP 已连接' : '等待语音连接';
   }
   if (vSpeakBadge) {
     vSpeakBadge.className = 'badge ' + (v.speaking ? 'ok' : '');
@@ -1913,7 +1917,9 @@ async function sendControl(payload) {
         }
         showToast('📸 已拍摄第一人称视角并生成点评！');
       } else if (payload.action === 'voice_test') {
-        showToast(`🔊 TTS 语音测试成功（${data.provider || 'tts'} · ${data.pcmSamples || 0} 样本${data.speakResult?.ok ? ' · 已游戏内 3D 播报' : ''}）`);
+        showToast(data.speakResult?.frames
+          ? `🔊 已向游戏语音通道发送 ${data.speakResult.frames} 帧（${data.provider}）`
+          : '未收到语音发送结果，请检查 Bot 版本和游戏语音连接');
       } else {
         showToast(data.message || `${actionLabel}成功！`);
       }
@@ -2009,14 +2015,23 @@ async function postSettings(payload, label, bannerKey) {
 async function toggleFeature(key, enabled) {
   const res = await postSettings({ features: { [key]: enabled } }, `${enabled ? '开启' : '关闭'}功能 (${key})`, 'feature:' + key);
   if (res.ok && key === 'ttsOutput') {
-    const el = document.getElementById('tts-enabled');
-    if (el) el.checked = Boolean(enabled);
+    setTtsEnabled(enabled);
   }
 }
 
-function syncTtsProviderFields() {
+function setTtsEnabled(enabled) {
+  document.getElementById('tts-enabled').checked = enabled;
+  const sel = document.getElementById('tts-provider');
+  if (enabled && sel.value === 'disabled') {
+    sel.value = 'mori_animalese';
+    syncTtsProviderFields();
+  }
+}
+
+function syncTtsProviderFields(userSelected = false) {
   const sel = document.getElementById('tts-provider');
   if (!sel) return;
+  if (userSelected) setTtsEnabled(sel.value !== 'disabled');
   const isMori = sel.value === 'mori_animalese';
   const isExt = sel.value === 'openai_compatible' || sel.value === 'http_custom' || sel.value === 'mimo';
   document.querySelectorAll('.tts-mori-field').forEach((el) => {
@@ -2027,13 +2042,13 @@ function syncTtsProviderFields() {
   });
 }
 
-async function saveTtsSettings() {
-  const enabled = Boolean(document.getElementById('tts-enabled').checked);
+function readTtsSettings() {
   const provider = document.getElementById('tts-provider').value;
+  const enabled = provider !== 'disabled' && document.getElementById('tts-enabled').checked;
   const moriPreset = document.getElementById('tts-mori-preset').value || 'peppy';
   const moriSpeed = Math.max(60, Math.min(160, Math.round(Number(document.getElementById('tts-mori-speed').value) || 60)));
   const moriPitch = Math.max(70, Math.min(140, Math.round(Number(document.getElementById('tts-mori-pitch').value) || 95)));
-  const moriVolume = Math.max(0, Math.min(100, Math.round(Number(document.getElementById('tts-mori-volume').value) ?? 75)));
+  const moriVolume = Math.max(0, Math.min(100, Math.round(Number(document.getElementById('tts-mori-volume').value || 75))));
   const baseUrl = document.getElementById('tts-base-url').value.trim();
   const model = document.getElementById('tts-model').value.trim();
   const voice = document.getElementById('tts-voice').value.trim();
@@ -2041,23 +2056,37 @@ async function saveTtsSettings() {
   const sampleRate = Math.max(8000, Math.min(96000, Math.round(Number(document.getElementById('tts-sample-rate').value) || 24000)));
   const apiKey = document.getElementById('tts-api-key').value;
 
-  const res = await postSettings({
-    features: { ttsOutput: enabled },
-    ttsConfig: {
-      enabled,
-      provider,
-      moriPreset,
-      moriSpeed,
-      moriPitch,
-      moriVolume,
-      baseUrl,
-      model,
-      voice,
-      format,
-      sampleRate,
-      apiKey,
-    },
-  }, 'TTS 接口配置保存', 'settings:tts');
+  return { enabled, provider, moriPreset, moriSpeed, moriPitch, moriVolume,
+    baseUrl, model, voice, format, sampleRate, apiKey };
+}
+
+let previewAudio;
+async function previewTts() {
+  const ttsConfig = readTtsSettings();
+  try {
+    const res = await fetch('/api/tts/preview', {
+      method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ ttsConfig }),
+    });
+    if (!res.ok) throw new Error((await res.json()).error || '未生成试听音频');
+    const url = URL.createObjectURL(await res.blob());
+    if (previewAudio) {
+      previewAudio.pause();
+      URL.revokeObjectURL(previewAudio.src);
+    }
+    previewAudio = new Audio(url);
+    previewAudio.onended = previewAudio.onerror = () => URL.revokeObjectURL(url);
+    await previewAudio.play();
+    dismissActionBanner('voice_test');
+    showToast(`🔊 正在本机试听 ${ttsConfig.provider}，保存后应用到游戏`);
+  } catch (err) {
+    showToast('❌ 试听失败：' + err.message, 5500, 'error');
+  }
+}
+
+async function saveTtsSettings() {
+  const ttsConfig = readTtsSettings();
+  const res = await postSettings({ features: { ttsOutput: ttsConfig.enabled }, ttsConfig },
+    'TTS 接口配置保存', 'settings:tts');
   if (res.ok) {
     document.getElementById('tts-api-key').value = '';
   }

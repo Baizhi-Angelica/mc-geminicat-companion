@@ -3,14 +3,14 @@
  * - TCP Plugin Channel 握手（minecraft:register + voicechat:request_secret + voicechat:secret + voicechat:update_state）
  * - AES-128-GCM 加密与 0xFF 帧头 UDP 隧道（Authenticate -> ConnectionCheck -> KeepAlive）
  * - 3D 空间距离听觉门限（靠近说话、走远无效）+ 240ms 玩家打断（Barge-in）+ 550ms 静音自动断句转写
- * - 48kHz Opus 960 样本/20ms 漂移补偿推流播报 Mia 语音
+ * - 48kHz Opus 960 样本/20ms 漂移补偿推流播报 TTS 语音
  */
 import crypto from 'node:crypto';
 import dgram from 'node:dgram';
 import { createRequire } from 'node:module';
 import { performance } from 'node:perf_hooks';
 import { transcribePcm48k } from './mimoSpeech.js';
-import { synthesizeTtsPcm48k, getPublicTtsStatus, isTtsEnabled } from './ttsProvider.js';
+import { synthesizeTtsPcm48k, getPublicTtsStatus } from './ttsProvider.js';
 
 const require = createRequire(import.meta.url);
 let OpusScriptCtor = null;
@@ -351,6 +351,7 @@ export function attachVoiceChatClient(
   let connected = false;
   let handshakeStage = 'init';
   let lastError = null;
+  let lastSpeechError = null;
 
   let speaking = false;
   let activeSpeechToken = 0;
@@ -377,6 +378,7 @@ export function attachVoiceChatClient(
     }
   } else {
     lastError = 'OpusScript module unavailable';
+    console.warn('[VoiceChat] 缺少 opusscript，无法编码游戏语音');
   }
 
   function emitState() {
@@ -408,8 +410,18 @@ export function attachVoiceChatClient(
     return Buffer.concat([decipher.update(ct), decipher.final()]);
   }
 
-  function sendUdpPacket(packetId, payloadBuf = Buffer.alloc(0)) {
-    if (stopped || !udpSocket || !secret || !playerUUID) return;
+  function channelFailure(stage, message) {
+    connected = false;
+    handshakeStage = stage;
+    lastError = message;
+    clearUdpTimers();
+    console.warn(`[VoiceChat] ${stage}：${message}`);
+    emitState();
+  }
+
+  async function sendUdpPacket(packetId, payloadBuf = Buffer.alloc(0)) {
+    const sock = udpSocket;
+    if (stopped || !sock || !secret || !playerUUID) return false;
     try {
       const plain = Buffer.concat([Buffer.from([packetId & 0xff]), payloadBuf]);
       const enc = encryptPayload(plain);
@@ -419,9 +431,13 @@ export function attachVoiceChatClient(
         writeVarInt(enc.length),
         enc,
       ]);
-      udpSocket.send(frame);
+      await new Promise((resolve, reject) => {
+        sock.send(frame, err => err ? reject(err) : resolve());
+      });
+      return !stopped && sock === udpSocket;
     } catch (err) {
-      lastError = err.message;
+      if (!stopped && sock === udpSocket) channelFailure('udp_error', 'UDP 发送失败：' + err.message);
+      return false;
     }
   }
 
@@ -737,6 +753,8 @@ export function attachVoiceChatClient(
   }
 
   function startUdpSession(secretInfo) {
+    if (handshakeTimer) clearTimeout(handshakeTimer);
+    interruptSpeech('udp_session_switch');
     invalidatePendingTranscripts('udp_session_switch');
     clearUdpTimers();
     if (udpSocket) {
@@ -751,6 +769,7 @@ export function attachVoiceChatClient(
     connected = false;
     handshakeStage = 'authenticating';
     lastError = null;
+    lastSpeechError = null;
     emitState();
 
     const targetHost =
@@ -760,15 +779,14 @@ export function attachVoiceChatClient(
 
     const sock = dgram.createSocket('udp4');
     udpSocket = sock;
+    let lastReceivedAt = 0;
 
     sock.on('error', (err) => {
-      lastError = `UDP error: ${err.message}`;
-      console.warn('[VoiceChat] UDP 异常:', err.message);
-      emitState();
+      if (!stopped && sock === udpSocket) channelFailure('udp_error', err.message);
     });
 
     sock.on('message', (msg) => {
-      if (stopped || !msg || msg.length < 3 || msg[0] !== MAGIC_BYTE) return;
+      if (stopped || sock !== udpSocket || !msg || msg.length < 3 || msg[0] !== MAGIC_BYTE) return;
       try {
         // Server->Client writeServer 格式: [0xFF, ...varInt(len), ...enc]
         const lenInfo = readVarInt(msg, 1);
@@ -777,6 +795,7 @@ export function attachVoiceChatClient(
         const enc = msg.subarray(encStart, encStart + lenInfo.value);
         const plain = decryptPayload(enc);
         if (!plain.length) return;
+        lastReceivedAt = Date.now();
 
         const pktId = plain[0];
         const payload = plain.subarray(1);
@@ -805,9 +824,7 @@ export function attachVoiceChatClient(
               if (checkRetries > 15) {
                 clearInterval(checkRetryTimer);
                 checkRetryTimer = null;
-                handshakeStage = 'check_timeout';
-                lastError = 'UDP connection check retry limit reached';
-                emitState();
+                channelFailure('check_timeout', 'Simple Voice Chat UDP 连接确认超时');
                 return;
               }
               sendUdpPacket(PKT_CONNECTION_CHECK, Buffer.alloc(0));
@@ -818,14 +835,20 @@ export function attachVoiceChatClient(
             clearInterval(checkRetryTimer);
             checkRetryTimer = null;
           }
-          if (!connected) {
+          if (!connected && handshakeStage === 'checking') {
             connected = true;
             handshakeStage = 'connected';
+            lastSpeechError = null;
             console.log(`[VoiceChat] Simple Voice Chat UDP 握手成功 (${targetHost}:${serverPort})`);
             emitState();
             if (!keepAliveTimer) {
               keepAliveTimer = setInterval(() => {
                 if (!stopped && connected) {
+                  if (Date.now() - lastReceivedAt > keepAliveMs * 5) {
+                    channelFailure('keepalive_timeout', '语音服务器心跳超时，正在重新握手');
+                    startPluginHandshake();
+                    return;
+                  }
                   sendUdpPacket(PKT_KEEP_ALIVE, Buffer.alloc(0));
                 }
               }, keepAliveMs);
@@ -837,7 +860,11 @@ export function attachVoiceChatClient(
           handlePlayerSound(payload);
         }
       } catch {
-        // 忽略无效或解密失败的干扰包
+        if (lastError !== 'UDP 语音包解密或解析失败') {
+          lastError = 'UDP 语音包解密或解析失败';
+          console.warn('[VoiceChat]', lastError);
+          emitState();
+        }
       }
     });
 
@@ -860,9 +887,7 @@ export function attachVoiceChatClient(
         if (authRetries > 15) {
           clearInterval(authRetryTimer);
           authRetryTimer = null;
-          handshakeStage = 'auth_timeout';
-          lastError = 'UDP auth retry limit reached';
-          emitState();
+          channelFailure('auth_timeout', 'Simple Voice Chat UDP 认证超时');
           return;
         }
         sendUdpPacket(PKT_AUTHENTICATE, authPayload);
@@ -884,8 +909,8 @@ export function attachVoiceChatClient(
           channel: 'voicechat:update_state',
           data: Buffer.from([0x00]),
         });
-      } catch {
-        // ignore
+      } catch (err) {
+        console.warn('[VoiceChat] 无法通知服务器启用语音：', err.message);
       }
 
       startUdpSession(info);
@@ -911,6 +936,11 @@ export function attachVoiceChatClient(
 
       const reqBuf = Buffer.allocUnsafe(4);
       reqBuf.writeInt32BE(COMPATIBILITY_VERSION, 0);
+      handshakeTimer = setTimeout(() => {
+        if (!stopped && handshakeStage === 'requesting_secret') {
+          channelFailure('secret_timeout', '未收到语音握手响应，请检查服务器 Simple Voice Chat 插件');
+        }
+      }, 10000);
       bot._client.write('custom_payload', {
         channel: 'voicechat:request_secret',
         data: reqBuf,
@@ -954,21 +984,40 @@ export function attachVoiceChatClient(
     }
   }
 
-  async function speakText(text, { urgent = false, moodStyle } = {}) {
+  function speechFailure(reason) {
+    const messages = {
+      disabled: '游戏内 3D 近距离语音已关闭，请开启 VOICE_ENABLED',
+      not_connected: `Simple Voice Chat 未连接（${handshakeStage}）`,
+      opus_unavailable: '未加载 Opus 编码器',
+      listeners_out_of_range: '附近玩家超出播报距离',
+      tts_disabled: '请选择 TTS 提供方并开启语音播报',
+      tts_base_url_not_configured: '请填写 TTS 接口地址',
+      mori_volume_zero: 'Mori 音量为 0',
+      empty_pcm: '未生成有效音频',
+      udp_send_failed: '语音 UDP 发包失败',
+      encode_failed: 'Opus 编码失败',
+    };
+    // 外部接口的错误正文可能包含请求凭据，不回显到面板或日志。
+    const known = Object.hasOwn(messages, reason);
+    const error = known ? messages[reason] : 'TTS 合成失败，请检查提供方配置';
+    if (error !== lastSpeechError) console.warn('[VoiceChat] 未播报：' + error);
+    lastSpeechError = error;
+    emitState();
+    return { ok: false, reason: known ? reason : 'tts_failed', error };
+  }
+
+  async function speakText(text, { urgent = false, moodStyle, configOverride } = {}) {
     if (stopped) return { ok: false, reason: 'stopped' };
     if (urgent) {
       interruptSpeech('urgent');
     }
 
     if (!isEnabled?.()) {
-      return { ok: false, reason: 'disabled' };
+      return speechFailure('disabled');
     }
-    const ttsCfg = getTtsConfig?.() || {};
-    if (!isTtsEnabled(ttsCfg)) {
-      return { ok: false, reason: 'tts_disabled' };
-    }
+    const ttsCfg = configOverride ?? getTtsConfig?.() ?? {};
     if (!connected || !opusEncoder) {
-      return { ok: false, reason: !connected ? 'not_connected' : 'opus_unavailable' };
+      return speechFailure(!connected ? 'not_connected' : 'opus_unavailable');
     }
 
     if (!urgent) {
@@ -976,7 +1025,7 @@ export function attachVoiceChatClient(
       const listeners = Object.values(bot.players ?? {}).filter(p => p?.username !== bot.username && p?.entity?.position);
       if (listeners.length && bot.entity?.position && !listeners.some(p =>
         bot.entity.position.distanceTo(p.entity.position) <= maxSpeakDist)) {
-        return { ok: false, reason: 'listeners_out_of_range' };
+        return speechFailure('listeners_out_of_range');
       }
     }
 
@@ -998,14 +1047,12 @@ export function attachVoiceChatClient(
       if (stopped || myToken !== activeSpeechToken) {
         return { ok: false, reason: 'interrupted' };
       }
-      if (!ttsRes?.ok || !ttsRes.pcm || !ttsRes.pcm.length) {
-        if (ttsRes?.reason && ttsRes.reason !== 'tts_disabled') {
-          lastError = `TTS failed: ${ttsRes.reason}`;
-        }
-        return { ok: false, reason: ttsRes?.reason || 'empty_pcm' };
+      if (!ttsRes?.ok || !ttsRes.pcm?.some(sample => sample !== 0)) {
+        return speechFailure(ttsRes?.reason || 'empty_pcm');
       }
       const pcm = ttsRes.pcm;
 
+      lastSpeechError = null;
       speaking = true;
       resetAllSpeakers();
       spokenEntry = recordSpokenText(clean);
@@ -1014,11 +1061,11 @@ export function attachVoiceChatClient(
 
       const frameBytes = Buffer.allocUnsafe(FRAME_SIZE * 2);
       let nextFrameAt = performance.now();
+      let frames = 0;
 
       for (let offset = 0; offset < pcm.length; offset += FRAME_SIZE) {
-        if (stopped || myToken !== activeSpeechToken || !connected || !isEnabled?.()) {
-          break;
-        }
+        if (stopped || myToken !== activeSpeechToken) return { ok: false, reason: 'interrupted' };
+        if (!connected || !isEnabled?.()) return speechFailure(connected ? 'disabled' : 'not_connected');
 
         const remain = pcm.length - offset;
         if (remain >= FRAME_SIZE) {
@@ -1033,13 +1080,15 @@ export function attachVoiceChatClient(
         }
 
         const opusFrame = opusEncoder.encode(frameBytes, FRAME_SIZE);
+        if (!opusFrame.length) return speechFailure('encode_failed');
         const micPayload = Buffer.concat([
           writeVarInt(opusFrame.length),
           opusFrame,
           writeInt64BE(outSeq++),
           Buffer.from([0x00]),
         ]);
-        sendUdpPacket(PKT_MIC, micPayload);
+        if (!await sendUdpPacket(PKT_MIC, micPayload)) return speechFailure('udp_send_failed');
+        frames++;
 
         nextFrameAt += 20;
         const waitMs = nextFrameAt - performance.now();
@@ -1048,24 +1097,19 @@ export function attachVoiceChatClient(
         }
       }
 
-      if (myToken === activeSpeechToken && connected) {
-        const endPayload = Buffer.concat([
-          Buffer.from([0x00]),
-          writeInt64BE(outSeq++),
-          Buffer.from([0x00]),
-        ]);
-        sendUdpPacket(PKT_MIC, endPayload);
-      }
-
-      return { ok: myToken === activeSpeechToken, samples: pcm.length };
-    } catch (err) {
-      lastError = `TTS failed: ${err.message}`;
-      return { ok: false, reason: err.message };
+      if (stopped || myToken !== activeSpeechToken) return { ok: false, reason: 'interrupted' };
+      if (!connected) return speechFailure('not_connected');
+      const endPayload = Buffer.concat([Buffer.from([0]), writeInt64BE(outSeq++), Buffer.from([0])]);
+      if (!await sendUdpPacket(PKT_MIC, endPayload)) return speechFailure('udp_send_failed');
+      console.log(`[VoiceChat] ${ttsRes.provider} 已发送 ${frames} 帧 Opus（48 kHz，${pcm.length} 样本）`);
+      return { ok: true, samples: pcm.length, frames };
+    } catch {
+      return speechFailure(spokenEntry ? 'encode_failed' : 'tts_failed');
     } finally {
       if (myToken === activeSpeechToken) {
         speaking = false;
-        lastSpeechEndedAt = Date.now();
         if (spokenEntry) {
+          lastSpeechEndedAt = Date.now();
           spokenEntry.ts = lastSpeechEndedAt;
         }
         emitState();
@@ -1086,7 +1130,7 @@ export function attachVoiceChatClient(
       lastTranscriptAt,
       lastSpokenAt,
       recentTranscripts: [...recentTranscripts],
-      error: lastError,
+      error: lastError || lastSpeechError,
       tts: getPublicTtsStatus(getTtsConfig?.()),
     };
   }
