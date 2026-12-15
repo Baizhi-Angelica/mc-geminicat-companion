@@ -75,8 +75,10 @@ import {
 import { attachFoodGifter, giftMillenaireFood, getActiveFoodOffer, claimActiveFoodOffer } from '../src/millenaireFoods.js';
 import { EMOTE_PRESETS, attachBodyLanguage } from '../src/bodyLanguage.js';
 import * as choresMod from '../src/chores.js';
+import { createHazardCooldown } from '../src/miningPartner.js';
 import {
   normalizeEchoText,
+  isNoiseTranscript,
   isLikelyEchoTranscript,
   createTranscriptDispatcher,
 } from '../src/voiceChatClient.js';
@@ -1043,7 +1045,52 @@ function checkStructuredMemory() {
   }
 }
 
+function checkVoiceDefaults() {
+  const root = path.join(tempRoot, 'client');
+  const options = path.join(root, 'options.txt');
+  const properties = path.join(root, 'config', 'voicechat', 'voicechat-client.properties');
+  const setup = () => {
+    const res = runCheck(process.execPath, [path.join(__dirname, 'setup_voicechat.mjs'), root]);
+    assert.equal(res.status, 0, res.stderr);
+  };
+  setup();
+  assert.match(fs.readFileSync(properties, 'utf8'), /^microphone_activation_type=PTT$/m);
+  assert.match(fs.readFileSync(properties, 'utf8'), /^denoiser=true$/m);
+  const defaults = fs.readFileSync(options, 'utf8');
+  assert.match(defaults, /^key_key.push_to_talk:key.keyboard.v$/m);
+  assert.match(defaults, /^key_key.voice_chat:key.keyboard.j$/m);
+  const legacy = 'key_key.debug.dumpVersion:key.keyboard.v\r\nkey_key.voice_chat:key.keyboard.v\r\n';
+  fs.writeFileSync(options, legacy + 'key_other:key.keyboard.j\r\n');
+  fs.writeFileSync(properties, 'microphone_activation_type=VOICE\r\n');
+  setup();
+  assert.equal(fs.readFileSync(options, 'utf8'), legacy + 'key_other:key.keyboard.j\r\n');
+  assert.equal(fs.readFileSync(properties, 'utf8'), 'microphone_activation_type=VOICE\r\n');
+  fs.writeFileSync(options, legacy);
+  setup();
+  setup();
+  assert.equal(fs.readFileSync(options, 'utf8'), legacy.replace('voice_chat:key.keyboard.v', 'voice_chat:key.keyboard.j') +
+    'key_key.push_to_talk:key.keyboard.v\r\n');
+  assert.equal(fs.readFileSync(properties, 'utf8'), 'microphone_activation_type=PTT\r\ndenoiser=true\r\n');
+  return { ptt: 'V', menu: 'J', conflictSkipped: true };
+}
+
+function checkHazardCooldown() {
+  const warn = createHazardCooldown();
+  const pit = { kind: 'pit', pos: new Vec3(1, 32, 1) };
+  assert.equal(warn(pit, 'overworld', 0), true);
+  assert.equal(warn(pit, 'overworld', 2500), false);
+  assert.equal(warn({ ...pit, pos: pit.pos.offset(2, 0, 1) }, 'overworld', 30000), false);
+  assert.equal(warn({ ...pit, kind: 'lava' }, 'overworld', 30000), true);
+  assert.equal(warn(pit, 'the_nether', 30000), true);
+  assert.equal(warn(pit, 'overworld', 90000), true);
+  return { cliffCooldown: true, separateLava: true, separateDimensions: true };
+}
+
 function checkVoiceEchoFilter() {
+  for (const noise of [' ', '？', '来', '嗯嗯', '[雨声]', '谢谢观看！', '【背景音乐】']) {
+    assert.equal(isNoiseTranscript(noise), true);
+  }
+  assert.equal(isNoiseTranscript('跟我来！'), false);
   assert.equal(normalizeEchoText('  你好，GeminiCat！~ '), '你好geminicat');
   assert.equal(normalizeEchoText('？！...  '), '');
 
@@ -2273,7 +2320,15 @@ async function continuousWorkProbe() {
         // 两路交错的合成 PCM 帧，不接入麦克风或外部语音服务。
         const source = String(original.source)
           .replace('const COMPATIBILITY_VERSION', `
-            OpusScriptCtor = class { decode() { return Buffer.alloc(1920, 4); } };
+            OpusScriptCtor = class {
+              decode([level]) {
+                const pcm = new Int16Array(960);
+                for (let i = 0; i < pcm.length; i++) {
+                  pcm[i] = level === 255 ? (i % 2 ? 2000 : -2000) : level * 100 * Math.sin(i * Math.PI / 80);
+                }
+                return Buffer.from(pcm.buffer);
+              }
+            };
             const COMPATIBILITY_VERSION`)
           .replace('    getSessionEpoch:', '    handlePlayerSound, getSessionEpoch:');
         return { ...original, source };
@@ -2413,31 +2468,95 @@ async function continuousWorkProbe() {
   assert.equal(chats.at(-1), '/tpa Alice');
   await dispatchPlayerCommand({ username: 'Bob', intent: 'follow_player' });
   assert.equal(bot.followed, 'Bob');
+  const before = chats.length;
+  await dispatchPlannerDecision({ action: 'follow', say: '重复跟随' }, { sender: 'BOB' });
+  assert.equal(chats.length, before);
+  const other = message => dispatchPlayerCommand({ username: 'Carol', message, source: 'voice' });
+  assert.equal((await other('跟我来')).reason, 'busy');
+  assert.equal((await other('挖矿')).reason, 'busy');
+  assert.equal(chats.length, before + 1);
+  assert.match(chats.at(-1), /正在跟着 Bob/);
+  await dispatchPlayerCommand({ username: 'Alice', message: '过来', source: 'voice' });
+  assert.doesNotMatch(chats.at(-1), /正在跟着/);
+  await say('停下');
+  await dispatchPlannerDecision({ action: 'follow' }, { sender: 'Alice' });
+  assert.equal(bot.followed, 'Alice');
 
-  const { attachVoiceChatClient } = await import('./src/voiceChatClient.js');
+  const { attachVoiceChatClient, resolveVoiceSpeaker } = await import('./src/voiceChatClient.js');
   const heard = [];
+  let followResult;
+  let asrCalls = 0;
+  let reply = '';
   const voice = attachVoiceChatClient({ ...bot, _client: null }, {
-    getHearDistance: () => 10, transcribeFn: async frames => '抱抱' + frames.length,
-    onTranscript: async (speaker, text) => heard.push([speaker, text]),
+    getHearDistance: () => 10, transcribeFn: async frames => {
+      asrCalls++;
+      return reply || '抱抱' + frames.length;
+    },
+    isPriorityTranscript: text => text === '停',
+    onTranscript: async (speaker, text) => {
+      heard.push([speaker, text]);
+      if (text === '跟我来') {
+        followResult = await dispatchPlayerCommand({ username: speaker, message: text, source: 'voice' });
+      }
+    },
   });
-  function frame(player, id, end = false) {
+  function frame(id, level) {
+    const end = level === undefined;
     const packet = Buffer.alloc(end ? 46 : 47);
     packet.fill(id, 16, 32);
-    player.uuid = packet.subarray(16, 32).toString('hex');
     packet[32] = end ? 0 : 1;
+    if (!end) packet[33] = level;
     voice.handlePlayerSound(packet);
   }
+  const tone = i => i % 8 < 4 ? 14 : 28;
+  async function speak(id, level = tone, count = 20) {
+    for (let i = 0; i < count; i++) frame(id, level(i));
+    frame(id);
+    await tick();
+  }
   try {
-    for (let i = 0; i < 20; i++) frame(bot.players.Alice, 1); // 40 格外
+    bot.players.Alice.uuid = '01010101-0101-0101-0101-010101010101';
+    bot.players.Bob.uuid = '02'.repeat(16);
+    bot.players.GeminiCat = { username: 'GeminiCat', uuid: '03'.repeat(16) };
+    assert.equal(resolveVoiceSpeaker(bot, '01'.repeat(16)), bot.players.Alice);
+    assert.equal(resolveVoiceSpeaker(bot, '04'.repeat(16)), null);
+    await speak(1); // 40 格外
     bot.players.Alice.entity.position = new Vec3(1, 64, 0);
+    await speak(4); // 多人时无匹配
+    await speak(1, () => 2); // 低能量
+    await speak(1, () => 255); // 高频噪声
+    await speak(1, () => 20, 40); // 稳态底噪
+    await speak(1, tone, 12); // 短脉冲
+    await speak(1, i => i % 12 < 4 ? (i % 2 ? 14 : 28) : 0, 36); // 有效占比过低
+    await speak(1, i => i % 2 === 0 ? tone(i) : 0, 32); // 密集按键
+    assert.equal(asrCalls, 0);
     for (let i = 0; i < 20; i++) {
-      frame(bot.players.Alice, 1);
-      frame(bot.players.Bob, 2);
+      frame(1, tone(i));
+      frame(2, tone(i));
     }
-    frame(bot.players.Bob, 2, true);
-    frame(bot.players.Alice, 1, true);
+    frame(2);
+    frame(1);
     await tick();
     assert.deepEqual(heard, [['Bob', '抱抱19200'], ['Alice', '抱抱19200']]);
+    delete bot.players.Bob;
+    assert.equal(resolveVoiceSpeaker(bot, '04'.repeat(16)), bot.players.Alice);
+    assert.equal(resolveVoiceSpeaker(bot, '03'.repeat(16)), null);
+    const chatCount = chats.length;
+    reply = '跟我来';
+    await speak(4);
+    reply = '跟我来！';
+    await speak(1);
+    reply = '[雨声]';
+    await speak(1);
+    assert.deepEqual(heard.slice(2), [['Alice', '跟我来']]);
+    assert.equal(followResult.result?.alreadyFollowing, true);
+    await dispatchPlannerDecision({ action: 'follow', say: '重复跟随' }, { sender: 'Alice' });
+    assert.equal(chats.length, chatCount);
+    assert.equal(bot.followed, 'Alice');
+    reply = '停';
+    for (let i = 0; i < 36; i++) frame(1, i < 20 ? tone(i) : 0); // 无结束包，靠静音断句
+    await tick();
+    assert.deepEqual(heard.at(-1), ['Alice', '停']);
   } finally {
     voice.stop();
   }
@@ -2467,7 +2586,8 @@ async function checkContinuousWork() {
   assert.deepEqual(extractTaskPayload({ continuousWork: work }).continuousWork, work);
   assert.equal(extractTaskPayload({}).continuousWork, null);
   return { immediateAck: true, stopAndHome: true, outcome: true, incrementalHarvest: true,
-    coopOrders: true, twoSpeakers: true, busyReply: true, deferredJoin: true, dimensionRouting: true };
+    coopOrders: true, twoSpeakers: true, busyReply: true, deferredJoin: true, dimensionRouting: true,
+    soloUuidFallback: true, noSelfBusy: true, noiseBlockedBeforeAsr: true, perSpeakerCooldown: true };
 }
 
 async function checkFoodOfferInteraction() {
@@ -3294,13 +3414,14 @@ async function moriVoiceProbe() {
       if (url.endsWith('/src/macros.js') || url.endsWith('/src/mimoSpeech.js')) {
         const stub = url.endsWith('/src/macros.js')
           ? 'export const equipBestArmor = () => new Promise(() => {});'
-          : 'export const transcribePcm48k = async () => "resume";';
+          : 'export const transcribePcm48k = async pcm => { if (pcm) globalThis.asrCalls++; return "resume"; };';
         return { format: 'module', shortCircuit: true, source: 'export * from "' + url + '?real";' + stub };
       }
       return next(url, context);
     },
   });
   const { transcribePcm48k } = await import('./src/mimoSpeech.js');
+  globalThis.asrCalls = 0;
   assert.equal(await transcribePcm48k(), 'resume', 'offline ASR stub must be installed before loading voice modules');
   const { synthesizeTtsPcm48k } = await import('./src/ttsProvider.js');
   const host = '127.0.0.1';
@@ -3432,6 +3553,7 @@ async function moriVoiceProbe() {
     assert.equal(plain.readBigInt64BE(plain.length - 9), sequence++);
     assert.equal(plain.at(-1), 0);
     if (opus.length) {
+      if (!decoded.length) utterances.emit('start');
       const frame = codec.decode(opus);
       assert.equal(frame.length, 960 * 2);
       decoded.push(frame);
@@ -3481,22 +3603,32 @@ async function moriVoiceProbe() {
     assert.equal(live.voice.tts[field], ttsConfig[field]);
   }
 
-  const chat = end();
-  bot.emit('chat', 'Alice', 'stop');
-  await chat;
-  await wait(60);
-  const voice = end();
-  // 以玩家身份送入一段声音，ASR 固定返回 resume，验证回复也进入真实播报链路。
+  // 同一段回录在播报中、尾音内和保护结束后分别发送。只有最后一次可调用 ASR。
   const { pcm } = await synthesizeTtsPcm48k('测试一下语音回复喵，听得到吗', { configOverride: ttsConfig });
   assert.ok(pcm.length >= 20 * 960);
+  const recording = [];
   for (let i = 0; i <= 20; i++) {
     const opus = i < 20 ? codec.encode(Buffer.from(pcm.buffer, i * 1920, 1920), 960) : Buffer.alloc(0);
     const tail = Buffer.alloc(13);
     tail.writeBigInt64BE(BigInt(i));
     tail.writeFloatBE(48, 8);
-    send(Buffer.concat([Buffer.from([2]), alice, alice, size(opus.length), opus, tail]));
+    recording.push(Buffer.concat([Buffer.from([2]), alice, alice, size(opus.length), opus, tail]));
   }
+  const chat = end();
+  const started = once(utterances, 'start', { signal: AbortSignal.timeout(3500) });
+  bot.emit('chat', 'Alice', 'stop');
+  await started;
+  recording.forEach(send);
+  await chat;
+  await wait(80);
+  recording.forEach(send);
+  await wait(1450);
+  assert.equal(globalThis.asrCalls, 0, 'Mori playback or tail leaked to ASR');
+  const voice = end();
+  recording.forEach(send);
   await voice;
+  assert.equal(globalThis.asrCalls, 1);
+  metrics.echoTailVerified = true;
   assert.equal((await state()).voice.lastTranscript, 'resume');
   assert.equal(metrics.opus.length, 3);
   const disabled = await save({ ttsConfig: { provider: 'disabled', enabled: true } });
@@ -3535,8 +3667,9 @@ function checkMoriVoice() {
   const dir = fs.mkdtempSync(path.join(tempRoot, 'mori-'));
   const probe = runNodeProbe('(' + moriVoiceProbe.toString() + ')().then(() => process.exit(0), err => { console.error(err); process.exit(1); });', {
     COMPANION_ENV_FILE: path.join(dir, 'test.env'), DATA_DIR: dir,
-    MC_HOST: '127.0.0.1', OWNER_USERNAME: 'Alice', VOICE_ENABLED: 'true', VOICE_ECHO_TAIL_MS: '0',
-    VOICE_SPEAK_MAX_DISTANCE: '32', VOICE_HEAR_MAX_DISTANCE: '20', VOICE_MIN_SPEECH_RMS: '320',
+    MC_HOST: '127.0.0.1', OWNER_USERNAME: 'Alice', VOICE_ENABLED: 'true', VOICE_ECHO_TAIL_MS: '1400',
+    VOICE_BARGE_IN_ENABLED: 'true', VOICE_BARGE_IN_RMS: '1', VOICE_BARGE_IN_MS: '20',
+    VOICE_SPEAK_MAX_DISTANCE: '32', VOICE_HEAR_MAX_DISTANCE: '20', VOICE_MIN_SPEECH_RMS: '480',
   });
   assert.equal(probe.status, 0, probe.stderr || probe.stdout);
   return JSON.parse(probe.stdout.match(/MORI_RESULT (.*)/)[1]);
@@ -3658,6 +3791,8 @@ async function main() {
     report.checks.opKitManager = await checkOpKitManager();
     report.checks.structuredMemory = checkStructuredMemory();
     report.checks.voiceEchoFilter = checkVoiceEchoFilter();
+    report.checks.voiceDefaults = checkVoiceDefaults();
+    report.checks.hazardCooldown = checkHazardCooldown();
     report.checks.digTime121Patch = check121DigTimePatch();
     report.checks.choresNullSafety = await checkChoresNullSafety();
     report.checks.mineAndFishEndToEnd = await checkMineAndFishEndToEnd();

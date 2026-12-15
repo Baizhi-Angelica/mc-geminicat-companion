@@ -27,7 +27,7 @@ import {
   getIronUpgradeThreshold,
   ensureCommandFeedbackDisabled,
 } from './opKitManager.js';
-import { attachMiningPartner } from './miningPartner.js';
+import { attachMiningPartner, createHazardCooldown } from './miningPartner.js';
 import { attachNetherSurvival, isNonOverworldDimension } from './netherSurvival.js';
 import { createElytraFlightController } from './elytraFlight.js';
 import {
@@ -390,6 +390,7 @@ async function callGatekeeper(endpoint, payload, { timeoutMs = 5000 } = {}) {
 
 let shuttingDown = false;
 let currentBot = null;
+const allowHazardWarning = createHazardCooldown();
 let reconnectTimerId = null;
 let reconnectScheduledAt = 0;
 let reconnectScheduledReason = null;
@@ -906,9 +907,23 @@ function startBotSession() {
     return '';
   }
 
-  function explainBusy(activity) {
-    const message = `我正在${activity}，等我忙完再叫我一起去吧喵~`;
-    safeChat(message);
+  const lastBusyReply = new Map();
+  function explainBusy(activity, actor, requestedFollow = null) {
+    const sender = actor.toLowerCase();
+    const target = continuousWork?.mode === 'follow' && String(continuousWork.actor).toLowerCase();
+    if (target && sender === target && String(requestedFollow || '').toLowerCase() === target) {
+      return { ok: true, mode: 'follow', alreadyFollowing: true };
+    }
+    // 主人或被跟随者换任务时保留当前跟随，不对本人说“等我忙完”。
+    const owner = OWNER_USERNAME && OWNER_USERNAME !== 'YourMainMCName' && isOwner(actor);
+    const message = target && (sender === target || owner)
+      ? '想换任务的话，先叫我「停下」喵~'
+      : `我正在${activity}，等我忙完再叫我一起去吧喵~`;
+    const now = Date.now();
+    if (now - (lastBusyReply.get(sender) ?? -Infinity) >= 15000) {
+      lastBusyReply.set(sender, now);
+      safeChat(message);
+    }
     return { ok: false, reason: 'busy', message, error: message };
   }
 
@@ -1664,7 +1679,10 @@ function startBotSession() {
       if (actionable.length === 1 && actionable[0].action === 'mark_landmark') {
         return executeSingleStep(actionable[0], defaultSender, triggerEvent);
       }
-      if (actionable.some(s => !['stop', 'home', 'flee'].includes(s.action))) return explainBusy(activity);
+      if (actionable.some(s => !['stop', 'home', 'flee'].includes(s.action))) {
+        const follow = actionable.length === 1 && actionable[0].action === 'follow';
+        return explainBusy(activity, defaultSender, follow ? actionable[0].args?.player || defaultSender : null);
+      }
     }
     // 玩家离线时不往空公屏刷话；在线时日常巡检做 4 分钟防刷屏节流
     if (decision.say && (isOwnerOnline() || triggerEvent?.sender)) {
@@ -1953,7 +1971,7 @@ function startBotSession() {
     const activity = cooperativeTask && currentActivity();
     if (activity && !(intent === 'toggle_guard' && guardMode && guardOwner === actor)) {
       recentCommands.delete(normalizeCommandFingerprint({ intent, actor }));
-      return explainBusy(activity);
+      return explainBusy(activity, actor, intent === 'follow_player' ? actor : null);
     }
 
     if (intent === 'follow_player') {
@@ -3127,7 +3145,6 @@ function startBotSession() {
       getTtsConfig: getLiveTtsConfig,
       getEpoch: () => cancelEpoch,
       isAcceptingInput: () => isSessionActive(),
-      isWorking: () => Boolean(continuousWork?.targetStack),
       isPriorityTranscript: (text) => {
         const cmd = normalizeEchoText(text);
         return FAST_COMMANDS.stop_action.has(cmd) || FAST_COMMANDS.go_home.has(cmd);
@@ -3239,6 +3256,7 @@ function startBotSession() {
 
     miningPartner?.stop();
     miningPartner = attachMiningPartner(bot, {
+      allowHazardWarning,
       isEnabled: () => featureFlags.miningPartner,
       isFollowing: () => guardMode || isFollowActive(bot),
       say: (msg) => safeChat(msg),

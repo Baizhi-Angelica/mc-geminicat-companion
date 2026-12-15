@@ -2,7 +2,7 @@
  * 地下矿洞陪伴搭档模块：
  * - 每 2.5 秒巡检一次：仅在开启、处于跟随/护卫中、且位于地下（y < 58 或 skyLight < 4）时生效
  * - 自动插火把：脚下光照 < 7 且周围 6 格无火把、冷却 > 12s 时快速就地插火把（不打断跟随）
- * - 危险预警：扫描主人朝向/移动前方 4 格内的露天岩浆或 >= 6 格深坑断崖，25s 冷却提醒主人
+ * - 危险预警：前方 4 格内的露天岩浆或 >= 6 格深坑断崖，同类 25 秒、同处断崖 90 秒冷却
  */
 import minecraftData from 'minecraft-data';
 import { Vec3 } from 'vec3';
@@ -212,11 +212,26 @@ function scanOwnerAheadDanger(bot, ownerEnt) {
   return null;
 }
 
+// 重生或重连会重新挂载定时器。同一断崖附近几格共用冷却，换维度独立判断。
+export function createHazardCooldown() {
+  let recent = [];
+  return (danger, dimension, now) => {
+    recent = recent.filter(entry => now - entry.time < 90000);
+    if (recent.some(entry => entry.dimension === dimension && entry.kind === danger.kind &&
+      (now - entry.time < 25000 || (danger.kind === 'pit' && entry.pos.distanceTo(danger.pos) <= 6)))) {
+      return false;
+    }
+    recent.push({ kind: danger.kind, pos: danger.pos, dimension, time: now });
+    return true;
+  };
+}
+
 export function attachMiningPartner(
   bot,
   {
     isEnabled = () => true,
     isFollowing = () => false,
+    allowHazardWarning = createHazardCooldown(),
     say = () => {},
     getOwnerEntity = () => null,
   } = {}
@@ -224,7 +239,6 @@ export function attachMiningPartner(
   let stopped = false;
   let busy = false;
   let lastTorchAt = 0;
-  let lastHazardWarnAt = 0;
 
   const timer = setInterval(async () => {
     if (stopped || busy) return;
@@ -241,17 +255,13 @@ export function attachMiningPartner(
     const now = Date.now();
     busy = true;
     try {
-      // 1. 主人前方危险预警（岩浆 / 深坑，25s 冷却）
-      if (now - lastHazardWarnAt >= 25000) {
-        const ownerEnt = getOwnerEntity?.();
-        const danger = scanOwnerAheadDanger(bot, ownerEnt);
-        if (danger) {
-          lastHazardWarnAt = now;
-          if (danger.kind === 'lava') {
-            say?.('主人小心！前面几步有岩浆，别往前冲喵~');
-          } else if (danger.kind === 'pit') {
-            say?.(`主人小心脚下！前面有 ${danger.depth} 格多深的矿洞断崖喵~`);
-          }
+      // 1. 岩浆和深坑分开计时，防止刚提醒过深坑就漏报岩浆。
+      const danger = scanOwnerAheadDanger(bot, getOwnerEntity?.());
+      if (danger && allowHazardWarning(danger, bot.game?.dimension, now)) {
+        if (danger.kind === 'lava') {
+          say?.('主人小心！前面几步有岩浆，别往前冲喵~');
+        } else if (danger.kind === 'pit') {
+          say?.(`主人小心脚下！前面有 ${danger.depth} 格多深的矿洞断崖喵~`);
         }
       }
 
