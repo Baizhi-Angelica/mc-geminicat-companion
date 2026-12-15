@@ -9,7 +9,8 @@ import path from 'node:path';
 import { spawn, execFileSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 import { testProviderConnection, getConfiguredBackupProviders } from '../bot/src/plannerBridge.js';
-import { getPublicTtsStatus } from '../bot/src/ttsProvider.js';
+import { getPublicTtsStatus, getTtsPreviewConfig, synthesizeTtsPcm48k } from '../bot/src/ttsProvider.js';
+import { moriAnimaleseToWav } from '../bot/src/moriAnimalese.js';
 import { CHEST_CATEGORIES } from '../bot/src/baseState.js';
 import { getArmorSetsCatalog } from '../bot/src/millenaireGear.js';
 
@@ -763,7 +764,7 @@ export async function buildDashboardPayload() {
         eventChatter: isEnvFlagEnabled(env.EVENT_CHATTER, true),
         smoothFollow: isEnvFlagEnabled(env.SMOOTH_FOLLOW, true),
         voiceChat: isEnvFlagEnabled(env.VOICE_ENABLED, true),
-        ttsOutput: isEnvFlagEnabled(env.TTS_ENABLED, true),
+        ttsOutput: publicTts.enabled,
         opSelfKit: isEnvFlagEnabled(env.OP_SELF_KIT, true),
         miningPartner: isEnvFlagEnabled(env.MINING_PARTNER, true),
         millenaireFoodGift: isEnvFlagEnabled(env.MILLENAIRE_FOOD_GIFT, true),
@@ -1231,6 +1232,28 @@ async function handlePanelRequest(req, res, serverRef) {
       return;
     }
 
+    if (req.method === 'POST' && urlPath === '/api/tts/preview') {
+      const body = await readBody(req);
+      loadFreshEnv();
+      const configOverride = getTtsPreviewConfig(body);
+      const result = await synthesizeTtsPcm48k(body.text || '你好呀，今天一起去探险吧喵！', { configOverride });
+      if (!result.ok || !result.pcm.some(sample => sample !== 0)) {
+        const errors = {
+          tts_disabled: '请先选择要试听的 TTS 提供方',
+          tts_base_url_not_configured: '请填写 TTS 接口地址',
+          mori_volume_zero: 'Mori 音量为 0，请调高后试听',
+          empty_pcm: '未生成可播放的语音',
+          empty_text: '请输入试听文字',
+        };
+        res.writeHead(422);
+        res.end(JSON.stringify({ ok: false, error: errors[result.reason] || '合成失败或音频静音，请检查所选语音接口' }));
+        return;
+      }
+      res.writeHead(200, { 'Content-Type': 'audio/wav', 'Cache-Control': 'no-store' });
+      res.end(moriAnimaleseToWav(result.pcm, 48000));
+      return;
+    }
+
     if (req.method === 'POST' && urlPath === '/api/settings') {
       const body = await readBody(req);
       const envPatch = {};
@@ -1311,12 +1334,20 @@ async function handlePanelRequest(req, res, serverRef) {
       }
 
       const ttsCfg = body.ttsConfig && typeof body.ttsConfig === 'object' ? body.ttsConfig : null;
+      // 功能区单独重新开启时，旧 disabled 配置需要恢复一个可用提供方。
+      if (isEnvFlagEnabled(ttsCfg?.enabled ?? body.features?.ttsOutput, false) &&
+          !ttsCfg?.provider && buildPublicTtsConfig(loadFreshEnv()).provider === 'disabled') {
+        envPatch.TTS_PROVIDER = 'mori_animalese';
+      }
       if (ttsCfg) {
-        if ('enabled' in ttsCfg) {
-          envPatch.TTS_ENABLED = ttsCfg.enabled ? 'true' : 'false';
-        }
         if (ttsCfg.provider !== undefined) {
           envPatch.TTS_PROVIDER = String(ttsCfg.provider || 'mori_animalese').trim().toLowerCase() || 'mori_animalese';
+          ttsCfg.provider = envPatch.TTS_PROVIDER;
+        }
+        if ('enabled' in ttsCfg || envPatch.TTS_PROVIDER) {
+          ttsCfg.enabled = envPatch.TTS_PROVIDER !== 'disabled' &&
+            isEnvFlagEnabled(ttsCfg.enabled ?? body.features?.ttsOutput, true);
+          envPatch.TTS_ENABLED = String(ttsCfg.enabled);
         }
         if (ttsCfg.moriPreset !== undefined) {
           envPatch.TTS_MORI_PRESET = String(ttsCfg.moriPreset || 'peppy').trim().toLowerCase() || 'peppy';

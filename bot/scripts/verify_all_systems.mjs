@@ -2247,7 +2247,7 @@ async function continuousWorkProbe() {
   await new Promise(resolve => socket.close(resolve));
   process.env.BOT_CONTROL_PORT = String(port);
   const bot = Object.assign(new EventEmitter(), {
-    username: 'GeminiCat', _client: {}, entity: {}, players: { Alice: { username: 'Alice' } },
+    username: 'GeminiCat', _client: new EventEmitter(), entity: {}, players: { Alice: { username: 'Alice' } },
     loadPlugin() {}, chat() {}, inventory: { items: () => [] },
     autoEat: { setOpts() {}, enableAuto() {} },
   });
@@ -2265,7 +2265,7 @@ async function continuousWorkProbe() {
   bot.inventory.items = () => bot.stock;
   bot.inventory.emptySlotCount = () => bot.full ? 0 : 10;
   bot.timers = new Map();
-  // 让初始化停在首次换装，以免加载实际语音、规划器和定时家务。
+  // 让初始化停在首次换装，以免加载规划器和定时家务。
   registerHooks({
     load(url, context, next) {
       if (url.endsWith('/src/voiceChatClient.js')) {
@@ -3276,6 +3276,272 @@ async function checkIssues77_72_73_75() {
   return { issue77: true, issue72: true, issue73: true, issue75: true, emotesFixed: true };
 }
 
+// 真实面板（独立环境）、Bot 控制桥与 UDP 回环。替换游戏连接和云端听写，保留真实 Opus。
+async function moriVoiceProbe() {
+  const { default: assert } = await import('node:assert/strict');
+  const { default: fs } = await import('node:fs');
+  const { default: http } = await import('node:http');
+  const { default: crypto } = await import('node:crypto');
+  const { createSocket, Socket } = await import('node:dgram');
+  const { EventEmitter, once } = await import('node:events');
+  const { Worker } = await import('node:worker_threads');
+  const { registerHooks } = await import('node:module');
+  const { default: mineflayer } = await import('mineflayer');
+  const { default: Opus } = await import('opusscript');
+  const { Vec3 } = await import('vec3');
+  registerHooks({
+    load(url, context, next) {
+      if (url.endsWith('/src/macros.js') || url.endsWith('/src/mimoSpeech.js')) {
+        const stub = url.endsWith('/src/macros.js')
+          ? 'export const equipBestArmor = () => new Promise(() => {});'
+          : 'export const transcribePcm48k = async () => "resume";';
+        return { format: 'module', shortCircuit: true, source: 'export * from "' + url + '?real";' + stub };
+      }
+      return next(url, context);
+    },
+  });
+  const { transcribePcm48k } = await import('./src/mimoSpeech.js');
+  assert.equal(await transcribePcm48k(), 'resume', 'offline ASR stub must be installed before loading voice modules');
+  const { synthesizeTtsPcm48k } = await import('./src/ttsProvider.js');
+  const host = '127.0.0.1';
+  const reservation = http.createServer().listen(0, host);
+  await once(reservation, 'listening');
+  const botUrl = 'http://' + host + ':' + reservation.address().port;
+  process.env.BOT_CONTROL_PORT = String(reservation.address().port);
+  process.env.BOT_CONTROL_URL = botUrl;
+  const file = process.env.COMPANION_ENV_FILE;
+  const legacy = 'TTS_ENABLED=false\nTTS_PROVIDER=disabled\n';
+  fs.writeFileSync(file, legacy);
+  for (const name of Object.keys(process.env)) {
+    if (/^(TTS_|MIMO_|XIAOMI_)/.test(name)) delete process.env[name];
+  }
+  process.env.MIMO_BASE_URL = botUrl;
+  process.env.MIMO_API_KEY = 'offline-fixture';
+  const panel = new Worker([
+    "import { parentPort } from 'node:worker_threads';",
+    "import('../panel/server.js').then(({ server }) => {",
+    "  server.listen(0, '127.0.0.1', () => parentPort.postMessage(server.address().port));",
+    "});",
+  ].join('\n'), { eval: true });
+  const [port] = await once(panel, 'message');
+  const base = 'http://' + host + ':' + port;
+  const post = (url, body) => fetch(base + url, {
+    method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body),
+  });
+  // 运行实际表单逻辑，验证初始化不偷开，用户主动选择会联动两个方向。
+  const html = await (await fetch(base)).text();
+  assert.equal(html.match(/onclick="previewTts\(\)"/g)?.length, 2);
+  const fields = {};
+  const document = { getElementById: id => fields[id] ??= { value: '' }, querySelectorAll: () => [] };
+  const form = new Function('document', html.slice(html.indexOf('function setTtsEnabled('),
+    html.indexOf('let previewAudio')) + '\nreturn { syncTtsProviderFields, readTtsSettings };')(document);
+  assert.match(html, /id="tts-provider" onchange="syncTtsProviderFields\(true\)"/);
+  const provider = document.getElementById('tts-provider');
+  provider.value = 'disabled';
+  form.syncTtsProviderFields();
+  assert.equal(form.readTtsSettings().enabled, false);
+  for (const value of ['http_custom', 'disabled', 'mori_animalese']) {
+    provider.value = value;
+    form.syncTtsProviderFields(true);
+    assert.equal(fields['tts-enabled'].checked, value !== 'disabled');
+  }
+  fields['tts-mori-preset'].value = 'lazy';
+  fields['tts-mori-speed'].value = '135';
+  fields['tts-mori-pitch'].value = '105';
+  fields['tts-mori-volume'].value = '82';
+  const ttsConfig = form.readTtsSettings();
+  const rms = pcm => Math.sqrt(pcm.reduce((n, x) => n + x * x, 0) / pcm.length);
+  const metrics = { port, wav: [], opus: [] };
+  for (const text of ['你好猫猫', 'Hello Mori']) {
+    const response = await post('/api/tts/preview', { ttsConfig, text });
+    assert.equal(response.status, 200);
+    assert.equal(response.headers.get('content-type'), 'audio/wav');
+    const wav = Buffer.from(await response.arrayBuffer());
+    assert.equal(wav.toString('ascii', 0, 4), 'RIFF');
+    assert.equal(wav.toString('ascii', 8, 12), 'WAVE');
+    assert.equal(wav.readUInt16LE(20), 1);
+    assert.equal(wav.readUInt16LE(22), 1);
+    assert.equal(wav.readUInt32LE(24), 48000);
+    assert.equal(wav.readUInt16LE(34), 16);
+    const { pcm } = await synthesizeTtsPcm48k(text, { configOverride: ttsConfig });
+    assert.ok(pcm instanceof Int16Array && rms(pcm) > 100);
+    assert.equal(wav.readUInt32LE(40), pcm.byteLength);
+    assert.deepEqual(wav.subarray(44), Buffer.from(pcm.buffer));
+    metrics.wav.push({ samples: pcm.length, rms: Math.round(rms(pcm)) });
+  }
+  assert.equal((await post('/api/tts/preview', { ...ttsConfig, enabled: false })).status, 200);
+  assert.equal((await post('/api/tts/preview', { ...ttsConfig, moriVolume: 0 })).status, 422);
+  assert.equal(fs.readFileSync(file, 'utf8'), legacy);
+
+  const udp = createSocket('udp4');
+  udp.bind(0, host);
+  await once(udp, 'listening');
+  const key = crypto.randomBytes(16);
+  const uuid = crypto.randomBytes(16);
+  const alice = crypto.randomBytes(16);
+  const client = new EventEmitter();
+  const bot = Object.assign(new EventEmitter(), {
+    username: 'GeminiCat', _client: client, game: { dimension: 'overworld' },
+    entity: { position: new Vec3(0, 64, 0) },
+    players: { Alice: { username: 'Alice', uuid: alice.toString('hex'), entity: { position: new Vec3(2, 64, 0) } } },
+    inventory: { items: () => [], emptySlotCount: () => 36 }, loadPlugin() {}, chat() {},
+    autoEat: { setOpts() {}, enableAuto() {} },
+  });
+  mineflayer.createBot = () => bot;
+  client.write = (name, packet) => {
+    if (packet.channel !== 'voicechat:request_secret') return;
+    assert.equal(packet.data.readInt32BE(), 20);
+    const info = Buffer.alloc(56);
+    key.copy(info);
+    info.writeInt32BE(udp.address().port, 16);
+    uuid.copy(info, 20);
+    info.writeInt32BE(1024, 37);
+    info.writeDoubleBE(48, 41);
+    info.writeInt32BE(1000, 49);
+    client.emit('custom_payload', { channel: 'voicechat:secret', data: info });
+  };
+  const codec = new Opus(48000, 1, Opus.Application.VOIP);
+  let remotePort, sequence = 0n;
+  let decoded = [];
+  const utterances = new EventEmitter();
+  const size = n => Buffer.from(n < 128 ? [n] : [128 | (n & 127), n >> 7]);
+  function send(plain) {
+    const iv = crypto.randomBytes(12);
+    const cipher = crypto.createCipheriv('aes-128-gcm', key, iv);
+    const enc = Buffer.concat([iv, cipher.update(plain), cipher.final(), cipher.getAuthTag()]);
+    udp.send(Buffer.concat([Buffer.from([255]), size(enc.length), enc]), remotePort, host);
+  }
+  udp.on('message', (msg, remote) => {
+    remotePort = remote.port;
+    assert.equal(msg[0], 255);
+    assert.ok(msg.subarray(1, 17).equals(uuid));
+    const enc = msg.subarray(msg[17] < 128 ? 18 : 19);
+    assert.ok(msg.subarray(17, msg.length - enc.length).equals(size(enc.length)));
+    const decipher = crypto.createDecipheriv('aes-128-gcm', key, enc.subarray(0, 12));
+    decipher.setAuthTag(enc.subarray(-16));
+    const plain = Buffer.concat([decipher.update(enc.subarray(12, -16)), decipher.final()]);
+    if (plain[0] === 5) {
+      assert.ok(plain.subarray(1).equals(Buffer.concat([uuid, key])));
+      return send(Buffer.from([6]));
+    }
+    if (plain[0] === 9) return send(Buffer.from([10]));
+    if (plain[0] === 8) return;
+    assert.equal(plain[0], 1);
+    const opus = plain.subarray(plain[1] < 128 ? 2 : 3, -9);
+    assert.ok(plain.subarray(1, plain.length - 9 - opus.length).equals(size(opus.length)));
+    assert.equal(plain.readBigInt64BE(plain.length - 9), sequence++);
+    assert.equal(plain.at(-1), 0);
+    if (opus.length) {
+      const frame = codec.decode(opus);
+      assert.equal(frame.length, 960 * 2);
+      decoded.push(frame);
+    } else {
+      const pcm = Buffer.concat(decoded);
+      const level = rms(new Int16Array(pcm.buffer, pcm.byteOffset, pcm.length / 2));
+      assert.ok(level > 100, 'silent Opus output');
+      metrics.opus.push({ frames: decoded.length, rms: Math.round(level) });
+      decoded = [];
+      utterances.emit('end');
+    }
+  });
+
+  await new Promise(resolve => reservation.close(resolve));
+  await import('./src/index.js');
+  await new Promise(resolve => setImmediate(resolve));
+  bot.emit('spawn');
+  const state = async () => (await fetch(botUrl + '/state')).json();
+  const initial = await state();
+  assert.equal(initial.tts.enabled, false);
+  assert.equal(initial.tts.provider, 'disabled');
+  const test = body => post('/api/control', { action: 'voice_test', ...body }).then(res => res.json());
+  const disconnected = await test({ ttsConfig });
+  assert.equal(disconnected.ok, false);
+  assert.equal(disconnected.reason, 'not_connected');
+  const wait = ms => new Promise(resolve => setTimeout(resolve, ms));
+  for (let i = 0; i < 80 && !(await state()).voice.connected; i++) await wait(25);
+  assert.equal((await state()).voice.connected, true);
+  const end = () => once(utterances, 'end', { signal: AbortSignal.timeout(3500) });
+  const first = end();
+  const draft = await test({ provider: 'mori_animalese', text: 'Hello Mori' });
+  assert.equal(draft.ok, true, draft.error);
+  await first;
+  assert.equal(metrics.opus[0].frames, Math.ceil(draft.pcmSamples / 960));
+  assert.equal((await state()).tts.enabled, false);
+  assert.equal(fs.readFileSync(file, 'utf8'), legacy);
+  const save = async body => {
+    const result = await (await post('/api/settings', body)).json();
+    assert.ok(result.ok && result.hotReloaded, result.reason);
+    return state();
+  };
+  const live = await save({ ttsConfig, features: { ttsOutput: true } });
+  assert.match(fs.readFileSync(file, 'utf8'), /^TTS_ENABLED=true$/m);
+  assert.match(fs.readFileSync(file, 'utf8'), /^TTS_PROVIDER=mori_animalese$/m);
+  assert.equal(live.featureFlags.ttsOutput, true);
+  for (const field of ['provider', 'enabled', 'moriSpeed', 'moriPitch', 'moriPreset', 'moriVolume']) {
+    assert.equal(live.voice.tts[field], ttsConfig[field]);
+  }
+
+  const chat = end();
+  bot.emit('chat', 'Alice', 'stop');
+  await chat;
+  await wait(60);
+  const voice = end();
+  // 以玩家身份送入一段声音，ASR 固定返回 resume，验证回复也进入真实播报链路。
+  const { pcm } = await synthesizeTtsPcm48k('测试一下语音回复喵，听得到吗', { configOverride: ttsConfig });
+  assert.ok(pcm.length >= 20 * 960);
+  for (let i = 0; i <= 20; i++) {
+    const opus = i < 20 ? codec.encode(Buffer.from(pcm.buffer, i * 1920, 1920), 960) : Buffer.alloc(0);
+    const tail = Buffer.alloc(13);
+    tail.writeBigInt64BE(BigInt(i));
+    tail.writeFloatBE(48, 8);
+    send(Buffer.concat([Buffer.from([2]), alice, alice, size(opus.length), opus, tail]));
+  }
+  await voice;
+  assert.equal((await state()).voice.lastTranscript, 'resume');
+  assert.equal(metrics.opus.length, 3);
+  const disabled = await save({ ttsConfig: { provider: 'disabled', enabled: true } });
+  assert.equal(disabled.tts.enabled, false);
+  const restored = await save({ features: { ttsOutput: true } });
+  assert.equal(restored.voice.tts.ready, true);
+  assert.equal(restored.voice.tts.provider, 'mori_animalese');
+  assert.equal((await save({ ttsConfig: { ...ttsConfig, enabled: false } })).tts.enabled, false);
+  await save({ features: { voiceChat: false } });
+  assert.equal((await test({ ttsConfig })).reason, 'disabled');
+  await save({ features: { voiceChat: true } });
+  bot.players.Alice.entity.position.x = 100;
+  assert.equal((await test({ ttsConfig })).reason, 'listeners_out_of_range');
+  bot.players.Alice.entity.position.x = 2;
+  // 在独立进程内模拟系统异步拒绝麦克风包，不能回报发送成功。
+  const originalSend = Socket.prototype.send;
+  try {
+    Socket.prototype.send = function (message, ...args) {
+      if (this !== udp && message.length > 64) return setImmediate(args.at(-1), new Error('fixture'));
+      return originalSend.call(this, message, ...args);
+    };
+    const failed = await test({ ttsConfig });
+    assert.equal(failed.ok, false);
+    assert.equal(failed.reason, 'udp_send_failed');
+    assert.equal((await state()).voice.connected, false);
+  } finally {
+    Socket.prototype.send = originalSend;
+  }
+  await panel.terminate();
+  udp.close();
+  codec.delete();
+  console.log('MORI_RESULT ' + JSON.stringify(metrics));
+}
+
+function checkMoriVoice() {
+  const dir = fs.mkdtempSync(path.join(tempRoot, 'mori-'));
+  const probe = runNodeProbe('(' + moriVoiceProbe.toString() + ')().then(() => process.exit(0), err => { console.error(err); process.exit(1); });', {
+    COMPANION_ENV_FILE: path.join(dir, 'test.env'), DATA_DIR: dir,
+    MC_HOST: '127.0.0.1', OWNER_USERNAME: 'Alice', VOICE_ENABLED: 'true', VOICE_ECHO_TAIL_MS: '0',
+    VOICE_SPEAK_MAX_DISTANCE: '32', VOICE_HEAR_MAX_DISTANCE: '20', VOICE_MIN_SPEECH_RMS: '320',
+  });
+  assert.equal(probe.status, 0, probe.stderr || probe.stdout);
+  return JSON.parse(probe.stdout.match(/MORI_RESULT (.*)/)[1]);
+}
+
 async function checkPanelSmoke() {
   const dir = fs.mkdtempSync(path.join(tempRoot, 'panel-'));
   const host = '127.0.0.1';
@@ -3404,6 +3670,7 @@ async function main() {
     report.checks.foodOfferInteraction = await checkFoodOfferInteraction();
     report.checks.coopMealsAndOutfits = await checkCoopMealsAndOutfits();
     report.checks.panelSmoke = await checkPanelSmoke();
+    report.checks.moriVoice = checkMoriVoice();
     report.checks.giftTeleportAndBack = await checkGiftTeleportAndBack();
     report.checks.pluggableTts = await checkPluggableTtsProvider();
     report.checks.backupApiProviders = await checkBackupApiProviders();

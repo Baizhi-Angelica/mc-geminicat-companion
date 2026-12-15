@@ -35,7 +35,7 @@ import {
   DEFAULT_REST_REMINDER_MESSAGE,
 } from './restScheduler.js';
 import { attachVoiceChatClient, normalizeEchoText } from './voiceChatClient.js';
-import { getTtsConfig, getPublicTtsStatus, isTtsEnabled, synthesizeTtsPcm48k } from './ttsProvider.js';
+import { getTtsConfig, getPublicTtsStatus, getTtsPreviewConfig, synthesizeTtsPcm48k } from './ttsProvider.js';
 import { StructuredMemoryManager } from './structuredMemory.js';
 import { describeSceneWithVlm, renderFirstPersonPng } from './visionVlm.js';
 import {
@@ -164,20 +164,10 @@ const runtimeConfig = {
   offlineChoreMaxMinutes: Number(process.env.OFFLINE_CHORE_MAX_MINUTES ?? 60),
   voiceHearDistance: Number(process.env.VOICE_HEAR_MAX_DISTANCE || 20),
   buildStepDelayMs: Number(process.env.BUILD_STEP_DELAY_MS || 140),
-  tts: {
-    provider: initialTtsConfig.provider,
-    baseUrl: initialTtsConfig.baseUrl,
-    apiKey: initialTtsConfig.apiKey,
-    model: initialTtsConfig.model,
-    voice: initialTtsConfig.voice,
-    format: initialTtsConfig.format,
-    sampleRate: initialTtsConfig.sampleRate,
-    timeoutMs: initialTtsConfig.timeoutMs,
-    extraHeadersJson: initialTtsConfig.extraHeadersJson,
-  },
+  tts: initialTtsConfig,
 };
 
-// 控制面板可实时查看与调整的功能开关（TTS 输出默认关闭，其余陪伴功能默认开启）
+// 控制面板可实时查看与调整的功能开关
 const featureFlags = {
   autoTpOnJoin: true,
   offlineBaseChores: true,
@@ -192,7 +182,7 @@ const featureFlags = {
   eventChatter: isEnvFlagEnabled('EVENT_CHATTER', true),
   smoothFollow: isEnvFlagEnabled('SMOOTH_FOLLOW', true),
   voiceChat: isEnvFlagEnabled('VOICE_ENABLED', true),
-  ttsOutput: isEnvFlagEnabled('TTS_ENABLED', true),
+  ttsOutput: initialTtsConfig.enabled,
   opSelfKit: isEnvFlagEnabled('OP_SELF_KIT', true),
   miningPartner: isEnvFlagEnabled('MINING_PARTNER', true),
   millenaireFoodGift: isEnvFlagEnabled('MILLENAIRE_FOOD_GIFT', true),
@@ -977,19 +967,15 @@ function startBotSession() {
     } catch {
       return false;
     }
-    if (
-      featureFlags.voiceChat &&
-      featureFlags.ttsOutput &&
-      isTtsEnabled(getLiveTtsConfig()) &&
-      !opts.silentVoice &&
-      !clean.startsWith('/')
-    ) {
-      voiceChatClient
-        ?.speakText(clean, {
+    if (featureFlags.ttsOutput && !opts.silentVoice && !clean.startsWith('/')) {
+      if (!voiceChatClient) {
+        console.warn('[VoiceChat] 未播报：游戏语音客户端尚未初始化');
+      } else {
+        void voiceChatClient.speakText(clean, {
           urgent: Boolean(opts.urgent),
           moodStyle: opts.moodStyle || structuredMemory.getMood().ttsStyle,
-        })
-        .catch(() => {});
+        }).catch(() => console.warn('[VoiceChat] 播报发生意外错误'));
+      }
     }
     return true;
   }
@@ -2909,52 +2895,22 @@ function startBotSession() {
 
       return { ok: false, error: `Unknown wand action: ${action}` };
     },
-    testVoice: async ({ text, moodStyle, speak = true } = {}) => {
-      const liveTtsCfg = getLiveTtsConfig();
-      if (!isTtsEnabled(liveTtsCfg)) {
-        return {
-          ok: false,
-          pcmSamples: 0,
-          reason: 'tts_disabled',
-          message: 'TTS 语音输出当前已关闭；可在 .env 或控制面板填写自定义 TTS 接口并开启 TTS 开关后试听。',
-          voiceStatus: voiceChatClient ? voiceChatClient.getStatus() : null,
-        };
+    testVoice: async (payload = {}) => {
+      const configOverride = getTtsPreviewConfig(payload, getLiveTtsConfig());
+      const text = String(payload.text || '你好呀，今天一起去探险吧喵！').trim();
+      const moodStyle = payload.moodStyle || structuredMemory.getMood().ttsStyle;
+      if (payload.speak === false) {
+        const result = await synthesizeTtsPcm48k(text, { moodStyle, configOverride });
+        return { ok: result.ok, provider: result.provider, pcmSamples: result.pcm?.length || 0,
+          error: result.ok ? null : 'TTS 合成失败，请检查音量和提供方配置' };
       }
-      const sampleText = String(text || '喵呜~ 语音与简单语音链路测试一切正常哟！').trim();
-      try {
-        const ttsRes = await synthesizeTtsPcm48k(sampleText, {
-          moodStyle: moodStyle || structuredMemory.getMood().ttsStyle,
-          configOverride: liveTtsCfg,
-        });
-        if (!ttsRes.ok || !ttsRes.pcm?.length) {
-          return {
-            ok: false,
-            pcmSamples: 0,
-            reason: ttsRes.reason || 'tts_failed',
-            voiceStatus: voiceChatClient ? voiceChatClient.getStatus() : null,
-            error: ttsRes.reason || 'TTS synthesis failed',
-          };
-        }
-        let speakRes = null;
-        if (speak && voiceChatClient?.getStatus?.()?.connected) {
-          speakRes = await voiceChatClient.speakText(sampleText, { urgent: false, moodStyle });
-        }
-        return {
-          ok: true,
-          provider: ttsRes.provider,
-          pcmSamples: ttsRes.pcm.length,
-          speakResult: speakRes,
-          voiceStatus: voiceChatClient ? voiceChatClient.getStatus() : null,
-          error: null,
-        };
-      } catch (err) {
-        return {
-          ok: false,
-          pcmSamples: 0,
-          voiceStatus: voiceChatClient ? voiceChatClient.getStatus() : null,
-          error: err.message,
-        };
-      }
+      const speakResult = await voiceChatClient?.speakText(text, { moodStyle, configOverride })
+        ?? { ok: false, reason: 'not_connected' };
+      return {
+        ok: speakResult.ok, provider: configOverride.provider, pcmSamples: speakResult.samples || 0,
+        speakResult, voiceStatus: voiceChatClient?.getStatus() ?? null,
+        reason: speakResult.reason, error: speakResult.ok ? null : speakResult.error || '游戏语音尚未连接',
+      };
     },
     captureVision: async ({ question = '看看周围', targetPos = null, describe = true } = {}) => {
       if (!isSessionActive()) {
@@ -3097,38 +3053,8 @@ function startBotSession() {
         if ('TTS_ENABLED' in patch.envPatch && !(patch.features && 'ttsOutput' in patch.features)) {
           featureFlags.ttsOutput = isEnvFlagEnabled('TTS_ENABLED', true);
         }
-        if (
-          'TTS_PROVIDER' in patch.envPatch ||
-          'TTS_BASE_URL' in patch.envPatch ||
-          'TTS_API_KEY' in patch.envPatch ||
-          'TTS_MODEL' in patch.envPatch ||
-          'TTS_VOICE' in patch.envPatch ||
-          'TTS_FORMAT' in patch.envPatch ||
-          'TTS_SAMPLE_RATE' in patch.envPatch ||
-          'TTS_TIMEOUT_MS' in patch.envPatch ||
-          'TTS_EXTRA_HEADERS_JSON' in patch.envPatch ||
-          'TTS_MORI_PRESET' in patch.envPatch ||
-          'TTS_MORI_SPEED' in patch.envPatch ||
-          'TTS_MORI_PITCH' in patch.envPatch ||
-          'TTS_MORI_VOLUME' in patch.envPatch
-        ) {
-          const envTts = getTtsConfig();
-          runtimeConfig.tts = {
-            ...runtimeConfig.tts,
-            provider: envTts.provider,
-            baseUrl: envTts.baseUrl,
-            apiKey: envTts.apiKey,
-            model: envTts.model,
-            voice: envTts.voice,
-            format: envTts.format,
-            sampleRate: envTts.sampleRate,
-            timeoutMs: envTts.timeoutMs,
-            extraHeadersJson: envTts.extraHeadersJson,
-            moriPreset: envTts.moriPreset,
-            moriSpeed: envTts.moriSpeed,
-            moriPitch: envTts.moriPitch,
-            moriVolume: envTts.moriVolume,
-          };
+        if (Object.keys(patch.envPatch).some(key => key.startsWith('TTS_'))) {
+          runtimeConfig.tts = getTtsConfig();
         }
         if ('OP_SELF_KIT' in patch.envPatch && !(patch.features && 'opSelfKit' in patch.features)) {
           featureFlags.opSelfKit = isEnvFlagEnabled('OP_SELF_KIT', true);
@@ -3145,43 +3071,19 @@ function startBotSession() {
       }
       const ttsPatch = patch.ttsConfig || patch.tts;
       if (ttsPatch && typeof ttsPatch === 'object') {
-        if ('enabled' in ttsPatch) {
-          featureFlags.ttsOutput = Boolean(ttsPatch.enabled);
-        }
-        const merged = getTtsConfig({
-          ...runtimeConfig.tts,
-          ...(ttsPatch.provider !== undefined ? { provider: ttsPatch.provider } : {}),
-          ...(ttsPatch.baseUrl !== undefined ? { baseUrl: ttsPatch.baseUrl } : {}),
-          ...(ttsPatch.model !== undefined ? { model: ttsPatch.model } : {}),
-          ...(ttsPatch.voice !== undefined ? { voice: ttsPatch.voice } : {}),
-          ...(ttsPatch.format !== undefined ? { format: ttsPatch.format } : {}),
-          ...(ttsPatch.sampleRate !== undefined ? { sampleRate: ttsPatch.sampleRate } : {}),
-          ...(ttsPatch.timeoutMs !== undefined ? { timeoutMs: ttsPatch.timeoutMs } : {}),
-          ...(ttsPatch.extraHeadersJson !== undefined ? { extraHeadersJson: ttsPatch.extraHeadersJson } : {}),
-          ...(ttsPatch.moriPreset !== undefined ? { moriPreset: ttsPatch.moriPreset } : {}),
-          ...(ttsPatch.moriSpeed !== undefined ? { moriSpeed: ttsPatch.moriSpeed } : {}),
-          ...(ttsPatch.moriPitch !== undefined ? { moriPitch: ttsPatch.moriPitch } : {}),
-          ...(ttsPatch.moriVolume !== undefined ? { moriVolume: ttsPatch.moriVolume } : {}),
-          ...(typeof ttsPatch.apiKey === 'string' && ttsPatch.apiKey.trim() !== ''
-            ? { apiKey: ttsPatch.apiKey.trim() }
-            : {}),
-          ...(ttsPatch.clearApiKey === true || ttsPatch.clear_ttsApiKey === true ? { apiKey: '' } : {}),
+        const clearKey = ttsPatch.clearApiKey || ttsPatch.clear_ttsApiKey;
+        runtimeConfig.tts = getTtsConfig({
+          ...getLiveTtsConfig(),
+          ...ttsPatch,
+          apiKey: clearKey ? '' : ttsPatch.apiKey?.trim() || runtimeConfig.tts.apiKey,
         });
-        runtimeConfig.tts = {
-          provider: merged.provider,
-          baseUrl: merged.baseUrl,
-          apiKey: merged.apiKey,
-          model: merged.model,
-          voice: merged.voice,
-          format: merged.format,
-          sampleRate: merged.sampleRate,
-          timeoutMs: merged.timeoutMs,
-          extraHeadersJson: merged.extraHeadersJson,
-          moriPreset: merged.moriPreset,
-          moriSpeed: merged.moriSpeed,
-          moriPitch: merged.moriPitch,
-          moriVolume: merged.moriVolume,
-        };
+        featureFlags.ttsOutput = runtimeConfig.tts.enabled;
+      }
+      if (ttsPatch || patch.features?.ttsOutput !== undefined || patch.features?.voiceChat !== undefined ||
+          Object.keys(patch.envPatch || {}).some(key => key.startsWith('TTS_') || key === 'VOICE_ENABLED')) {
+        voiceChatClient?.interruptSpeech('settings_changed');
+        const { provider, enabled } = getLiveTtsConfig();
+        console.log(`[VoiceChat] 已热更新 provider=${provider} TTS=${enabled} VOICE=${featureFlags.voiceChat}`);
       }
       if (timerChanged && isSessionActive()) {
         rescheduleProactiveTimers();
@@ -3214,6 +3116,31 @@ function startBotSession() {
     } catch (err) {
       console.warn('[AutoEat] 初始化提示:', err.message);
     }
+
+    // 进服就发起语音握手，避免等待换装、寻路等初始化任务。
+    voiceChatClient?.stop();
+    voiceChatClient = attachVoiceChatClient(bot, {
+      isEnabled: () => featureFlags.voiceChat,
+      getHearDistance: () => runtimeConfig.voiceHearDistance,
+      getSpeakDistance: () => Number(process.env.VOICE_SPEAK_MAX_DISTANCE || 32),
+      getMoodStyle: () => structuredMemory.getMood().ttsStyle,
+      getTtsConfig: getLiveTtsConfig,
+      getEpoch: () => cancelEpoch,
+      isAcceptingInput: () => isSessionActive(),
+      isWorking: () => Boolean(continuousWork?.targetStack),
+      isPriorityTranscript: (text) => {
+        const cmd = normalizeEchoText(text);
+        return FAST_COMMANDS.stop_action.has(cmd) || FAST_COMMANDS.go_home.has(cmd);
+      },
+      onTranscript: async (speaker, text, dist, meta = {}) => {
+        await handleIncomingPlayerMessage(speaker, text, {
+          source: 'voice',
+          dist,
+          expectedEpoch: meta?.externalEpoch ?? null,
+        });
+      },
+      onStateChange: () => {},
+    });
 
     if (featureFlags.autoArmorEquip) await equipBestArmor(bot, { preserveElytra: Boolean(elytraFlight?.getStatus?.()?.isFlying) });
     if (sessionEnded || !isBotConnected()) return;
@@ -3322,30 +3249,6 @@ function startBotSession() {
         }
         return bot.players?.[name]?.entity || null;
       },
-    });
-
-    voiceChatClient?.stop();
-    voiceChatClient = attachVoiceChatClient(bot, {
-      isEnabled: () => featureFlags.voiceChat,
-      getHearDistance: () => runtimeConfig.voiceHearDistance,
-      getSpeakDistance: () => Number(process.env.VOICE_SPEAK_MAX_DISTANCE || 32),
-      getMoodStyle: () => structuredMemory.getMood().ttsStyle,
-      getTtsConfig: getLiveTtsConfig,
-      getEpoch: () => cancelEpoch,
-      isAcceptingInput: () => isSessionActive(),
-      isWorking: () => Boolean(continuousWork?.targetStack),
-      isPriorityTranscript: (text) => {
-        const cmd = normalizeEchoText(text);
-        return FAST_COMMANDS.stop_action.has(cmd) || FAST_COMMANDS.go_home.has(cmd);
-      },
-      onTranscript: async (speaker, text, dist, meta = {}) => {
-        await handleIncomingPlayerMessage(speaker, text, {
-          source: 'voice',
-          dist,
-          expectedEpoch: meta?.externalEpoch ?? null,
-        });
-      },
-      onStateChange: () => {},
     });
 
     netherSurvival?.stop();

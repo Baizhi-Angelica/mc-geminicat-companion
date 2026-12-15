@@ -958,8 +958,12 @@ const HAGEMI = { animaleseDict };
 
     let off = 44;
     for (let i = 0; i < len; i++) {
-      const s = clamp(samples[i], -1, 1);
-      view.setInt16(off, s < 0 ? Math.round(s * 32768) : Math.round(s * 32767), true);
+      if (samples instanceof Int16Array) {
+        view.setInt16(off, samples[i], true);
+      } else {
+        const s = clamp(samples[i], -1, 1);
+        view.setInt16(off, s < 0 ? Math.round(s * 32768) : Math.round(s * 32767), true);
+      }
       off += 2;
     }
 
