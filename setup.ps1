@@ -170,6 +170,10 @@ if (-not $SkipShaders) {
 
 Write-Host "`n[8/8] 生成/刷新「开玩点这里」快捷启动脚本..." -ForegroundColor Yellow
 $PlayDir = Join-Path $PSScriptRoot "开玩点这里"
+$SiblingPlay = Join-Path $CompanionParent "开玩点这里"
+if (!(Test-Path -LiteralPath $PlayDir) -and (Test-Path -LiteralPath $SiblingPlay)) {
+    $PlayDir = $SiblingPlay
+}
 New-Item -ItemType Directory -Force -Path $PlayDir | Out-Null
 $Utf8NoBom = [System.Text.UTF8Encoding]::new($false)
 $BatEntries = @(
@@ -189,7 +193,8 @@ foreach ($entry in $BatEntries) {
     )
     [System.IO.File]::WriteAllText($batPath, (($batLines -join "`r`n") + "`r`n"), $Utf8NoBom)
 }
-Write-Host "  已就绪: 仓库根目录与「开玩点这里\」均已配备 0_GeminiCat控制面板.bat（含 1_启动私服与猫猫Bot.bat / 3_一键关闭全部.bat）" -ForegroundColor Green
+Copy-Item -LiteralPath (Join-Path $PSScriptRoot "4_一键更新.bat") -Destination $PlayDir -Force
+Write-Host "  已就绪: $PlayDir 下的控制面板、启动、关闭和 4_一键更新.bat" -ForegroundColor Green
 
 Write-Host "`n=== 初始化完成！可双击 0_GeminiCat控制面板.bat 或查看 README.md / AGENTS.md ===" -ForegroundColor Cyan
 } finally {

@@ -50,34 +50,23 @@
 - **`1_启动私服与猫猫Bot.bat`** — 一键按顺序拉起 Paper 1.21.11 私服 + Gatekeeper + GeminiCat Bot
 - **`2_HMCL-3.x.exe`** — 直接进游戏，多人列表已预设好 `127.0.0.1` 私服、全套 Mod 与开箱光影（游戏内按 `K` 随时开关光影）
 - **`3_一键关闭全部.bat`** — 通过 RCON 自动 `save-all` + `stop` 安全存档并关闭全部后台服务
+- **`4_一键更新.bat`** — 安全停服并更新到最新版本
 
 ---
 
 ### 如何更新到最新版本
 
-控制面板顶部已内置 **GitHub 版本检查**，检测到仓库有新提交时会自动提示。个人配置 `.env`、运行数据 `data/`、私服存档 `paper_server_1.21.11/` 与启动目录 `开玩点这里/` 均在 `.gitignore` 中，**更新不会覆盖你的存档与个人设置**。
+#### 方式 A（推荐，零 AI 额度）
 
-#### 方式 A：让 AI Agent 一句话自动更新（推荐）
+双击 **`开玩点这里/4_一键更新.bat`**，或在仓库目录运行 `.\update.ps1`。旧安装没有快捷方式时，也可以双击仓库根目录的同名文件。
 
-> **复制给你的 AI Agent：**
-> `请帮我把当前目录下的 mc-geminicat-companion 更新到 GitHub 最新 main：先运行 stop_everything.ps1 安全停服，再执行 git pull；如果 bot/package.json 或 gatekeeper/requirements.txt 有变化就同步更新依赖；如果 paper_plugin_wand/ 有改动就运行 paper_plugin_wand/build_plugin.ps1 重新编译部署 GeminiVillageWand.jar；最后确认控制面板能正常启动。`
+脚本会先让运行中的私服安全存档并停服，关闭 Bot、Gatekeeper 和面板，再快进拉取 `main`，刷新两套 3D 皮肤的 `.b64` 覆写文件，按需重编插件和更新依赖。停服未确认就会中止。更新脚本不会改动游戏存档、`data/` 或 `.env`，只提示缺少的配置项名。看到绿色汇总后，按平时的方式重新开玩。
 
-#### 方式 B：手动 3 步命令更新
+想先预览可运行 `.\update.ps1 -DryRun`。需要强制重编插件时用 `.\update.ps1 -ForceRebuild`。
 
-```powershell
-# 1. 先安全存档并关闭正在运行的私服与 Bot
-.\stop_everything.ps1
+#### 方式 B（给 AI 的一句话口令）
 
-# 2. 拉取最新代码
-git pull origin main
-
-# 3. 若本次更新包含服务端插件改动，重新编译部署 GeminiVillageWand.jar（推荐每次更新顺手跑一次）
-powershell -ExecutionPolicy Bypass -File paper_plugin_wand/build_plugin.ps1
-```
-
-> 若本次更新涉及依赖或资源包新增，可按需补跑：
-> - Bot 依赖：`cd bot && npm install`
-> - 千年村庄资源包：`.\gatekeeper\.venv\Scripts\python.exe bot\scripts\build_millenaire_resourcepack.py --download --no-update-registry`
+> 请在仓库根目录运行 `.\update.ps1`，核对退出码、版本、皮肤、插件和依赖更新结果，并告诉我是否需要处理新配置。
 
 ---
 
