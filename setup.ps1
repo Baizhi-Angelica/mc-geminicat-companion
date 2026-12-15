@@ -175,6 +175,10 @@ if (!(Test-Path -LiteralPath $PlayDir) -and (Test-Path -LiteralPath $SiblingPlay
     $PlayDir = $SiblingPlay
 }
 New-Item -ItemType Directory -Force -Path $PlayDir | Out-Null
+$MinecraftDir = Join-Path $PlayDir ".minecraft"
+$FabricDir = Join-Path $MinecraftDir "versions\1.21.11-Fabric"
+$VoiceDir = if (Test-Path -LiteralPath $FabricDir) { $FabricDir } else { $MinecraftDir }
+& node (Join-Path $PSScriptRoot "bot\scripts\setup_voicechat.mjs") $VoiceDir
 $Utf8NoBom = [System.Text.UTF8Encoding]::new($false)
 $BatEntries = @(
     @{ Name = "0_GeminiCat控制面板.bat"; Script = "launch_panel.ps1" },

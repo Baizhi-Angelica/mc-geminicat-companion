@@ -2,7 +2,7 @@
  * Simple Voice Chat 2.6.27 精确二进制协议客户端（bot/src/voiceChatClient.js）
  * - TCP Plugin Channel 握手（minecraft:register + voicechat:request_secret + voicechat:secret + voicechat:update_state）
  * - AES-128-GCM 加密与 0xFF 帧头 UDP 隧道（Authenticate -> ConnectionCheck -> KeepAlive）
- * - 3D 空间距离听觉门限（靠近说话、走远无效）+ 240ms 玩家打断（Barge-in）+ 550ms 静音自动断句转写
+ * - 3D 距离与语音能量门控、播报回声保护、静音及断流自动断句
  * - 48kHz Opus 960 样本/20ms 漂移补偿推流播报 TTS 语音
  */
 import crypto from 'node:crypto';
@@ -86,6 +86,13 @@ export function normalizeEchoText(text) {
   return String(text || '')
     .toLowerCase()
     .replace(/[\s\p{P}\p{S}]+/gu, '');
+}
+
+export function isNoiseTranscript(text) {
+  const norm = normalizeEchoText(text);
+  return norm.length < 2 ||
+    /^(?:[啊嗯呃额唔哦喔噢哎呀哈喵]+|雨声|水声|风声|杂音|噪音|噪声|背景音乐|音乐|掌声|静音|无语音|听不清|noise|silence|music|inaudible|backgroundnoise|nospeech)$/.test(norm) ||
+    /^(?:谢谢|感谢)(?:大家)?(?:观看|收看|收听)|^字幕(?:由|组)|^(?:请勿模仿|请不吝点赞.*|thanks?forwatching)$/.test(norm);
 }
 
 function buildCharBigrams(str) {
@@ -296,14 +303,19 @@ function parsePlayerSoundPacket(buf) {
   return { channelId, senderUUID, opusBytes, sequenceNumber, distance, whispering, category };
 }
 
-function computeInt16Rms(int16Buf) {
-  if (!int16Buf || !int16Buf.length) return 0;
+// 去掉直流偏移，过零率过高的宽带噪声（如雨声）不计入有效语音。
+function speechFrameRms(samples) {
+  let sum = 0;
   let sumSq = 0;
-  for (let i = 0; i < int16Buf.length; i++) {
-    const v = int16Buf[i];
+  let crossings = 0;
+  for (let i = 0; i < samples.length; i++) {
+    const v = samples[i];
+    sum += v;
     sumSq += v * v;
+    if (i && (v < 0) !== (samples[i - 1] < 0)) crossings++;
   }
-  return Math.sqrt(sumSq / int16Buf.length);
+  if (crossings > samples.length * 0.2) return 0;
+  return Math.sqrt(Math.max(0, sumSq / samples.length - (sum / samples.length) ** 2));
 }
 
 function sleep(ms) {
@@ -312,9 +324,22 @@ function sleep(ms) {
 
 export function resolveVoiceSpeaker(bot, senderUuid) {
   const id = normalizeUuidHex(senderUuid);
-  if (!id) return null;
-  return Object.values(bot.players ?? {}).find(p => p?.username && p.username !== bot.username &&
-    (normalizeUuidHex(p.uuid) === id || normalizeUuidHex(p.entity?.uuid) === id)) || null;
+  if (!id || [bot.player?.uuid, bot.entity?.uuid].some(uuid => normalizeUuidHex(uuid) === id)) return null;
+  let onlyPlayer = null;
+  let playerCount = 0;
+  for (const p of Object.values(bot.players ?? {})) {
+    if (!p?.username) continue;
+    const matches = normalizeUuidHex(p.uuid) === id || normalizeUuidHex(p.entity?.uuid) === id;
+    if (p.username.toLowerCase() === bot.username?.toLowerCase()) {
+      if (matches) return null;
+      continue;
+    }
+    if (matches) return p;
+    onlyPlayer = p;
+    playerCount++;
+  }
+  // 离线服的语音 UUID 和玩家列表可能不同。多人在线时绝不猜测。
+  return playerCount === 1 ? onlyPlayer : null;
 }
 
 export function attachVoiceChatClient(
@@ -328,11 +353,10 @@ export function attachVoiceChatClient(
     getEpoch = () => 0,
     isAcceptingInput = () => true,
     echoWindowMs = Number(process.env.VOICE_ECHO_WINDOW_MS || 25000),
-    duplicateWindowMs = Number(process.env.VOICE_DUPLICATE_WINDOW_MS || 4000),
+    duplicateWindowMs = Number(process.env.VOICE_DUPLICATE_WINDOW_MS || 10000),
     transcribeFn = transcribePcm48k,
     onTranscript = async () => {},
     isPriorityTranscript = () => false,
-    isWorking = () => false,
     onStateChange = () => {},
   } = {}
 ) {
@@ -360,6 +384,9 @@ export function attachVoiceChatClient(
   let lastTranscriptAt = null;
   let lastSpokenAt = null;
   let lastSpeechEndedAt = 0;
+  let moriPlayback = false;
+  const minSpeechRms = Number(process.env.VOICE_MIN_SPEECH_RMS || 480);
+  const echoTailMs = Math.max(0, Number(process.env.VOICE_ECHO_TAIL_MS || 1400));
   const recentTranscripts = [];
   const recentSpoken = [];
 
@@ -461,11 +488,15 @@ export function attachVoiceChatClient(
   }
 
   function resetUtteranceBuffer(stream) {
-    stream.priorityOnly = false;
     stream.flushPending = false;
     stream.utteranceFrames = [];
     stream.utteranceSampleCount = 0;
-    stream.utteranceSpeechFrames = 0;
+    stream.speechSamples = 0;
+    stream.activeRun = 0;
+    stream.longestRun = 0;
+    stream.quietSamples = 0;
+    stream.peakRms = 0;
+    stream.minActiveRms = Infinity;
     stream.bargeInActiveMs = 0;
     if (stream.silenceFlushTimer) {
       clearTimeout(stream.silenceFlushTimer);
@@ -520,11 +551,13 @@ export function attachVoiceChatClient(
       return;
     }
 
-    const activeSpeechFrames = stream.utteranceSpeechFrames;
+    // 至少 320 ms，含 200 ms 有效语音和 80 ms 连续发声，排除按键和稳态底噪。
     if (
-      !stream.utteranceFrames.length ||
-      stream.utteranceSampleCount < Math.floor(SAMPLE_RATE * (isWorking() ? 0.14 : 0.32)) ||
-      activeSpeechFrames < 5
+      stream.utteranceSampleCount < SAMPLE_RATE * 0.32 ||
+      stream.speechSamples < SAMPLE_RATE * 0.2 ||
+      stream.longestRun < SAMPLE_RATE * 0.08 ||
+      stream.speechSamples < stream.utteranceSampleCount * 0.45 ||
+      stream.peakRms < 1.35 * stream.minActiveRms
     ) {
       resetUtteranceBuffer(stream);
       return;
@@ -547,7 +580,6 @@ export function attachVoiceChatClient(
     const speakerName = stream.username;
     const speakerDist = stream.lastHeardDist;
 
-    const onlyInterrupts = stream.priorityOnly;
     resetUtteranceBuffer(stream);
     stream.transcribing = true;
 
@@ -571,7 +603,7 @@ export function attachVoiceChatClient(
 
     const nowMs = Date.now();
     const priority = isPriorityTranscript(text);
-    if (onlyInterrupts && !priority) return;
+    if (!priority && isNoiseTranscript(text)) return;
     if (priority && speaking) interruptSpeech('player_barge_in');
     if (
       !priority && process.env.VOICE_ECHO_GUARD_ENABLED !== 'false' &&
@@ -629,10 +661,14 @@ export function attachVoiceChatClient(
 
     const senderHex = pkt.senderUUID.toString('hex').toLowerCase();
     const selfPlayerHex = playerUUID ? playerUUID.toString('hex').toLowerCase() : '';
-    const selfBotHex = normalizeUuidHex(bot.player?.uuid || bot.entity?.uuid);
-    if (!senderHex || (selfPlayerHex && senderHex === selfPlayerHex) || (selfBotHex && senderHex === selfBotHex)) {
-      return;
-    }
+    if (senderHex === selfPlayerHex) return;
+
+    // Mori 不允许靠音量抢话。持续工作、试听和中途打断都要覆盖实际播放及尾音。
+    const echoGuard = moriPlayback || process.env.VOICE_ECHO_GUARD_ENABLED !== 'false';
+    const allowBargeIn = !moriPlayback && process.env.VOICE_BARGE_IN_ENABLED === 'true';
+    if (echoGuard && speaking && !allowBargeIn) return;
+    const tail = moriPlayback ? echoTailMs || 1400 : echoTailMs;
+    if (echoGuard && !speaking && lastSpeechEndedAt && Date.now() - lastSpeechEndedAt < tail) return;
 
     const matched = resolveVoiceSpeaker(bot, senderHex);
     if (!matched) return;
@@ -650,28 +686,19 @@ export function attachVoiceChatClient(
       return;
     }
 
-    let stream = speakers.get(senderHex);
+    const speakerKey = matched.username.toLowerCase();
+    let stream = speakers.get(speakerKey);
     if (!stream) {
       stream = {
         username: matched.username, recentAcceptedTranscripts: [],
         decoder: new OpusScriptCtor(SAMPLE_RATE, CHANNELS, OpusScriptCtor.Application?.VOIP ?? 2048),
       };
       resetUtteranceBuffer(stream);
-      speakers.set(senderHex, stream);
+      speakers.set(speakerKey, stream);
     }
     stream.lastHeardDist = dist;
 
-    const echoGuardEnabled = process.env.VOICE_ECHO_GUARD_ENABLED !== 'false';
-    const echoTailMs = Math.max(0, Number(process.env.VOICE_ECHO_TAIL_MS || 1400));
-    const bargeInEnabled = process.env.VOICE_BARGE_IN_ENABLED === 'true';
-    const echoWindow = echoGuardEnabled && (speaking || (lastSpeechEndedAt > 0 && Date.now() - lastSpeechEndedAt < echoTailMs));
-    // 工作播报期间也听取简短的停止、回家指令，其他转写仍受回声过滤。
-    const listenForInterrupt = echoWindow && isWorking();
-
     if (!pkt.opusBytes || pkt.opusBytes.length === 0) {
-      if (echoWindow && !listenForInterrupt) {
-        return;
-      }
       flushUtteranceBuffer(stream).catch(() => {});
       return;
     }
@@ -691,57 +718,35 @@ export function attachVoiceChatClient(
       sampleCount
     );
     const frameCopy = new Int16Array(samples);
-    const rms = computeInt16Rms(frameCopy);
+    const rms = speechFrameRms(frameCopy);
 
-    if (listenForInterrupt) {
-      stream.priorityOnly = true;
-    } else if (echoGuardEnabled) {
-      if (speaking) {
-        if (bargeInEnabled) {
-          const bargeInRms = Number(process.env.VOICE_BARGE_IN_RMS || 2800);
-          const bargeInMs = Number(process.env.VOICE_BARGE_IN_MS || 480);
-          if (rms >= bargeInRms) {
-            stream.bargeInActiveMs += 20;
-            if (stream.bargeInActiveMs >= bargeInMs) {
-              interruptSpeech('player_barge_in');
-            } else {
-              return;
-            }
-          } else {
-            stream.bargeInActiveMs = Math.max(0, stream.bargeInActiveMs - 10);
-            return;
-          }
-        } else {
-          stream.bargeInActiveMs = 0;
-          return;
-        }
-      } else if (lastSpeechEndedAt > 0 && Date.now() - lastSpeechEndedAt < echoTailMs) {
-        stream.bargeInActiveMs = 0;
-        return;
-      }
-    } else {
-      // 回声保护关闭时保留传统打断逻辑
-      if (rms >= 280) {
-        stream.bargeInActiveMs += 20;
-        if (speaking && stream.bargeInActiveMs >= 240) {
-          interruptSpeech('player_barge_in');
-        }
-      } else {
-        stream.bargeInActiveMs = Math.max(0, stream.bargeInActiveMs - 10);
-      }
+    if (speaking) {
+      const threshold = echoGuard ? Number(process.env.VOICE_BARGE_IN_RMS || 2800) : 280;
+      const duration = echoGuard ? Number(process.env.VOICE_BARGE_IN_MS || 480) : 240;
+      stream.bargeInActiveMs = rms >= threshold ? stream.bargeInActiveMs + 20 : 0;
+      if (stream.bargeInActiveMs >= duration) interruptSpeech('player_barge_in');
+      if (echoGuard) return;
     }
 
     if (stream.utteranceSampleCount >= SAMPLE_RATE * 12) return;
-    const minSpeechRms = Number(process.env.VOICE_MIN_SPEECH_RMS || 320);
     if (rms >= minSpeechRms) {
-      stream.utteranceSpeechFrames += 1;
+      stream.speechSamples += sampleCount;
+      stream.activeRun += sampleCount;
+      stream.longestRun = Math.max(stream.longestRun, stream.activeRun);
+      stream.quietSamples = 0;
+      stream.peakRms = Math.max(stream.peakRms, rms);
+      stream.minActiveRms = Math.min(stream.minActiveRms, rms);
+    } else {
+      if (!stream.speechSamples) return;
+      stream.activeRun = 0;
+      stream.quietSamples += sampleCount;
     }
 
     stream.utteranceFrames.push(frameCopy);
     stream.utteranceSampleCount += frameCopy.length;
 
     // 最多缓冲 12 秒单句防止内存膨胀
-    if (stream.utteranceSampleCount >= SAMPLE_RATE * 12) {
+    if (stream.quietSamples >= SAMPLE_RATE * 0.32 || stream.utteranceSampleCount >= SAMPLE_RATE * 12) {
       flushUtteranceBuffer(stream).catch(() => {});
       return;
     }
@@ -964,7 +969,7 @@ export function attachVoiceChatClient(
     activeSpeechToken += 1;
     if (speaking) {
       speaking = false;
-      if (reason !== 'player_barge_in') {
+      if (moriPlayback || reason !== 'player_barge_in') {
         lastSpeechEndedAt = Date.now();
         if (recentSpoken.length > 0) {
           recentSpoken[recentSpoken.length - 1].ts = lastSpeechEndedAt;
@@ -1053,6 +1058,7 @@ export function attachVoiceChatClient(
       const pcm = ttsRes.pcm;
 
       lastSpeechError = null;
+      moriPlayback = ttsRes.provider === 'mori_animalese';
       speaking = true;
       resetAllSpeakers();
       spokenEntry = recordSpokenText(clean);

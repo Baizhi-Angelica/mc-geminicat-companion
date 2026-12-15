@@ -183,6 +183,8 @@ flowchart TD
 
 - **OP 随身装备库与 64 铁自动晋级（`opKitManager.js`）**：开启 `OP_SELF_KIT=true` 后自带基础工具/弓箭/钓竿，个人装备均附带 `vanishing_curse` 与 `geminicat_personal` 标记（不爆装、不误存共享箱、不误丢）；共享箱与背包铁储量满 `IRON_UPGRADE_THRESHOLD=64` 自动解锁全套铁装备。
 - **Simple Voice Chat 与可替换 TTS** 默认 `TTS_ENABLED=true`、`TTS_PROVIDER=mori_animalese`。旧配置保留原开关。在面板选择 Mori 会勾选播报开关，点「试听当前 TTS」即可在本机听到未保存的音色。点「保存 TTS 接口配置」后，在线 Bot 即时生效。也可选 `openai_compatible`、`http_custom` 或 `mimo`。
+  - **按住 V 说话，松开结束，按 J 打开语音菜单**。`setup.ps1` 默认启用按键说话（PTT）和降噪。若 V 或 J 已被其他普通按键占用，脚本会提示并跳过语音配置。先在游戏控制设置中解决冲突，再退出游戏运行 `node bot/scripts/setup_voicechat.mjs "<游戏目录>"`。启用 HMCL 版本隔离时，游戏目录选 `.minecraft/versions/1.21.11-Fabric`。
+  - Mori 播报期间和结束后默认 1.4 秒内暂停收音，避免把外放声音识别成指令。等尾音结束再按 V 说「跟我来」或「停下」。单字语音除「停」外会被过滤，文字快捷指令保持原样。
   - 游戏内需开启 3D 近距离语音（`VOICE_ENABLED=true`），确认面板显示 UDP 已连接，玩家安装并连接 Simple Voice Chat，靠近猫猫后点「游戏内试播」。语音采用 AES-128-GCM 加密和 48 kHz 单声道 Opus，每帧 20 ms。猫猫默认能听到 20 格内的玩家，低语限 8 格。
 - **通用递归合成（`recursiveCraft.js`）**：自动展开 Minecraft 1.21.11 配方树递归补齐中间产物，缺工作台自动寻找或临时放置，并分批从共享箱借料。
 - **三分结构化记忆 & 按需视觉（`structuredMemory.js` + `visionVlm.js`）**：`data/structured_memory.json` 分别持久化永久地标册、最近 40 条共同经历与 15 分钟自然回落的情绪状态；按需触发纯 JS 3D DDA 异步光线投射渲染 640×360 PNG 到 `data/last_vision.png`（原子落盘）并交由 VLM 点评。
