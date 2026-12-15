@@ -192,7 +192,7 @@ const featureFlags = {
   eventChatter: isEnvFlagEnabled('EVENT_CHATTER', true),
   smoothFollow: isEnvFlagEnabled('SMOOTH_FOLLOW', true),
   voiceChat: isEnvFlagEnabled('VOICE_ENABLED', true),
-  ttsOutput: isEnvFlagEnabled('TTS_ENABLED', false),
+  ttsOutput: isEnvFlagEnabled('TTS_ENABLED', true),
   opSelfKit: isEnvFlagEnabled('OP_SELF_KIT', true),
   miningPartner: isEnvFlagEnabled('MINING_PARTNER', true),
   millenaireFoodGift: isEnvFlagEnabled('MILLENAIRE_FOOD_GIFT', true),
@@ -1095,6 +1095,7 @@ function startBotSession() {
     'no_water',
     'no_hostiles',
     'no_breedable_animals_or_food',
+    'no_reachable_animals',
     'nothing_to_store',
     'nothing_to_flatten',
     'already_bright',
@@ -1762,6 +1763,7 @@ function startBotSession() {
                 res.reason === 'not_found' ||
                 res.reason === 'no_water' ||
                 res.reason === 'no_breedable_animals_or_food' ||
+                res.reason === 'no_reachable_animals' ||
                 res.reason === 'no_chest' ||
                 res.reason === 'no_mature_crops' ||
                 step.action === 'breed' ||
@@ -3093,7 +3095,7 @@ function startBotSession() {
           featureFlags.voiceChat = isEnvFlagEnabled('VOICE_ENABLED', true);
         }
         if ('TTS_ENABLED' in patch.envPatch && !(patch.features && 'ttsOutput' in patch.features)) {
-          featureFlags.ttsOutput = isEnvFlagEnabled('TTS_ENABLED', false);
+          featureFlags.ttsOutput = isEnvFlagEnabled('TTS_ENABLED', true);
         }
         if (
           'TTS_PROVIDER' in patch.envPatch ||
@@ -3104,7 +3106,11 @@ function startBotSession() {
           'TTS_FORMAT' in patch.envPatch ||
           'TTS_SAMPLE_RATE' in patch.envPatch ||
           'TTS_TIMEOUT_MS' in patch.envPatch ||
-          'TTS_EXTRA_HEADERS_JSON' in patch.envPatch
+          'TTS_EXTRA_HEADERS_JSON' in patch.envPatch ||
+          'TTS_MORI_PRESET' in patch.envPatch ||
+          'TTS_MORI_SPEED' in patch.envPatch ||
+          'TTS_MORI_PITCH' in patch.envPatch ||
+          'TTS_MORI_VOLUME' in patch.envPatch
         ) {
           const envTts = getTtsConfig();
           runtimeConfig.tts = {
@@ -3118,6 +3124,10 @@ function startBotSession() {
             sampleRate: envTts.sampleRate,
             timeoutMs: envTts.timeoutMs,
             extraHeadersJson: envTts.extraHeadersJson,
+            moriPreset: envTts.moriPreset,
+            moriSpeed: envTts.moriSpeed,
+            moriPitch: envTts.moriPitch,
+            moriVolume: envTts.moriVolume,
           };
         }
         if ('OP_SELF_KIT' in patch.envPatch && !(patch.features && 'opSelfKit' in patch.features)) {
@@ -3148,6 +3158,10 @@ function startBotSession() {
           ...(ttsPatch.sampleRate !== undefined ? { sampleRate: ttsPatch.sampleRate } : {}),
           ...(ttsPatch.timeoutMs !== undefined ? { timeoutMs: ttsPatch.timeoutMs } : {}),
           ...(ttsPatch.extraHeadersJson !== undefined ? { extraHeadersJson: ttsPatch.extraHeadersJson } : {}),
+          ...(ttsPatch.moriPreset !== undefined ? { moriPreset: ttsPatch.moriPreset } : {}),
+          ...(ttsPatch.moriSpeed !== undefined ? { moriSpeed: ttsPatch.moriSpeed } : {}),
+          ...(ttsPatch.moriPitch !== undefined ? { moriPitch: ttsPatch.moriPitch } : {}),
+          ...(ttsPatch.moriVolume !== undefined ? { moriVolume: ttsPatch.moriVolume } : {}),
           ...(typeof ttsPatch.apiKey === 'string' && ttsPatch.apiKey.trim() !== ''
             ? { apiKey: ttsPatch.apiKey.trim() }
             : {}),
@@ -3163,6 +3177,10 @@ function startBotSession() {
           sampleRate: merged.sampleRate,
           timeoutMs: merged.timeoutMs,
           extraHeadersJson: merged.extraHeadersJson,
+          moriPreset: merged.moriPreset,
+          moriSpeed: merged.moriSpeed,
+          moriPitch: merged.moriPitch,
+          moriVolume: merged.moriVolume,
         };
       }
       if (timerChanged && isSessionActive()) {

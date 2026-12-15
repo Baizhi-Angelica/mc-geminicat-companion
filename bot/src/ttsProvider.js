@@ -1,7 +1,8 @@
 /**
  * 可替换 TTS 语音合成抽象层（bot/src/ttsProvider.js）
- * - 默认禁用（TTS_ENABLED=false, TTS_PROVIDER=disabled），不触发任何外部 TTS 请求
+ * - 默认启用内置动森语音（TTS_ENABLED=true, TTS_PROVIDER=mori_animalese），零外部依赖、零素材、本地毫秒级合成
  * - 支持多后端热切换：
+ *   - mori_animalese: 内置 Mori 动森语（默认，Peppy 元气 · 语速 60% · 音高 95% · 音量 75%）
  *   - disabled: 关闭语音输出（保留 ASR 听写）
  *   - openai_compatible: 兼容 OpenAI /v1/audio/speech（FishSpeech / CosyVoice / GPT-SoVITS / OpenAI）
  *   - http_custom: 自定义 HTTP JSON / 音频流接口
@@ -14,10 +15,21 @@ import {
   sanitizeTtsText,
   synthesizeMiaPcm48k,
 } from './mimoSpeech.js';
+import {
+  MORI_DEFAULT_SETTINGS,
+  normalizeMoriPreset,
+  synthesizeMoriAnimalesePcm48k,
+} from './moriAnimalese.js';
 
 const TTS_CACHE_MAX_ENTRIES = 24;
 const ttsLruCache = new Map();
-const SUPPORTED_PROVIDERS = new Set(['disabled', 'openai_compatible', 'http_custom', 'mimo']);
+const SUPPORTED_PROVIDERS = new Set([
+  'mori_animalese',
+  'disabled',
+  'openai_compatible',
+  'http_custom',
+  'mimo',
+]);
 
 function getLruEntry(key) {
   if (!ttsLruCache.has(key)) return null;
@@ -97,7 +109,7 @@ function resolveOpenAiSpeechUrl(baseUrl) {
   return trimmed;
 }
 
-/** 读取 TTS 配置（环境变量 + 可选运行时覆盖） */
+/** 读取 TTS 配置（环境变量 + 可选运行时覆盖；默认启用内置动森语音） */
 export function getTtsConfig(overrides = {}) {
   const cleanOverrides = {};
   if (overrides && typeof overrides === 'object') {
@@ -111,18 +123,22 @@ export function getTtsConfig(overrides = {}) {
   const rawEnabled =
     cleanOverrides.enabled !== undefined
       ? cleanOverrides.enabled
-      : process.env.TTS_ENABLED === 'true';
+      : process.env.TTS_ENABLED === undefined || String(process.env.TTS_ENABLED).trim() === ''
+        ? true
+        : String(process.env.TTS_ENABLED).trim().toLowerCase() !== 'false';
   const enabled =
     typeof rawEnabled === 'string'
       ? rawEnabled.trim().toLowerCase() === 'true'
       : Boolean(rawEnabled);
 
   const rawProvider = String(
-    cleanOverrides.provider ?? process.env.TTS_PROVIDER ?? 'disabled'
+    cleanOverrides.provider ?? (process.env.TTS_PROVIDER || 'mori_animalese')
   )
     .trim()
     .toLowerCase();
-  const provider = SUPPORTED_PROVIDERS.has(rawProvider) ? rawProvider : rawProvider || 'disabled';
+  const provider = SUPPORTED_PROVIDERS.has(rawProvider)
+    ? rawProvider
+    : rawProvider || 'mori_animalese';
 
   const rawFormat = String(cleanOverrides.format ?? process.env.TTS_FORMAT ?? 'wav')
     .trim()
@@ -134,6 +150,31 @@ export function getTtsConfig(overrides = {}) {
 
   const timeoutRaw = Number(cleanOverrides.timeoutMs ?? process.env.TTS_TIMEOUT_MS ?? 25000) || 25000;
   const timeoutMs = Math.max(3000, Math.min(60000, Math.round(timeoutRaw)));
+
+  const moriPreset = normalizeMoriPreset(
+    cleanOverrides.moriPreset ?? process.env.TTS_MORI_PRESET ?? MORI_DEFAULT_SETTINGS.preset
+  );
+  const moriSpeedRaw = Number(
+    cleanOverrides.moriSpeed ?? process.env.TTS_MORI_SPEED ?? MORI_DEFAULT_SETTINGS.speed
+  );
+  const moriSpeed = Math.max(
+    60,
+    Math.min(160, Math.round(Number.isFinite(moriSpeedRaw) ? moriSpeedRaw : MORI_DEFAULT_SETTINGS.speed))
+  );
+  const moriPitchRaw = Number(
+    cleanOverrides.moriPitch ?? process.env.TTS_MORI_PITCH ?? MORI_DEFAULT_SETTINGS.pitch
+  );
+  const moriPitch = Math.max(
+    70,
+    Math.min(140, Math.round(Number.isFinite(moriPitchRaw) ? moriPitchRaw : MORI_DEFAULT_SETTINGS.pitch))
+  );
+  const moriVolumeRaw = Number(
+    cleanOverrides.moriVolume ?? process.env.TTS_MORI_VOLUME ?? MORI_DEFAULT_SETTINGS.volume
+  );
+  const moriVolume = Math.max(
+    0,
+    Math.min(100, Math.round(Number.isFinite(moriVolumeRaw) ? moriVolumeRaw : MORI_DEFAULT_SETTINGS.volume))
+  );
 
   return {
     enabled,
@@ -148,6 +189,10 @@ export function getTtsConfig(overrides = {}) {
     extraHeadersJson: String(
       cleanOverrides.extraHeadersJson ?? process.env.TTS_EXTRA_HEADERS_JSON ?? ''
     ).trim(),
+    moriPreset,
+    moriSpeed,
+    moriPitch,
+    moriVolume,
   };
 }
 
@@ -158,7 +203,7 @@ export function getPublicTtsStatus(overrides = {}) {
     cfg.enabled &&
       cfg.provider !== 'disabled' &&
       SUPPORTED_PROVIDERS.has(cfg.provider) &&
-      (cfg.provider === 'mimo' || Boolean(cfg.baseUrl))
+      (cfg.provider === 'mori_animalese' || cfg.provider === 'mimo' || Boolean(cfg.baseUrl))
   );
   return {
     enabled: cfg.enabled,
@@ -168,6 +213,10 @@ export function getPublicTtsStatus(overrides = {}) {
     voice: cfg.voice,
     format: cfg.format,
     sampleRate: cfg.sampleRate,
+    moriPreset: cfg.moriPreset,
+    moriSpeed: cfg.moriSpeed,
+    moriPitch: cfg.moriPitch,
+    moriVolume: cfg.moriVolume,
     apiKeyConfigured: Boolean(cfg.apiKey),
     ready,
   };
@@ -232,7 +281,10 @@ export async function synthesizeTtsPcm48k(text, { moodStyle, configOverride } = 
     return { ok: false, pcm: null, reason: 'empty_text', provider: cfg.provider };
   }
 
-  const cacheKey = `${cfg.provider}|${cfg.baseUrl}|${cfg.model}|${cfg.voice}|${cfg.format}|${cfg.sampleRate}|${moodStyle || ''}|${cleanText}`;
+  const cacheKey =
+    cfg.provider === 'mori_animalese'
+      ? `mori_animalese|${cfg.moriPreset}|${cfg.moriSpeed}|${cfg.moriPitch}|${cfg.moriVolume}|${moodStyle || ''}|${cleanText}`
+      : `${cfg.provider}|${cfg.baseUrl}|${cfg.model}|${cfg.voice}|${cfg.format}|${cfg.sampleRate}|${moodStyle || ''}|${cleanText}`;
   const cached = getLruEntry(cacheKey);
   if (cached) {
     return {
@@ -244,6 +296,21 @@ export async function synthesizeTtsPcm48k(text, { moodStyle, configOverride } = 
   }
 
   try {
+    if (cfg.provider === 'mori_animalese') {
+      const pcm = synthesizeMoriAnimalesePcm48k(cleanText, {
+        preset: cfg.moriPreset,
+        speed: cfg.moriSpeed,
+        pitch: cfg.moriPitch,
+        volume: cfg.moriVolume,
+        moodStyle,
+      });
+      if (!pcm || !pcm.length) {
+        return { ok: false, pcm: null, reason: 'empty_pcm', provider: 'mori_animalese' };
+      }
+      setLruEntry(cacheKey, pcm);
+      return { ok: true, pcm: new Int16Array(pcm), reason: null, provider: 'mori_animalese' };
+    }
+
     if (cfg.provider === 'mimo') {
       const pcm = await synthesizeMiaPcm48k(cleanText, {
         moodStyle,
