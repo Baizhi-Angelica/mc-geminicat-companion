@@ -144,21 +144,36 @@ export function decideTactics(threats, { health, canBuild, canShoot, canEat, ele
 export function walkable(bot, p) {
   const floor = bot.blockAt(p.offset(0, -1, 0));
   if (floor?.boundingBox !== 'block' || /magma|fire|lava|cactus|powder_snow|wither_rose/.test(floor.name)) return false;
-  return [p, p.plus(UP)].every(q => {
-    const b = bot.blockAt(q);
-    return b?.boundingBox === 'empty' && !/lava|fire|water|cobweb|berry|wither_rose/.test(b.name);
-  });
+  return walkableSpace(bot, p);
 }
 
-// Manual controls have no pathfinder braking. Require the entire three-block
-// runout to be level, including both edges of the player's collision box.
+function safeAir(block) {
+  return block?.boundingBox === 'empty' && !/lava|fire|water|cobweb|berry|wither_rose/.test(block.name);
+}
+
+function walkableSpace(bot, p) {
+  return safeAir(bot.blockAt(p)) && safeAir(bot.blockAt(p.plus(UP)));
+}
+
+// Check the entire fall column. Never look through lava, fire or an
+// obstruction for a seemingly safe floor farther down.
+function safeStepDown(bot, p) {
+  for (let drop = 0; drop <= 3; drop++) {
+    const floor = bot.blockAt(p.minus(UP));
+    if (floor?.boundingBox === 'block') return walkable(bot, p);
+    if (!safeAir(floor) || !walkableSpace(bot, p)) return false;
+    p = p.minus(UP);
+  }
+  return false;
+}
+
 export function safeCombatLane(bot, direction) {
   const dir = new Vec3(direction.x, 0, direction.z).normalize();
   if (!dir.norm()) return false;
   const side = new Vec3(-dir.z, 0, dir.x).scaled(0.29);
   for (let step = 1; step <= 6; step++) {
     const p = bot.entity.position.plus(dir.scaled(step / 2));
-    if (![p, p.plus(side), p.minus(side)].every(q => walkable(bot, q.floored()))) return false;
+    if (![p, p.plus(side), p.minus(side)].every(q => safeStepDown(bot, q.floored()))) return false;
   }
   return true;
 }
@@ -287,7 +302,9 @@ export function pillarHeight(bot, requested) {
   return height < 5 ? Math.min(3, height) : height;
 }
 
-async function jumpStack(bot, signal, unsafe, height) {
+async function jumpStack(bot, signal, interrupted, height) {
+  let placed = 0;
+  const unsafe = () => interrupted(placed);
   const start = bot.entity.position.floored();
   for (let i = 0; i < height; i++) {
     const p = start.offset(0, i, 0);
@@ -307,6 +324,7 @@ async function jumpStack(bot, signal, unsafe, height) {
       const feet = bot.entity.position;
       if (unsafe() || feet.y < p.y + 1.01 || Math.floor(feet.x) !== p.x || Math.floor(feet.z) !== p.z) break;
       if (!await stackBlock(bot, p, signal)) break;
+      placed++;
     } finally {
       bot.setControlState('jump', false);
     }
@@ -486,6 +504,21 @@ export async function runTacticalCombat(bot, { scan, chase, plainBow, maxRange =
       if (action === 'recover' && !recoveringUntil) recoveringUntil = now + 3500;
       if (action === 'bow' && playerInShot(bot, bowAim(target))) action = elevated ? 'hold' : 'sprint';
       if (action !== 'melee' && action !== 'reacquire' && action !== 'descend') stopChase();
+      // Resolve a blocked retreat before releasing a drawn bow. Reuse the
+      // normal attack checks and cooldown, never chase a brute into a corner.
+      const cornered = action === 'sprint' && !await sprintAway(bot, threats, active);
+      if (cornered) {
+        const close = sword && threats.find(t => !t.creeper && meleeReach(bot, t.entity));
+        if (close) {
+          target = close;
+          action = 'melee';
+        } else if (canShoot && target.d >= 4 && !playerInShot(bot, bowAim(target))) {
+          action = 'bow';
+        } else if (sword) {
+          release();
+          await hold(bot, sword, active);
+        }
+      }
       if (action !== using?.action) release();
       if (!chasing && action !== 'sprint') bot.clearControlStates();
 
@@ -518,14 +551,16 @@ export async function runTacticalCombat(bot, { scan, chase, plainBow, maxRange =
           if (await hold(bot, block, active)) await buildCover(bot, target.entity, 2, active);
           await sprintAway(bot, threats, active);
         } else {
-          state.perch = await jumpStack(bot, active, () =>
-            needsLavaEscape(bot) || scan().some(t => t.danger || (t.spider && t.d < 4.5) ||
-              (t.brute && t.d < 2.8 && !t.belowPerch)), height);
+          state.perch = await jumpStack(bot, active, placed => {
+            if (needsLavaEscape(bot)) return true;
+            const finishPair = target.brute && height === 2 && placed >= 1;
+            return scan().some(t => finishPair ? t.danger && t.swelling :
+              t.danger || (t.spider && t.d < 4.5) || (t.brute && t.d < 2.8 && !t.belowPerch));
+          }, height);
         }
-      } else if (action === 'sprint') {
-        if (!await sprintAway(bot, threats, active) && target?.brute && canBuild) {
-          state.buildAfter = now + 3000;
-          if (await hold(bot, block, active)) await buildCover(bot, target.entity, 2, active);
+        if (!needsLavaEscape(bot)) {
+          const weapon = canShoot && (state.perch || !sword) ? bow : sword;
+          if (weapon) await hold(bot, weapon, active);
         }
       } else if (action === 'eat') {
         if (!using && bot.entity.onGround && await hold(bot, food, active)) {
@@ -552,14 +587,14 @@ export async function runTacticalCombat(bot, { scan, chase, plainBow, maxRange =
           if (!elevated) await sprintAway(bot, threats, active);
         } else {
           if (gear(bot.heldItem) !== 'norman_sword') {
-            if (await hold(bot, sword, active)) state.ready = Date.now() + SWORD_COOLDOWN_MS;
+            if (await hold(bot, sword, active) && !cornered) state.ready = Date.now() + SWORD_COOLDOWN_MS;
           }
           const close = meleeReach(bot, enemy);
           const crowd = threats.filter(t => !t.creeper && t.d <= 4.5).length >= 2;
           if (close || elevated) {
             stopChase();
             bot.clearControlStates();
-            if (!elevated && state.ready - now > 140 && target.d < 2.8) {
+            if (!cornered && !elevated && state.ready - now > 140 && target.d < 2.8) {
               await sprintAway(bot, threats, active);
             } else if (close && gear(bot.heldItem) === 'norman_sword' && now >= state.ready) {
               await bot.lookAt(aimAt(enemy), true);
@@ -569,8 +604,8 @@ export async function runTacticalCombat(bot, { scan, chase, plainBow, maxRange =
               const settled = bot.entity.onGround && Math.hypot(v?.x || 0, v?.z || 0) <= 0.1;
               const allyNear = Object.values(bot.players ?? {}).some(p =>
                 p.entity && p.entity !== bot.entity && p.entity.position?.distanceTo(enemy.position) < 1.8);
-              if (!needsLavaEscape(bot) && (!crowd || settled) && enemy.isValid !== false && meleeReach(bot, enemy)) {
-                if ((!crowd || allyNear) && !elevated && safeCombatLane(bot, enemy.position.minus(bot.entity.position))) {
+              if (!needsLavaEscape(bot) && (cornered || !crowd || settled) && enemy.isValid !== false && meleeReach(bot, enemy)) {
+                if (!cornered && (!crowd || allyNear) && !elevated && safeCombatLane(bot, enemy.position.minus(bot.entity.position))) {
                   bot.setControlState('forward', true);
                   bot.setControlState('sprint', true);
                 }

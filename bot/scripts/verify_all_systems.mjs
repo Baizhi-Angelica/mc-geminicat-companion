@@ -1275,6 +1275,36 @@ async function checkCavePartnerAndTactics() {
     map.clear();
   }
 
+  // Bastion regression: a brute closes while we are on the first block.
+  const closeBrute = mob('piglin_brute', 1.3, 55);
+  let counterHit;
+  const stranded = Object.assign(new EventEmitter(), bot, {
+    entity: { position: origin.offset(0, 1, 0), onGround: true },
+    entities: { 55: closeBrute }, heldItem: { name: 'netherrack' },
+    async equip(item) { this.heldItem = item; },
+    attack(enemy) { counterHit = [enemy, this.heldItem]; },
+  });
+  put(origin.floored(), 'netherrack');
+  assert.ok(escapeLane(stranded, nearbyThreats(stranded, 20)));
+  for (const drop of [2, 3, 4]) {
+    stranded.entity.position = origin.offset(0, drop, 0);
+    assert.equal(safeCombatLane(stranded, back), drop < 4);
+  }
+  stranded.entity.position = origin.offset(0, 1, 0);
+  for (let x = -1; x <= 1; x++) {
+    for (let z = -1; z <= 1; z++) {
+      if (x || z) put(new Vec3(x, 24, z), 'lava');
+    }
+  }
+  assert.equal(escapeLane(stranded, nearbyThreats(stranded, 20)), null);
+  const trapped = new AbortController();
+  const counter = defendNearbyHostiles(stranded, { signal: trapped.signal });
+  await tick();
+  trapped.abort();
+  await assert.rejects(counter, { name: 'AbortError' });
+  assert.deepEqual(counterHit, [closeBrute, sword]);
+  map.clear();
+
   const swimmer = Object.assign(new EventEmitter(), bot, {
     entity: { position: origin, effects: {} },
     attack: () => assert.fail('attacked while swimming'),
@@ -1379,6 +1409,24 @@ async function checkCavePartnerAndTactics() {
   jumping.abort();
   await assert.rejects(tower, { name: 'AbortError' });
   assert.deepEqual(placements.slice(-2), [new Vec3(0, 24, 0), new Vec3(0, 25, 0)]);
+  map.clear();
+
+  put(new Vec3(0, 28, 0), 'blackstone');
+  const rushing = mob('piglin_brute', 5, 56);
+  const pair = Object.assign(new EventEmitter(), jumper, {
+    entity: { position: origin, onGround: true }, entities: { 56: rushing },
+    async placeBlock(base, face) {
+      await jumper.placeBlock.call(this, base, face);
+      rushing.position = origin.offset(0.8, 0, 0);
+    },
+  });
+  const stacking = new AbortController();
+  const finish = defendNearbyHostiles(pair, { signal: stacking.signal });
+  await tick();
+  stacking.abort();
+  await assert.rejects(finish, { name: 'AbortError' });
+  assert.equal(pair.entity.position.y, 26);
+  assert.equal(pair.heldItem, sword);
   map.clear();
 
   bot.health = 11;
