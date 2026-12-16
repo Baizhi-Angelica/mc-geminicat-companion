@@ -1507,6 +1507,54 @@ async function checkCavePartnerAndTactics() {
   assert.equal(archer.quickBarSlot, 1);
   assert.deepEqual(commands, ['/tpa Alice', '/tpa Alice']); // separate sessions
   assert.equal(controls.size, 0);
+
+  // Regular iron_sword (no norman_sword) + holding iron_pickaxe: must keep iron_helmet, switch to iron_sword, and attack.
+  const regularPick = { name: 'iron_pickaxe', slot: 36 };
+  const regularSword = { name: 'iron_sword', slot: 37 };
+  const regularSlots = [];
+  regularSlots[5] = { name: 'iron_helmet' };
+  const regularAttacks = [];
+  const regularZombie = mob('zombie', 2.0, 91);
+  const regularCtrl = new AbortController();
+  const regularBot = Object.assign(new EventEmitter(), bot, {
+    entity: { position: origin, onGround: true, velocity: new Vec3(0, 0, 0) },
+    health: 20, food: 20, heldItem: regularPick,
+    entities: { 91: regularZombie },
+    inventory: { items: () => [regularPick, regularSword], slots: regularSlots, emptySlotCount: () => 5 },
+    async equip(item) { this.heldItem = item; },
+    unequip: () => assert.fail('must not strip existing iron_helmet'),
+    attack: e => { regularAttacks.push({ e, held: regularBot.heldItem?.name }); regularZombie.metadata[9] = 0; regularCtrl.abort(); },
+  });
+  await assert.rejects(
+    defendNearbyHostiles(regularBot, { signal: AbortSignal.any([regularCtrl.signal, AbortSignal.timeout(2500)]) }),
+    { name: 'AbortError' }
+  );
+  assert.ok(regularAttacks.length >= 1 && regularAttacks[0]?.held === 'iron_sword', 'must switch from pickaxe to iron_sword and attack');
+
+  // Surface follow mode must proactively guard against hostiles within 16 blocks (not just 8 blocks).
+  const surfacePos = new Vec3(0.5, 70, 0.5);
+  const surfaceOwner = { position: surfacePos.offset(-2, 0, 0) };
+  let surfaceLabel = null;
+  const surfaceBot = Object.assign(new EventEmitter(), bot, {
+    entity: { position: surfacePos, onGround: true },
+    players: { Alice: { entity: surfaceOwner } },
+    entities: { 92: { name: 'skeleton', id: 92, position: surfacePos.offset(12, 0, 0), metadata: {} } },
+    blockAt: p => ({ position: p, name: p.y < 70 ? 'grass_block' : 'air', light: 0, skyLight: 15, boundingBox: p.y < 70 ? 'block' : 'empty' }),
+  });
+  const surfacePartner = attachMiningPartner(surfaceBot, {
+    getWork: () => ({ mode: 'follow', actor: 'Alice' }),
+    isAvailable: () => true,
+    resumeFollow: () => {},
+    runTask(kind) { surfaceLabel = kind; return Promise.resolve(); },
+    say: () => {},
+  });
+  try {
+    surfacePartner.tick();
+    assert.equal(surfaceLabel, 'guard', 'follow mode on surface must proactively guard against skeleton 12 blocks away');
+  } finally {
+    surfacePartner.stop();
+  }
+
   for (const file of ['tacticalCombat.js', 'miningPartner.js', 'companionSafety.js']) {
     assert.doesNotMatch(fs.readFileSync(path.join(BOT_ROOT, 'src', file), 'utf8'),
       /\/(?:minecraft:)?(?:give|effect|summon|setblock|item|millgear)\b/i);

@@ -28,7 +28,30 @@ export function tacticalBlock(items) {
 }
 
 const FOOD = new Set(['cooked_beef', 'cooked_porkchop', 'bread', 'baked_potato', 'cooked_chicken',
-  'cooked_mutton', 'cooked_cod', 'cooked_salmon', 'cooked_rabbit', 'apple', 'carrot']);
+  'cooked_mutton', 'cooked_cod', 'cooked_salmon', 'cooked_rabbit', 'pumpkin_pie', 'golden_carrot', 'apple', 'carrot']);
+const MELEE_RANK = [
+  'netherite_sword', 'diamond_sword', 'iron_sword', 'stone_sword', 'golden_sword', 'wooden_sword',
+  'trident', 'netherite_axe', 'diamond_axe', 'iron_axe', 'stone_axe', 'golden_axe', 'wooden_axe',
+];
+function selectCombatSword(bot, inventory) {
+  const norman = inventory.find(it => gear(it) === 'norman_sword');
+  if (norman) return norman;
+  const pickBest = (list) => {
+    let best = null;
+    let bestRank = Infinity;
+    for (const it of list) {
+      if (!it?.name) continue;
+      const idx = MELEE_RANK.indexOf(it.name);
+      const rank = idx >= 0 ? idx : (it.name.endsWith('_sword') ? 100 : it.name.endsWith('_axe') ? 200 : -1);
+      if (rank >= 0 && rank < bestRank) {
+        best = it;
+        bestRank = rank;
+      }
+    }
+    return best;
+  };
+  return pickBest(inventory) || pickBest(bot.inventory.items());
+}
 const RANGED = new Set(['skeleton', 'bogged', 'stray', 'pillager', 'blaze', 'ghast']);
 const UP = new Vec3(0, 1, 0);
 const perBot = new WeakMap();
@@ -46,13 +69,6 @@ export async function equipNormanArmor(bot, signal, combat = false) {
     if (gear(worn) === wanted || (isInNether(bot) && worn?.name === 'golden_' + part)) continue;
     const item = stock(bot).find(it => gear(it) === wanted);
     if (item) await bot.equip(item, dest);
-    else if (combat && bot.inventory.slots?.[5 + i] && bot.inventory.emptySlotCount() > 0) {
-      await bot.unequip(dest);
-    }
-  }
-  signal?.throwIfAborted();
-  if (combat && bot.inventory.slots?.[45] && bot.inventory.emptySlotCount() > 0) {
-    await bot.unequip('off-hand');
   }
 }
 
@@ -263,12 +279,12 @@ async function swimToSafety(bot, signal, state) {
   bot.setControlState('forward', true);
 }
 
-async function hold(bot, item, signal) {
+async function hold(bot, item, signal, allowPersonal = false) {
   signal.throwIfAborted();
   if (!item) return false;
   if (bot.heldItem?.slot !== item.slot || !bot.heldItem) await bot.equip(item, 'hand');
   signal.throwIfAborted();
-  return gear(bot.heldItem) === gear(item) && ordinary(bot.heldItem);
+  return gear(bot.heldItem) === gear(item) && (allowPersonal || ordinary(bot.heldItem));
 }
 
 async function stackBlock(bot, p, signal) {
@@ -454,13 +470,19 @@ export async function runTacticalCombat(bot, { scan, chase, plainBow, maxRange =
       const now = Date.now();
       const threats = scan(previous);
       const inventory = stock(bot);
-      const sword = inventory.find(it => gear(it) === 'norman_sword');
+      const sword = selectCombatSword(bot, inventory);
+      const isNormanTrialKit = Boolean(sword && gear(sword) === 'norman_sword');
       const block = tacticalBlock(inventory);
       const food = inventory.find(it => FOOD.has(it.name));
-      const bow = inventory.find(it => it.name === 'bow' && plainBow(it));
-      const canShoot = bow && inventory.some(it => it.name === 'arrow') &&
-        ![...bot.inventory.items(), bot.inventory.slots?.[45]].some(it =>
-          it && (['spectral_arrow', 'tipped_arrow'].includes(it.name) || (it.name === 'arrow' && !ordinary(it))));
+      const bow = inventory.find(it => it.name === 'bow' && plainBow(it)) ||
+        (!isNormanTrialKit ? bot.inventory.items().find(it => it?.name === 'bow') : null);
+      const canShoot = bow && (
+        isNormanTrialKit
+          ? (inventory.some(it => it.name === 'arrow') &&
+             ![...bot.inventory.items(), bot.inventory.slots?.[45]].some(it =>
+               it && (['spectral_arrow', 'tipped_arrow'].includes(it.name) || (it.name === 'arrow' && !ordinary(it)))))
+          : bot.inventory.items().some(it => it?.name === 'arrow' || it?.name === 'spectral_arrow' || it?.name === 'tipped_arrow')
+      );
       const canEat = food && bot.food < 20 && (bot.health < 16 || bot.food < 16);
       const archer = threats.find(t => t.ranged);
       // An arrow can briefly lift us off the column. Wait for landing before
@@ -516,7 +538,7 @@ export async function runTacticalCombat(bot, { scan, chase, plainBow, maxRange =
           action = 'bow';
         } else if (sword) {
           release();
-          await hold(bot, sword, active);
+          await hold(bot, sword, active, true);
         }
       }
       if (action !== using?.action) release();
@@ -560,7 +582,7 @@ export async function runTacticalCombat(bot, { scan, chase, plainBow, maxRange =
         }
         if (!needsLavaEscape(bot)) {
           const weapon = canShoot && (state.perch || !sword) ? bow : sword;
-          if (weapon) await hold(bot, weapon, active);
+          if (weapon) await hold(bot, weapon, active, true);
         }
       } else if (action === 'eat') {
         if (!using && bot.entity.onGround && await hold(bot, food, active)) {
@@ -568,7 +590,7 @@ export async function runTacticalCombat(bot, { scan, chase, plainBow, maxRange =
           using = { action, since: Date.now(), hunger: bot.food };
         } else if (using && (bot.food > using.hunger || now - using.since > 1850)) release();
       } else if (action === 'bow') {
-        if (await hold(bot, bow, active)) {
+        if (await hold(bot, bow, active, !isNormanTrialKit)) {
           await bot.lookAt(bowAim(target), true);
           active.throwIfAborted();
           if (archer && !elevated && bot.entity.onGround) strafeForShot(bot, target, threats, now);
@@ -586,8 +608,9 @@ export async function runTacticalCombat(bot, { scan, chase, plainBow, maxRange =
           stopChase();
           if (!elevated) await sprintAway(bot, threats, active);
         } else {
-          if (gear(bot.heldItem) !== 'norman_sword') {
-            if (await hold(bot, sword, active) && !cornered) state.ready = Date.now() + SWORD_COOLDOWN_MS;
+          const holdingSword = Boolean(bot.heldItem && (bot.heldItem.slot === sword.slot || gear(bot.heldItem) === gear(sword)));
+          if (!holdingSword) {
+            if (await hold(bot, sword, active, true) && !cornered) state.ready = Date.now() + SWORD_COOLDOWN_MS;
           }
           const close = meleeReach(bot, enemy);
           const crowd = threats.filter(t => !t.creeper && t.d <= 4.5).length >= 2;
@@ -596,7 +619,7 @@ export async function runTacticalCombat(bot, { scan, chase, plainBow, maxRange =
             bot.clearControlStates();
             if (!cornered && !elevated && state.ready - now > 140 && target.d < 2.8) {
               await sprintAway(bot, threats, active);
-            } else if (close && gear(bot.heldItem) === 'norman_sword' && now >= state.ready) {
+            } else if (close && bot.heldItem && (bot.heldItem.slot === sword.slot || gear(bot.heldItem) === gear(sword)) && now >= state.ready) {
               await bot.lookAt(aimAt(enemy), true);
               active.throwIfAborted();
               // A sprint hit knocks back one pursuer. Sweeps require ground contact and low speed.

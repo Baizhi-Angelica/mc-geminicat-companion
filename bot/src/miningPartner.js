@@ -382,7 +382,7 @@ export function attachMiningPartner(bot, {
     const owner = bot.players[name].entity;
     const pos = bot.entity.position;
     const cave = isEnabled() && (pos.y < 58 || getLightLevels(bot, pos.floored()).skyLight < 4);
-    const range = work.mode === 'guard' || cave ? 20 : 8;
+    const range = work.mode === 'guard' || cave ? 20 : 16;
     const combat = nearbyThreats(bot, range, owner.position).length > 0;
     if (current) {
       if (combat || !isEnabled() || owner.position.distanceTo(bot.entity.position) > 12) current.controller.abort();
