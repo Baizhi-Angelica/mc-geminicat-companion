@@ -4,6 +4,8 @@
  * deposit（自动存箱子留工具食物）、placeTorch（自动插火把）、sleep（找床睡觉）、
  * give（定向或批量递交资源）、goto、follow、flee、equipBestArmor、defendNearbyHostiles
  */
+import { isSpawner, protectSpawners } from './companionSafety.js';
+import { rankThreats, runTacticalCombat } from './tacticalCombat.js';
 import pathfinderPkg from 'mineflayer-pathfinder';
 import minecraftData from 'minecraft-data';
 import { Vec3 } from 'vec3';
@@ -651,6 +653,10 @@ function createSafeMovements(
   { allowClearFoliage = false, canOpenDoors = true, allowParkour = true, netherMode = false } = {}
 ) {
   const movements = new Movements(bot);
+  for (const name of ['spawner', 'trial_spawner']) {
+    const id = bot.registry.blocksByName[name]?.id;
+    if (id != null) movements.blocksCantBreak.add(id);
+  }
   movements.allow1by1towers = false;
   movements.scafoldingBlocks = [];
   movements.allowParkour = Boolean(allowParkour);
@@ -1426,7 +1432,7 @@ export function isLikelyBuildingStructureLog(bot, pos) {
 
 const FALLING_HAZARD_BLOCKS = new Set(['sand', 'red_sand', 'gravel']);
 
-function hasAdjacentHazard(bot, pos, { checkCollapseAndWater = true } = {}) {
+export function hasAdjacentHazard(bot, pos, { checkCollapseAndWater = true } = {}) {
   const dirs = [
     [1, 0, 0], [-1, 0, 0], [0, 1, 0], [0, -1, 0], [0, 0, 1], [0, 0, -1],
   ];
@@ -1591,7 +1597,9 @@ const RARE_ORE_BLOCKS = new Set([
 export async function mineMacro(bot, { target = 'log', count = 4, maxDistance, onRareMine, signal } = {}) {
   checkAborted(signal);
   patchBotDigTimeFor121(bot);
+  protectSpawners(bot);
   const targetNames = new Set(resolveMineTargets(target));
+  if ([...targetNames].some(isSpawner)) return { ok: false, reason: 'protected_spawner', mined: 0 };
   const isTreeTarget = [...targetNames].some((n) => n.endsWith('_log'));
   const desired = Math.max(1, Math.min(64, Number(count) || 4));
   const defaultWoodRadius = Math.max(24, Math.min(256, Number(process.env.WOOD_SEARCH_RADIUS || 128) || 128));
@@ -3061,231 +3069,36 @@ export async function sleepMacro(bot, { radius = 20, signal } = {}) {
   }
 }
 
-async function fireRangedBowVolley(bot, target, { maxShots = 2, signal } = {}) {
-  const items = bot.inventory?.items?.() ?? [];
-  const bow = selectBestBow(items, bot.registry);
-  const hasArrows = items.some((i) => i.name === 'arrow' || i.name === 'spectral_arrow' || i.name === 'tipped_arrow');
-  if (!bow || !hasArrows) return { ok: false, shots: 0 };
-
-  let shots = 0;
-  try {
-    await bot.equip(bow, 'hand');
-    for (let s = 0; s < maxShots; s++) {
-      checkAborted(signal);
-      const live = bot.entities?.[target.id];
-      if (!live || !live.position || live.isValid === false) break;
-      const dist = live.position.distanceTo(bot.entity.position);
-      if (dist < 4.2 && live.name !== 'creeper') break;
-      if (dist > 20 || !hasLineOfSight(bot, live.position)) break;
-
-      // 苦力怕逼近时边后退边拉弓风筝
-      const kitingCreeper = live.name === 'creeper' && dist < 8.0;
-      const gravityDrop = Math.min(2.2, dist * dist * 0.0055);
-      const aimPos = live.position.offset(0, (live.height || 1.6) * 0.65 + gravityDrop, 0);
-      await bot.lookAt(aimPos, true);
-      if (kitingCreeper) bot.setControlState('back', true);
-      bot.activateItem();
-      await sleepWithAbort(820, signal);
-      const live2 = bot.entities?.[target.id];
-      if (live2?.position) {
-        const d2 = live2.position.distanceTo(bot.entity.position);
-        const g2 = Math.min(2.2, d2 * d2 * 0.0055);
-        await bot.lookAt(live2.position.offset(0, (live2.height || 1.6) * 0.65 + g2, 0), true);
-      }
-      bot.deactivateItem();
-      if (kitingCreeper) bot.setControlState('back', false);
-      shots += 1;
-      await sleepWithAbort(220, signal);
-    }
-  } catch (err) {
-    try { bot.deactivateItem(); } catch {}
-    bot.setControlState('back', false);
-    if (err?.name === 'AbortError') throw err;
-  } finally {
-    bot.setControlState('back', false);
-  }
-  return { ok: shots > 0, shots };
+function combatTarget(entity) {
+  return isEngageableHostile(entity) || (entity.name === 'creeper' && isHostileThreatEntity(entity));
 }
 
-/** 主动防御/护卫打怪宏（车万女仆式近远双修：中远距/苦力怕拉弓风筝，近距切附魔最佳近战武器；防拆家/举盾超时宽限/战后捡战利品） */
-export async function defendNearbyHostiles(bot, { maxRange = 10, protectPlayer, signal } = {}) {
+export function nearbyThreats(bot, range, owner, previous) {
+  return rankThreats(bot, combatTarget, range, owner, previous);
+}
+
+/** One controller owns movement, the hand and attack timing throughout an encounter. */
+export async function defendNearbyHostiles(bot, { maxRange = 20, protectPlayer, signal } = {}) {
   checkAborted(signal);
-  if ((bot.health ?? 20) < 9) {
-    fleeMacro(bot, 12);
-    return { ok: false, reason: 'low_health' };
-  }
-
-  const anchor = (protectPlayer && bot.players[protectPlayer]?.entity?.position) || bot.entity.position;
-  const itemsNow = bot.inventory?.items?.() ?? [];
-  const canUseBow = Boolean(
-    selectBestBow(itemsNow, bot.registry) &&
-    itemsNow.some((i) => i.name === 'arrow' || i.name === 'spectral_arrow' || i.name === 'tipped_arrow')
-  );
-  const scanRange = canUseBow ? Math.max(maxRange, 16) : maxRange;
-
-  const hostiles = Object.values(bot.entities ?? {})
-    .filter(
-      (e) =>
-        e !== bot.entity &&
-        e.position &&
-        (isEngageableHostile(e) || (canUseBow && e.name === 'creeper')) &&
-        isEntityReachableForCombat(bot, e, scanRange, anchor)
-    )
-    .sort((a, b) => a.position.distanceTo(anchor) - b.position.distanceTo(anchor));
-
-  if (!hostiles.length) {
-    return { ok: false, reason: 'no_hostiles' };
-  }
-
-  await equipBestArmor(bot);
-  const target = hostiles[0];
-  const initDist = target.position.distanceTo(bot.entity.position);
-
-  // 车万女仆式远程策略：苦力怕（4.8~16格）或中远距离敌怪（>=6.5格）优先拉弓点射
-  if (canUseBow && ((target.name === 'creeper' && initDist >= 4.8) || initDist >= 6.5)) {
-    console.log(`[Macro:combat] 远程拉弓迎击 ${target.name} (距离=${initDist.toFixed(1)} 格)`);
-    const volley = await fireRangedBowVolley(bot, target, { maxShots: target.name === 'creeper' ? 3 : 2, signal });
-    const afterLive = bot.entities?.[target.id];
-    if (!afterLive || afterLive.isValid === false) {
-      await collectNearbyDrops(bot, bot.entity.position.clone(), signal, { radius: 5, maxDrops: 4 }).catch(() => {});
-      return { ok: true, target: target.name, mode: 'ranged_bow', shots: volley.shots };
-    }
-    if (target.name === 'creeper') {
-      // 严禁贴脸近战苦力怕
-      return { ok: volley.ok, target: target.name, mode: 'ranged_kite', shots: volley.shots };
-    }
-  } else if (target.name === 'creeper') {
-    fleeMacro(bot, 14, { threatPos: target.position });
-    return { ok: false, reason: 'retreated_creeper' };
-  }
-
-  await equipBestWeapon(bot);
-  console.log(`[Macro:combat] 近战迎击 ${target.name} (距离=${target.position.distanceTo(bot.entity.position).toFixed(1)} 格)`);
-
-  if (!bot.pvp) {
-    return { ok: false, reason: 'pvp_plugin_not_loaded' };
-  }
-
-  // 关键保护：覆盖 mineflayer-pvp 默认会拆墙/搭土柱的 Movements！
-  bot.pvp.movements = buildSafeMovements(bot, { allowClearFoliage: true, canOpenDoors: true });
-  bot.pathfinder.thinkTimeout = 1200;
-  bot.pathfinder.searchRadius = 24;
-
-  const stopPvpFast = () => {
-    try {
-      if (typeof bot.pvp.forceStop === 'function') bot.pvp.forceStop();
-      else bot.pvp.stop();
-    } catch {
-      // ignore
-    }
-  };
-
-  signal?.addEventListener('abort', stopPvpFast, { once: true });
-
-  const RANGED_HOSTILES = new Set(['skeleton', 'stray', 'bogged', 'pillager', 'piglin']);
-  let shieldRaised = false;
-  const hasOffhandShield = () => bot.inventory?.slots?.[45]?.name === 'shield';
-  const setShield = (raise) => {
-    const want = Boolean(raise) && hasOffhandShield();
-    if (want === shieldRaised) return;
-    try {
-      if (want) bot.activateItem(true);
-      else bot.deactivateItem();
-      shieldRaised = want;
-    } catch {
-      shieldRaised = false;
-    }
-  };
-
-  try {
-    stopPvpFast();
-    let currentTarget = target;
-    Promise.resolve(bot.pvp.attack(currentTarget)).catch(() => {});
-    const start = Date.now();
-    let bestDist = currentTarget.position.distanceTo(bot.entity.position);
-    let lastProgressAt = start;
-
-    while (Date.now() - start < 12000) {
-      checkAborted(signal);
-      const liveTarget = bot.entities[currentTarget.id];
-      if (!liveTarget || !liveTarget.position || liveTarget.isValid === false) break;
-
-      if ((bot.health ?? 20) < 8) {
-        setShield(false);
-        stopPvpFast();
-        fleeMacro(bot, 12);
-        return { ok: false, reason: 'retreated_low_hp' };
+  stopFollowMacro(bot);
+  return runTacticalCombat(bot, {
+    maxRange, protectPlayer, signal,
+    scan: previous => nearbyThreats(bot, maxRange, bot.players?.[protectPlayer]?.entity?.position, previous),
+    plainBow: item => normalizeItemEnchants(item, bot.registry).length === 0,
+    chase(entity, descend = false) {
+      const options = { allowParkour: false, netherMode: false };
+      // The landing check counts the floor block too. Allow a healthy
+      // fighter off its own stack without changing shared follow movements.
+      const movements = descend ? createSafeMovements(bot, options) : buildSafeMovements(bot, options);
+      if (descend) {
+        movements.maxDropDown = 6;
+        movements.infiniteLiquidDropdownDistance = false;
       }
-
-      // 突然有同一高度可见苦力怕靠近 5.5 格内立刻停战撤退
-      const closeCreeper = Object.values(bot.entities ?? {}).find(
-        (e) => e.name === 'creeper' && isEntityReachableForCombat(bot, e, 5.5)
-      );
-      if (closeCreeper) {
-        setShield(false);
-        stopPvpFast();
-        fleeMacro(bot, 14, { threatPos: closeCreeper.position });
-        return { ok: false, reason: 'retreated_creeper' };
-      }
-
-      // 若进食中暂缓追击判断，避免 auto-eat 被误判为追不上
-      if (bot.autoEat?.isEating) {
-        setShield(false);
-        lastProgressAt = Date.now();
-        await sleep(300);
-        continue;
-      }
-
-      const curDist = liveTarget.position.distanceTo(bot.entity.position);
-      // 副手盾牌实战运用：面对远程射手拉近距离时自动举盾格挡箭矢，贴近至近战出刀距离后收盾挥砍
-      const isRangedThreat = RANGED_HOSTILES.has(liveTarget.name);
-      if (isRangedThreat && curDist > 3.2 && curDist <= 14) {
-        setShield(true);
-      } else {
-        setShield(false);
-      }
-      if (curDist <= 3.8 || curDist < bestDist - 0.5) {
-        bestDist = Math.min(bestDist, curDist);
-        lastProgressAt = Date.now();
-      } else {
-        // 若出现更近的可打目标，优先切换至更近威胁
-        const closerThreat = Object.values(bot.entities ?? {})
-          .filter(
-            (e) =>
-              e !== bot.entity &&
-              e.id !== currentTarget.id &&
-              e.position &&
-              isEngageableHostile(e) &&
-              isEntityReachableForCombat(bot, e, maxRange, anchor)
-          )
-          .sort((a, b) => a.position.distanceTo(bot.entity.position) - b.position.distanceTo(bot.entity.position))[0];
-        if (closerThreat && closerThreat.position.distanceTo(bot.entity.position) + 1.5 < curDist) {
-          currentTarget = closerThreat;
-          bestDist = currentTarget.position.distanceTo(bot.entity.position);
-          lastProgressAt = Date.now();
-          stopPvpFast();
-          Promise.resolve(bot.pvp.attack(currentTarget)).catch(() => {});
-        } else if (Date.now() - lastProgressAt >= (shieldRaised ? 6500 : 4000)) {
-          console.log(`[Macro:combat] 目标 ${currentTarget.name} 连续 ${shieldRaised ? '6.5' : '4'}s 无法接近 (距离=${curDist.toFixed(1)})，放弃追击`);
-          stopPvpFast();
-          return { ok: false, reason: 'target_unreachable' };
-        }
-      }
-
-      await sleep(300);
-    }
-    const stillAlive = bot.entities?.[currentTarget.id];
-    if (!stillAlive || stillAlive.isValid === false) {
-      setShield(false);
-      stopPvpFast();
-      await collectNearbyDrops(bot, bot.entity.position.clone(), signal, { radius: 5, maxDrops: 4 }).catch(() => {});
-    }
-    return { ok: true, target: currentTarget.name };
-  } finally {
-    setShield(false);
-    signal?.removeEventListener('abort', stopPvpFast);
-    stopPvpFast();
-  }
+      bot.pathfinder.setMovements(movements);
+      // Two blocks of tolerance can stop a chase on the wrong ledge.
+      bot.pathfinder.setGoal(new GoalFollow(entity, 1), true);
+    },
+  });
 }
 
 function findPlayerRecord(bot, targetName) {

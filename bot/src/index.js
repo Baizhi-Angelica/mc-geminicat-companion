@@ -27,6 +27,8 @@ import {
   getIronUpgradeThreshold,
   ensureCommandFeedbackDisabled,
 } from './opKitManager.js';
+import { protectSpawners } from './companionSafety.js';
+import { equipNormanArmor, inTacticalCombat } from './tacticalCombat.js';
 import { attachMiningPartner, createHazardCooldown } from './miningPartner.js';
 import { attachNetherSurvival, isNonOverworldDimension } from './netherSurvival.js';
 import { createElytraFlightController } from './elytraFlight.js';
@@ -995,6 +997,10 @@ function startBotSession() {
     return true;
   }
 
+  function followWork() {
+    return ['guard', 'follow'].includes(continuousWork?.mode) ? continuousWork : null;
+  }
+
   function schedulePersonalKitSync(delayMs = 2500) {
     if (kitSyncTimerId) clearTimeout(kitSyncTimerId);
     kitSyncTimerId = setTimeout(() => {
@@ -1005,7 +1011,7 @@ function startBotSession() {
         structuredMemory,
         say: safeChat,
         bodyLanguage,
-        isEnabled: () => featureFlags.opSelfKit,
+        isEnabled: () => featureFlags.opSelfKit && !followWork(),
         isBusy: () => isBusy || Boolean(activePlan),
       }).catch(() => {});
     }, delayMs);
@@ -1486,7 +1492,7 @@ function startBotSession() {
 
       case 'defend':
         return await defendNearbyHostiles(bot, {
-          maxRange: clampIntArg(args.maxRange, 10, 2, 24),
+          maxRange: clampIntArg(args.maxRange, 20, 2, 24),
           protectPlayer: args.player || defaultSender,
           signal,
         });
@@ -2103,7 +2109,10 @@ function startBotSession() {
         guardMode = true;
         const guardWork = { mode: 'guard', actor: guardOwner, modeToken: myModeToken, startedAt: Date.now() };
         continuousWork = guardWork;
-        await equipBestArmor(bot, { preserveElytra: Boolean(elytraFlight?.getStatus?.()?.isFlying) });
+        if (!elytraFlight?.getStatus?.()?.isFlying) {
+          await runExclusiveTask('guard_equip', signal => equipNormanArmor(bot, signal),
+            { preserveContinuous: true, source: 'player' });
+        }
         if (
           !isSessionActive() ||
           !guardMode ||
@@ -3122,6 +3131,7 @@ function startBotSession() {
     hasSpawned = true;
     consecutiveReconnectFailures = 0;
     restCycle.markSessionOnline();
+    protectSpawners(bot);
     patchBotDigTimeFor121(bot);
     console.log(`[MC] Bot ${bot.username} 已上线（version=${bot.version}, auth=${process.env.MC_AUTH || 'offline'}）！`);
     try {
@@ -3129,6 +3139,7 @@ function startBotSession() {
         priority: 'foodPoints',
         minHunger: 16,
         minHealth: 15,
+        bannedFood: [...new Set([...(bot.autoEat.opts?.bannedFood ?? []), 'golden_apple', 'enchanted_golden_apple', 'suspicious_stew'])],
       });
       bot.autoEat.enableAuto();
     } catch (err) {
@@ -3258,15 +3269,14 @@ function startBotSession() {
     miningPartner = attachMiningPartner(bot, {
       allowHazardWarning,
       isEnabled: () => featureFlags.miningPartner,
-      isFollowing: () => guardMode || isFollowActive(bot),
-      say: (msg) => safeChat(msg),
-      getOwnerEntity: () => {
-        const name = getOnlineOwnerName() || OWNER_USERNAME;
-        if (!name || name === 'YourMainMCName') {
-          return Object.values(bot.players ?? {}).find((p) => p?.username !== bot.username && p?.entity)?.entity || null;
-        }
-        return bot.players?.[name]?.entity || null;
-      },
+      getWork: followWork,
+      isAvailable: () => isSessionActive() && !isBusy && !nightHomeStandby && !elytraFlight?.getStatus?.()?.isFlying,
+      runTask: (label, fn) => runExclusiveTask(label, fn, { preserveContinuous: true, source: 'player' }),
+      resumeFollow: work => followMacro(bot, work.actor, work.mode === 'guard' ? 3 : 2, {
+        smoothEnabled: featureFlags.smoothFollow,
+        isSmoothEnabled: () => featureFlags.smoothFollow,
+      }),
+      say: msg => safeChat(msg),
     });
 
     netherSurvival?.stop();
@@ -3274,7 +3284,7 @@ function startBotSession() {
       structuredMemory,
       say: safeChat,
       isOpKitEnabled: () => featureFlags.opSelfKit && isOpSelfKitEnabled(),
-      isEnabled: () => featureFlags.netherSurvival,
+      isEnabled: () => featureFlags.netherSurvival && !inTacticalCombat(bot),
       isBusy: () => isBusy || Boolean(elytraFlight?.getStatus?.()?.isFlying),
     });
 
@@ -3376,7 +3386,7 @@ function startBotSession() {
         if (!isSessionActive()) return;
         if (
           restCycle.shouldTriggerRest({
-            isFollowing: isFollowActive(bot),
+            isFollowing: Boolean(followWork()) || isFollowActive(bot),
             isGuardMode: guardMode,
             isFlying: Boolean(elytraFlight?.getStatus?.()?.isFlying),
           })
@@ -3395,57 +3405,8 @@ function startBotSession() {
           return;
         }
 
-        if (guardMode && !isBusy && !nightHomeStandby) {
-          const myEpoch = cancelEpoch;
-          const myModeToken = modeToken;
-          const myGuardWork = continuousWork;
-          const guardAnchor = (guardOwner && bot.players[guardOwner]?.entity?.position) || bot.entity.position;
-          const hasGuardThreat =
-            (bot.health ?? 20) < 9 ||
-            Object.values(bot.entities ?? {}).some(
-              (e) =>
-                e !== bot.entity &&
-                e.position &&
-                isEngageableHostile(e) &&
-                isEntityReachableForCombat(bot, e, 9, guardAnchor)
-            );
-          if (hasGuardThreat) {
-            const guardRes = await runExclusiveTask(
-              'guard',
-              (signal) => defendNearbyHostiles(bot, { maxRange: 9, protectPlayer: guardOwner, signal }),
-              { preserveContinuous: true, source: 'player' }
-            );
-            if (
-              !isSessionActive() ||
-              !guardMode ||
-              nightHomeStandby ||
-              cancelEpoch !== myEpoch ||
-              modeToken !== myModeToken ||
-              (myGuardWork && continuousWork !== myGuardWork)
-            ) {
-              return;
-            }
-            if (!guardRes?.ok && guardOwner && !bot.pathfinder.isMoving() && !isFollowActive(bot)) {
-              followMacro(bot, guardOwner, 3, {
-                smoothEnabled: featureFlags.smoothFollow,
-                isSmoothEnabled: () => featureFlags.smoothFollow,
-              });
-            }
-          } else if (
-            guardMode &&
-            modeToken === myModeToken &&
-            cancelEpoch === myEpoch &&
-            guardOwner &&
-            !bot.pathfinder.isMoving() &&
-            !isFollowActive(bot)
-          ) {
-            followMacro(bot, guardOwner, 3, {
-              smoothEnabled: featureFlags.smoothFollow,
-              isSmoothEnabled: () => featureFlags.smoothFollow,
-            });
-          }
-          return;
-        }
+        // The 100 ms companion loop owns both kinds of follow, including combat and recovery.
+        if (followWork() || inTacticalCombat(bot)) return;
 
         // 严格过滤真实近距离可达敌对生物（排除被动生物/掉落物/经验球/玩家/未激怒中立/隔墙与地下怪/白天远处阳光下自燃亡灵）
         const reachableHostiles = Object.values(bot.entities ?? {})
@@ -3509,7 +3470,10 @@ function startBotSession() {
         const nearest = reachableHostiles[0];
         const hasCloseCreeper = reachableHostiles.some((h) => h.name === 'creeper' && h.dist <= 3.8);
         const hasCloseThreat = Boolean(nearest && nearest.dist <= 5.5);
-        const inOwnCombat = activeTaskLabel === 'self_defense' || activeTaskLabel === 'guard';
+        if (!isBusy && (hasCloseCreeper || reachableHostiles.length >= 4)) {
+          await runExclusiveTask('self_defense', signal => defendNearbyHostiles(bot, { maxRange: 20, signal }));
+          return;
+        }
 
         // 优先处理贴脸苦力怕或血量危急等即时保命场景，绝不等待 Gatekeeper 阻塞生存响应
         if (hasCloseCreeper || realLowHp) {
@@ -3520,11 +3484,6 @@ function startBotSession() {
             reason,
             threatPos: nearest?.entity?.position || null,
           });
-          return;
-        }
-
-        // 正在进行自卫/护卫战斗时，除非贴脸苦力怕或真残血，否则绝不把自身反击误判为“忙碌遇袭”而改逃跑
-        if (inOwnCombat) {
           return;
         }
 
@@ -3619,7 +3578,7 @@ function startBotSession() {
           structuredMemory,
           say: safeChat,
           bodyLanguage,
-          isEnabled: () => featureFlags.opSelfKit,
+          isEnabled: () => featureFlags.opSelfKit && !followWork(),
           isBusy: () => isBusy || Boolean(activePlan),
         });
       } catch (err) {
@@ -3714,7 +3673,7 @@ function startBotSession() {
     if (!isSessionActive()) return;
     if (collector !== bot.entity || !featureFlags.autoArmorEquip) return;
     scheduleSessionTimeout(async () => {
-      if (!featureFlags.autoArmorEquip) return;
+      if (!featureFlags.autoArmorEquip || followWork() || inTacticalCombat(bot)) return;
       try {
         const equipped = await equipBestArmor(bot, { preserveElytra: Boolean(elytraFlight?.getStatus?.()?.isFlying) });
         if (equipped && Date.now() - lastGiftThankAt > 15000 && isOwnerOnline()) {

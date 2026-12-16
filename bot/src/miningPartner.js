@@ -1,12 +1,13 @@
-/**
- * 地下矿洞陪伴搭档模块：
- * - 每 2.5 秒巡检一次：仅在开启、处于跟随/护卫中、且位于地下（y < 58 或 skyLight < 4）时生效
- * - 自动插火把：脚下光照 < 7 且周围 6 格无火把、冷却 > 12s 时快速就地插火把（不打断跟随）
- * - 危险预警：前方 4 格内的露天岩浆或 >= 6 格深坑断崖，同类 25 秒、同处断崖 90 秒冷却
- */
 import minecraftData from 'minecraft-data';
 import { Vec3 } from 'vec3';
-import { isOpSelfKitEnabled, ensureCommandFeedbackDisabled } from './opKitManager.js';
+import pathfinder from 'mineflayer-pathfinder';
+import { isSpawner, protectSpawners, outsideOwnerFence, requestReunion, placeSurvivalBlock } from './companionSafety.js';
+import {
+  isFollowActive, stopFollowMacro, nearbyThreats, defendNearbyHostiles, gotoWithAbort,
+  selectBestToolForBlock, isExposedToAir, hasAdjacentHazard, sleepWithAbort,
+} from './macros.js';
+
+const { goals } = pathfinder;
 
 const TORCH_BLOCK_NAMES = new Set([
   'torch',
@@ -57,10 +58,6 @@ function isInteractiveSupportBlock(name) {
     n === 'campfire' ||
     n === 'soul_campfire'
   );
-}
-
-function sleep(ms) {
-  return new Promise((resolve) => setTimeout(resolve, ms));
 }
 
 function getLightLevels(bot, pos) {
@@ -137,16 +134,6 @@ async function ensureTorchItemInInventory(bot) {
     }
   } catch {
     // ignore quick craft failure
-  }
-
-  // 若开启 OP_SELF_KIT，静默补充自用火把
-  if (isOpSelfKitEnabled() && bot.username) {
-    ensureCommandFeedbackDisabled(bot);
-    bot.chat(
-      `/minecraft:give ${bot.username} minecraft:torch[minecraft:enchantments={"minecraft:vanishing_curse":1},minecraft:custom_data={geminicat_personal:1b}] 16`
-    );
-    await sleep(220);
-    return bot.inventory?.items?.().find((i) => i.name === 'torch') || null;
   }
 
   return null;
@@ -226,83 +213,214 @@ export function createHazardCooldown() {
   };
 }
 
-export function attachMiningPartner(
-  bot,
-  {
-    isEnabled = () => true,
-    isFollowing = () => false,
-    allowHazardWarning = createHazardCooldown(),
-    say = () => {},
-    getOwnerEntity = () => null,
-  } = {}
-) {
-  let stopped = false;
-  let busy = false;
-  let lastTorchAt = 0;
+const ORES = new Set(['coal', 'iron', 'copper', 'gold', 'redstone', 'lapis', 'diamond', 'emerald']
+  .flatMap(name => [name + '_ore', 'deepslate_' + name + '_ore']));
+const UP = new Vec3(0, 1, 0);
+const SIDES = [new Vec3(1, 0, 0), new Vec3(-1, 0, 0), new Vec3(0, 0, 1), new Vec3(0, 0, -1)];
 
-  const timer = setInterval(async () => {
-    if (stopped || busy) return;
-    if (!isEnabled?.() || !isFollowing?.()) return;
-    const pos = bot?.entity?.position;
-    if (!pos || (bot.health ?? 0) <= 0 || bot.isSleeping) return;
-    if (bot.targetDigBlock || bot.pvp?.target) return;
+function nearby(bot, names, radius, count) {
+  const matching = [...names].map(n => bot.registry.blocksByName[n]?.id).filter(Number.isInteger);
+  return matching.length ? bot.findBlocks({ matching, maxDistance: radius, count }) : [];
+}
 
-    const feet = pos.floored();
-    const { skyLight, blockLight } = getLightLevels(bot, feet);
-    const isUnderground = pos.y < 58 || skyLight < 4;
-    if (!isUnderground) return;
+function safeOreTool(bot, block, owner) {
+  if (!ORES.has(block?.name) || isSpawner(block) || !owner?.position) return null;
+  const p = block.position;
+  const feet = bot.entity.position.floored();
+  const center = p.offset(0.5, 0.5, 0.5);
+  const ahead = owner.position.offset(-Math.sin(owner.yaw || 0) * 1.6, 0, -Math.cos(owner.yaw || 0) * 1.6);
+  if ((p.x === feet.x && p.z === feet.z && p.y < feet.y) ||
+      center.distanceTo(owner.position) < 1.9 || center.distanceTo(ahead) < 1.55 ||
+      bot._isProtectedBuildingBlock?.(p.x, p.y, p.z) || hasAdjacentHazard(bot, p) ||
+      !isExposedToAir(bot, p) || !bot.canSeeBlock(block)) return null;
+  const tool = selectBestToolForBlock(bot.inventory.items(), block.name, bot.registry);
+  return tool && block.canHarvest(tool.type) ? tool : null;
+}
 
-    const now = Date.now();
-    busy = true;
-    try {
-      // 1. 岩浆和深坑分开计时，防止刚提醒过深坑就漏报岩浆。
-      const danger = scanOwnerAheadDanger(bot, getOwnerEntity?.());
-      if (danger && allowHazardWarning(danger, bot.game?.dimension, now)) {
-        if (danger.kind === 'lava') {
-          say?.('主人小心！前面几步有岩浆，别往前冲喵~');
-        } else if (danger.kind === 'pit') {
-          say?.(`主人小心脚下！前面有 ${danger.depth} 格多深的矿洞断崖喵~`);
-        }
-      }
+async function approach(bot, block, signal) {
+  const eye = bot.entity.position.offset(0, 1.62, 0);
+  if (eye.distanceTo(block.position.offset(0.5, 0.5, 0.5)) <= 4 && bot.canSeeBlock(block)) return;
+  const goal = new goals.GoalLookAtBlock(block.position, bot.world, { reach: 4 });
+  await gotoWithAbort(bot, goal, { signal, allowParkour: false, timeoutMs: 4000, searchRadius: 16 });
+}
 
-      // 2. 黑暗区域自动补火把（光照 < 7，6 格内无火把，12s 冷却）
-      if (blockLight < 7 && now - lastTorchAt >= 12000) {
-        const reg = bot.registry?.blocksByName;
-        const torchIds = reg
-          ? [...TORCH_BLOCK_NAMES].map((n) => reg[n]?.id).filter((id) => Number.isInteger(id))
-          : [];
-        const nearbyTorch = bot.findBlock({
-          matching: torchIds.length ? torchIds : (b) => TORCH_BLOCK_NAMES.has(b.name),
-          maxDistance: 6,
-        });
-        if (!nearbyTorch) {
-          const spot = findTorchPlacementSpot(bot, feet);
-          if (spot) {
-            const torchItem = await ensureTorchItemInInventory(bot);
-            if (torchItem) {
-              try {
-                await bot.equip(torchItem, 'hand');
-                await bot.placeBlock(spot.support, spot.face);
-                lastTorchAt = Date.now();
-              } catch {
-                // 不打断跟随，放置失败静默跳过
-              }
-            }
-          }
-        }
-      }
-    } catch {
-      // ignore transient mining partner scan error
-    } finally {
-      busy = false;
+async function mineVisibleOre(bot, p, name, signal) {
+  const original = bot.blockAt(p);
+  if (!ORES.has(original?.name)) return;
+  await approach(bot, original, signal);
+  signal.throwIfAborted();
+  const tool = safeOreTool(bot, bot.blockAt(p), bot.players[name]?.entity);
+  if (!tool) return;
+  await bot.equip(tool, 'hand');
+  signal.throwIfAborted();
+  await bot.lookAt(p.offset(0.5, 0.5, 0.5), true);
+  signal.throwIfAborted();
+  const fresh = bot.blockAt(p);
+  if (fresh?.name !== original.name || !safeOreTool(bot, fresh, bot.players[name]?.entity) ||
+      !bot.canDigBlock(fresh) || !fresh.canHarvest(bot.heldItem?.type)) return;
+  const cancel = () => bot.stopDigging();
+  signal.addEventListener('abort', cancel, { once: true });
+  try {
+    await bot.dig(fresh, 'ignore');
+  } finally {
+    signal.removeEventListener('abort', cancel);
+  }
+  // Pick up the fresh drop using a non-digging path, never blind-walk over a ledge.
+  await sleepWithAbort(250, signal);
+  const drop = Object.values(bot.entities).find(e => e.name === 'item' && e.position?.distanceTo(p) <= 2);
+  if (drop && drop.position.distanceTo(bot.entity.position) > 1.1) {
+    const { x, y, z } = drop.position.floored();
+    await gotoWithAbort(bot, new goals.GoalNear(x, y, z, 1), { signal, timeoutMs: 1800, allowParkour: false });
+  }
+}
+
+function torchFaces(p) {
+  return [
+    { base: p, face: UP },
+    ...SIDES.map(face => ({ base: p, face })),
+    ...SIDES.map(side => ({ base: p.plus(side), face: UP })),
+  ];
+}
+
+function lit(bot, p) {
+  return torchFaces(p).some(({ base, face }) => ['torch', 'wall_torch'].includes(bot.blockAt(base.plus(face))?.name));
+}
+
+async function lightSpawner(bot, p, signal) {
+  const cage = bot.blockAt(p);
+  if (!isSpawner(cage)) return false;
+  if (lit(bot, p)) return true;
+  const torch = await ensureTorchItemInInventory(bot);
+  signal.throwIfAborted();
+  if (!torch) return false;
+  await approach(bot, cage, signal);
+  signal.throwIfAborted();
+  await bot.equip(torch, 'hand');
+  for (const { base, face } of torchFaces(p)) {
+    signal.throwIfAborted();
+    if (!isSpawner(bot.blockAt(p)) || bot.heldItem?.name !== 'torch') return false;
+    if (lit(bot, p)) return true;
+    const support = bot.blockAt(base);
+    if (support?.boundingBox !== 'block' || !AIR_LIKE.has(bot.blockAt(base.plus(face))?.name)) continue;
+    await placeSurvivalBlock(bot, support, face, signal);
+    if (lit(bot, p)) return true;
+  }
+  return false;
+}
+
+// Fast watchdog stays live while the exclusive task awaits navigation, digging or combat.
+// Work identity prevents a delayed completion from reviving a cancelled follow.
+export function attachMiningPartner(bot, {
+  getWork, isAvailable, runTask, resumeFollow, say, isEnabled = () => true,
+  allowHazardWarning = createHazardCooldown(),
+}) {
+  protectSpawners(bot);
+  let stopped = false, current = null, nextScan = 0, lastTorchAt = 0;
+  const retry = new Map(), invited = new Map();
+  const key = p => bot.game.dimension + ':' + p.toString();
+
+  function caveJob(work, owner, now) {
+    const feet = bot.entity.position.floored();
+    const { blockLight } = getLightLevels(bot, feet);
+    const danger = scanOwnerAheadDanger(bot, owner);
+    if (danger && allowHazardWarning(danger, bot.game.dimension, now)) {
+      say(danger.kind === 'lava' ? '主人小心！前面几步有岩浆，别往前冲喵~' :
+        `主人小心脚下！前面有 ${danger.depth} 格多深的矿洞断崖喵~`);
     }
-  }, 2500);
-
-  function stop() {
-    if (stopped) return;
-    stopped = true;
-    clearInterval(timer);
+    for (const map of [retry, invited]) {
+      for (const [k, until] of map) if (now >= until) map.delete(k);
+    }
+    for (const p of nearby(bot, ['spawner'], 12, 6)) {
+      const id = key(p);
+      if (retry.has(id) || (invited.has(id) && lit(bot, p))) continue;
+      retry.set(id, now + 10000);
+      return async signal => {
+        if (!await lightSpawner(bot, p, signal)) return;
+        signal.throwIfAborted();
+        if (id !== key(p) || !isSpawner(bot.blockAt(p)) || invited.has(id)) return;
+        if (say(`${work.actor}，发现刷怪笼，火把已点好！快来 ${bot.game.dimension} (${p.x}, ${p.y}, ${p.z}) 看看喵~`) !== false) {
+          invited.set(id, Date.now() + 300000);
+        }
+      };
+    }
+    if (blockLight < 7 && now - lastTorchAt >= 12000 && !nearby(bot, TORCH_BLOCK_NAMES, 6, 1).length) {
+      lastTorchAt = now;
+      const spot = findTorchPlacementSpot(bot, feet);
+      if (spot) return async signal => {
+        const torch = await ensureTorchItemInInventory(bot);
+        signal.throwIfAborted();
+        if (!torch) return;
+        await bot.equip(torch, 'hand');
+        if (bot.heldItem?.name === 'torch') await placeSurvivalBlock(bot, spot.support, spot.face, signal);
+      };
+    }
+    if (bot.inventory.emptySlotCount() < 1 || bot.health < 12 || !bot.entity.onGround) return;
+    for (const p of nearby(bot, ORES, 7, 40)) {
+      const id = key(p);
+      if (retry.has(id) || !safeOreTool(bot, bot.blockAt(p), owner)) continue;
+      retry.set(id, now + 8000);
+      return signal => mineVisibleOre(bot, p, work.actor, signal);
+    }
   }
 
-  return { stop };
+  function tick(now = Date.now()) {
+    const work = getWork();
+    if (stopped || !work || !bot.entity?.position || bot.health <= 0 || bot.isSleeping ||
+        (current && (current.work !== work || current.dimension !== bot.game.dimension))) {
+      current?.controller.abort();
+      return;
+    }
+    if (!current && !isAvailable()) return;
+    const name = work.actor;
+    if (outsideOwnerFence(bot, name)) {
+      current?.controller.abort();
+      if (isFollowActive(bot)) stopFollowMacro(bot);
+      requestReunion(bot, name);
+      return;
+    }
+    if (current?.combat) return;
+    const owner = bot.players[name].entity;
+    const pos = bot.entity.position;
+    const cave = isEnabled() && (pos.y < 58 || getLightLevels(bot, pos.floored()).skyLight < 4);
+    const range = work.mode === 'guard' || cave ? 20 : 8;
+    const combat = nearbyThreats(bot, range, owner.position).length > 0;
+    if (current) {
+      if (combat || !isEnabled() || owner.position.distanceTo(bot.entity.position) > 12) current.controller.abort();
+      return;
+    }
+    let job;
+    if (combat) {
+      job = signal => defendNearbyHostiles(bot, { maxRange: range, protectPlayer: name, signal });
+    } else if (cave && now >= nextScan && !bot.targetDigBlock && !bot.autoEat?.isEating &&
+               owner.position.distanceTo(bot.entity.position) <= 8) {
+      nextScan = now + 1500;
+      job = caveJob(work, owner, now);
+    }
+    if (!job) {
+      if (!isFollowActive(bot)) resumeFollow(work);
+      return;
+    }
+    const controller = new AbortController();
+    current = { controller, combat, work, dimension: bot.game.dimension };
+    void runTask(combat ? 'guard' : 'cave', async signal => {
+      const active = AbortSignal.any([controller.signal, signal]);
+      try {
+        await job(active);
+      } catch (err) {
+        if (combat && !active.aborted) throw err;
+        // Navigation and placement can fail as chunks or blocks change. Retry on the next scan.
+      }
+    }).finally(() => {
+      current = null;
+    });
+  }
+
+  const timer = setInterval(() => {
+    try { tick(); } catch (err) { console.warn('[MiningPartner]', err.message); }
+  }, 100);
+  return { tick, stop() {
+    stopped = true;
+    clearInterval(timer);
+    current?.controller.abort();
+  } };
 }

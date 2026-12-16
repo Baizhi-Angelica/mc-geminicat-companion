@@ -425,15 +425,16 @@ export async function syncPersonalKit(
   bot,
   { baseState, structuredMemory, say, bodyLanguage, isEnabled, isBusy } = {}
 ) {
-  const enabled = typeof isEnabled === 'function' ? Boolean(isEnabled()) : isEnabled !== false;
-  if (!enabled || !isOpSelfKitEnabled()) {
+  const enabled = () => typeof isEnabled === 'function' ? Boolean(isEnabled()) : isEnabled !== false;
+  if (!enabled() || !isOpSelfKitEnabled()) {
     return { ok: false, skipped: 'disabled' };
   }
   if (!bot?.entity?.position || !bot.username || (bot.health ?? 0) <= 0) {
     return { ok: false, skipped: 'not_ready' };
   }
-  const busy = typeof isBusy === 'function' ? Boolean(isBusy()) : Boolean(isBusy);
-  if (busy) {
+  // A follow or combat task can take over between two inventory updates.
+  const busy = () => !enabled() || (typeof isBusy === 'function' ? Boolean(isBusy()) : Boolean(isBusy));
+  if (busy()) {
     return { ok: false, skipped: 'busy' };
   }
 
@@ -467,6 +468,7 @@ export async function syncPersonalKit(
       { item: 'fishing_rod', accept: ['fishing_rod'] },
     ];
     for (const spec of preIronSpecs) {
+      if (busy()) return { ok: false, skipped: 'busy' };
       if (!hasAnyItem(held, spec.accept)) {
         givePersonalItem(bot, spec.item, 1);
         granted.push(spec.item);
@@ -476,6 +478,7 @@ export async function syncPersonalKit(
   } else {
     // 清理过时的石质工具
     for (const oldTool of ['stone_sword', 'stone_axe', 'stone_pickaxe', 'stone_shovel']) {
+      if (busy()) return { ok: false, skipped: 'busy' };
       if (hasAnyItem(held, [oldTool])) {
         bot.chat(`/minecraft:clear ${bot.username} minecraft:${oldTool}`);
         await sleep(100);
@@ -496,6 +499,7 @@ export async function syncPersonalKit(
       { item: 'fishing_rod', accept: ['fishing_rod'] },
     ];
     for (const spec of postIronSpecs) {
+      if (busy()) return { ok: false, skipped: 'busy' };
       if (!hasAnyItem(held, spec.accept)) {
         givePersonalItem(bot, spec.item, 1);
         granted.push(spec.item);
@@ -504,6 +508,7 @@ export async function syncPersonalKit(
     }
   }
 
+  if (busy()) return { ok: false, skipped: 'busy' };
   const arrowCount = countItemByName(held, 'arrow');
   if (arrowCount < 8) {
     const needArrows = 32 - arrowCount;
@@ -516,7 +521,7 @@ export async function syncPersonalKit(
     await sleep(250);
   }
 
-  if (unlocked) {
+  if (unlocked && !busy()) {
     try {
       await equipBestArmor(bot);
     } catch {
