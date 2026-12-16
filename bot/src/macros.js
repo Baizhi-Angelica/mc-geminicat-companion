@@ -5,7 +5,7 @@
  * give（定向或批量递交资源）、goto、follow、flee、equipBestArmor、defendNearbyHostiles
  */
 import { isSpawner, protectSpawners } from './companionSafety.js';
-import { rankThreats, runTacticalCombat } from './tacticalCombat.js';
+import { rankThreats, runTacticalCombat, walkable } from './tacticalCombat.js';
 import pathfinderPkg from 'mineflayer-pathfinder';
 import minecraftData from 'minecraft-data';
 import { Vec3 } from 'vec3';
@@ -272,6 +272,12 @@ export function isHostileThreatEntity(entity) {
   if (entity.type === 'player' || entity.username) return false;
   const name = String(entity.name || '').toLowerCase();
   if (!name || name === 'item' || name === 'experience_orb' || name === 'xp_orb') return false;
+  // 1.21.11 Mob.DATA_MOB_FLAGS_ID bit 2 means aggressive. A held
+  // crossbow alone is not evidence of hostility toward a gold-clad player.
+  if (name === 'piglin' || name === 'zombified_piglin') {
+    return Boolean((entity.metadata?.[15] & 4) || entity.isAggressive || entity.isAngry ||
+      (name === 'piglin' && entity.metadata?.[18]));
+  }
   return HOSTILE_THREAT_MOBS.has(name);
 }
 
@@ -500,7 +506,7 @@ const MELEE_HOSTILES = new Set([
   'spider', 'cave_spider',
   'witch', 'pillager', 'vindicator', 'evoker', 'ravager', 'vex',
   'phantom', 'slime', 'magma_cube', 'silverfish', 'endermite', 'breeze',
-  'creaking', 'blaze', 'hoglin', 'zoglin', 'piglin_brute',
+  'creaking', 'blaze', 'hoglin', 'zoglin', 'piglin_brute', 'piglin', 'zombified_piglin',
   'guardian', 'elder_guardian', 'shulker',
 ]);
 
@@ -3070,7 +3076,7 @@ export async function sleepMacro(bot, { radius = 20, signal } = {}) {
 }
 
 function combatTarget(entity) {
-  return isEngageableHostile(entity) || (entity.name === 'creeper' && isHostileThreatEntity(entity));
+  return isEngageableHostile(entity) || (['creeper', 'ghast'].includes(entity.name) && isHostileThreatEntity(entity));
 }
 
 export function nearbyThreats(bot, range, owner, previous) {
@@ -3085,15 +3091,15 @@ export async function defendNearbyHostiles(bot, { maxRange = 20, protectPlayer, 
     maxRange, protectPlayer, signal,
     scan: previous => nearbyThreats(bot, maxRange, bot.players?.[protectPlayer]?.entity?.position, previous),
     plainBow: item => normalizeItemEnchants(item, bot.registry).length === 0,
-    chase(entity, descend = false) {
-      const options = { allowParkour: false, netherMode: false };
-      // The landing check counts the floor block too. Allow a healthy
-      // fighter off its own stack without changing shared follow movements.
-      const movements = descend ? createSafeMovements(bot, options) : buildSafeMovements(bot, options);
-      if (descend) {
-        movements.maxDropDown = 6;
-        movements.infiniteLiquidDropdownDistance = false;
-      }
+    chase(entity) {
+      // Filter each landing, including diagonal steps and drops (which bypass
+      // exclusionAreasStep). Keep the cached follow movements untouched.
+      const movements = createSafeMovements(bot, { allowParkour: false });
+      movements.maxDropDown = 4; // Pathfinder counts the supporting block.
+      movements.infiniteLiquidDropdownDistance = false;
+      const neighbors = movements.getNeighbors.bind(movements);
+      movements.getNeighbors = node => neighbors(node).filter(next =>
+        node.y - next.y < 4 && walkable(bot, next));
       bot.pathfinder.setMovements(movements);
       // Two blocks of tolerance can stop a chase on the wrong ledge.
       bot.pathfinder.setGoal(new GoalFollow(entity, 1), true);

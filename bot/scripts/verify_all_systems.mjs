@@ -60,6 +60,7 @@ import {
   getBotDimension,
   hasGoldArmorEquipped,
   isFireResistancePotionItem,
+  needsLavaEscape,
   ensureFireResistance,
   ensureNetherGoldArmor,
 } from '../src/netherSurvival.js';
@@ -75,7 +76,9 @@ import {
 import { attachFoodGifter, giftMillenaireFood, getActiveFoodOffer, claimActiveFoodOffer } from '../src/millenaireFoods.js';
 import { EMOTE_PRESETS, attachBodyLanguage } from '../src/bodyLanguage.js';
 import * as choresMod from '../src/chores.js';
-import { decideTactics, runTacticalCombat } from '../src/tacticalCombat.js';
+import {
+  decideTactics, runTacticalCombat, equipNormanArmor, tacticalBlock, pillarHeight, safeCombatLane, escapeLane,
+} from '../src/tacticalCombat.js';
 import { nearbyThreats, defendNearbyHostiles } from '../src/macros.js';
 import { attachMiningPartner, createHazardCooldown } from '../src/miningPartner.js';
 import {
@@ -1221,6 +1224,110 @@ async function checkCavePartnerAndTactics() {
     return nearbyThreats(bot, 20);
   };
   const plan = (list, health = 20) => decideTactics(scan(list), { canBuild: true, health, canShoot: true });
+  for (const name of ['cobblestone', 'cobbled_deepslate', 'deepslate', 'stone', 'netherrack',
+    'blackstone', 'basalt', 'polished_basalt', 'dirt', 'coarse_dirt', 'andesite', 'diorite',
+    'granite', 'tuff', 'oak_planks', 'warped_planks', 'stone_bricks', 'polished_blackstone_bricks']) {
+    assert.equal(tacticalBlock([{ name }])?.name, name);
+  }
+  assert.equal(tacticalBlock(['sand', 'gravel', 'white_concrete_powder', 'tnt', 'chest', 'red_bed',
+    'spawner', 'diamond_ore', 'crafting_table', 'infested_stone_bricks'].map(name => ({ name }))), undefined);
+  assert.equal(tacticalBlock([{ name: 'stone_bricks' }, { name: 'dirt' }, { name: 'netherrack' },
+    { name: 'cobblestone' }]).name, 'netherrack');
+  assert.equal(tacticalBlock([{ name: 'dirt', custom_data: { geminicat_personal: 1 } }]), undefined);
+
+  const brute = mob('piglin_brute', 2, 50);
+  assert.equal(plan([wave[0], wave[15], brute]).target.entity, brute);
+  assert.equal(plan([brute]).action, 'sprint');
+  assert.equal(plan([mob('piglin_brute', 5, 51)]).action, 'pillar');
+  assert.equal(plan([mob('piglin_brute', 10, 51), wave[10]]).action, 'bow');
+  assert.equal(plan([brute, wave[14]]).target.entity, wave[14]);
+  const pig = mob('piglin', 8, 52);
+  pig.equipment = [{ name: 'crossbow' }];
+  const undead = mob('zombified_piglin', 3, 53);
+  assert.equal(scan([pig, undead]).length, 0);
+  pig.metadata[15] = undead.metadata[15] = 4;
+  assert.equal(scan([pig])[0].ranged, true);
+  assert.equal(scan([undead]).length, 1);
+  for (const name of ['hoglin', 'magma_cube', 'blaze', 'wither_skeleton', 'ghast']) {
+    assert.equal(scan([mob(name, 8, 54)])[0].ranged, ['ghast', 'blaze'].includes(name));
+  }
+  const slots = [];
+  slots[8] = { name: 'golden_boots' };
+  slots[5] = { name: 'golden_helmet' };
+  await equipNormanArmor({
+    game: { dimension: 'minecraft:the_nether' },
+    inventory: { slots, items: () => [{ name: 'norman_boots' }], emptySlotCount: () => 5 },
+    equip: () => assert.fail('replaced gold'), unequip: () => assert.fail('removed gold'),
+  }, undefined, true);
+
+  map.clear();
+  const back = new Vec3(-1, 0, 0);
+  for (const [name, step] of [['lava', 1], ['fire', 2], ['magma_block', 3], ['air', 3]]) {
+    for (let depth = 1; depth <= 4; depth++) put(new Vec3(-step, 24 - depth, 0), name);
+    assert.equal(safeCombatLane(bot, back), false, name);
+    const side = escapeLane(bot, scan([brute]));
+    assert.ok(side && Math.abs(side.z - origin.z) > 1 && safeCombatLane(bot, side.minus(origin)));
+    map.clear();
+  }
+  for (const [ceiling, expected] of [[3, 0], [4, 2], [5, 3], [6, 3], [7, 5]]) {
+    put(new Vec3(0, 24 + ceiling, 0), 'stone');
+    assert.equal(pillarHeight(bot, 5), expected);
+    map.clear();
+  }
+
+  // Bastion regression: a brute closes while we are on the first block.
+  const closeBrute = mob('piglin_brute', 1.3, 55);
+  let counterHit;
+  const stranded = Object.assign(new EventEmitter(), bot, {
+    entity: { position: origin.offset(0, 1, 0), onGround: true },
+    entities: { 55: closeBrute }, heldItem: { name: 'netherrack' },
+    async equip(item) { this.heldItem = item; },
+    attack(enemy) { counterHit = [enemy, this.heldItem]; },
+  });
+  put(origin.floored(), 'netherrack');
+  assert.ok(escapeLane(stranded, nearbyThreats(stranded, 20)));
+  for (const drop of [2, 3, 4]) {
+    stranded.entity.position = origin.offset(0, drop, 0);
+    assert.equal(safeCombatLane(stranded, back), drop < 4);
+  }
+  stranded.entity.position = origin.offset(0, 1, 0);
+  for (let x = -1; x <= 1; x++) {
+    for (let z = -1; z <= 1; z++) {
+      if (x || z) put(new Vec3(x, 24, z), 'lava');
+    }
+  }
+  assert.equal(escapeLane(stranded, nearbyThreats(stranded, 20)), null);
+  const trapped = new AbortController();
+  const counter = defendNearbyHostiles(stranded, { signal: trapped.signal });
+  await tick();
+  trapped.abort();
+  await assert.rejects(counter, { name: 'AbortError' });
+  assert.deepEqual(counterHit, [closeBrute, sword]);
+  map.clear();
+
+  const swimmer = Object.assign(new EventEmitter(), bot, {
+    entity: { position: origin, effects: {} },
+    attack: () => assert.fail('attacked while swimming'),
+    async lookAt(point) { this.destination = point; },
+  });
+  put(new Vec3(0, 23, 0), 'lava');
+  assert.ok(needsLavaEscape(swimmer));
+  swimmer.entity.effects[11] = { id: 11, duration: 40 };
+  assert.equal(needsLavaEscape(swimmer), false);
+  swimmer.entity.effects = {};
+  put(origin.floored(), 'lava');
+  const swimming = new AbortController();
+  const rescue = runTacticalCombat(swimmer, {
+    signal: swimming.signal, scan: () => assert.fail('scanned before lava escape'),
+  });
+  await tick();
+  const escaping = controls.has('jump') && controls.has('forward');
+  swimming.abort();
+  await assert.rejects(rescue, { name: 'AbortError' });
+  assert.ok(escaping);
+  assert.equal(Math.hypot(swimmer.destination.x - origin.x, swimmer.destination.z - origin.z), 1);
+  assert.equal(controls.size, 0);
+  map.clear();
   assert.equal(scan(wave).length, 17);
   assert.equal(plan(wave).target.entity, wave[14]);
   assert.equal(plan(wave).action, 'blast_cover');
@@ -1262,6 +1369,21 @@ async function checkCavePartnerAndTactics() {
   for (let i = 1; i < attacks.length; i++) assert.ok(attacks[i].time - attacks[i - 1].time >= 625);
   assert.ok(equipped.every(it => [sword.name, 'torch', 'cobblestone', 'iron_pickaxe'].includes(it.name)));
   assert.deepEqual(commands, ['/tpa Alice']);
+  // A ceiling one cell above the head leaves no room for a useful stack.
+  map.clear();
+  put(new Vec3(0, 27, 0), 'blackstone');
+  const indoor = Object.assign(new EventEmitter(), bot, {
+    entities: { 51: mob('piglin_brute', 5, 51) },
+    async equip(item) { this.heldItem = bot.heldItem = item; },
+  });
+  const shelter = new AbortController();
+  const covering = defendNearbyHostiles(indoor, { signal: shelter.signal });
+  await tick();
+  shelter.abort();
+  await assert.rejects(covering, { name: 'AbortError' });
+  assert.deepEqual(placements.slice(-2), [new Vec3(1, 24, 0), new Vec3(1, 25, 0)]);
+  assert.equal(map.get(new Vec3(1, 25, 0).toString())?.name, 'cobblestone');
+  map.clear();
   const putBlock = bot.placeBlock;
   const jumper = Object.assign(new EventEmitter(), bot, {
     entity: { position: origin, onGround: true },
@@ -1287,6 +1409,24 @@ async function checkCavePartnerAndTactics() {
   jumping.abort();
   await assert.rejects(tower, { name: 'AbortError' });
   assert.deepEqual(placements.slice(-2), [new Vec3(0, 24, 0), new Vec3(0, 25, 0)]);
+  map.clear();
+
+  put(new Vec3(0, 28, 0), 'blackstone');
+  const rushing = mob('piglin_brute', 5, 56);
+  const pair = Object.assign(new EventEmitter(), jumper, {
+    entity: { position: origin, onGround: true }, entities: { 56: rushing },
+    async placeBlock(base, face) {
+      await jumper.placeBlock.call(this, base, face);
+      rushing.position = origin.offset(0.8, 0, 0);
+    },
+  });
+  const stacking = new AbortController();
+  const finish = defendNearbyHostiles(pair, { signal: stacking.signal });
+  await tick();
+  stacking.abort();
+  await assert.rejects(finish, { name: 'AbortError' });
+  assert.equal(pair.entity.position.y, 26);
+  assert.equal(pair.heldItem, sword);
   map.clear();
 
   bot.health = 11;
@@ -1357,10 +1497,11 @@ async function checkCavePartnerAndTactics() {
     async equip(item) { this.heldItem = bot.heldItem = item; },
     quickBarSlot: 0, setQuickBarSlot(slot) { this.quickBarSlot = slot; },
   });
+  put(new Vec3(0, 23, 3), 'lava');
   const shot = defendNearbyHostiles(archer, { protectPlayer: 'Alice', signal: AbortSignal.timeout(1500) });
   await tick();
   assert.equal(uses.at(-1), items.at(-1));
-  assert.ok(controls.has('left') || controls.has('right'));
+  assert.ok(controls.has('left') && !controls.has('right'));
   archer.players.Alice.entity = null;
   await assert.rejects(shot, { name: 'AbortError' });
   assert.equal(archer.quickBarSlot, 1);
