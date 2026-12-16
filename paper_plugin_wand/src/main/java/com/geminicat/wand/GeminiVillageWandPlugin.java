@@ -167,6 +167,28 @@ public final class GeminiVillageWandPlugin extends JavaPlugin implements Listene
             "byzantine_mosaic_red",
             "paper_wall"
     );
+    // 必须与 bot/scripts/build_cpm_catgirl_assets.py 中 AUTHENTIC_FOXDREAM_ANIMATIONS -> Block 23 手势 ID (1..18) 严格一致
+    private static final Map<String, Integer> CPM_GESTURE_IDS = Map.ofEntries(
+            Map.entry("offer_food", 1),
+            Map.entry("offer", 2),
+            Map.entry("happy", 3),
+            Map.entry("fed_happy", 4),
+            Map.entry("clean_ears", 5),
+            Map.entry("beg", 6),
+            Map.entry("question", 7),
+            Map.entry("cry", 8),
+            Map.entry("angry", 9),
+            Map.entry("illness", 10),
+            Map.entry("shy", 11),
+            Map.entry("request_pet", 12),
+            Map.entry("request_hug", 13),
+            Map.entry("complain", 14),
+            Map.entry("peek", 15),
+            Map.entry("starry", 16),
+            Map.entry("sing", 17),
+            Map.entry("sleepy", 18)
+    );
+    private volatile boolean cpmGestureBroadcastWarned = false;
 
     private static final int DEFAULT_SPAWN_PROTECTION_RADIUS = 32;
     private static final int DEFAULT_BUILDING_BUFFER = 8;
@@ -396,8 +418,8 @@ public final class GeminiVillageWandPlugin extends JavaPlugin implements Listene
         if (task != null) task.cancel();
         TextDisplay display = activeEmoteDisplays.remove(uid);
         if (display != null && display.isValid()) display.remove();
-        if (target.isOnline() && (Bukkit.getPluginCommand("cpm") != null || findCpmPlugin() != null)) {
-            Bukkit.dispatchCommand(Bukkit.getConsoleSender(), "cpm animate " + target.getName() + " offer_food 0");
+        if (target.isOnline()) {
+            broadcastCpmGesture(target, "offer_food", false);
         }
     }
 
@@ -411,8 +433,18 @@ public final class GeminiVillageWandPlugin extends JavaPlugin implements Listene
         }
         String emoteId = args[1].toLowerCase(Locale.ROOT).trim();
         OfferFoodState pending = activeOfferFoods.get(target.getUniqueId());
-        if ("offer_food".equals(emoteId) && args.length >= 3 && "0".equals(args[2])) {
-            closeFoodOffer(target, pending);
+        if (args.length >= 3 && "0".equals(args[2])) {
+            if ("offer_food".equals(emoteId)) {
+                closeFoodOffer(target, pending);
+            } else {
+                UUID stopUid = target.getUniqueId();
+                BukkitTask stopTask = activeEmoteTasks.remove(stopUid);
+                if (stopTask != null) stopTask.cancel();
+                TextDisplay stopDisplay = activeEmoteDisplays.remove(stopUid);
+                if (stopDisplay != null && stopDisplay.isValid()) stopDisplay.remove();
+                activeEmoteIds.remove(stopUid);
+                broadcastCpmGesture(target, emoteId, false);
+            }
             return true;
         }
         if (pending != null && !"offer_food".equals(emoteId)) {
@@ -545,14 +577,7 @@ public final class GeminiVillageWandPlugin extends JavaPlugin implements Listene
         if (prevDisplay != null && prevDisplay.isValid()) {
             prevDisplay.remove();
         }
-        String prevEmoteId = activeEmoteIds.put(uid, emoteId);
-        boolean hasCpmPre = Bukkit.getPluginCommand("cpm") != null || findCpmPlugin() != null;
-        if (hasCpmPre && prevEmoteId != null && !prevEmoteId.equals(emoteId)) {
-            try {
-                Bukkit.dispatchCommand(Bukkit.getConsoleSender(), "cpm animate " + target.getName() + " " + prevEmoteId + " 0");
-            } catch (Exception ignored) {
-            }
-        }
+        activeEmoteIds.put(uid, emoteId);
         final OfferFoodState offerState = "offer_food".equals(emoteId)
                 ? new OfferFoodState(System.currentTimeMillis() + durationTicks * 50L, intendedRecipient, new AtomicBoolean(false))
                 : null;
@@ -582,15 +607,9 @@ public final class GeminiVillageWandPlugin extends JavaPlugin implements Listene
             );
         }
 
-        // 方案二自动双联动：兼容大小写检测服务端 CustomPlayerModels/CPM 插件或 /cpm 指令，同步触发 CPM 3D 骨骼与表情动画
-        boolean hasCpm = Bukkit.getPluginCommand("cpm") != null || findCpmPlugin() != null;
-        if (hasCpm) {
-            try {
-                Bukkit.dispatchCommand(Bukkit.getConsoleSender(), "cpm animate " + target.getName() + " " + emoteId + " 1");
-            } catch (Exception ignored) {
-                // ignore if CPM animation name not yet loaded
-            }
-        }
+        // 直接通过 CPM NetHandler 广播 ReceiveEventS2C("gesture", [0, gid]) 给所有附近装有 CPM 客户端的玩家
+        // （无头 Mineflayer Bot 没有 CPM 客户端，不会回复 GestureC2S，/cpm animate 单独发给 Bot 本身不会广播给主人）
+        broadcastCpmGesture(target, emoteId, true);
 
         final int maxSteps = Math.max(1, durationTicks / 2);
         final BukkitTask[] taskRef = new BukkitTask[1];
@@ -614,20 +633,14 @@ public final class GeminiVillageWandPlugin extends JavaPlugin implements Listene
                         activeEmoteTasks.remove(uid, taskRef[0]);
                     }
                     activeEmoteIds.remove(uid, emoteId);
-                    if (hasCpm && target.isOnline()) {
-                        try {
-                            Bukkit.dispatchCommand(Bukkit.getConsoleSender(), "cpm animate " + target.getName() + " " + emoteId + " 0");
-                        } catch (Exception ignored) {
-                        }
+                    if (target.isOnline()) {
+                        broadcastCpmGesture(target, emoteId, false);
                     }
                     cancel();
                     return;
                 }
-                if ("offer_food".equals(emoteId) && hasCpm && step > 0 && step % 22 == 0 && step < maxSteps - 4) {
-                    try {
-                        Bukkit.dispatchCommand(Bukkit.getConsoleSender(), "cpm animate " + target.getName() + " offer_food 1");
-                    } catch (Exception ignored) {
-                    }
+                if ("offer_food".equals(emoteId) && step > 0 && step % 22 == 0 && step < maxSteps - 4) {
+                    // offer_food 已在 .b64 中启用原生 LOOPING 标志，此处仅补发爱心粒子，避免中途重置动画帧
                     target.getWorld().spawnParticle(
                             Particle.HEART,
                             target.getLocation().add(0.0, 1.85, 0.0),
@@ -719,6 +732,80 @@ public final class GeminiVillageWandPlugin extends JavaPlugin implements Listene
             return true;
         } catch (Exception e) {
             getLogger().warning("CPM reflection setSkin failed: " + e.getMessage());
+            return false;
+        }
+    }
+
+    /**
+     * 服务端直接向所有追踪 target 的 CPM 客户端广播 ReceiveEventS2C("gesture", [0, gid])，
+     * 并同步更新 target 对应的 PlayerData.gestureData（支持后进入视野的玩家立即看到当前动作）。
+     * 解决无头 Mineflayer Bot 无 Fabric CPM 客户端、无法响应 ServerAnimationS2C 并回发 GestureC2S 的问题。
+     */
+    private void broadcastCpmGesture(Player target, String emoteId, boolean active) {
+        if (target == null || !target.isOnline()) {
+            return;
+        }
+        if (broadcastCpmGestureViaReflection(target, emoteId, active)) {
+            return;
+        }
+        if (Bukkit.getPluginCommand("cpm") != null || findCpmPlugin() != null) {
+            try {
+                Bukkit.dispatchCommand(
+                        Bukkit.getConsoleSender(),
+                        "cpm animate " + target.getName() + " " + emoteId + (active ? " 1" : " 0")
+                );
+            } catch (Exception ignored) {
+            }
+        }
+    }
+
+    private boolean broadcastCpmGestureViaReflection(Player target, String emoteId, boolean active) {
+        org.bukkit.plugin.Plugin cpm = findCpmPlugin();
+        if (cpm == null) {
+            return false;
+        }
+        Integer gidObj = emoteId == null ? null : CPM_GESTURE_IDS.get(emoteId);
+        if (active && gidObj == null) {
+            return false;
+        }
+        byte[] gestureData = new byte[]{0, active ? gidObj.byteValue() : 0};
+        try {
+            java.lang.reflect.Field netField = cpm.getClass().getDeclaredField("net");
+            netField.setAccessible(true);
+            Object network = netField.get(cpm);
+            if (network == null) return false;
+
+            java.lang.reflect.Field handlerField = network.getClass().getField("netHandler");
+            Object netHandler = handlerField.get(network);
+            if (netHandler == null) return false;
+
+            ClassLoader cpmCl = cpm.getClass().getClassLoader();
+            Class<?> serverNetHClass = Class.forName("com.tom.cpm.shared.network.NetH$ServerNetH", true, cpmCl);
+            Class<?> nbtClass = Class.forName("com.tom.cpl.nbt.NBTTagCompound", true, cpmCl);
+            Class<?> receiveEventClass = Class.forName("com.tom.cpm.shared.network.packet.ReceiveEventS2C", true, cpmCl);
+            Class<?> iPacketClass = Class.forName("com.tom.cpm.shared.network.IPacket", true, cpmCl);
+
+            Object netH = netHandler.getClass().getMethod("getSNetH", Object.class).invoke(netHandler, target);
+            if (netH != null) {
+                Object playerData = serverNetHClass.getMethod("cpm$getEncodedModelData").invoke(netH);
+                if (playerData != null) {
+                    java.lang.reflect.Field gdField = playerData.getClass().getField("gestureData");
+                    gdField.set(playerData, gestureData);
+                }
+            }
+
+            Object tag = nbtClass.getConstructor().newInstance();
+            nbtClass.getMethod("setByteArray", String.class, byte[].class).invoke(tag, "gesture", gestureData);
+
+            int entityId = ((Number) netHandler.getClass().getMethod("getPlayerId", Object.class).invoke(netHandler, target)).intValue();
+            Object packet = receiveEventClass.getConstructor(int.class, nbtClass).newInstance(entityId, tag);
+            netHandler.getClass().getMethod("sendPacketToTracking", Object.class, iPacketClass).invoke(netHandler, target, packet);
+            return true;
+        } catch (Exception e) {
+            if (!cpmGestureBroadcastWarned) {
+                cpmGestureBroadcastWarned = true;
+                getLogger().warning("CPM reflection gesture broadcast failed (falling back to /cpm animate): " + e.getMessage());
+            }
             return false;
         }
     }
