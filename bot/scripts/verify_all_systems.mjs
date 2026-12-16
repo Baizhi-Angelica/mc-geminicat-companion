@@ -2750,6 +2750,17 @@ function checkEmoteAndCpmAssets() {
     const full = path.join(cpmDir, fname);
     assert.ok(fs.existsSync(full) && fs.statSync(full).size > 200, `Missing CPM asset: ${fname}`);
   }
+  const readVarInt = (buf, offset) => {
+    let v = 0;
+    let shift = 0;
+    let pos = offset;
+    while (true) {
+      const b = buf[pos++];
+      v |= (b & 0x7f) << shift;
+      if ((b & 0x80) === 0) return [v, pos];
+      shift += 7;
+    }
+  };
   for (const b64File of ['gemini_cat_model.b64', 'gemini_cat_starry_dress.b64']) {
     const raw = Buffer.from(fs.readFileSync(path.join(cpmDir, b64File), 'utf-8').trim(), 'base64');
     assert.equal(raw[0], 0x53, `${b64File} must start with CPM magic byte 0x53 ('S')`);
@@ -2757,6 +2768,83 @@ function checkEmoteAndCpmAssets() {
     // Must end with END block (0x00 0x00) followed by 4-byte ChecksumOutputStream trailer (prevents client EOFException)
     assert.equal(raw[raw.length - 6], 0x00, `${b64File} missing END type byte before 4-byte CPM checksum`);
     assert.equal(raw[raw.length - 5], 0x00, `${b64File} missing END length byte before 4-byte CPM checksum`);
+    let sum = 0;
+    for (let i = 1; i < raw.length - 4; i++) sum = (sum + raw[i]) & 0xffff;
+    assert.equal(raw.readUInt16BE(raw.length - 4), sum, `${b64File} checksum high mismatch`);
+    assert.equal(raw.readUInt16BE(raw.length - 2), sum, `${b64File} checksum low mismatch`);
+
+    // Parse Block 23 (ANIMATION_NEW) to guard against vanilla-arm Vis leaks and offer_food non-looping regressions
+    let pos = 1;
+    let b23 = null;
+    while (pos < raw.length - 4) {
+      const bt = raw[pos++];
+      const [ln, nextPos] = readVarInt(raw, pos);
+      const payload = raw.subarray(nextPos, nextPos + ln);
+      pos = nextPos + ln;
+      if (bt === 0 && ln === 0) break;
+      if (bt === 23) b23 = payload;
+    }
+    assert.ok(b23, `${b64File} missing Block 23 (ANIMATION_NEW)`);
+    let p2 = 0;
+    let curAnim = -1;
+    let curCids = [];
+    const triggers = [];
+    const vanillaVis = [];
+    let offerArmRot = 0;
+    while (p2 < b23.length) {
+      const t = b23[p2++];
+      const [ln, nextP2] = readVarInt(b23, p2);
+      const pl = b23.subarray(nextP2, nextP2 + ln);
+      p2 = nextP2 + ln;
+      if (t === 0 && ln === 0) break;
+      if (t === 4) {
+        triggers.push([pl[0], pl[1], pl[2]]);
+      } else if (t === 1) {
+        [curAnim] = readVarInt(pl, 0);
+        curCids = [];
+      } else if (t === 9) {
+        let [cnt, q] = readVarInt(pl, 0);
+        q += 2;
+        curCids = [];
+        for (let i = 0; i < cnt; i++) {
+          const [cid, nq] = readVarInt(pl, q);
+          curCids.push(cid);
+          q = nq;
+        }
+      } else if (t === 8) {
+        let [nf, q] = readVarInt(pl, 0);
+        let [nc, q2] = readVarInt(pl, q);
+        q = q2;
+        const nb = Math.ceil(nf / 8);
+        for (let i = 0; i < nc; i++) {
+          const [code, nq] = readVarInt(pl, q);
+          q = nq + nb;
+          const cid = curCids[Math.floor(code / 13)];
+          if (cid < 10) vanillaVis.push([curAnim, cid]);
+        }
+      } else if (t === 7) {
+        let [nf, q] = readVarInt(pl, 1);
+        let [nc, q2] = readVarInt(pl, q);
+        q = q2;
+        for (let i = 0; i < nc; i++) {
+          const [code, nq] = readVarInt(pl, q);
+          q = nq;
+          for (let f = 0; f < nf; f++) {
+            while (pl[q] & 0x80) q++;
+            q++;
+          }
+          const cid = curCids[Math.floor(code / 13)];
+          const field = code % 13;
+          if (curAnim === 1 && (cid === 2 || cid === 3) && (field === 3 || field === 4 || field === 5)) {
+            offerArmRot++;
+          }
+        }
+      }
+    }
+    assert.equal(triggers.length, 18, `${b64File} expected 18 gesture triggers`);
+    assert.deepEqual(triggers[0], [2, 2, 1], `${b64File} offer_food trigger must set LOOPING flag (0x02)`);
+    assert.deepEqual(vanillaVis, [], `${b64File} must never emit Vis channels for hidden vanilla root limbs`);
+    assert.equal(offerArmRot, 6, `${b64File} offer_food must keep all 6 vanilla arm rotation channels`);
     for (const id of requiredEmotes) {
       // CPM 将这些 ASCII ID 编码为长度前缀字符串，避免 offer 误匹配 offer_food。
       const encoded = Buffer.concat([Buffer.from([id.length]), Buffer.from(id)]);
@@ -3875,8 +3963,13 @@ async function checkIssues77_72_73_75() {
   const javaSrc = fs.readFileSync(path.join(PROJECT_ROOT, 'paper_plugin_wand/src/main/java/com/geminicat/wand/GeminiVillageWandPlugin.java'), 'utf8');
   assert.ok(javaSrc.includes('SHOP_PROFILES'), 'Missing multi-culture SHOP_PROFILES');
   assert.ok(javaSrc.includes('unsupported_shop_building'), 'Missing unsupported shop feedback');
-  assert.ok(javaSrc.includes('cpm animate " + target.getName() + " " + emoteId + " 1"'), 'Missing explicit CPM animate 1');
-  assert.ok(javaSrc.includes('cpm animate " + target.getName() + " " + emoteId + " 0"'), 'Missing explicit CPM animate 0');
+  assert.ok(javaSrc.includes('CPM_GESTURE_IDS'), 'Missing CPM_GESTURE_IDS map for server-side gesture broadcast');
+  assert.ok(javaSrc.includes('ReceiveEventS2C'), 'Missing CPM ReceiveEventS2C server-side gesture broadcast');
+  assert.ok(javaSrc.includes('sendPacketToTracking'), 'Missing CPM sendPacketToTracking broadcast');
+  assert.ok(javaSrc.includes('cpm$getEncodedModelData'), 'Missing ServerNetH PlayerData.gestureData sync');
+  assert.ok(javaSrc.includes('broadcastCpmGesture(target, emoteId, true)'), 'Missing CPM gesture start broadcast');
+  assert.ok(javaSrc.includes('broadcastCpmGesture(target, emoteId, false)'), 'Missing CPM gesture stop broadcast');
+  assert.ok(javaSrc.includes('broadcastCpmGesture(target, "offer_food", false)'), 'Missing offer_food stop broadcast');
 
   const builderSrc = fs.readFileSync(path.join(PROJECT_ROOT, 'bot/src/millenaireBuilder.js'), 'utf8');
   assert.ok(builderSrc.includes('checkUpgradeBlockReplacement'), 'Missing unified upgrade replacement check');

@@ -666,24 +666,52 @@ def build_cpm_project_from_geo(geo: dict):
         "elements": elements,
     }
 
-    # 构建 13 组官方 CPM v1 动画（驱动真实 3D 眼睑/眉毛/嘴型/猫耳/纤细猫尾！）
-    VANILLA_ROOT_STORE_IDS = {
-        "__vanilla_head__": -1,
-        "__vanilla_body__": -2,
-        "__vanilla_left_arm__": -3,
-        "__vanilla_right_arm__": -4,
-        "__vanilla_left_leg__": -5,
-        "__vanilla_right_leg__": -6,
-    }
+    anims = build_cpm_animations_from_config(config)
+    refine_cpm_forearm_sleeves(config)
+    return config, anims, len(name_to_id)
 
-    def comp(name, rot=(0, 0, 0), pos=(0, 0, 0), show=True, scale=(1, 1, 1)):
+
+VANILLA_ROOT_STORE_IDS = {
+    "__vanilla_head__": -1,
+    "__vanilla_body__": -2,
+    "__vanilla_left_arm__": -3,
+    "__vanilla_right_arm__": -4,
+    "__vanilla_left_leg__": -5,
+    "__vanilla_right_leg__": -6,
+}
+
+# 需要持续循环播放的手势（如 10 秒双手捧食等待领取），编码时写入 SerializedTrigger.LOOPING (0x02) 标志
+LOOPING_GESTURES = {"offer_food"}
+
+
+def build_cpm_animations_from_config(config: dict) -> dict:
+    """基于 config.json 骨骼树生成全部 CPM v1 动画字典（可离线复用于双套模型动画更新）。"""
+    name_to_id = {}
+
+    def collect_name_ids(node):
+        sid = node.get("storeID")
+        nm = node.get("name")
+        if sid is not None and nm and nm not in name_to_id:
+            name_to_id[nm] = sid
+        for ch in node.get("children", []):
+            collect_name_ids(ch)
+
+    for el in config.get("elements", []):
+        collect_name_ids(el)
+
+    def vec3(x=0.0, y=0.0, z=0.0):
+        return {"x": round(float(x), 4), "y": round(float(y), 4), "z": round(float(z), 4)}
+
+    def comp(name, rot=(0, 0, 0), pos=(0, 0, 0), show=None, scale=(1, 1, 1)):
         if name in VANILLA_ROOT_STORE_IDS:
+            # 原版根骨骼（tid 0..5）在 Block 22 中刻意保持隐藏以防原版方块手臂穿模覆盖 3D 袖子，
+            # 因此默认 show=False，只输出旋转/缩放通道（联动子骨骼与手持物品渲染）。
             return {
                 "storeID": VANILLA_ROOT_STORE_IDS[name],
                 "pos": vec3(*pos),
                 "rotation": vec3(*rot),
                 "color": "ffffff",
-                "show": bool(show),
+                "show": False if show is None else bool(show),
                 "scale": vec3(*scale),
             }
         if name not in name_to_id:
@@ -693,7 +721,7 @@ def build_cpm_project_from_geo(geo: dict):
             "pos": vec3(*pos),
             "rotation": vec3(*rot),
             "color": "ffffff",
-            "show": bool(show),
+            "show": True if show is None else bool(show),
             "scale": vec3(*scale),
         }
 
@@ -777,10 +805,9 @@ def build_cpm_project_from_geo(geo: dict):
                 scale = tuple(bval.get("scale", (1.0, 1.0, 1.0)))
                 comps.append(comp(bname, rot=rot, scale=scale))
             cpm_frames.append(comps)
-        anims[f"g_{ename}.json"] = make_anim(ename, dur, False, cpm_frames)
+        anims[f"g_{ename}.json"] = make_anim(ename, dur, ename in LOOPING_GESTURES, cpm_frames)
 
-    refine_cpm_forearm_sleeves(config)
-    return config, anims, len(name_to_id)
+    return anims
 
 
 # =============================================================================
@@ -1007,10 +1034,12 @@ def encode_cpm_animation_block(config: dict, anims: dict) -> bytes:
             anim_entries.append(("pose", 0, fname, adef))
 
     # 1) 声明每个动画槽位 (type 2 + type 4/3)
-    for kind, g_id, _fn, _adef in anim_entries:
+    for kind, g_id, _fn, adef in anim_entries:
         out += _cpm_block(2, b"")
         if kind == "gesture":
-            out += _cpm_block(4, b"\x02\x00" + _cpm_write_varint(g_id))
+            # SerializedTrigger.initNamed: [AnimationType.GESTURE(0x02), flags(LOOPING=0x02), unsigned_byte(g_id)]
+            flags = 0x02 if adef.get("loop", False) else 0x00
+            out += _cpm_block(4, bytes([0x02, flags, g_id & 0xFF]))
         else:
             out += _cpm_block(3, b"\x01\x00")
 
@@ -1038,10 +1067,13 @@ def encode_cpm_animation_block(config: dict, anims: dict) -> bytes:
             frame_maps.append({c["storeID"]: c for c in fr.get("components", []) if "storeID" in c})
 
         # 过滤掉完全无变化的组件（如默认 hidden 且所有帧 show=False、rot=0、scale=1 的嘴型）
+        # 原版根骨骼 (sid < 0, tid 0..5) 绝不输出显隐通道，避免动画播放时把隐藏的 Steve 方块手臂重新显示出来！
         active_sids = []
         for sid in ordered_sids:
             def_show = sid_default_show[sid]
-            has_show_change = any(bool(fm.get(sid, {}).get("show", def_show)) != def_show for fm in frame_maps)
+            has_show_change = (sid >= 0) and any(
+                bool(fm.get(sid, {}).get("show", def_show)) != def_show for fm in frame_maps
+            )
             has_rot = any(
                 abs(fm.get(sid, {}).get("rotation", {}).get(ax, 0.0)) > 1e-4
                 for fm in frame_maps for ax in ("x", "y", "z")
@@ -1355,7 +1387,34 @@ def render_studio_preview(geo: dict, tex_img: Image.Image):
     img.save(PREVIEW_OUT)
 
 
+def refresh_packaged_cpm_animations(project_path: Path, b64_path: Path) -> bool:
+    """离线读取已打包的 .cpmproject 内 config.json，重建全部动画并原位更新 .cpmproject 与 .b64（不依赖外部原模素材）。"""
+    if not project_path.is_file() or not b64_path.is_file():
+        return False
+    with zipfile.ZipFile(project_path, "r") as zf:
+        config = json.loads(zf.read("config.json").decode("utf-8"))
+        skin_png = zf.read("skin.png")
+    anims = build_cpm_animations_from_config(config)
+    with zipfile.ZipFile(project_path, "w", compression=zipfile.ZIP_DEFLATED) as zf:
+        zf.writestr("config.json", json.dumps(config, ensure_ascii=False, indent=2))
+        zf.writestr("skin.png", skin_png)
+        for fname, adef in anims.items():
+            zf.writestr(f"animations/{fname}", json.dumps(adef, ensure_ascii=False, indent=2))
+    return update_cpm_b64_animations(b64_path, config, anims)
+
+
 def main():
+    import sys
+    if "--refresh-animations" in sys.argv[1:]:
+        pairs = [
+            (PROJECT_OUT, B64_OUT),
+            (CPM_DIR / "gemini_cat_starry_dress.cpmproject", CPM_DIR / "gemini_cat_starry_dress.b64"),
+        ]
+        for proj, b64 in pairs:
+            ok = refresh_packaged_cpm_animations(proj, b64)
+            print(f"Refreshed animations: {proj.name} + {b64.name} -> {ok}")
+        return
+
     CPM_DIR.mkdir(parents=True, exist_ok=True)
     geo, tex_img = build_recolored_texture_and_geo()
     tex_img.save(TEXTURE_OUT)
