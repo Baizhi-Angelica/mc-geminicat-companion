@@ -1,0 +1,433 @@
+import { setTimeout as delay } from 'node:timers/promises';
+import { Vec3 } from 'vec3';
+import { extractMillItemTag } from './millenaireItemTag.js';
+import { hasBuildTag, isPersonalOpTagged } from './opKitManager.js';
+import { outsideOwnerFence, requestReunion, placeSurvivalBlock } from './companionSafety.js';
+
+const BLOCKS = new Set(['cobblestone', 'cobbled_deepslate', 'deepslate', 'dirt', 'stone', 'andesite', 'granite', 'diorite']);
+const FOOD = new Set(['cooked_beef', 'cooked_porkchop', 'bread', 'baked_potato', 'cooked_chicken',
+  'cooked_mutton', 'cooked_cod', 'cooked_salmon', 'cooked_rabbit', 'apple', 'carrot']);
+const RANGED = new Set(['skeleton', 'bogged', 'stray', 'pillager']);
+const UP = new Vec3(0, 1, 0);
+const perBot = new WeakMap();
+export const inTacticalCombat = bot => Boolean(perBot.get(bot)?.active);
+const gear = item => extractMillItemTag(item, ['geminicat:mill_gear'])?.id ?? item?.name;
+const ordinary = item => item && !isPersonalOpTagged(item) && !hasBuildTag(item);
+const stock = bot => bot.inventory.items().filter(ordinary);
+
+export async function equipNormanArmor(bot, signal, combat = false) {
+  const pieces = [['helmet', 'head'], ['chestplate', 'torso'], ['leggings', 'legs'], ['boots', 'feet']];
+  for (const [i, [part, dest]] of pieces.entries()) {
+    signal?.throwIfAborted();
+    const wanted = 'norman_' + part;
+    if (gear(bot.inventory.slots?.[5 + i]) === wanted) continue;
+    const item = stock(bot).find(it => gear(it) === wanted);
+    if (item) await bot.equip(item, dest);
+    else if (combat && bot.inventory.slots?.[5 + i] && bot.inventory.emptySlotCount() > 0) {
+      await bot.unequip(dest);
+    }
+  }
+  signal?.throwIfAborted();
+  if (combat && bot.inventory.slots?.[45] && bot.inventory.emptySlotCount() > 0) {
+    await bot.unequip('off-hand');
+  }
+}
+
+function clearRay(bot, from, to) {
+  const delta = to.minus(from);
+  const length = delta.norm();
+  return length < 0.1 || !bot.world.raycast(from, delta.scaled(1 / length), length);
+}
+
+function aimAt(entity) {
+  return entity.position.offset(0, (entity.height || 1.6) * 0.72, 0);
+}
+
+// The metadata indices are from minecraft-data 1.21.11. Never treat -1 (deflating) as truthy.
+export function rankThreats(bot, isHostile, range, owner, previous = new Map()) {
+  const pos = bot.entity.position;
+  const eye = pos.offset(0, 1.62, 0);
+  const threats = [];
+  for (const entity of Object.values(bot.entities)) {
+    if (!entity?.position || entity === bot.entity || !isHostile(entity) || entity.metadata?.[9] === 0) continue;
+    const d = entity.position.distanceTo(pos);
+    const ownerDist = owner ? entity.position.distanceTo(owner) : Infinity;
+    if (d > range && (ownerDist > 8 || d > range + 6)) continue;
+    const spider = entity.name === 'spider' || entity.name === 'cave_spider';
+    const ranged = RANGED.has(entity.name);
+    const creeper = entity.name === 'creeper';
+    const swelling = creeper && (entity.metadata?.[16] === 1 || Boolean(entity.metadata?.[18]));
+    const closing = previous.get(entity.id) - d > 0.04;
+    previous.set(entity.id, d);
+    const danger = creeper && (d <= 4.8 || (swelling && d < 7.5) || (closing && d < 6));
+    if (!clearRay(bot, eye, aimAt(entity)) && !(danger && swelling)) continue;
+    const urgent = danger ? 1000 : spider && d < 4.5 ? 850 : d < 3.1 ? 800 :
+      creeper && (swelling || ownerDist < 4) ? 750 : d < 5 ? 650 :
+      creeper ? 560 : ranged ? 520 : spider ? 450 : 300;
+    const score = urgent + (swelling ? 25 : 0) + (ownerDist < 3 ? 20 : 0) - d;
+    threats.push({ entity, d, danger, swelling, creeper, spider, ranged, score });
+  }
+  return threats.sort((a, b) => b.score - a.score);
+}
+
+export function decideTactics(threats, { health, canBuild, canShoot, canEat, elevated, canRecover }) {
+  const first = threats[0];
+  if (!first) return { action: 'clear' };
+  const near = threats.filter(t => !t.ranged && !t.creeper && t.d < 5);
+  const archers = threats.filter(t => t.ranged);
+  const low = health <= 10;
+  const crisis = low || threats.length >= 4;
+  const spider = threats.find(t => t.spider && t.d < 4.5);
+  const bomb = threats.find(t => t.creeper && t.d < 7);
+  if (first.danger) {
+    const shield = canBuild && first.d <= 3.6 && (crisis || first.swelling || threats.filter(t => t.danger).length >= 2);
+    return { action: shield ? 'blast_cover' : 'sprint', target: first };
+  }
+  if (spider) return { action: 'melee', target: spider };
+  if (canBuild && !elevated && !bomb && (near.length >= 4 || (low && near.length))) {
+    return { action: 'pillar', target: first };
+  }
+  if (canBuild && crisis && archers.length && !elevated && !bomb &&
+      (low || archers.length >= 2) && !near.some(t => t.d < 3)) {
+    return { action: 'wall', target: archers[0] };
+  }
+  const safe = !archers.length && !bomb && threats.every(t =>
+    t.d >= 7 || (elevated && !t.spider && !t.creeper && t.d > 1.9));
+  if (canEat && safe) return { action: 'eat' };
+  if (low && !elevated && near.length >= 2 && first.d > 3) return { action: 'sprint', target: first };
+  // Wait for natural regeneration only while out of reach. Keep watching for climbers.
+  if (safe && elevated && canRecover && health < 14) return { action: 'recover' };
+  const shot = elevated ? threats.find(t => t.creeper || t.ranged || t.spider) ?? first : first;
+  if (canShoot && shot && (shot.creeper || shot.d >= 5 || (elevated && shot.ranged))) {
+    return { action: 'bow', target: shot };
+  }
+  const melee = threats.find(t => !t.creeper);
+  return melee ? { action: 'melee', target: melee } : { action: 'sprint', target: first };
+}
+
+function walkable(bot, p) {
+  const floor = bot.blockAt(p.offset(0, -1, 0));
+  if (floor?.boundingBox !== 'block' || /magma|campfire|cactus|powder_snow/.test(floor.name)) return false;
+  return [p, p.plus(UP)].every(q => {
+    const b = bot.blockAt(q);
+    return b?.boundingBox === 'empty' && !/lava|fire|water|cobweb|berry/.test(b.name);
+  });
+}
+
+// Evaluate a short, supported escape lane. Prefer a corner that actually cuts
+// skeleton sightlines and maximize the minimum distance from both creepers.
+function escapeLane(bot, threats) {
+  const pos = bot.entity.position;
+  const archers = threats.filter(t => t.ranged);
+  let best = null, bestScore = -Infinity;
+  for (let i = 0; i < 12; i++) {
+    const angle = i * Math.PI / 6;
+    const dir = new Vec3(Math.cos(angle), 0, Math.sin(angle));
+    let p = pos;
+    for (let step = 1; step <= 6; step++) {
+      const q = pos.plus(dir.scaled(step / 2));
+      if (!walkable(bot, q.floored())) break;
+      p = q;
+    }
+    if (p.distanceTo(pos) < 0.9) continue;
+    const clearance = Math.min(...threats.map(t => p.distanceTo(t.entity.position) - (t.creeper ? 4 : 0)));
+    const cover = archers.filter(t => !clearRay(bot, p.offset(0, 1.6, 0), aimAt(t.entity))).length;
+    const score = clearance + cover * 2 + p.distanceTo(pos) * 0.4;
+    if (score > bestScore) { best = p; bestScore = score; }
+  }
+  return best;
+}
+
+async function sprintAway(bot, threats, signal) {
+  const lane = escapeLane(bot, threats);
+  if (!lane) {
+    bot.clearControlStates();
+    return;
+  }
+  await bot.lookAt(lane.offset(0, 1.6, 0), true);
+  signal.throwIfAborted();
+  bot.setControlState('forward', true);
+  bot.setControlState('sprint', true);
+}
+
+function free(bot, p) {
+  return ['air', 'cave_air', 'void_air'].includes(bot.blockAt(p)?.name);
+}
+
+async function hold(bot, item, signal) {
+  signal.throwIfAborted();
+  if (!item) return false;
+  if (bot.heldItem?.slot !== item.slot || !bot.heldItem) await bot.equip(item, 'hand');
+  signal.throwIfAborted();
+  return gear(bot.heldItem) === gear(item) && ordinary(bot.heldItem);
+}
+
+async function stackBlock(bot, p, signal) {
+  const base = bot.blockAt(p.minus(UP));
+  if (!free(bot, p) || base?.boundingBox !== 'block' || !BLOCKS.has(bot.heldItem?.name)) return false;
+  await placeSurvivalBlock(bot, base, UP, signal, 210);
+  signal.throwIfAborted();
+  return BLOCKS.has(bot.blockAt(p)?.name);
+}
+
+async function buildCover(bot, target, height, signal) {
+  const pos = bot.entity.position;
+  const delta = target.position.minus(pos);
+  const horizontal = Math.hypot(delta.x, delta.z);
+  if (horizontal < 1) return;
+  const p = pos.plus(new Vec3(delta.x / horizontal, 0, delta.z / horizontal).scaled(1.35)).floored();
+  const center = p.offset(0.5, 0, 0.5);
+  if (Math.abs(center.x - pos.x) < 0.81 && Math.abs(center.z - pos.z) < 0.81) return;
+  if (await stackBlock(bot, p, signal) && height === 2) await stackBlock(bot, p.plus(UP), signal);
+}
+
+async function jumpStack(bot, signal, unsafe) {
+  const start = bot.entity.position.floored();
+  for (let i = 0; i < 2; i++) {
+    const p = start.offset(0, i, 0);
+    if (!bot.entity.onGround || !free(bot, p.offset(0, 3, 0)) || unsafe()) break;
+    const block = stock(bot).find(it => BLOCKS.has(it.name));
+    if (!await hold(bot, block, signal)) break;
+    bot.setControlState('jump', true);
+    try {
+      // Place only after the player's bounding box has cleared the cell.
+      const deadline = Date.now() + 550;
+      while (bot.entity.position.y < p.y + 1.01 && Date.now() < deadline && !unsafe()) {
+        await delay(25, null, { signal });
+      }
+      const feet = bot.entity.position;
+      if (unsafe() || feet.y < p.y + 1.01 || Math.floor(feet.x) !== p.x || Math.floor(feet.z) !== p.z) break;
+      if (!await stackBlock(bot, p, signal)) break;
+    } finally {
+      bot.setControlState('jump', false);
+    }
+    const land = Date.now() + 450;
+    while (!bot.entity.onGround && Date.now() < land && !unsafe()) await delay(25, null, { signal });
+    if (bot.entity.position.y < p.y + 1 || unsafe()) break;
+  }
+  return bot.entity.onGround && bot.entity.position.y >= start.y + 2 ? start.offset(0, 2, 0) : null;
+}
+
+// While drawing, move across the firing line. Keep the chosen shot open while
+// scoring both sides by how many other archers lose sight of us.
+function strafeForShot(bot, target, threats, now) {
+  const pos = bot.entity.position;
+  const delta = target.entity.position.minus(pos);
+  const right = new Vec3(-delta.z, 0, delta.x).normalize();
+  const preferred = Math.floor(now / 950) % 2 ? 1 : -1;
+  let best = null, bestCover = -1;
+  for (const sign of [preferred, -preferred]) {
+    const lane = [0.45, 0.9, 1.35].map(step => pos.plus(right.scaled(step * sign)));
+    if (!lane.every(p => walkable(bot, p.floored()))) continue;
+    const eye = lane.at(-1).offset(0, 1.62, 0);
+    if (!clearRay(bot, eye, aimAt(target.entity))) continue;
+    if (threats.some(t => t.creeper && lane.at(-1).distanceTo(t.entity.position) < 5)) continue;
+    const cover = threats.filter(t => t.ranged && !clearRay(bot, eye, aimAt(t.entity))).length;
+    if (cover > bestCover) {
+      bestCover = cover;
+      best = sign === 1 ? 'right' : 'left';
+    }
+  }
+  if (best) bot.setControlState(best, true);
+}
+
+function playerInShot(bot, aim) {
+  const eye = bot.entity.position.offset(0, 1.62, 0);
+  const ray = aim.minus(eye);
+  for (const player of Object.values(bot.players ?? {})) {
+    const entity = player.entity;
+    if (!entity?.position || entity === bot.entity) continue;
+    const offset = entity.position.offset(0, 1, 0).minus(eye);
+    const fraction = offset.dot(ray) / ray.dot(ray);
+    if (fraction > 0 && fraction <= 1 && offset.distanceTo(ray.scaled(fraction)) < 1) return true;
+  }
+  return false;
+}
+
+function bowAim(t) {
+  const ticks = t.d / 3;
+  const v = t.entity.velocity;
+  return aimAt(t.entity).offset((v?.x || 0) * ticks, 0.025 * ticks * ticks, (v?.z || 0) * ticks);
+}
+
+function meleeReach(bot, entity) {
+  const eye = bot.entity.position.offset(0, 1.62, 0);
+  const delta = eye.minus(entity.position);
+  const r = (entity.width || 0.6) / 2;
+  return Math.hypot(Math.max(0, Math.abs(delta.x) - r), Math.max(0, Math.abs(delta.z) - r),
+    Math.max(0, -delta.y, delta.y - (entity.height || 1.6))) <= 2.95;
+}
+
+export const SWORD_COOLDOWN_MS = 625;
+
+export async function runTacticalCombat(bot, { scan, chase, plainBow, protectPlayer, signal }) {
+  const state = perBot.get(bot) ?? { ready: 0, buildAfter: 0, blastAfter: 0 };
+  perBot.set(bot, state);
+  const controller = new AbortController();
+  const active = signal ? AbortSignal.any([signal, controller.signal]) : controller.signal;
+  const previous = new Map();
+  const auto = bot.autoEat?.enabled;
+  let using = null, chasing = null, lastSeen = 0, shots = 0, hits = 0;
+  const release = (fire = false) => {
+    // Releasing a drawn bow actually fires. Switch slots to cancel a shot.
+    if (using?.action === 'bow' && !fire && bot.setQuickBarSlot) {
+      bot.setQuickBarSlot((bot.quickBarSlot + 1) % 9);
+    }
+    if (using) bot.deactivateItem();
+    using = null;
+  };
+  const stopChase = () => {
+    if (chasing) bot.pathfinder.setGoal(null);
+    chasing = null;
+  };
+  const reset = () => {
+    release();
+    stopChase();
+    bot.clearControlStates();
+  };
+  function checkFence() {
+    if (!active.aborted && outsideOwnerFence(bot, protectPlayer)) {
+      controller.abort();
+      requestReunion(bot, protectPlayer);
+    }
+  }
+  active.throwIfAborted();
+  state.active = true;
+  active.addEventListener('abort', reset, { once: true });
+  const fence = setInterval(checkFence, 80);
+  const start = Date.now();
+  try {
+    if (auto) bot.autoEat.disableAuto();
+    if (bot.autoEat?.isEating) bot.autoEat.cancelEat();
+    checkFence();
+    active.throwIfAborted();
+    await equipNormanArmor(bot, active, true);
+    let lastArcher = null;
+    let recoveringUntil = 0;
+    while (bot.health > 0 && Date.now() - start < 60000) {
+      checkFence();
+      active.throwIfAborted();
+      const now = Date.now();
+      const threats = scan(previous);
+      const inventory = stock(bot);
+      const sword = inventory.find(it => gear(it) === 'norman_sword');
+      const block = inventory.find(it => BLOCKS.has(it.name));
+      const food = inventory.find(it => FOOD.has(it.name));
+      const bow = inventory.find(it => it.name === 'bow' && plainBow(it));
+      const canShoot = bow && inventory.some(it => it.name === 'arrow') &&
+        ![...bot.inventory.items(), bot.inventory.slots?.[45]].some(it =>
+          it && (['spectral_arrow', 'tipped_arrow'].includes(it.name) || (it.name === 'arrow' && !ordinary(it))));
+      const canEat = food && bot.food < 20 && (bot.health < 16 || bot.food < 16);
+      const archer = threats.find(t => t.ranged);
+      if (archer) lastArcher = archer.entity;
+      const elevated = state.perch?.equals(bot.entity.position.floored()) && bot.entity.onGround;
+      if (!elevated) state.perch = null;
+      if (threats.length) lastSeen = now;
+      else if (!lastSeen || now - lastSeen > 2600) break;
+      const canBuild = block && bot.entity.onGround && now >= (threats[0]?.danger ? state.blastAfter : state.buildAfter);
+      if (!elevated || bot.health >= 14) recoveringUntil = 0;
+      let { action, target } = decideTactics(threats, {
+        health: bot.health, canBuild, canShoot, canEat, elevated,
+        canRecover: bot.food >= 18 && (!recoveringUntil || now < recoveringUntil),
+      });
+      if (!threats.length && canEat && bot.entity.onGround) action = 'eat';
+      if (action === 'recover' && !recoveringUntil) recoveringUntil = now + 3500;
+      if (action === 'bow' && playerInShot(bot, bowAim(target))) action = elevated ? 'hold' : 'sprint';
+      if (action !== 'melee') stopChase();
+      if (action !== using?.action) release();
+      if (!chasing && action !== 'sprint') bot.clearControlStates();
+
+      if (action === 'clear' && !elevated && lastArcher?.isValid !== false &&
+          lastArcher?.position && bot.entities[lastArcher.id] && now - lastSeen > 400) {
+        // Peek around the side of cover after eating, never step into an unknown column.
+        const pos = bot.entity.position;
+        const delta = lastArcher.position.minus(pos);
+        const side = new Vec3(-delta.z, 0, delta.x).normalize();
+        const lane = [1, -1].map(sign => pos.plus(side.scaled(sign * 1.3)))
+          .find(p => walkable(bot, p.floored()) && clearRay(bot, p.offset(0, 1.62, 0), aimAt(lastArcher)));
+        if (lane) {
+          await bot.lookAt(lane.offset(0, 1.6, 0), true);
+          active.throwIfAborted();
+          bot.setControlState('forward', true);
+        }
+      } else if (action === 'blast_cover' || action === 'wall') {
+        const blast = action === 'blast_cover';
+        if (blast) state.blastAfter = now + 2200;
+        else state.buildAfter = now + 6500;
+        if (await hold(bot, block, active)) await buildCover(bot, target.entity, blast ? 1 : 2, active);
+        if (blast) await sprintAway(bot, threats, active);
+      } else if (action === 'pillar') {
+        state.buildAfter = now + 6000;
+        state.perch = await jumpStack(bot, active, () =>
+          scan().some(t => t.danger || (t.spider && t.d < 4.5)));
+      } else if (action === 'sprint') {
+        await sprintAway(bot, threats, active);
+      } else if (action === 'eat') {
+        if (!using && bot.entity.onGround && await hold(bot, food, active)) {
+          bot.activateItem();
+          using = { action, since: Date.now(), hunger: bot.food };
+        } else if (using && (bot.food > using.hunger || now - using.since > 1850)) release();
+      } else if (action === 'bow') {
+        if (await hold(bot, bow, active)) {
+          await bot.lookAt(bowAim(target), true);
+          active.throwIfAborted();
+          if (archer && !elevated && bot.entity.onGround) strafeForShot(bot, target, threats, now);
+          if (!using) {
+            bot.activateItem();
+            using = { action, since: Date.now() };
+          } else if (now - using.since >= 1000) {
+            release(true);
+            shots++;
+          }
+        }
+      } else if (action === 'melee') {
+        const enemy = target.entity;
+        if (!sword) {
+          stopChase();
+          if (!elevated) await sprintAway(bot, threats, active);
+        } else {
+          if (gear(bot.heldItem) !== 'norman_sword') {
+            if (await hold(bot, sword, active)) state.ready = Date.now() + SWORD_COOLDOWN_MS;
+          }
+          const close = meleeReach(bot, enemy);
+          const crowd = threats.filter(t => !t.creeper && t.d <= 4.5).length >= 2;
+          if (close || elevated) {
+            stopChase();
+            bot.clearControlStates();
+            if (!elevated && state.ready - now > 140 && target.d < 2.8) {
+              await sprintAway(bot, threats, active);
+            } else if (close && gear(bot.heldItem) === 'norman_sword' && now >= state.ready) {
+              await bot.lookAt(aimAt(enemy), true);
+              active.throwIfAborted();
+              // A sprint hit knocks back one pursuer. Sweeps require ground contact and low speed.
+              const v = bot.entity.velocity;
+              const settled = bot.entity.onGround && Math.hypot(v?.x || 0, v?.z || 0) <= 0.1;
+              const allyNear = Object.values(bot.players ?? {}).some(p =>
+                p.entity && p.entity !== bot.entity && p.entity.position?.distanceTo(enemy.position) < 1.8);
+              if ((!crowd || settled) && enemy.isValid !== false && meleeReach(bot, enemy)) {
+                if ((!crowd || allyNear) && !elevated && walkable(bot, enemy.position.floored())) {
+                  bot.setControlState('forward', true);
+                  bot.setControlState('sprint', true);
+                }
+                bot.attack(enemy);
+                hits++;
+                state.ready = Date.now() + SWORD_COOLDOWN_MS;
+              }
+            }
+          } else if (chasing !== enemy) {
+            chase(enemy);
+            chasing = enemy;
+          }
+        }
+      }
+      await delay(60, null, { signal: active });
+    }
+    return { ok: Boolean(lastSeen), reason: lastSeen ? undefined : 'no_hostiles', shots, hits };
+  } finally {
+    state.active = false;
+    clearInterval(fence);
+    active.removeEventListener('abort', reset);
+    if (!active.aborted) reset();
+    if (auto) bot.autoEat.enableAuto();
+  }
+}

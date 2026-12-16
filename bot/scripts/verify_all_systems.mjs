@@ -75,7 +75,9 @@ import {
 import { attachFoodGifter, giftMillenaireFood, getActiveFoodOffer, claimActiveFoodOffer } from '../src/millenaireFoods.js';
 import { EMOTE_PRESETS, attachBodyLanguage } from '../src/bodyLanguage.js';
 import * as choresMod from '../src/chores.js';
-import { createHazardCooldown } from '../src/miningPartner.js';
+import { decideTactics } from '../src/tacticalCombat.js';
+import { nearbyThreats, defendNearbyHostiles } from '../src/macros.js';
+import { attachMiningPartner, createHazardCooldown } from '../src/miningPartner.js';
 import {
   normalizeEchoText,
   isNoiseTranscript,
@@ -1072,6 +1074,231 @@ function checkVoiceDefaults() {
     'key_key.push_to_talk:key.keyboard.v\r\n');
   assert.equal(fs.readFileSync(properties, 'utf8'), 'microphone_activation_type=PTT\r\ndenoiser=true\r\n');
   return { ptt: 'V', menu: 'J', conflictSkipped: true };
+}
+
+async function checkCavePartnerAndTactics() {
+  const registry = minecraftData('1.21.11');
+  const map = new Map(), commands = [], messages = [], placements = [], attacks = [], equipped = [];
+  const origin = new Vec3(0.5, 24, 0.5);
+  const owner = { position: origin.offset(-3, 0, 0) };
+  const work = { mode: 'follow', actor: 'Alice' };
+  const sword = { name: 'iron_sword', custom_data: { 'geminicat:mill_gear': 'norman_sword' } };
+  const items = [{ name: 'netherite_sword' }, { name: 'enchanted_golden_apple' }, { name: 'totem_of_undying' },
+    { name: 'potion' }, { name: 'bow', enchants: [{ name: 'power', lvl: 5 }] }, { name: 'arrow' },
+    { name: 'iron_pickaxe', type: registry.itemsByName.iron_pickaxe.id }, { name: 'torch' },
+    { name: 'cobblestone' }, sword, { name: 'bread' }];
+  items.forEach((it, slot) => { it.slot = 9 + slot; });
+  const make = (position, name) => ({
+    position, name, type: registry.blocksByName[name].id, light: 10, skyLight: 0,
+    boundingBox: ['torch', 'wall_torch', 'air'].includes(name) ? 'empty' : 'block',
+    canHarvest: id => id === registry.itemsByName.iron_pickaxe.id,
+  });
+  const put = (p, name) => map.set(p.toString(), make(p, name));
+  let dug, stoppedDig = 0, resume = 0, task, label, visible = true;
+  const controls = new Set(), uses = [];
+  const bot = Object.assign(new EventEmitter(), {
+    version: '1.21.11', registry, game: { dimension: 'overworld' },
+    entity: { position: origin, onGround: true }, players: { Alice: { entity: owner } },
+    entities: {}, world: { raycast: () => null }, health: 20, food: 19,
+    inventory: { items: () => items, slots: [], emptySlotCount: () => 5 },
+    blockAt: p => map.get(p.toString()) ?? make(p, p.y < 24 ? 'stone' : 'air'),
+    canSeeBlock: () => visible, canDigBlock: () => true,
+    findBlocks: ({ matching }) => [...map.values()].filter(b => matching.includes(b.type)).map(b => b.position),
+    async equip(item) { equipped.push(item); bot.heldItem = item; },
+    chat: msg => commands.push(msg),
+    async placeBlock(support, face) {
+      const p = support.position.plus(face);
+      placements.push(p);
+      put(p, bot.heldItem.name === 'torch' && !face.y ? 'wall_torch' : bot.heldItem.name);
+    },
+    dig(block) {
+      dug = block;
+      bot.targetDigBlock = block;
+      return new Promise(resolve => {
+        bot.stopDigging = () => { stoppedDig++; bot.targetDigBlock = null; resolve(); };
+      });
+    },
+    async lookAt() {}, pathfinder: { setGoal() {}, setMovements() {} },
+    setControlState: (k, val) => val ? controls.add(k) : controls.delete(k),
+    clearControlStates: () => controls.clear(),
+    activateItem: () => uses.push(bot.heldItem),
+    deactivateItem: () => uses.push('release'),
+    attack: e => attacks.push({ time: Date.now(), e, held: bot.heldItem, sprint: controls.has('sprint') }),
+  });
+  const tick = () => new Promise(resolve => setImmediate(resolve));
+  const mob = (name, d, id) => ({ name, id, position: origin.offset(d, 0, 0), metadata: {} });
+  const partner = attachMiningPartner(bot, {
+    getWork: () => work, isAvailable: () => true,
+    resumeFollow: () => resume++,
+    runTask(kind, fn) {
+      label = kind;
+      task = fn(new AbortController().signal);
+      return task;
+    },
+    say: msg => messages.push(msg),
+  });
+  const p = new Vec3(2, 24, 0);
+  const now = Date.now();
+  try {
+    owner.position = origin.offset(128, 0, 0);
+    partner.tick();
+    assert.deepEqual(commands, []);
+    owner.position = origin.offset(128.01, 0, 0);
+    partner.tick();
+    bot.players.Alice.entity = null;
+    partner.tick();
+    assert.deepEqual(commands, ['/tpa Alice']);
+    bot.players.Alice.entity = owner;
+    owner.position = origin.offset(-3, 0, 0);
+    put(p, 'spawner');
+    for (const target of ['spawner', 'minecraft:spawner']) {
+      assert.equal((await mineMacro(bot, { target })).reason, 'protected_spawner');
+    }
+    await assert.rejects(bot.dig(make(p, 'iron_ore')), /protected_spawner/);
+    assert.equal(dug, undefined);
+    partner.tick(now);
+    await task;
+    assert.deepEqual(placements, [p.offset(0, 1, 0)]);
+    assert.match(messages[0], /Alice.*刷怪笼.*\(2, 24, 0\)/);
+    partner.tick(now + 12000);
+    assert.equal(messages.length, 1);
+    put(p.offset(0, 1, 0), 'stone');
+    partner.tick(now + 15000);
+    await task;
+    assert.equal(placements[1].y, p.y);
+    assert.equal(placements[1].distanceTo(p), 1);
+    assert.equal(messages.length, 1);
+    bot.game.dimension = 'the_nether';
+    partner.tick(now + 18000);
+    await task;
+    assert.equal(messages.length, 2);
+    assert.equal(placements.length, 2);
+    map.clear();
+    put(p.plus(new Vec3(0, 0, 1)), 'deepslate_diamond_ore');
+    visible = false;
+    partner.tick(now + 21000);
+    assert.equal(dug, undefined);
+    visible = true;
+    partner.tick(now + 24000);
+    await tick();
+    assert.equal(dug.name, 'deepslate_diamond_ore');
+    bot.entities[1] = mob('zombie', 2, 1);
+    partner.tick();
+    await task;
+    assert.equal(stoppedDig, 1);
+    partner.tick();
+    await tick();
+    assert.equal(label, 'guard');
+    bot.players.Alice.entity = null;
+    partner.tick();
+    await task;
+    assert.equal(controls.size, 0);
+    assert.deepEqual(commands, ['/tpa Alice']);
+    bot.players.Alice.entity = owner;
+    bot.entities = {};
+    const before = resume;
+    partner.tick();
+    assert.ok(resume > before);
+  } finally { partner.stop(); }
+
+  const wave = [...Array(10).fill('zombie'), ...Array(3).fill('skeleton'), 'creeper', 'creeper', 'spider', 'spider']
+    .map((name, i) => mob(name, i < 10 ? 2.3 : i < 13 ? 12 : i < 15 ? 3 : 2, i));
+  wave[14].metadata[16] = 1;
+  const scan = list => {
+    bot.entities = Object.fromEntries(list.map(e => [e.id, e]));
+    return nearbyThreats(bot, 20);
+  };
+  const plan = (list, health = 20) => decideTactics(scan(list), { canBuild: true, health, canShoot: true });
+  assert.equal(scan(wave).length, 17);
+  assert.equal(plan(wave).target.entity, wave[14]);
+  assert.equal(plan(wave).action, 'blast_cover');
+  assert.equal(plan([wave[0], wave[15]]).target.entity, wave[15]);
+  assert.equal(plan(wave.slice(0, 4)).action, 'pillar');
+  for (let i = 1; i <= 3; i++) assert.equal(plan(wave.slice(0, i)).action, 'melee');
+  assert.equal(plan([wave[0]], 8).action, 'pillar');
+  const archers = wave.slice(10, 13);
+  assert.equal(plan(archers).action, 'bow');
+  const volley = [...archers, mob('zombie', 10, 22)];
+  assert.equal(plan(volley).action, 'wall');
+  const run = async (list, ms) => {
+    scan(list);
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), ms);
+    try {
+      await assert.rejects(defendNearbyHostiles(bot, { signal: controller.signal }), { name: 'AbortError' });
+      assert.equal(controls.size, 0);
+    } finally { clearTimeout(timer); }
+  };
+  map.clear();
+  await run(volley, 170);
+  assert.deepEqual(placements.slice(-2), [new Vec3(1, 24, 0), new Vec3(1, 25, 0)]);
+  map.clear();
+  await run(wave.slice(0, 2), 1550);
+  assert.ok(attacks.length >= 2);
+  assert.ok(attacks.every(a => a.held === sword && !a.sprint));
+  for (let i = 1; i < attacks.length; i++) assert.ok(attacks[i].time - attacks[i - 1].time >= 625);
+  assert.ok(equipped.every(it => [sword.name, 'torch', 'cobblestone', 'iron_pickaxe'].includes(it.name)));
+  assert.deepEqual(commands, ['/tpa Alice']);
+  const putBlock = bot.placeBlock;
+  const jumper = Object.assign(new EventEmitter(), bot, {
+    entity: { position: origin, onGround: true },
+    setControlState(key, pressed) {
+      if (key !== 'jump' || !pressed) return;
+      this.entity.onGround = false;
+      this.entity.position = this.entity.position.offset(0, 1.15, 0);
+    },
+    async equip(item) { this.heldItem = bot.heldItem = item; },
+    async placeBlock(base, face) {
+      assert.equal(this.entity.onGround, false);
+      assert.ok(this.entity.position.y > base.position.y + 2);
+      await putBlock(base, face);
+      this.entity.position = this.entity.position.offset(0, -0.15, 0);
+      this.entity.onGround = true;
+    },
+  });
+  scan(wave.slice(0, 4));
+  jumper.entities = bot.entities;
+  const jumping = new AbortController();
+  const tower = defendNearbyHostiles(jumper, { signal: jumping.signal });
+  await tick();
+  jumping.abort();
+  await assert.rejects(tower, { name: 'AbortError' });
+  assert.deepEqual(placements.slice(-2), [new Vec3(0, 24, 0), new Vec3(0, 25, 0)]);
+  map.clear();
+
+  bot.health = 11;
+  scan([mob('zombie', 9, 2)]);
+  const eating = new AbortController();
+  const meal = defendNearbyHostiles(bot, { signal: eating.signal });
+  await tick();
+  assert.equal(uses.at(-1)?.name, 'bread');
+  scan([mob('creeper', 4, 3)]);
+  await new Promise(resolve => setTimeout(resolve, 150));
+  eating.abort();
+  await assert.rejects(meal, { name: 'AbortError' });
+  assert.equal(uses.at(-1), 'release');
+  bot.health = 20;
+  items.push({ name: 'bow', slot: 25 });
+  scan(archers);
+  const archer = Object.assign(new EventEmitter(), bot, {
+    async equip(item) { this.heldItem = bot.heldItem = item; },
+    quickBarSlot: 0, setQuickBarSlot(slot) { this.quickBarSlot = slot; },
+  });
+  const shot = defendNearbyHostiles(archer, { protectPlayer: 'Alice', signal: AbortSignal.timeout(1500) });
+  await tick();
+  assert.equal(uses.at(-1), items.at(-1));
+  assert.ok(controls.has('left') || controls.has('right'));
+  archer.players.Alice.entity = null;
+  await assert.rejects(shot, { name: 'AbortError' });
+  assert.equal(archer.quickBarSlot, 1);
+  assert.deepEqual(commands, ['/tpa Alice', '/tpa Alice']); // separate sessions
+  assert.equal(controls.size, 0);
+  for (const file of ['tacticalCombat.js', 'miningPartner.js', 'companionSafety.js']) {
+    assert.doesNotMatch(fs.readFileSync(path.join(BOT_ROOT, 'src', file), 'utf8'),
+      /\/(?:minecraft:)?(?:give|effect|summon|setblock|item|millgear)\b/i);
+  }
+  return { ownerFence: 128, interruptedDig: true, spawnerProtected: true, invitations: messages.length,
+    wave: wave.length, swordCooldownMs: 625, survivalOnly: true };
 }
 
 function checkHazardCooldown() {
@@ -3793,6 +4020,7 @@ async function main() {
     report.checks.voiceEchoFilter = checkVoiceEchoFilter();
     report.checks.voiceDefaults = checkVoiceDefaults();
     report.checks.hazardCooldown = checkHazardCooldown();
+    report.checks.cavePartnerAndTactics = await checkCavePartnerAndTactics();
     report.checks.digTime121Patch = check121DigTimePatch();
     report.checks.choresNullSafety = await checkChoresNullSafety();
     report.checks.mineAndFishEndToEnd = await checkMineAndFishEndToEnd();
