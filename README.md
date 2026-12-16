@@ -32,7 +32,7 @@
 
 - **三层架构，零 API 成本起步**：0ms 快捷指令直通 + ~46ms 纯 CPU 本地门控（MediaPipe + EmbeddingGemma 2，不占显存）+ 官方 `agy` / `pi` 慢规划引擎（内置 DeepSeek / 智谱 GLM / Gemini / 小米 MiMo / 自定义 OpenAI 备用回退链）。
 - **像真伙伴一样的陪伴体验**：智能在/离线生命周期、持续工作模式（满一整组自动回家整理）、双向分类共享箱、1.21.11 玩法向导与现场合成送礼、拟人化 1 小时工作/10 分钟休息节律、车万女仆灵感喂食/摸头互动。
-- **零依赖桌面控制面板**：实时 3D 皮肤预览与三态切换、背包/共享箱/计划时间轴、村庄营造与语音/记忆专页、模型测速与热调参数、GitHub 自动版本检测，以及一键安全存档关服。
+- **零依赖桌面控制面板**：SSE 实时状态推送（`GET /api/events`）、实时 3D 皮肤预览与三态切换、18 套互动表情一键触发、背包/共享箱/计划时间轴、村庄营造与 Mori 动森语音/记忆专页、模型测速与热调参数、GitHub 自动版本检测，以及一键安全存档关服。
 
 ---
 
@@ -137,10 +137,10 @@ cd mc-geminicat-companion
 
 | 公屏消息 | 效果 |
 | --- | --- |
-| `来` / `lai` / `过来` / `跟我来` | 立即跟随玩家 |
+| `来` / `lai` / `过来` / `跟我来` | 立即跟随玩家（跟随期间自动护卫周边敌对生物，矿洞自动补插火把与保护刷怪笼，越界自动 `/tpa` 汇合） |
 | `tpwo` / `tp我` / `拉我` / `tpa` | 让猫猫向你发 `/tpa`（配合 `/tpauto` 秒传到身边） |
 | `tree` / `砍树`、`mine` / `挖矿`、`fish` / `钓鱼` | 开启持续工作模式（屏蔽闲逛抢占，凑满一整组 64 个自动回家存箱） |
-| `护卫` / `fight` / `保护我` / `打怪` | 开关近身护卫模式（混合远程弓箭 + 近战清怪，遇苦力怕自动风筝/避险） |
+| `护卫` / `fight` / `保护我` / `打怪` | 开关纯生存战术护卫模式（支持普通与文化剑甲、剑击冷却、弓箭走位、紧急垫高与岩浆/猪灵堡垒应对） |
 | `stop` / `停` / `别动` | 立即中断当前计划、持续工作与护卫，原地待命 |
 | `背包` / `状态` / `bag` | 秒回血量、饱食度、坐标、家坐标、共享箱数、计划进度与背包摘要 |
 | `存箱子` / `存东西` / `store` | 将多余矿石/原木/作物/鱼分类存入共享箱子（保留工具、武器、防具与食物） |
@@ -153,11 +153,11 @@ cd mc-geminicat-companion
 
 ## 核心玩法系统
 
-- **千年村庄营造权杖（`/wand`）**：内置 **41 套多文化多级蓝图**（诺曼 / 和风 / 拜占庭 / 玛雅 / 因纽特 / 印度 / 塞尔柱 / 共享仓库）及 49 件真实文化装备、7 套 3D 盔甲、多口耐久美食与酒类眩晕效果。右键空地自动让大门朝向玩家并展示 **3D 全息幽灵预览**，支持升级（Lv.0 → Lv.3）、断点续建、分批拆迁还原草地、建筑防爆/防火/防末影人搬砖与驱离苦力怕，以及屠龙唯一单次 **「巴黎圣母院」奇观权杖（48×53×112，世界奇观不可拆除）**。
-- **双 3D 立体猫娘皮肤（CPM）+ 12 套互动表情 + 视觉隐藏护甲**：控制面板一键切换 **3D 设定星空裙 / 3D 星空和服 / 原版 2D Slim 皮肤**；Paper 端 `/geminicat_emote` 与 CPM 12 套表情动画联动；支持**直接右键食物喂给猫猫**与**潜行右键摸头互动**；默认对玩家视觉隐藏 Bot 护甲（`/geminicat_hidearmor`），穿全套防具也不遮挡皮肤外观。
-- **下界守护与鞘翅飞行**：下界自动穿戴金装防猪灵、落岩浆/着火 OP 自动抗火保命与传送门记忆；鞘翅自动穿戴起飞、烟花加速、胸甲热切与飞行零摔落保护。
-- **生存搭档与通用递归合成**：下矿自动补插火把、岩浆深坑预警与农场繁殖；通用配方树递归合成并联动分类共享箱借料；持续工作模式攒满一整组自动汇报回家整理。
-- **3D 近距离语音与按需第一人称视觉** 支持 Simple Voice Chat 2.6.27。默认使用本地 Mori 动森语音播报，无需密钥。玩家语音识别使用 MiMo。说「看看这个」可触发第一人称体素渲染与场景点评。结构化记忆分为永久地标、共同经历和情绪。
+- **千年村庄营造权杖（`/wand`）**：内置 **41 套多文化多级蓝图**（诺曼 / 和风 / 拜占庭 / 玛雅 / 因纽特 / 印度 / 塞尔柱 / 共享仓库）、**7 文化 56 套数据驱动商铺配置**、49 件真实文化装备、7 套 3D 盔甲、多口耐久美食（自动补位与 10 秒双手奉上右键领取）及酒类眩晕效果。右键空地自动让大门朝向玩家并展示 **3D 全息幽灵预览**，支持升级（Lv.0 → Lv.3）、断点续建、分批拆迁还原草地、建筑防爆/防火/防末影人搬砖与驱离苦力怕，以及屠龙唯一单次 **「巴黎圣母院」奇观权杖（48×53×112，世界奇观不可拆除）**。
+- **双 3D 立体猫娘皮肤（CPM）+ 18 套互动表情 + 视觉隐藏护甲**：控制面板一键切换 **3D 设定星空裙 / 3D 星空和服 / 原版 2D Slim 皮肤**，并提供 18 套移植自 FoxDream / 酒狐的互动表情面板（原版手臂根骨骼同步，双手捧食与全部动作手持物随动）；支持**直接右键食物喂给猫猫**与**潜行右键摸头互动**；默认对玩家视觉隐藏 Bot 护甲（`/geminicat_hidearmor`），穿全套防具也不遮挡皮肤外观。
+- **纯生存战术群战、下界守护与鞘翅飞行**：`tacticalCombat.js` 实现纯生存多怪群战 AI（剑击冷却、弓箭风筝、紧急垫高/逃离低柱、多方块生存搭块白名单、岩浆避险、猪灵堡垒与蛮兵应对，支持普通与诺曼剑甲；天然矿洞 17 怪实测详见 [STAGE2_COMBAT.md](STAGE2_COMBAT.md)）；下界自动穿金装防猪灵、落岩浆避险与传送门记忆；鞘翅适配 1.21.11 协议起飞、滑翔确认、烟花加速与胸甲热切。
+- **一体化矿洞搭档、局域网双人联机与通用递归合成**：矿洞跟随自动护卫、补插火把、刷怪笼保护插火把与去重邀请、越界 `/tpa` 汇合；栅栏外喂养牛羊防卡圈；局域网双人联机按点单人/施工发起人与语音会话独立隔离；通用配方树递归合成并联动分类共享箱借料；持续工作模式攒满一整组自动汇报回家整理。
+- **3D 近距离语音与按需第一人称视觉**：支持 Simple Voice Chat 2.6.27（默认按住 `V` 键说话、`J` 键打开语音菜单）。默认内置本地 Mori 动森语音（零密钥，面板免保存试听与热切换），内置 ASR 噪声与 Mori 回声过滤；玩家语音识别使用 MiMo。说「看看这个」可触发第一人称体素渲染与场景点评。结构化记忆分为永久地标、共同经历和情绪。
 - **拟人化劳逸结合**：连续工作 1 小时且空闲时温馨提醒喝水护眼，自动保存建造进度、`/home` 后真·离线休息 10 分钟再上线恢复陪伴。
 
 ---
@@ -182,7 +182,7 @@ flowchart TD
 ### 进阶子系统技术细节
 
 - **OP 随身装备库与 64 铁自动晋级（`opKitManager.js`）**：开启 `OP_SELF_KIT=true` 后自带基础工具/弓箭/钓竿，个人装备均附带 `vanishing_curse` 与 `geminicat_personal` 标记（不爆装、不误存共享箱、不误丢）；共享箱与背包铁储量满 `IRON_UPGRADE_THRESHOLD=64` 自动解锁全套铁装备。
-- **Simple Voice Chat 与可替换 TTS** 默认 `TTS_ENABLED=true`、`TTS_PROVIDER=mori_animalese`。旧配置保留原开关。在面板选择 Mori 会勾选播报开关，点「试听当前 TTS」即可在本机听到未保存的音色。点「保存 TTS 接口配置」后，在线 Bot 即时生效。也可选 `openai_compatible`、`http_custom` 或 `mimo`。
+- **Simple Voice Chat 与可替换 TTS**：默认 `TTS_ENABLED=true`、`TTS_PROVIDER=mori_animalese`。旧配置保留原开关。在面板选择 Mori 会勾选播报开关，点「试听当前 TTS」即可在本机听到未保存的音色。点「保存 TTS 接口配置」后，在线 Bot 即时生效。也可选 `openai_compatible`、`http_custom` 或 `mimo`。
   - **按住 V 说话，松开结束，按 J 打开语音菜单**。`setup.ps1` 默认启用按键说话（PTT）和降噪。若 V 或 J 已被其他普通按键占用，脚本会提示并跳过语音配置。先在游戏控制设置中解决冲突，再退出游戏运行 `node bot/scripts/setup_voicechat.mjs "<游戏目录>"`。启用 HMCL 版本隔离时，游戏目录选 `.minecraft/versions/1.21.11-Fabric`。
   - Mori 播报期间和结束后默认 1.4 秒内暂停收音，避免把外放声音识别成指令。等尾音结束再按 V 说「跟我来」或「停下」。单字语音除「停」外会被过滤，文字快捷指令保持原样。
   - 游戏内需开启 3D 近距离语音（`VOICE_ENABLED=true`），确认面板显示 UDP 已连接，玩家安装并连接 Simple Voice Chat，靠近猫猫后点「游戏内试播」。语音采用 AES-128-GCM 加密和 48 kHz 单声道 Opus，每帧 20 ms。猫猫默认能听到 20 格内的玩家，低语限 8 格。
@@ -195,7 +195,9 @@ flowchart TD
 ```text
 mc-geminicat-companion/
 ├── AGENTS.md                 # AI Agent 全自动一键部署与实机验收手册
+├── STAGE2_COMBAT.md          # 17 怪天然矿洞纯生存战术群战与矿洞跟随实测记录
 ├── 0_GeminiCat控制面板.bat    # 开箱即用的桌面控制面板快捷启动入口
+├── 4_一键更新.bat             # 一键安全停服、拉取最新代码并同步皮肤/插件的快捷入口
 ├── assets/cpm/               # 双 3D 立体猫娘 CPM 工程（星空和服 & 设定星空裙）、贴图与四视角预览图
 ├── assets/skins/             # 紫发猫娘原版 64x64 Slim 皮肤与预览图
 ├── bot/src/
@@ -205,7 +207,8 @@ mc-geminicat-companion/
 │   ├── eventChatter.js       # 本地事件驱动轻度搭话（掉血/阵亡/雷雨/日落天亮，冷却+概率+限流）
 │   ├── plannerBridge.js      # agy / pi-agy-acp 主引擎 + DeepSeek/GLM/Gemini/MiMo/Custom 回退链
 │   ├── macros.js             # 砍树挖矿、烧矿、分类存取箱、平滑跟随与混战护卫宏
-│   ├── chores.js             # 钓鱼(1.21 Data Components 稀有检测)、种田收割补种、安全整地
+│   ├── chores.js             # 钓鱼(1.21 Data Components 稀有检测)、种田收割补种、护栏外繁殖与安全整地
+│   ├── companionSafety.js    # 矿洞跟随威胁判定、刷怪笼保护与越界汇合安全辅助
 │   ├── baseState.js          # 基地 /sethome、分类共享箱库存、64 铁解锁与离线战果持久化
 │   ├── guide121.js           # 1.21.11 新玩法与可合成送礼道具知识库
 │   ├── contextManager.js     # 三明治覆写式上下文 + 准星指向提示 + 近期结果防复读 + 环境硬约束
@@ -213,14 +216,18 @@ mc-geminicat-companion/
 │   ├── millenaireBuilder.js  # 千年村庄 41 套蓝图与自定义 .nbt/.schem 施工管理器（含巴黎圣母院保护）
 │   ├── millenaireFoods.js    # 千年村庄特色菜肴与酒类主动投喂（自动 TP->5秒->/back）
 │   ├── millenaireGear.js     # 千年村庄 49 件文化装备与 7 套 3D 盔甲管理
+│   ├── millenaireItemTag.js  # 千年村庄特色物品标签解析与识别工具
+│   ├── moriAnimalese.js      # 内置 MIT 净室 Mori 动森语音合成器（48kHz Int16 PCM）
+│   ├── moriAnimaleseDict.js  # Mori 动森语音拼音与音素映射词典
 │   ├── mimoSpeech.js         # 小米 MiMo ASR 语音识别与多模态/Mia TTS 底层模块
 │   ├── ttsProvider.js        # 可替换 TTS 语音合成抽象层（默认 Mori，支持 OpenAI/HTTP/MiMo 热切）
-│   ├── miningPartner.js      # 下矿搭档（低光插火把、岩浆深坑预警、动物繁殖）
+│   ├── miningPartner.js      # 矿洞跟随搭档（低光插火把、刷怪笼保护邀请、主动护卫与越界汇合）
 │   ├── netherSurvival.js     # 下界安全探索（金装防猪灵、掉岩浆 OP 自动抗火、安全回程）
 │   ├── opKitManager.js       # OP 随身装备保护与满 64 铁自动晋级全套铁装备
 │   ├── recursiveCraft.js     # 通用配方树递归合成与工作台协同
 │   ├── restScheduler.js      # 拟人化 1 小时工作 -> 10 分钟回家离线休息调度器
 │   ├── structuredMemory.js   # 三分仓记忆（永久地标 / 40条共同经历 / 情绪语气衰减）
+│   ├── tacticalCombat.js     # 纯生存群战 AI（剑击冷却、弓箭走位、垫高/逃离低柱、岩浆与猪灵堡垒应对）
 │   ├── visionVlm.js          # 按需纯 JS 3D DDA 第一人称渲染 + VLM 视觉点评
 │   └── voiceChatClient.js    # Simple Voice Chat 2.6.27 UDP AES-128-GCM 音频收发、3D 门限、回声防护与打断
 ├── bot/scripts/
@@ -229,17 +236,19 @@ mc-geminicat-companion/
 │   ├── setup_cpm.py                     # 自动拉取/校验客户端与服务端 CPM 模组
 │   ├── build_millenaire_resourcepack.py # 自动从 millenaire.org 生成 1.21.11 千年方块与美食资源包
 │   ├── setup_shaders.py                 # 一键从 Modrinth 拉取 Iris/Sodium + Complementary Unbound/BSL 预设
+│   ├── setup_voicechat.mjs              # 自动配置客户端 Simple Voice Chat 按键说话（V/J）与降噪
 │   └── verify_all_systems.mjs           # 端到端与离线全量校验套件
 ├── paper_plugin_wand/        # Paper 1.21.11 插件源码（权杖/全息/分批拆除/防爆/隐藏护甲/奇观保护/本机自动OP）
 ├── gatekeeper/
 │   ├── server.py             # MediaPipe 1.3.0 DecisionMaker FastAPI 服务 (~46ms CPU)
 │   └── requirements.txt
 ├── panel/
-│   ├── server.js             # 控制面板零依赖本地后端 (127.0.0.1:8780)
-│   └── public/index.html     # 互动 3D 像素风皮肤渲染 + 背包/计划/备用 API/版本检测 UI
+│   ├── server.js             # 控制面板零依赖本地后端 (127.0.0.1:8780，含 SSE /api/events 实时推送)
+│   └── public/index.html     # 互动 3D 皮肤渲染 + 18 套表情面板 + Mori 试听 + 背包/计划/备用 API UI
 ├── setup.ps1                 # 一键环境初始化与模型拉取脚本
 ├── launch_everything.ps1     # 一键顺序拉起 Paper 私服 + Gatekeeper + Bot
 ├── stop_everything.ps1       # 通过 RCON save-all + stop 安全存档关闭全部服务
+├── update.ps1                # 一键安全停服、快进更新 main、同步 CPM 皮肤与按需重编插件脚本
 ├── launch_panel.ps1          # 独立桌面应用窗口启动脚本
 ├── start_all.ps1             # 一键拉起 Gatekeeper + Bot
 ├── .env.example              # 配置模板（不含任何真实密钥）
