@@ -1,7 +1,7 @@
 # AGENTS.md — AI Agent 全自动一键部署指南（MC GeminiCat Companion）
 
 > **给接手部署的 AI Coding Agent（Antigravity / Claude Code / Codex / Cursor 等）**：
-> 当用户要求你“自动部署本项目”时，你的最终交付目标**不是**只跑完 `npm install`，而是要帮用户把**本地 Paper 1.21.11 私服 + 便携 Java 21 + 服务端插件（含编译 `GeminiVillageWand.jar`）+ HMCL 启动器 + 8 个 Fabric 1.21.11 Mod（含 Iris 光影引擎）+ 预调优光影包（Complementary Unbound + BSL）+ 千年村庄资源包 + 紫发猫娘双 3D 立体皮肤（CPM：星空和服 & 设定星空裙）+ 原版 2D 皮肤回退 + 12 套互动表情 + 下界/鞘翅/劳逸结合系统 + MediaPipe 门控 + GeminiCat Bot + 3D 桌面控制面板**全部配好，并在项目目录下生成一个干净的 **`开玩点这里/`** 文件夹（`setup.ps1` 已自动生成其中的快捷 `.bat`，仓库根目录也自带 `0_GeminiCat控制面板.bat`），让用户最终只需按编号双击即可开玩！
+> 当用户要求你“自动部署本项目”时，你的最终交付目标**不是**只跑完 `npm install`，而是要帮用户把**本地 Paper 1.21.11 私服 + 便携 Java 21 + 服务端插件（含编译 `GeminiVillageWand.jar`）+ HMCL 启动器 + 8 个 Fabric 1.21.11 Mod（含 Iris 光影引擎）+ 预调优光影包（Complementary Unbound + BSL）+ 千年村庄资源包 + 紫发猫娘双 3D 立体皮肤（CPM：星空和服 & 设定星空裙）+ 原版 2D 皮肤回退 + 18 套互动表情 + 内置 Mori 动森默认语音（Simple Voice Chat 按 V 说话）+ 纯生存战术群战/矿洞搭档/下界/鞘翅/劳逸结合系统 + MediaPipe 门控 + GeminiCat Bot + 3D 桌面控制面板**全部配好，并在项目目录下生成一个干净的 **`开玩点这里/`** 文件夹（`setup.ps1` 已自动生成其中的快捷 `.bat`，仓库根目录也自带 `0_GeminiCat控制面板.bat`），让用户最终只需按编号双击即可开玩！
 
 ---
 
@@ -21,12 +21,14 @@
 
 ```text
 $REPO_ROOT/
-├── 0_GeminiCat控制面板.bat            # 👈 仓库根目录开箱即用桌面控制面板快捷方式
-├── 开玩点这里/                        # 👈 用户日常唯一需要打开的文件夹（setup.ps1 自动生成 .bat）
+├── 0_GeminiCat控制面板.bat            # 仓库根目录开箱即用桌面控制面板快捷方式
+├── 4_一键更新.bat                     # 仓库根目录一键安全更新快捷方式
+├── 开玩点这里/                        # 用户日常唯一需要打开的文件夹（setup.ps1 自动生成 .bat）
 │   ├── 0_GeminiCat控制面板.bat        # 打开独立桌面窗口版控制面板 (127.0.0.1:8780)
 │   ├── 1_启动私服与猫猫Bot.bat        # 一键按顺序启动 Paper + Gatekeeper + GeminiCat Bot
 │   ├── 2_HMCL-<ver>.exe              # 官方最新便携版 HMCL 启动器
 │   ├── 3_一键关闭全部.bat             # 通过 RCON save-all + stop 安全存档关服并关闭全部服务
+│   ├── 4_一键更新.bat                 # 一键安全停服并快进更新到最新版本（含 CPM 同步与按需重编插件）
 │   ├── hmcl.json                     # 预配置便携 Java 21 + 6GB 内存 + BMCLAPI 国内镜像
 │   ├── 开玩说明.txt                   # 极简开玩与 0ms 快捷指令速查卡
 │   └── .minecraft/
@@ -76,7 +78,7 @@ $REPO_ROOT/
      ```powershell
      powershell -ExecutionPolicy Bypass -File paper_plugin_wand/build_plugin.ps1
      ```
-     自动将 `paper_plugin_wand/` 编译输出到 `paper_server_1.21.11/plugins/GeminiVillageWand.jar`。该插件除营造权杖、41 套建筑、防爆驱离苦力怕、诺曼商铺补货及 **12 套头顶表情气泡/粒子/CPM 骨骼动画联动（`/geminicat_emote` 自动桥接 `/cpm animate`）**外，还会在**本机回环私服玩家及 `GeminiCat` 进服时自动授予 OP 与执行 `/tpauto <player> on`**（由 `autoOpLocalPlayers=true` 控制，可通过 `/millprotect autoop <on|off>` 开关），并在开服时自动执行 `minecraft:gamerule minecraft:players_sleeping_percentage 1`（同时通过 `TimeSkipEvent` 与 `setSleepingIgnored` 防止有人类玩家在线且未睡觉时被 Bot 误跳夜）。
+     自动将 `paper_plugin_wand/` 编译输出到 `paper_server_1.21.11/plugins/GeminiVillageWand.jar`。该插件除营造权杖、41 套建筑、防爆驱离苦力怕、7 文化 56 套数据驱动商铺补货及 **18 套头顶表情气泡/粒子/CPM 骨骼动画联动（`/geminicat_emote` 自动桥接 `/cpm animate`）**外，还会在**本机回环私服玩家及 `GeminiCat` 进服时自动授予 OP 与执行 `/tpauto <player> on`**（由 `autoOpLocalPlayers=true` 控制，可通过 `/millprotect autoop <on|off>` 开关），并在开服时自动执行 `minecraft:gamerule minecraft:players_sleeping_percentage 1`（同时通过 `TimeSkipEvent` 与 `setSleepingIgnored` 防止有人类玩家在线且未睡觉时被 Bot 误跳夜）。
    - **可选 `voicechat-bukkit-2.6.27.jar`**：如需 3D 近距离语音，从 Modrinth 下载 Simple Voice Chat Paper 服务端 `voicechat-bukkit-2.6.27.jar` 放入 `plugins/`。
 4. **写入关键服务端配置**：
    - `eula.txt`：`eula=true`
@@ -150,16 +152,17 @@ $REPO_ROOT/
      .\gatekeeper\.venv\Scripts\python.exe bot\scripts\setup_cpm.py
      ```
      （如有代理追加 `--proxy http://127.0.0.1:7890`；若 HMCL 启用了版本隔离，同步复制 CPM 客户端 Mod 到 `.minecraft/versions/1.21.11-Fabric/mods/`。）
-   - 仓库 `assets/cpm/` 已内置两套基于开源资源包 [车万女仆·狐梦伴岁 (BV1ax1XzNEHV)](https://www.bilibili.com/video/BV1ax1XzNEHV) 专业拓扑定制的 3D 模型（均含 13 组动画：待机 + 12 套带眼睑/眉毛/嘴型/手势/猫耳/细猫尾的互动表情，**无需安装车万女仆 Mod**）：
+   - 仓库 `assets/cpm/` 已内置两套基于开源资源包 [车万女仆·狐梦伴岁 (BV1ax1XzNEHV)](https://www.bilibili.com/video/BV1ax1XzNEHV) 专业拓扑定制的 3D 模型（均含 19 组动画：待机 + 18 套移植自 FoxDream / 酒狐的互动表情，且已将左右臂轨道重映射到原版根骨骼确保手持物随动，**无需安装车万女仆 Mod**）：
      - `assets/cpm/gemini_cat_model.cpmproject`：**3D 星空和服猫娘**（604 节点）
      - `assets/cpm/gemini_cat_starry_dress.cpmproject`：**3D 设定星空裙猫娘**（512 节点）
    - **⚠️ 3D 预览图渲染规范（严禁手写简易 `.cpmproject` 渲染器）**：若后续调整两套 3D 皮肤的袖口、部件或贴图，**必须**同步更新 `bot/scripts/build_cpm_catgirl_assets.py` 中的 `refine_geo_forearm_sleeves(geo)`（或对应 Bedrock `geo` 修正函数），并直接调用脚本内置的**高精度逐像素 UV Z-buffer 光栅化器**（`render_uv_view` / `render_studio_preview` / `render_starry_dress_preview`）重新生成 `gemini_cat_cpm_preview.png` 与 `gemini_cat_starry_dress_preview.png`；切勿从 `.cpmproject` 自写简陋投影脚本重绘预览图，以免出现 `mirror`/UV/透明通道错乱穿帮。
-   - 控制面板左侧卡片已支持 **🌸 3D 星空和服 / ✨ 3D 设定星空裙 / 🐱 原版 2D 皮肤** 一键三态切换（持久化到 `.env` 的 `CPM_SKIN_VARIANT`，切回原版时自动发 `/cpm setskin -r` 还原）及两套 `.cpmproject` 独立下载。
-9. **在 `开玩点这里/` 生成 3 个一键 `.bat` 脚本与 `开玩说明.txt`**：
-   - 注意：`setup.ps1` 第 `[8/8]` 步现在会自动在 `开玩点这里/` 生成并刷新这 3 个 `.bat` 脚本（无 BOM UTF-8，双路径兼容 `..\` 与 `..\mc-gemini-companion\`），且仓库根目录本身已自带 `0_GeminiCat控制面板.bat`：
+   - 控制面板左侧卡片已支持 **3D 星空和服 / 3D 设定星空裙 / 原版 2D 皮肤** 一键三态切换（持久化到 `.env` 的 `CPM_SKIN_VARIANT`，切回原版时自动发 `/cpm setskin -r` 还原）及两套 `.cpmproject` 独立下载。
+9. **在 `开玩点这里/` 生成 4 个一键 `.bat` 脚本与 `开玩说明.txt`**：
+   - 注意：`setup.ps1` 会自动在 `开玩点这里/` 生成并刷新这 4 个 `.bat` 脚本（无 BOM UTF-8，双路径兼容 `..\` 与 `..\mc-gemini-companion\`），并调用 `bot/scripts/setup_voicechat.mjs` 为客户端默认配置按住 `V` 键说话（`J` 键语音菜单）与降噪；仓库根目录也自带 `0_GeminiCat控制面板.bat` 与 `4_一键更新.bat`：
      - `0_GeminiCat控制面板.bat`：调用 `launch_panel.ps1`
      - `1_启动私服与猫猫Bot.bat`：调用 `launch_everything.ps1`
      - `3_一键关闭全部.bat`：调用 `stop_everything.ps1`
+     - `4_一键更新.bat`：调用 `update.ps1`
    - `开玩说明.txt`：写清首次装 Fabric 1.21.11 的 2 步、光影快捷键（`K` 开关 / `O` 菜单）与全部 0ms 快捷指令。
 
 ---
