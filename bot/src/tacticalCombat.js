@@ -59,7 +59,8 @@ export function rankThreats(bot, isHostile, range, owner, previous = new Map()) 
     const swelling = creeper && (entity.metadata?.[16] === 1 || Boolean(entity.metadata?.[18]));
     const closing = previous.get(entity.id) - d > 0.04;
     previous.set(entity.id, d);
-    const danger = creeper && (d <= 4.8 || (swelling && d < 7.5) || (closing && d < 6));
+    const below = pos.y - entity.position.y >= 3;
+    const danger = creeper && ((swelling && d < 7.5) || (!below && (d <= 4.8 || (closing && d < 6))));
     if (!clearRay(bot, eye, aimAt(entity)) && !(danger && swelling)) continue;
     const urgent = danger ? 1000 : spider && d < 4.5 ? 850 : d < 3.1 ? 800 :
       creeper && (swelling || ownerDist < 4) ? 750 : d < 5 ? 650 :
@@ -84,7 +85,8 @@ export function decideTactics(threats, { health, canBuild, canShoot, canEat, ele
     return { action: shield ? 'blast_cover' : 'sprint', target: first };
   }
   if (spider) return { action: 'melee', target: spider };
-  if (canBuild && !elevated && !bomb && (near.length >= 4 || (low && near.length))) {
+  const horde = canShoot && threats.filter(t => !t.ranged && !t.creeper && t.d <= 20).length >= 6;
+  if (canBuild && !elevated && !bomb && (horde || near.length >= 4 || (low && near.length))) {
     return { action: 'pillar', target: first };
   }
   if (canBuild && crisis && archers.length && !elevated && !bomb &&
@@ -97,8 +99,8 @@ export function decideTactics(threats, { health, canBuild, canShoot, canEat, ele
   if (low && !elevated && near.length >= 2 && first.d > 3) return { action: 'sprint', target: first };
   // Wait for natural regeneration only while out of reach. Keep watching for climbers.
   if (safe && elevated && canRecover && health < 14) return { action: 'recover' };
-  const shot = elevated ? threats.find(t => t.creeper || t.ranged || t.spider) ?? first : first;
-  if (canShoot && shot && (shot.creeper || shot.d >= 5 || (elevated && shot.ranged))) {
+  const shot = elevated ? archers[0] ?? threats.find(t => t.creeper || t.spider) ?? first : first;
+  if (canShoot && shot && (shot.creeper || shot.d >= 5 || (elevated && (shot.ranged || shot.d > 3.5)))) {
     return { action: 'bow', target: shot };
   }
   const melee = threats.find(t => !t.creeper);
@@ -181,9 +183,9 @@ async function buildCover(bot, target, height, signal) {
   if (await stackBlock(bot, p, signal) && height === 2) await stackBlock(bot, p.plus(UP), signal);
 }
 
-async function jumpStack(bot, signal, unsafe) {
+async function jumpStack(bot, signal, unsafe, height) {
   const start = bot.entity.position.floored();
-  for (let i = 0; i < 2; i++) {
+  for (let i = 0; i < height; i++) {
     const p = start.offset(0, i, 0);
     if (!bot.entity.onGround || !free(bot, p.offset(0, 3, 0)) || unsafe()) break;
     const block = stock(bot).find(it => BLOCKS.has(it.name));
@@ -191,8 +193,11 @@ async function jumpStack(bot, signal, unsafe) {
     bot.setControlState('jump', true);
     try {
       // Place only after the player's bounding box has cleared the cell.
-      const deadline = Date.now() + 550;
+      // An arrow can interrupt the ascent before the feet clear the cell.
+      // Allow one more jump cycle only for the early, long-range stack.
+      const deadline = Date.now() + (height > 2 ? 950 : 550);
       while (bot.entity.position.y < p.y + 1.01 && Date.now() < deadline && !unsafe()) {
+        if (Math.floor(bot.entity.position.x) !== p.x || Math.floor(bot.entity.position.z) !== p.z) break;
         await delay(25, null, { signal });
       }
       const feet = bot.entity.position;
@@ -205,7 +210,7 @@ async function jumpStack(bot, signal, unsafe) {
     while (!bot.entity.onGround && Date.now() < land && !unsafe()) await delay(25, null, { signal });
     if (bot.entity.position.y < p.y + 1 || unsafe()) break;
   }
-  return bot.entity.onGround && bot.entity.position.y >= start.y + 2 ? start.offset(0, 2, 0) : null;
+  return bot.entity.onGround && bot.entity.position.y >= start.y + 2 ? bot.entity.position.floored() : null;
 }
 
 // While drawing, move across the firing line. Keep the chosen shot open while
@@ -260,12 +265,13 @@ function meleeReach(bot, entity) {
 
 export const SWORD_COOLDOWN_MS = 625;
 
-export async function runTacticalCombat(bot, { scan, chase, plainBow, protectPlayer, signal }) {
+export async function runTacticalCombat(bot, { scan, chase, plainBow, maxRange = 20, protectPlayer, signal }) {
   const state = perBot.get(bot) ?? { ready: 0, buildAfter: 0, blastAfter: 0 };
   perBot.set(bot, state);
   const controller = new AbortController();
   const active = signal ? AbortSignal.any([signal, controller.signal]) : controller.signal;
   const previous = new Map();
+  const seen = new Map();
   const auto = bot.autoEat?.enabled;
   let using = null, chasing = null, lastSeen = 0, shots = 0, hits = 0;
   const release = (fire = false) => {
@@ -302,9 +308,8 @@ export async function runTacticalCombat(bot, { scan, chase, plainBow, protectPla
     checkFence();
     active.throwIfAborted();
     await equipNormanArmor(bot, active, true);
-    let lastArcher = null;
     let recoveringUntil = 0;
-    while (bot.health > 0 && Date.now() - start < 60000) {
+    while (bot.health > 0 && Date.now() - start < 90000) {
       checkFence();
       active.throwIfAborted();
       const now = Date.now();
@@ -319,11 +324,23 @@ export async function runTacticalCombat(bot, { scan, chase, plainBow, protectPla
           it && (['spectral_arrow', 'tipped_arrow'].includes(it.name) || (it.name === 'arrow' && !ordinary(it))));
       const canEat = food && bot.food < 20 && (bot.health < 16 || bot.food < 16);
       const archer = threats.find(t => t.ranged);
-      if (archer) lastArcher = archer.entity;
-      const elevated = state.perch?.equals(bot.entity.position.floored()) && bot.entity.onGround;
-      if (!elevated) state.perch = null;
+      // An arrow can briefly lift us off the column. Wait for landing before
+      // forgetting the perch, or we may build another tower on top of it.
+      const feet = bot.entity.position;
+      if (bot.entity.onGround && state.perch &&
+          (feet.y !== state.perch.y || Math.abs(feet.x - state.perch.x - 0.5) > 0.8 ||
+           Math.abs(feet.z - state.perch.z - 0.5) > 0.8)) {
+        state.perch = null;
+        stopChase(); // Restore normal pathing limits after leaving the column.
+      }
+      const elevated = Boolean(state.perch);
+      for (const t of threats) seen.set(t.entity.id, t.entity);
       if (threats.length) lastSeen = now;
-      else if (!lastSeen || now - lastSeen > 2600) break;
+      const hidden = !threats.length && [...seen.values()]
+        .filter(e => e.isValid !== false && bot.entities[e.id] === e && e.metadata?.[9] !== 0 &&
+          e.position.distanceTo(feet) <= maxRange + 6)
+        .sort((a, b) => feet.distanceTo(a.position) - feet.distanceTo(b.position))[0];
+      if (!lastSeen || now - lastSeen > (hidden ? 8000 : 2600)) break;
       const canBuild = block && bot.entity.onGround && now >= (threats[0]?.danger ? state.blastAfter : state.buildAfter);
       if (!elevated || bot.health >= 14) recoveringUntil = 0;
       let { action, target } = decideTactics(threats, {
@@ -331,24 +348,38 @@ export async function runTacticalCombat(bot, { scan, chase, plainBow, protectPla
         canRecover: bot.food >= 18 && (!recoveringUntil || now < recoveringUntil),
       });
       if (!threats.length && canEat && bot.entity.onGround) action = 'eat';
+      // A pillar can occlude the whole group at its foot. Crouch to peek
+      // over the edge, then let the next scan confirm line of sight.
+      if (action === 'clear' && hidden && now - lastSeen > 200) {
+        if (elevated && hidden.position.y < feet.y && now - lastSeen < 1800) action = 'peek';
+        else if (hidden.name !== 'creeper' && bot.health > (elevated ? 14 : 10) &&
+                 (!protectPlayer || hidden.position.distanceTo(bot.players[protectPlayer].entity.position) <= maxRange)) {
+          action = 'reacquire';
+        }
+      }
+      if (action === 'melee' && elevated && canShoot && !meleeReach(bot, target.entity)) action = 'bow';
+      if (action === 'melee' && elevated && !canShoot && sword && bot.health > 14 &&
+          !meleeReach(bot, target.entity) && !threats.some(t => t.creeper)) {
+        action = 'descend';
+      }
       if (action === 'recover' && !recoveringUntil) recoveringUntil = now + 3500;
       if (action === 'bow' && playerInShot(bot, bowAim(target))) action = elevated ? 'hold' : 'sprint';
-      if (action !== 'melee') stopChase();
+      if (action !== 'melee' && action !== 'reacquire' && action !== 'descend') stopChase();
       if (action !== using?.action) release();
       if (!chasing && action !== 'sprint') bot.clearControlStates();
 
-      if (action === 'clear' && !elevated && lastArcher?.isValid !== false &&
-          lastArcher?.position && bot.entities[lastArcher.id] && now - lastSeen > 400) {
-        // Peek around the side of cover after eating, never step into an unknown column.
-        const pos = bot.entity.position;
-        const delta = lastArcher.position.minus(pos);
-        const side = new Vec3(-delta.z, 0, delta.x).normalize();
-        const lane = [1, -1].map(sign => pos.plus(side.scaled(sign * 1.3)))
-          .find(p => walkable(bot, p.floored()) && clearRay(bot, p.offset(0, 1.62, 0), aimAt(lastArcher)));
-        if (lane) {
-          await bot.lookAt(lane.offset(0, 1.6, 0), true);
-          active.throwIfAborted();
-          bot.setControlState('forward', true);
+      if (action === 'peek') {
+        await bot.lookAt(aimAt(hidden), true);
+        active.throwIfAborted();
+        bot.setControlState('sneak', true);
+        bot.setControlState('forward', true);
+      } else if (action === 'reacquire' || action === 'descend') {
+        // Follow only a previously visible enemy via the non-digging pathfinder.
+        // Attacks still require a fresh line-of-sight check on a later scan.
+        const enemy = action === 'descend' ? target.entity : hidden;
+        if (chasing !== enemy) {
+          chase(enemy, elevated);
+          chasing = enemy;
         }
       } else if (action === 'blast_cover' || action === 'wall') {
         const blast = action === 'blast_cover';
@@ -358,8 +389,11 @@ export async function runTacticalCombat(bot, { scan, chase, plainBow, protectPla
         if (blast) await sprintAway(bot, threats, active);
       } else if (action === 'pillar') {
         state.buildAfter = now + 6000;
+        // Leave clearance for an uphill approach. A short stack keeps the
+        // sword in reach when there is no time or ammunition to fight above.
+        const height = canShoot && threats.length >= 6 && threats.every(t => t.d >= 7) ? 5 : 2;
         state.perch = await jumpStack(bot, active, () =>
-          scan().some(t => t.danger || (t.spider && t.d < 4.5)));
+          scan().some(t => t.danger || (t.spider && t.d < 4.5)), height);
       } else if (action === 'sprint') {
         await sprintAway(bot, threats, active);
       } else if (action === 'eat') {

@@ -75,7 +75,7 @@ import {
 import { attachFoodGifter, giftMillenaireFood, getActiveFoodOffer, claimActiveFoodOffer } from '../src/millenaireFoods.js';
 import { EMOTE_PRESETS, attachBodyLanguage } from '../src/bodyLanguage.js';
 import * as choresMod from '../src/chores.js';
-import { decideTactics } from '../src/tacticalCombat.js';
+import { decideTactics, runTacticalCombat } from '../src/tacticalCombat.js';
 import { nearbyThreats, defendNearbyHostiles } from '../src/macros.js';
 import { attachMiningPartner, createHazardCooldown } from '../src/miningPartner.js';
 import {
@@ -1199,6 +1199,18 @@ async function checkCavePartnerAndTactics() {
     const before = resume;
     partner.tick();
     assert.ok(resume > before);
+    // Repeat the mine with the owner crossing the fence mid-dig, without combat.
+    dug = null;
+    partner.tick(now + 34000);
+    await tick();
+    assert.equal(dug?.name, 'deepslate_diamond_ore');
+    owner.position = origin.offset(147, 0, 0);
+    partner.tick();
+    await task;
+    assert.equal(stoppedDig, 2);
+    assert.equal(bot.targetDigBlock, null);
+    assert.deepEqual(commands, ['/tpa Alice']); // same session, still on cooldown
+    owner.position = origin.offset(-3, 0, 0);
   } finally { partner.stop(); }
 
   const wave = [...Array(10).fill('zombie'), ...Array(3).fill('skeleton'), 'creeper', 'creeper', 'spider', 'spider']
@@ -1220,6 +1232,17 @@ async function checkCavePartnerAndTactics() {
   assert.equal(plan(archers).action, 'bow');
   const volley = [...archers, mob('zombie', 10, 22)];
   assert.equal(plan(volley).action, 'wall');
+  const opening = wave.map((e, i) => mob(e.name, 12 + i % 8, i));
+  assert.equal(plan(opening).action, 'pillar');
+  assert.equal(decideTactics(scan(opening), { canBuild: true, health: 20, canShoot: false }).action, 'wall');
+  const uphill = mob('creeper', 2, 30);
+  uphill.position = uphill.position.offset(0, -3, 0);
+  assert.equal(scan([uphill])[0].danger, false);
+  uphill.metadata[16] = 1;
+  assert.equal(scan([uphill])[0].danger, true);
+  uphill.metadata[16] = -1;
+  uphill.position = uphill.position.offset(0, 1, 0);
+  assert.equal(scan([uphill])[0].danger, true);
   const run = async (list, ms) => {
     scan(list);
     const controller = new AbortController();
@@ -1279,6 +1302,56 @@ async function checkCavePartnerAndTactics() {
   assert.equal(uses.at(-1), 'release');
   bot.health = 20;
   items.push({ name: 'bow', slot: 25 });
+  // Model an arrow interrupting the fourth ascent before the jump cooldown
+  // expires. No placement is legal until the feet are above the new block.
+  scan(opening);
+  let jumps = 0;
+  const climber = Object.assign(new EventEmitter(), jumper, {
+    entity: { position: origin, onGround: true }, entities: bot.entities, health: 20, heldItem: null,
+  });
+  const jump = jumper.setControlState;
+  climber.setControlState = (key, pressed) => {
+    if (key === 'jump' && pressed && ++jumps === 4) {
+      setTimeout(() => jump.call(climber, key, pressed), 600);
+    } else jump.call(climber, key, pressed);
+  };
+  const high = new AbortController();
+  climber.placeBlock = async (base, face) => {
+    await jumper.placeBlock.call(climber, base, face);
+    if (jumps === 5) high.abort();
+  };
+  const climb = defendNearbyHostiles(climber, { signal: AbortSignal.any([high.signal, AbortSignal.timeout(2000)]) });
+  await assert.rejects(climb, { name: 'AbortError' });
+  assert.equal(jumps, 5);
+  assert.deepEqual(placements.slice(-5), Array.from({ length: 5 }, (_, i) => new Vec3(0, 24 + i, 0)));
+  map.clear();
+
+  // A skeleton crossing a ledge disappears from the visible scan. Reacquire
+  // only a previously seen, still loaded enemy. Never attack through rock.
+  const fallen = mob('skeleton', 14, 31);
+  const unseen = mob('zombie', 1, 32);
+  const ledge = Object.assign(new EventEmitter(), bot, {
+    health: 20, food: 20, entities: { 31: fallen, 32: unseen },
+    async equip(item) { this.heldItem = item; },
+    pathfinder: { setGoal: goal => assert.equal(goal, null) },
+    attack: () => assert.fail('attack without sight'),
+    setQuickBarSlot() {}, quickBarSlot: 0,
+  });
+  const lost = new AbortController();
+  let tracked, scans = 0;
+  const seek = runTacticalCombat(ledge, {
+    signal: AbortSignal.any([lost.signal, AbortSignal.timeout(1800)]),
+    scan() {
+      if (!scans++) return [{ entity: fallen, ranged: true, d: 14 }];
+      fallen.position = origin.offset(19, -9, 0);
+      return [];
+    },
+    chase(enemy) { tracked = enemy; queueMicrotask(() => lost.abort()); },
+    plainBow: item => !item.enchants,
+  });
+  await assert.rejects(seek, { name: 'AbortError' });
+  assert.equal(tracked, fallen);
+  assert.equal(controls.size, 0);
   scan(archers);
   const archer = Object.assign(new EventEmitter(), bot, {
     async equip(item) { this.heldItem = bot.heldItem = item; },
@@ -1298,7 +1371,7 @@ async function checkCavePartnerAndTactics() {
       /\/(?:minecraft:)?(?:give|effect|summon|setblock|item|millgear)\b/i);
   }
   return { ownerFence: 128, interruptedDig: true, spawnerProtected: true, invitations: messages.length,
-    wave: wave.length, swordCooldownMs: 625, survivalOnly: true };
+    wave: wave.length, swordCooldownMs: 625, survivalOnly: true, interruptedStack: jumps, ledgeRecovery: true };
 }
 
 function checkHazardCooldown() {

@@ -3082,12 +3082,21 @@ export async function defendNearbyHostiles(bot, { maxRange = 20, protectPlayer, 
   checkAborted(signal);
   stopFollowMacro(bot);
   return runTacticalCombat(bot, {
-    protectPlayer, signal,
+    maxRange, protectPlayer, signal,
     scan: previous => nearbyThreats(bot, maxRange, bot.players?.[protectPlayer]?.entity?.position, previous),
     plainBow: item => normalizeItemEnchants(item, bot.registry).length === 0,
-    chase(entity) {
-      bot.pathfinder.setMovements(buildSafeMovements(bot, { allowParkour: false, netherMode: false }));
-      bot.pathfinder.setGoal(new GoalFollow(entity, 2), true);
+    chase(entity, descend = false) {
+      const options = { allowParkour: false, netherMode: false };
+      // The landing check counts the floor block too. Allow a healthy
+      // fighter off its own stack without changing shared follow movements.
+      const movements = descend ? createSafeMovements(bot, options) : buildSafeMovements(bot, options);
+      if (descend) {
+        movements.maxDropDown = 6;
+        movements.infiniteLiquidDropdownDistance = false;
+      }
+      bot.pathfinder.setMovements(movements);
+      // Two blocks of tolerance can stop a chase on the wrong ledge.
+      bot.pathfinder.setGoal(new GoalFollow(entity, 1), true);
     },
   });
 }
