@@ -8,7 +8,8 @@
  */
 import { ensureCommandFeedbackDisabled } from './opKitManager.js';
 
-const FIRE_RESISTANCE_EFFECT_ID = 12;
+// Entity effect ids are registry-dependent (zero-based in 1.21.11).
+const FIRE_RESISTANCE_EFFECT_ID = 11;
 
 function sleep(ms) {
   return new Promise((resolve) => setTimeout(resolve, ms));
@@ -43,17 +44,17 @@ export function hasGoldArmorEquipped(bot) {
   return false;
 }
 
-/** 检查 Bot 当前是否拥有持续时间 > 1 秒的抗火药水效果 */
 export function hasFireResistanceEffect(bot) {
   const effects = bot?.entity?.effects;
   if (!effects) return false;
+  const fireId = bot.registry?.effectsByName?.FireResistance?.id ?? FIRE_RESISTANCE_EFFECT_ID;
   const list = Array.isArray(effects) ? effects : Object.values(effects);
   for (const eff of list) {
     if (!eff) continue;
     const id = Number(eff.id);
     const name = String(eff.name || '').toLowerCase();
-    const isFireRes = id === FIRE_RESISTANCE_EFFECT_ID || name.includes('fire_resistance');
-    if (isFireRes && (eff.duration === undefined || Number(eff.duration) > 20)) {
+    const isFireRes = id === fireId || name.replaceAll('_', '').includes('fireresistance');
+    if (isFireRes && (eff.duration === undefined || eff.duration === -1 || Number(eff.duration) > 0)) {
       return true;
     }
   }
@@ -107,6 +108,14 @@ export function isFireResistancePotionItem(item) {
     return true;
   }
   return false;
+}
+
+export function needsLavaEscape(bot) {
+  const entity = bot.entity;
+  if (!entity?.position || hasFireResistanceEffect(bot)) return false;
+  if (entity.isInLava) return true;
+  const feet = entity.position.floored();
+  return [0, -1, 1].some(y => ['lava', 'flowing_lava'].includes(bot.blockAt(feet.offset(0, y, 0))?.name));
 }
 
 /** 检测 Bot 是否身处岩浆、着火或正踩在火焰方块上 */
