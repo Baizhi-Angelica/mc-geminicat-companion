@@ -280,7 +280,9 @@ export function isHostileThreatEntity(entity) {
       (name === 'piglin' && entity.metadata?.[18]));
   }
   if (name === 'enderman') {
-    return Boolean(entity.metadata?.[16] || entity.metadata?.[17] || entity.isAggressive || entity.isAngry);
+    // 1.21.11 slot 16 is the carried block. Only creepy/aggressive flags indicate hostility.
+    return Boolean(entity.metadata?.[17] || (entity.metadata?.[15] & 4) ||
+      entity.metadata?.[16] === true || entity.isAggressive || entity.isAngry);
   }
   return HOSTILE_THREAT_MOBS.has(name);
 }
@@ -3092,6 +3094,7 @@ export async function defendNearbyHostiles(bot, { maxRange = 20, protectPlayer, 
   stopFollowMacro(bot);
   return runTacticalCombat(bot, {
     maxRange, protectPlayer, signal, autoCombatSupplies, timeoutMs,
+    isHostile: combatTarget,
     scan: previous => nearbyThreats(bot, maxRange, bot.players?.[protectPlayer]?.entity?.position, previous),
     plainBow: item => normalizeItemEnchants(item, bot.registry).length === 0,
     bowPower: item => normalizeItemEnchants(item, bot.registry).find(e => e.name === 'power')?.lvl ?? 0,

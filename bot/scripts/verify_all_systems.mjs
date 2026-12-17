@@ -77,7 +77,7 @@ import { attachFoodGifter, giftMillenaireFood, getActiveFoodOffer, claimActiveFo
 import { EMOTE_PRESETS, attachBodyLanguage } from '../src/bodyLanguage.js';
 import * as choresMod from '../src/chores.js';
 import {
-  decideTactics, runTacticalCombat, equipNormanArmor, tacticalBlock, pillarHeight, safeCombatLane, escapeLane,
+  decideTactics, runTacticalCombat, equipNormanArmor, tacticalBlock, pillarHeight, pillarSite, endDrop, safeCombatLane, escapeLane,
   bossPhase, combatHazard, combatConsumable, consumeCombatItem, bowAim, cageRoute, combatLanding,
 } from '../src/tacticalCombat.js';
 import { nearbyThreats, defendNearbyHostiles } from '../src/macros.js';
@@ -1271,7 +1271,7 @@ async function checkCavePartnerAndTactics() {
     assert.ok(side && Math.abs(side.z - origin.z) > 1 && safeCombatLane(bot, side.minus(origin)));
     map.clear();
   }
-  for (const [ceiling, expected] of [[3, 0], [4, 0], [5, 3], [6, 3], [7, 5]]) {
+  for (const [ceiling, expected] of [[3, 0], [4, 0], [5, 3], [6, 4], [7, 5]]) {
     put(new Vec3(0, 24 + ceiling, 0), 'stone');
     assert.equal(pillarHeight(bot, 5), expected);
     map.clear();
@@ -1432,7 +1432,8 @@ async function checkCavePartnerAndTactics() {
   assert.equal(pair.heldItem, sword);
   map.clear();
 
-  bot.health = 11;
+  // Use normal food above the emergency apple threshold.
+  bot.health = 14;
   scan([mob('zombie', 9, 2)]);
   const eating = new AbortController();
   const meal = defendNearbyHostiles(bot, { signal: eating.signal });
@@ -1581,7 +1582,8 @@ async function checkIssue100Combat() {
   const power = { name: 'bow', enchants: [{ name: 'power', lvl: 4 }], slot: 17 };
   const kit = [sword, { name: 'bow', slot: 18 }, power, { name: 'arrow', slot: 19 },
     { name: 'netherrack', slot: 20 }, { name: 'cobblestone', slot: 21 }, { name: 'iron_pickaxe', slot: 22 }];
-  const commands = [], used = [], placed = [], dug = [], controls = new Set();
+  const commands = [], used = [], placed = [], dug = [], dugAt = [], digTools = [], equips = [], controls = new Set();
+  let jumpsWithBlocks = 0, cancelledDraws = 0;
   const terrain = new Map();
   let items = [], consuming = false;
   const bot = {
@@ -1591,11 +1593,15 @@ async function checkIssue100Combat() {
     blockAt(p) {
       const position = p.floored();
       const name = terrain.get(position.toString()) ?? (position.y < 64 ? 'stone' : 'air');
-      return { name, position, boundingBox: name === 'air' ? 'empty' : 'block' };
+      return { name, position, boundingBox: registry.blocksByName[name].boundingBox };
     },
     chat(command) { commands.push(command); },
     async lookAt(point) { this.aim = point; },
-    async equip(item) { assert.equal(consuming, false, 'interrupted consume'); this.heldItem = item; },
+    async equip(item) {
+      assert.equal(consuming, false, 'interrupted consume');
+      equips.push(item);
+      this.heldItem = item;
+    },
     async consume() {}, // false completion on the slot acknowledgement
     async placeBlock(base, face) {
       const cell = base.position.plus(face);
@@ -1608,13 +1614,16 @@ async function checkIssue100Combat() {
     },
     async dig(block) {
       dug.push(block.name);
+      dugAt.push(block.position);
+      digTools.push(this.heldItem?.name);
       terrain.delete(block.position.toString());
-      if (block.name !== 'iron_bars') this.entity.position = this.entity.position.offset(0, -1, 0);
+      if (block.position.equals(this.entity.position.floored().offset(0, -1, 0))) this.entity.position = this.entity.position.offset(0, -1, 0);
     },
     setControlState(key, pressed) {
       if (pressed) controls.add(key);
       else controls.delete(key);
       if (key === 'jump' && pressed && ['cobblestone', 'netherrack'].includes(this.heldItem?.name)) {
+        jumpsWithBlocks++;
         this.entity.onGround = false;
         this.entity.position = this.entity.position.offset(0, 1.15, 0);
       }
@@ -1637,7 +1646,7 @@ async function checkIssue100Combat() {
       clearTimeout(this.useTimer);
       consuming = false;
     },
-    quickBarSlot: 0, setQuickBarSlot(slot) { this.quickBarSlot = slot; },
+    quickBarSlot: 0, setQuickBarSlot(slot) { this.quickBarSlot = slot; cancelledDraws++; },
   };
   const scan = list => {
     bot.entities = Object.fromEntries(list.map(e => [e.id, e]));
@@ -1825,16 +1834,19 @@ async function checkIssue100Combat() {
   delete bot.useDuration;
 
   // Exercise actual hand, movement, and attack transitions in the controller.
-  const until = async (list, done, options = {}) => {
+  const until = async (list, done, options = {}, timeout = 3000) => {
     scan(list);
     const stop = new AbortController();
     let success = false;
     const timer = setInterval(() => { if (done()) { success = true; stop.abort(); } }, 10);
     try {
       await assert.rejects(defendNearbyHostiles(bot, {
-        signal: AbortSignal.any([stop.signal, AbortSignal.timeout(3000)]), ...options,
+        signal: AbortSignal.any([stop.signal, AbortSignal.timeout(timeout)]), ...options,
       }), { name: 'AbortError' });
-      assert.equal(success, true, 'timed out on ' + list[0].name);
+      assert.equal(success, true, 'timed out on ' + JSON.stringify({
+        name: list[0].name, id: list[0].id, pos: bot.entity.position, held: bot.heldItem?.name,
+        placed: placed.length, attacks: attacks.length, jumpsWithBlocks,
+      }));
       assert.equal(controls.size, 0);
     } finally { clearInterval(timer); }
   };
@@ -1856,7 +1868,8 @@ async function checkIssue100Combat() {
   placed.length = 0;
   await until(air, () => placed.length >= 4);
   assert.deepEqual(commands, [potionCommand + 1]);
-  assert.deepEqual(placed, [64, 65, 66, 67].map(y => new Vec3(0, y, 0)));
+  assert.deepEqual(placed.slice(0, 4), [64, 65, 66, 67].map(y => new Vec3(0, y, 0)));
+  assert.deepEqual(placed[4], new Vec3(1, 67, 0), 'extend the top toward the largest ghast cluster');
   assert.ok(placed.every(p => bot.blockAt(p).name === 'cobblestone'));
   bot.entity.position = origin;
   terrain.clear();
@@ -1885,7 +1898,9 @@ async function checkIssue100Combat() {
   // 激怒的末影人必须识别为敌对目标，和平末影人忽略
   const calmEnderman = mob('enderman', 4, 290);
   assert.equal(scan([calmEnderman]).length, 0);
-  calmEnderman.metadata[16] = true;
+  calmEnderman.metadata[16] = 123;
+  assert.equal(scan([calmEnderman]).length, 0, 'carrying a block is not aggression');
+  calmEnderman.metadata[17] = true;
   assert.equal(scan([calmEnderman]).length, 1);
   used.length = 0;
   const regularEnemy = mob('zombie', 11, 300);
@@ -1922,6 +1937,7 @@ async function checkIssue100Combat() {
   const caged = mob('end_crystal', 3, 303, 3);
   for (const y of [67, 68]) terrain.set(new Vec3(1, y, 0).toString(), 'iron_bars');
   assert.deepEqual(cageRoute(bot, caged).base, origin.floored());
+  assert.equal(cageRoute(bot, caged).groundY, 64);
   await until([caged], () => dug.length === 3, { autoCombatSupplies: false });
   assert.deepEqual(dug, ['iron_bars', 'iron_bars', 'cobblestone']);
   assert.deepEqual(bot.entity.position, origin);
@@ -1959,7 +1975,477 @@ async function checkIssue100Combat() {
     return used.includes(power) && controls.has('forward') && controls.has('sprint') && bot.aim.x < origin.x;
   }, { autoCombatSupplies: false });
   assert.equal(bot.quickBarSlot, 4, 'cancelled bow should switch to the sword');
-  return { regularQuota: 1, bossQuota: [3, 1], lowCeiling: true, airRaid: air.length,
+  const offline = { autoCombatSupplies: false };
+  const cell = (x, y, z = 0) => origin.floored().offset(x, y, z);
+  const put = (x, y, z, name) => terrain.set(cell(x, y, z).toString(), name);
+  const resetArena = () => {
+    bot.entity.position = origin;
+    bot.entity.onGround = true;
+    bot.health = bot.food = 20;
+    bot.entity.effects = {};
+    bot.world.raycast = () => null;
+    delete bot._isProtectedBuildingBlock;
+    terrain.clear();
+    placed.length = dug.length = dugAt.length = attacks.length = used.length = equips.length = 0;
+    jumpsWithBlocks = cancelledDraws = digTools.length = 0;
+    items = [...kit];
+  };
+
+  // The natural stone at the rear and a newly protected firing slit must
+  // survive. The remaining slit gives a walkable exit in a single cut.
+  resetArena();
+  for (const x of [-1, 0, 1]) for (const z of [-1, 0, 1]) put(x, 3, z, 'blackstone');
+  put(-1, 0, 0, 'stone');
+  const brutes = [mob('piglin_brute', 6, 601), mob('piglin_brute', 7, 602)];
+  let sealedAt;
+  await until(brutes, () => {
+    if (!sealedAt && placed.length >= 7) {
+      sealedAt = Date.now();
+      bot._isProtectedBuildingBlock = (x, y, z) => x === 1 && z === 0;
+      bot.world.raycast = () => ({ position: cell(-1, 1) });
+      for (const e of brutes) e.position = origin.offset(-6, 0, 0);
+    }
+    return dug.length > 0 && bot.heldItem === sword;
+  }, offline, 5200);
+  assert.ok(Date.now() - sealedAt >= 3300);
+  for (const [x, z] of [[1, 0], [0, 1]]) {
+    assert.ok(placed.some(p => p.equals(cell(x, 0, z))));
+    assert.ok(placed.some(p => p.equals(cell(x, 2, z))));
+    assert.equal(bot.blockAt(cell(x, 1, z)).name, 'air');
+  }
+  assert.deepEqual(dugAt, [cell(0, 0, 1)]);
+  assert.equal(bot.blockAt(cell(-1, 0)).name, 'stone');
+  assert.equal(bot.blockAt(cell(1, 0)).name, 'netherrack');
+  assert.ok(combatLanding(bot, cell(0, 0, 1)));
+
+  resetArena();
+  put(0, 3, 0, 'stone');
+  await until([mob('piglin_brute', 6, 603), mob('piglin_brute', 7, 609)], () => placed.length === 6, offline);
+  assert.equal(placed.filter(p => p.y === 65).length, 2, 'two full walls without roof anchors');
+  assert.equal(placed.filter(p => p.y === 64).length, 4);
+
+  resetArena();
+  for (let y = 0; y < 4; y++) put(3, y, 0, 'blackstone');
+  assert.deepEqual(pillarSite(bot), { localMaxY: 68, cliff: false, height: 7 });
+  assert.equal(pillarSite(bot, cell(2, 0)).cliff, true);
+  put(0, 8, 0, 'stone');
+  assert.equal(pillarSite(bot).height, 6, 'reserve headroom');
+  terrain.delete(cell(0, 8).toString());
+  const nearGhast = mob('ghast', 21, 604, 9);
+  const pig = { ...mob('zombified_piglin', 1, 605), height: 1.95, isAngry: true };
+  const shooter = air[9];
+  const incoming = mob('fireball', 7.8, 606, 8);
+  incoming.velocity.x = -1;
+  let drawIndex, parried = false;
+  await until([nearGhast, ...air], () => {
+    if (used.length && drawIndex == null) {
+      drawIndex = equips.length;
+      bot.entities[pig.id] = pig;
+      bot.entities[incoming.id] = incoming;
+    }
+    if (attacks.some(([id]) => id === incoming.id)) {
+      parried = true;
+      delete bot.entities[incoming.id];
+    }
+    return used.length >= 2;
+  }, offline);
+  assert.equal(parried, true);
+  assert.deepEqual(placed.slice(0, 7), Array.from({ length: 7 }, (_, y) => cell(0, y)));
+  assert.equal(placed.length, 8);
+  assert.ok(placed.every(p => bot.blockAt(p).name === 'cobblestone'));
+  assert.equal(equips.slice(drawIndex).includes(sword), false);
+  assert.ok(used.every(item => item === power));
+  assert.equal(plan([nearGhast, shooter, pig], { elevated: true }).target.entity, nearGhast);
+  assert.equal(plan([shooter, pig, ghast], { elevated: true }).target.entity, shooter);
+  assert.equal(plan([ghast], { elevated: true }).action, 'approach');
+  incoming.position = bot.entity.position.offset(8.1, 0, 0);
+  scan([incoming]);
+  assert.notEqual(combatHazard(bot)?.action, 'parry');
+  incoming.position = bot.entity.position.offset(5, 0, 0);
+  incoming.velocity.x = 1;
+  assert.equal(combatHazard(bot), undefined);
+
+  // A frontal approach turns into an ambush behind a solid screen.
+  // Even a brute omitted by the forward visibility scan must prevent an exit.
+  resetArena();
+  for (const x of [-1, 0, 1]) for (const z of [-1, 0, 1]) put(x, 3, z, 'nether_bricks');
+  items.push({ name: 'diamond_pickaxe', slot: 32 });
+  const ambush = [mob('piglin_brute', 7, 620), mob('piglin_brute', 9, 621)];
+  let atWall = false;
+  await until(ambush, () => {
+    if (!atWall && placed.length === 8) {
+      atWall = true;
+      ambush[0].position = origin.offset(0, 0, -1.77);
+      ambush[1].isValid = false;
+      bot.world.raycast = (from) => bot.blockAt(cell(0, 1, -1)).name === 'air' ? null :
+        { position: from.z < 0 ? cell(0, 1, -3) : cell(0, 1, -1) };
+    }
+    return attacks.length > 0;
+  }, offline, 5500);
+  assert.deepEqual(dugAt, [cell(0, 1, -1)]);
+  assert.deepEqual(digTools, ['diamond_pickaxe']);
+  assert.deepEqual(attacks[0], [620, 'iron_sword']);
+  for (const dy of [0, 2]) assert.equal(bot.blockAt(cell(0, dy, -1)).name, 'netherrack');
+
+  // A knockback can leave the feet outside the nominal block while the
+  // player's bounding box still touches it. Recover on either platform cell.
+  resetArena();
+  const raid = [mob('ghast', 21, 622, 6),
+    ...Array.from({ length: 4 }, (_, i) => ({ ...mob('zombified_piglin', 9 + i, 630 + i), isAngry: true }))];
+  let phase = 0, phaseAt, drawAt, continuousDraw = false;
+  await until(raid, () => {
+    const pulling = controls.has('sneak') && controls.has('forward') && !controls.has('sprint');
+    if (phase === 0 && used.length === 1) {
+      drawAt = Date.now();
+      bot.entity.position = origin.offset(-0.35, 4, 0);
+      phase++;
+    } else if (phase === 1 && pulling && bot.aim.x > 10) {
+      bot.entity.position = origin.offset(-0.79, 4, 0.65);
+      phase++;
+    } else if (phase === 2 && pulling && bot.aim.x === 0.5 && bot.aim.z === 0.5) {
+      bot.entity.position = origin.offset(-0.20, 4, 0);
+      phaseAt = Date.now();
+      phase++;
+    } else if (phase === 3 && Date.now() - phaseAt > 140 && used.length === 1 && pulling) {
+      bot.entity.position = origin.offset(-0.15, 4, 0);
+      phase++;
+    } else if (phase === 4 && used.length === 2) {
+      continuousDraw = cancelledDraws === 0 && Date.now() - drawAt >= 990;
+      bot.entity.position = origin.offset(1.40, 4, 0.45);
+      phase++;
+    } else if (phase === 5 && pulling && bot.aim.x === 1.5 && bot.aim.z === 0.5) {
+      bot.entity.position = origin.offset(1, 4, 0);
+      phase++;
+    }
+    return phase === 6 && used.length === 3 && cancelledDraws === 0;
+  }, offline, 4000);
+  assert.equal(continuousDraw, true);
+  assert.deepEqual(placed.at(-1), cell(1, 3));
+  assert.equal(placed.length, 5);
+
+  // Misses cannot reset the kill clock. A single remote ghast must not
+  // pin a healthy archer above the mob pile. Hold height three while
+  // the crowd is alive, then descend again to chase the last ghast.
+  resetArena();
+  goals.length = 0;
+  const distantGhast = mob('ghast', 68, 680, 8);
+  const pack = Array.from({ length: 12 }, (_, i) =>
+    ({ ...mob('zombified_piglin', 6 + i / 3, 681 + i), height: 1.95, isAngry: true }));
+  const clock = Date.now;
+  let advance = 0, strikesAtThree = false;
+  try {
+    Date.now = () => clock() + advance;
+    await until([distantGhast, ...pack], () => {
+      if (used.length === 1 && !advance) advance = 11000;
+      if (used.length >= 2 && advance === 11000) {
+        advance = 12500;
+        pack[0].position = origin.offset(1, 0, 0);
+      }
+      if (attacks.length >= 2 && !strikesAtThree) {
+        strikesAtThree = bot.entity.position.y === 67 && dugAt.length === 1;
+        for (const e of pack) e.isValid = false;
+      }
+      return dugAt.length >= 2 && goals.some(Boolean);
+    }, offline, 4500);
+  } finally { Date.now = clock; }
+  assert.ok(strikesAtThree);
+  assert.deepEqual(dugAt, [cell(0, 3), cell(0, 2)]);
+  assert.deepEqual(attacks.slice(0, 2), [[681, 'iron_sword'], [681, 'iron_sword']]);
+  assert.equal(goals.filter(Boolean).at(-1).entity.position.x, 68.5);
+
+  resetArena();
+  const closePile = pack.slice(0, 3).map(e => ({ ...e, isValid: true, position: origin.offset(8, 0, 0) }));
+  await until([{ ...distantGhast }, ...closePile], () => {
+    if (used.length) closePile.forEach(e => { e.position = origin.offset(1, 0, 0); });
+    return attacks.length > 0;
+  }, offline);
+  assert.deepEqual(dugAt, [cell(0, 3)], 'a steep blind spot warrants immediate descent');
+
+  // Start on the extension after the last ghast dies. Return to the
+  // column before digging, and never mine through a protected support.
+  for (const protect of [false, true]) {
+    resetArena();
+    goals.length = 0;
+    for (let y = 0; y < 5; y++) put(3, y, 0, 'blackstone');
+    const lastGhast = mob('ghast', 18, 640, 10);
+    const stragglers = Array.from({ length: 4 }, (_, i) =>
+      ({ ...mob('zombified_piglin', 9 + i, 641 + i), isAngry: true }));
+    let clearedAt, backOnColumn = false, stoppedAt;
+    await until([lastGhast, ...stragglers], () => {
+      if (!clearedAt && used.length) {
+        clearedAt = Date.now();
+        lastGhast.isValid = false;
+        bot.entity.position = origin.offset(1, 8, 0);
+        bot.world.raycast = () => bot.blockAt(cell(3, 4));
+        if (protect) bot._isProtectedBuildingBlock = (x, y, z) => x === 0 && y === 67 && z === 0;
+      }
+      if (clearedAt && controls.has('forward') && controls.has('sneak') && bot.aim.x === 0.5) {
+        backOnColumn = true;
+        bot.entity.position = origin.offset(0, 8, 0);
+      }
+      if (protect && bot.entity.position.y === 68) stoppedAt ??= Date.now();
+      return protect ? Date.now() - stoppedAt >= 250 : bot.entity.position.y === 66 && goals.some(Boolean);
+    }, offline, 6000);
+    assert.ok(backOnColumn);
+    assert.deepEqual(dugAt, Array.from({ length: protect ? 4 : 6 }, (_, i) => cell(0, 7 - i)));
+    assert.ok(digTools.every(name => name === 'iron_pickaxe'));
+    assert.equal(bot.blockAt(cell(1, 7)).name, 'cobblestone');
+    if (protect) assert.equal(bot.blockAt(cell(0, 3)).name, 'cobblestone');
+    else assert.equal(bot.heldItem, sword);
+  }
+
+  // Newly occluded archers should cost one leaf, not the whole perch.
+  resetArena();
+  const canopy = Array.from({ length: 7 }, (_, i) => mob(i ? 'zombie' : 'skeleton', 10 + i, 650 + i));
+  let screened = false;
+  await until(canopy, () => {
+    if (placed.length === 5 && !screened) {
+      screened = true;
+      put(2, 5, 0, 'dark_oak_leaves');
+      bot.world.raycast = () => bot.blockAt(cell(2, 5)).name === 'air' ? null : bot.blockAt(cell(2, 5));
+    }
+    return screened && dugAt.length > 0 && used.length > 0;
+  }, offline);
+  assert.deepEqual(dugAt, [cell(2, 5)]);
+  assert.deepEqual(digTools, ['iron_sword']);
+  assert.equal(bot.entity.position.y, 69);
+
+  // A distant projectile must not abort ascent. Interrupt a second ascent
+  // by perching the dragon, then require every scaffold block to be gone.
+  for (const interrupt of [false, true]) {
+    resetArena();
+    const high = mob('end_crystal', 3, 607, 14);
+    for (const dy of [14, 15]) put(1, dy, 0, 'iron_bars');
+    const projectile = mob('dragon_fireball', 6, 608, 4);
+    projectile.velocity.x = -1;
+    dragon.position = origin.offset(20, 16, 0);
+    dragon.metadata[16] = 0;
+    const route = cageRoute(bot, high);
+    assert.equal(route.groundY, origin.y);
+    await until([high, dragon], () => {
+      if (placed.length >= 3) bot.entities[projectile.id] = projectile;
+      if (interrupt && placed.length >= 6) dragon.metadata[16] = 6;
+      return placed.length >= 6 && bot.entity.position.equals(origin);
+    }, offline);
+    assert.equal(placed.length, interrupt ? 6 : 12);
+    assert.equal(dug.filter(n => n === 'iron_bars').length, interrupt ? 0 : 2);
+    assert.deepEqual(dugAt.slice(interrupt ? 0 : 2), [...placed].reverse());
+  }
+
+  // Simulate an 18 s walk followed by repeated 7 s stretches of upward
+  // progress. The approach clock must not expire during construction.
+  resetArena();
+  const tallCage = mob('end_crystal', 3, 660, 20);
+  for (const dy of [20, 21]) put(1, dy, 0, 'iron_bars');
+  bot.entity.position = origin.offset(-8, 0, 0);
+  goals.length = 0;
+  const realNow = Date.now;
+  let elapsed = 0, lastHeight = 0;
+  try {
+    Date.now = () => realNow() + elapsed;
+    await until([tallCage], () => {
+      if (!elapsed && goals.some(Boolean)) {
+        elapsed = 18000;
+        bot.entity.position = origin;
+      } else if (placed.length > lastHeight) {
+        lastHeight = placed.length;
+        elapsed += 7000;
+      }
+      return dugAt.length >= 20 && bot.entity.position.equals(origin) && bot.heldItem === sword;
+    }, offline, 4500);
+  } finally { Date.now = realNow; }
+  assert.ok(elapsed > 25000);
+  assert.deepEqual(dug.slice(0, 2), ['iron_bars', 'iron_bars']);
+  assert.deepEqual(dugAt.slice(2), [...placed].reverse());
+
+  resetArena();
+  bot.entity.position = origin.offset(0, 5, 0);
+  put(0, 4, 0, 'obsidian');
+  assert.equal(endDrop(bot, cell(5, 0)), undefined);
+  put(1, -1, 0, 'end_stone');
+  assert.deepEqual(endDrop(bot, cell(5, 0)), cell(1, 0));
+  cloud.position = origin.offset(1, 0, 0);
+  scan([cloud]);
+  assert.equal(endDrop(bot, cell(5, 0)), undefined);
+  scan([]);
+  bot.entity.position = origin.offset(0, 7, 0);
+  assert.equal(endDrop(bot, cell(5, 0)), undefined);
+  items.push({ name: 'water_bucket', slot: 28 });
+  assert.deepEqual(endDrop(bot, cell(5, 0)), cell(1, 0));
+  put(1, 3, 0, 'lava');
+  assert.equal(endDrop(bot, cell(5, 0)), undefined);
+
+  resetArena();
+  for (const plant of ['leaf_litter', 'short_grass', 'tall_grass', 'fern', 'large_fern', 'brown_mushroom',
+    'red_mushroom', 'wildflowers', 'bush', 'dandelion', 'poppy']) {
+    put(0, 0, 0, plant);
+    assert.equal(combatLanding(bot, cell(0, 0)), true, plant);
+  }
+  for (const danger of ['fire', 'lava', 'magma_block', 'sweet_berry_bush', 'wither_rose', 'cactus']) {
+    put(0, 0, 0, danger);
+    assert.equal(combatLanding(bot, cell(0, 0)), false, danger);
+  }
+  const forest = Array.from({ length: 40 }, (_, i) =>
+    mob(i < 20 ? 'zombie' : i < 30 ? 'skeleton' : 'spider', 10 + i % 8, 700 + i));
+  for (const plant of ['leaf_litter', 'short_grass', 'fern']) {
+    resetArena();
+    put(0, 0, 0, plant);
+    put(0, 2, 0, 'dark_oak_leaves');
+    put(0, 3, 0, 'dark_oak_leaves');
+    assert.equal(plan(forest).action, 'pillar');
+    const climbers = [mob('spider', 1.1, 810, 5), mob('spider', 1.5, 811, 5)];
+    let swept = false;
+    // A fresh encounter per ground cover. Reusing entity objects retains the
+    // interrupted encounter's building cooldown in the controller.
+    await until(forest.map(e => ({ ...e })), () => {
+      if (placed.length >= 5) for (const spider of climbers) bot.entities[spider.id] = spider;
+      if (attacks.length) swept = controls.has('sneak') && !controls.has('sprint') && !controls.has('jump');
+      return swept;
+    }, offline);
+    assert.deepEqual(dug, ['dark_oak_leaves', 'dark_oak_leaves']);
+    assert.deepEqual(digTools, ['iron_sword', 'iron_sword']);
+    assert.equal(bot.blockAt(cell(0, 0)).name, 'netherrack');
+    assert.deepEqual(attacks[0], [810, 'iron_sword']);
+    assert.equal(plan(forest, { elevated: true }).target.entity.name, 'skeleton');
+    assert.equal(plan(forest, { elevated: true, health: 13, canEat: true }).action, 'eat');
+  }
+  // A stationary chase at a solid wall must build real steps. No command
+  // movement or pathfinder digging is available to these actors.
+  bot.pathfinder.isMoving = () => false;
+  resetArena();
+  items = items.filter(i => i.name !== 'bow');
+  const cornerMob = mob('zombie', 8, 670);
+  let pulsed = false, released = false;
+  await until([cornerMob], () => {
+    if (!pulsed && controls.has('jump') && controls.has('forward')) {
+      pulsed = true;
+      bot.entity.onGround = false;
+      bot.entity.position = origin.offset(0, 0.4, 0);
+    } else if (pulsed && !controls.has('jump') && controls.has('forward')) released = true;
+    return released && !controls.has('jump') && Math.abs(bot.aim.z - origin.z) > 2.3;
+  }, offline, 4500);
+  assert.ok(pulsed && released);
+  for (const rise of [2, 3, 4]) {
+    resetArena();
+    items = items.filter(i => i.name !== 'bow');
+    for (let dy = 0; dy < rise; dy++) put(1, dy, 0, 'end_stone');
+    const target = mob('zombie', 8, 900 + rise, rise);
+    await until([target], () => placed.length === rise - 1 &&
+      controls.has('jump') && controls.has('forward') && bot.aim.x === 1.5, offline, 4000);
+    assert.deepEqual(placed, Array.from({ length: rise - 1 }, (_, dy) => cell(0, dy)));
+    assert.equal(dugAt.length, 0);
+  }
+  resetArena();
+  bot.game.dimension = 'minecraft:the_end';
+  bot.entity.position = origin.offset(47, 0, 0);
+  const outer = mob('end_crystal', 40, 910, 19);
+  bot.world.raycast = () => ({ position: cell(41, 3) });
+  goals.length = 0;
+  await until([outer], () => goals.some(Boolean), offline);
+  const observation = goals.find(Boolean).entity.position;
+  assert.ok(Math.hypot(observation.x, observation.z) <= 38);
+  assert.ok(combatLanding(bot, observation));
+  assert.ok(escapeLane(bot, [{ entity: outer, d: 20 }]).x < bot.entity.position.x);
+  delete bot.game.dimension;
+
+  // Re-scan while drinking. These mobs enter range *after* the first sip.
+  resetArena();
+  items.push(bottle());
+  bot.useDuration = 550;
+  const mobRush = Array.from({ length: 15 }, (_, i) => mob('zombie', 13, 920 + i));
+  let movedDrinking = false, ranAfterSweep = false;
+  await until(mobRush, () => {
+    if (consuming) {
+      mobRush.forEach((e, i) => { e.position = origin.offset(1.7 - i * 0.1, 0, 0); });
+      movedDrinking ||= controls.has('forward') && bot.aim.x < origin.x;
+    }
+    ranAfterSweep ||= attacks.length > 0 && controls.has('sprint') && controls.has('forward');
+    return attacks.length >= 2 && ranAfterSweep;
+  }, offline);
+  delete bot.useDuration;
+  assert.equal(movedDrinking, true);
+  assert.deepEqual(attacks[0], [934, 'iron_sword']);
+  assert.equal(jumpsWithBlocks, 0);
+  assert.equal(equips.some(it => ['netherrack', 'cobblestone'].includes(it.name)), false);
+
+  // Four clouds in opposing directions block all regular escape lanes.
+  // Even in the overlap, retain solid footing and eat while sprinting.
+  resetArena();
+  const clouds = [[1, 0], [-1, 0], [0, 1], [0, -1]].map(([x, z], i) => ({
+    ...mob('area_effect_cloud', x, 970 + i), position: origin.offset(x, 0, z),
+  }));
+  dragon.position = origin.offset(21, 12, 0);
+  dragon.metadata[16] = 0;
+  scan([dragon, ...clouds]);
+  for (let i = 0; i < 12; i++) {
+    const angle = i * Math.PI / 6;
+    assert.equal(safeCombatLane(bot, new Vec3(Math.cos(angle), 0, Math.sin(angle))), false);
+  }
+  put(-1, -1, 0, 'lava');
+  put(-1, -1, -1, 'air');
+  const exit = escapeLane(bot, [combatHazard(bot)]);
+  assert.ok(exit && exit.distanceTo(origin) > 1.9);
+  assert.ok(Math.min(...clouds.map(e => exit.distanceTo(e.position))) > 1.45);
+  assert.equal(bot.blockAt(exit.floored().offset(0, -1, 0)).name, 'stone');
+  items.push(apple);
+  bot.health = 13;
+  bot.useDuration = 1600;
+  let escapingWithApple = false;
+  await until([dragon, ...clouds], () => {
+    escapingWithApple ||= consuming && bot.heldItem === apple && controls.has('forward') && controls.has('sprint');
+    return used.includes(apple) && !consuming;
+  }, offline);
+  delete bot.useDuration;
+  assert.ok(escapingWithApple);
+  assert.deepEqual(used, [apple]);
+
+  // A blocked crystal needs a new observation point even if its projected
+  // ground goal is already within pathfinder tolerance.
+  resetArena();
+  goals.length = 0;
+  bot.game.dimension = 'minecraft:the_end';
+  bot.entity.position = origin.offset(17, 0, 0);
+  const screenedCrystal = mob('end_crystal', 17, 980, 24);
+  bot.world.raycast = () => bot.blockAt(cell(17, -1));
+  let orbitGoal;
+  await until([dragon, screenedCrystal], () => {
+    orbitGoal ??= goals.find(Boolean)?.entity.position;
+    if (orbitGoal && controls.has('forward')) bot.world.raycast = () => null;
+    return used.includes(power);
+  }, offline);
+  assert.ok(Math.hypot(orbitGoal.x, orbitGoal.z) >= 15 && Math.hypot(orbitGoal.x, orbitGoal.z) <= 35);
+  assert.ok(orbitGoal.distanceTo(bot.entity.position) > 5);
+  delete bot.game.dimension;
+
+  // A server refusal when the placement cell looked empty must not cause
+  // back-to-back jumps, even if the entire crowd stays within pillar range.
+  resetArena();
+  const originalPlace = bot.placeBlock;
+  const attempts = [];
+  bot.placeBlock = async function () {
+    attempts.push(Date.now());
+    this.entity.position = origin;
+    this.entity.onGround = true;
+    throw new Error('placement refused');
+  };
+  try {
+    const nearby = Array.from({ length: 7 }, (_, i) => mob('zombie', 2.3 + i * 0.1, 950 + i));
+    await until(nearby, () => attempts.length === 2, offline, 4000);
+    assert.ok(attempts[1] - attempts[0] >= 2200);
+    assert.equal(jumpsWithBlocks, 2);
+    assert.deepEqual(attacks[0], [950, 'iron_sword']);
+    assert.equal(bot.heldItem, sword);
+  } finally {
+    bot.placeBlock = originalPlace;
+  }
+  return { pillarDescent: true, protectedSupport: true, canopySightline: true,
+    cageProgressMs: elapsed, airborneJumpReleased: released, guardedWindow: true, perchRecovery: phase === 6,
+    continuousDraw, stagnantDescent: strikesAtThree, overlappingCloudEscape: true,
+    escapingWithApple, crystalOrbit: true, cliffSteps: [2, 3, 4],
+    occupiedSweep: true, rejectedStackCooldown: true, innerCrystalApproach: true,
+    dualSlits: true, protectedExit: true, slopePillar: true, sustainedDraw: true,
+    cageAbortDescent: true, safeEndDrop: true, forestSweep: forest.length,
+    regularQuota: 1, bossQuota: [3, 1], lowCeiling: true, airRaid: air.length,
     witherPhases: true, dragonPhases: true, cageDescent: true, confirmedConsumption: true,
     stalledPathReset: true, breathEscape: true, armoredCounterattack: true };
 }
