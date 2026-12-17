@@ -26,10 +26,14 @@ export function isOpSelfKitEnabled() {
 // Java 1.21.11 SlotComponent uses a zero-based potion registry id. Also accept
 // named components from inventory adapters and saved items.
 const combatPotions = new Map([[11, 'fire_resistance'], [12, 'long_fire_resistance'],
+  [13, 'swiftness'], [14, 'long_swiftness'], [15, 'strong_swiftness'],
+  [19, 'turtle_master'], [20, 'long_turtle_master'], [21, 'strong_turtle_master'],
+  [24, 'healing'], [25, 'strong_healing'],
+  [31, 'regeneration'], [32, 'long_regeneration'], [33, 'strong_regeneration'],
   [34, 'strength'], [35, 'long_strength'], [36, 'strong_strength']]);
 
 export function combatPotion(item) {
-  if (item?.name !== 'potion') return;
+  if (!['potion', 'splash_potion'].includes(item?.name)) return;
   const component = item.componentMap?.get?.('potion_contents') ??
     item.components?.find?.(c => c.type === 'potion_contents') ?? item.potionContents;
   const contents = component?.data ?? component;
@@ -37,25 +41,120 @@ export function combatPotion(item) {
   return typeof key === 'number' ? combatPotions.get(key) : key?.replace?.(/^minecraft:/, '');
 }
 
-// Reserve the whole quota at first contact, including stock already present.
-// Do not reissue on delayed inventory packets, consumption or a missed command.
+const recentSupply = new WeakMap();
+const supplyLives = new WeakMap();
+
+function supplyLife(bot) {
+  let life = supplyLives.get(bot);
+  if (!life) {
+    life = { id: bot.entity?.id, generation: 0 };
+    supplyLives.set(bot, life);
+    const reset = () => {
+      recentSupply.delete(bot);
+      toolRefillCooldowns.get(bot)?.delete('_pickaxe');
+      life.id = bot.entity?.id;
+      life.generation++;
+    };
+    bot.on?.('death', reset);
+    bot.on?.('spawn', reset);
+    // A full clear between rounds removes equipment too. Drinking the last
+    // bottle (or waiting for a give acknowledgement) is not a new life.
+    bot.inventory.on?.('updateSlot', (_slot, oldItem, newItem) => {
+      if (newItem || !oldItem || !recentSupply.has(bot) ||
+          !/(?:_sword|_axe|_pickaxe|bow|_helmet|_chestplate|_leggings|_boots)$/.test(oldItem.name)) return;
+      queueMicrotask(() => {
+        if (recentSupply.has(bot) && !bot.inventory.selectedItem && !bot.inventory.items().length &&
+            ![5, 6, 7, 8, 45].some(i => bot.inventory.slots?.[i]) && !activeEffect(bot, 'Strength', 4)) reset();
+      });
+    });
+  }
+  if (life.id !== bot.entity?.id) {
+    recentSupply.delete(bot);
+    toolRefillCooldowns.get(bot)?.delete('_pickaxe');
+    life.id = bot.entity?.id;
+    life.generation++;
+  }
+  return life;
+}
+
+export function activeEffect(bot, name, fallback) {
+  const id = bot.registry?.effectsByName?.[name]?.id ?? fallback;
+  return Object.entries(bot.entity?.effects ?? {}).find(([key, e]) => {
+    if (!e || e.duration === 0) return false;
+    const effect = String(e.name ?? key).replace(/^minecraft:/, '').replaceAll('_', '').toLowerCase();
+    const value = Number(e.id ?? key);
+    return effect === name.toLowerCase() || (!e.name && (value === id || (name === 'Strength' && value === 5)));
+  })?.[1];
+}
+
+function supplyCombatPickaxe(bot, ledger, space, now) {
+  const held = getAllBotHeldItems(bot);
+  if ([...held, bot.heldItem, bot.inventory.selectedItem].some(i => i?.name?.endsWith('_pickaxe'))) {
+    ledger.pickRequested = false;
+    return;
+  }
+  if (!space || ledger.pickRequested) return;
+  // Share the acknowledgement window with the on-demand tool supplier.
+  const cooldowns = toolRefillCooldowns.get(bot) ?? new Map();
+  if (now - cooldowns.get('_pickaxe') < 1500) return;
+  const base = bot._opKitContext?.baseState;
+  const iron = base?.isIronKitUnlocked?.() || computeWarehouseIronCount(base, bot) >= getIronUpgradeThreshold() ||
+    [5, 6, 7, 8].some(slot => /^(iron|norman|diamond|netherite)_/.test(bot.inventory.slots?.[slot]?.name));
+  ledger.pickRequested = true;
+  cooldowns.set('_pickaxe', now);
+  toolRefillCooldowns.set(bot, cooldowns);
+  bot.chat(`/minecraft:give ${bot.username} minecraft:${iron ? 'iron' : 'stone'}_pickaxe 1`);
+}
+
+// A fresh controller may see neither the preceding give packet nor its effect yet.
 export function supplyCombatItems(bot, ledger, boss) {
   const quota = boss ? 3 : 1;
-  if (ledger.quota >= quota || !bot.username || !bot.chat || !(bot.health > 0)) return;
+  if (!bot.username || !bot.chat) return;
+  const life = supplyLife(bot);
+  if (!(bot.health > 0)) {
+    recentSupply.delete(bot);
+    life.generation++;
+    return;
+  }
+  if (ledger.generation != null && ledger.generation !== life.generation) {
+    ledger.quota = ledger.drunk = ledger.Strength = 0;
+    ledger.apple = ledger.pickRequested = false;
+  }
+  ledger.generation = life.generation;
+  const now = Date.now();
+  const last = recentSupply.get(bot);
+  if (last && now - last.at >= 90000) recentSupply.delete(bot);
+  const recent = recentSupply.get(bot);
+  // The ledger caps one encounter. Only the separate re-entry guard expires.
+  let space = bot.inventory.emptySlotCount?.() ?? Infinity;
+  if (ledger.quota >= quota) {
+    if (!(now < ledger.awaitStockUntil)) supplyCombatPickaxe(bot, ledger, space, now);
+    return;
+  }
   const items = bot.inventory.items();
   const count = predicate => items.reduce((n, it) => n + (predicate(it) ? it.count ?? 1 : 0), 0);
   const stock = count(it => combatPotion(it) === 'strong_strength');
-  const missing = quota - Math.max(ledger.quota ?? 0, stock + (ledger.strongDrunk ?? 0));
-  let space = bot.inventory.emptySlotCount?.() ?? Infinity;
-  const apple = boss && !ledger.apple && !count(it => it.name === 'enchanted_golden_apple');
+  const upgrading = boss && (recent?.quota === 1 || ledger.quota === 1);
+  const covered = Math.max(stock, recent?.quota ?? 0, ledger.quota ?? 0);
+  const missing = !upgrading && activeEffect(bot, 'Strength', 4) ? 0 : Math.max(0, quota - covered);
+  const apple = boss && !recent?.apple && !ledger.apple && !count(it => it.name === 'enchanted_golden_apple');
   ledger.quota = quota;
+  ledger.checkedAt = now;
   const bottles = Math.min(missing, Math.max(0, space - (apple && space > 1 ? 1 : 0)));
+  if (bottles || (apple && space > 0) || (!recent && stock >= quota)) {
+    recentSupply.set(bot, { at: now, quota: Math.max(covered, stock + bottles, upgrading ? covered + bottles : 0),
+      apple: boss && (!apple || space > bottles) });
+  }
   if (bottles > 0) {
-    ledger.awaitStockUntil = Date.now() + 240;
+    ledger.awaitStockUntil = now + 300;
     bot.chat(`/minecraft:give ${bot.username} minecraft:potion[minecraft:potion_contents={potion:"minecraft:strong_strength"}] ${bottles}`);
     space -= bottles;
   }
-  if (apple && space > 0) bot.chat(`/minecraft:give ${bot.username} minecraft:enchanted_golden_apple 1`);
+  if (apple && space > 0) {
+    bot.chat(`/minecraft:give ${bot.username} minecraft:enchanted_golden_apple 1`);
+    space--;
+  }
+  supplyCombatPickaxe(bot, ledger, space, now);
 }
 
 export function getIronUpgradeThreshold() {

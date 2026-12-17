@@ -1,7 +1,9 @@
 import { setTimeout as delay } from 'node:timers/promises';
 import { Vec3 } from 'vec3';
 import { extractMillItemTag } from './millenaireItemTag.js';
-import { combatPotion, hasBuildTag, isPersonalOpTagged, supplyCombatItems } from './opKitManager.js';
+import minecraftData from 'minecraft-data';
+import { equipBestArmor, scoreMeleeWeapon, selectBestBow, normalizeItemEnchants } from './macros.js';
+import { activeEffect, combatPotion, hasBuildTag, isPersonalOpTagged, supplyCombatItems } from './opKitManager.js';
 import { outsideOwnerFence, requestReunion, placeSurvivalBlock } from './companionSafety.js';
 import { getBotDimension, hasFireResistanceEffect, isInNether, needsLavaEscape } from './netherSurvival.js';
 
@@ -31,55 +33,77 @@ export function tacticalBlock(items, antiBlast = false) {
   return best;
 }
 
-const FOOD = new Set(['cooked_beef', 'cooked_porkchop', 'bread', 'baked_potato', 'cooked_chicken',
-  'cooked_mutton', 'cooked_cod', 'cooked_salmon', 'cooked_rabbit', 'pumpkin_pie', 'golden_carrot', 'apple', 'carrot']);
-const MELEE_RANK = [
-  'netherite_sword', 'diamond_sword', 'iron_sword', 'stone_sword', 'golden_sword', 'wooden_sword',
-  'trident', 'netherite_axe', 'diamond_axe', 'iron_axe', 'stone_axe', 'golden_axe', 'wooden_axe',
-];
-function selectCombatSword(bot, inventory) {
-  const norman = inventory.find(it => gear(it) === 'norman_sword');
-  if (norman) return norman;
-  const pickBest = (list) => {
-    let best = null;
-    let bestRank = Infinity;
-    for (const it of list) {
-      if (!it?.name) continue;
-      const idx = MELEE_RANK.indexOf(it.name);
-      const rank = idx >= 0 ? idx : (it.name.endsWith('_sword') ? 100 : it.name.endsWith('_axe') ? 200 : -1);
-      if (rank >= 0 && rank < bestRank) {
-        best = it;
-        bestRank = rank;
-      }
-    }
-    return best;
-  };
-  return pickBest(inventory) || pickBest(bot.inventory.items());
+const riskyFood = new Set(['rotten_flesh', 'spider_eye', 'poisonous_potato', 'pufferfish',
+  'chicken', 'suspicious_stew', 'chorus_fruit']);
+const component = (item, key) => {
+  const c = item.componentMap?.get?.(key) ?? item.components?.find?.(c => c.type === key);
+  return c?.data ?? c;
+};
+
+export function combatFood(bot, items = stock(bot)) {
+  if (!(bot.food < 20)) return;
+  const foods = bot.registry?.foodsByName ?? bot.mcData?.foodsByName ?? minecraftData(bot.version ?? '1.21.11').foodsByName;
+  let best, score = -Infinity;
+  for (const item of items) {
+    if (item.name.endsWith('golden_apple') || item.name === 'cake' || item.name.endsWith('_bucket')) continue;
+    const food = component(item, 'food') ?? foods?.[item.name] ?? bot.mcData?.foodsByName?.[item.name];
+    if (!food && !extractMillItemTag(item, ['geminicat:mill_food'])) continue;
+    const risky = riskyFood.has(item.name);
+    if (risky && bot.food > 3) continue;
+    const points = Number(food?.foodPoints ?? food?.nutrition ?? 1);
+    // Some minecraft-data tables multiply absolute saturation by 2*foodPoints
+    // a second time. Item components already contain the absolute amount.
+    const scale = foods?.cooked_beef?.saturation > 20 && food === foods[item.name] ? 2 * points : 1;
+    const value = Number(food?.saturation ?? 0) / (scale || 1) + points - (risky ? 100 : 0);
+    if (value > score) { best = item; score = value; }
+  }
+  return best;
 }
-const RANGED = new Set(['skeleton', 'bogged', 'stray', 'pillager', 'blaze', 'ghast', 'wither', 'ender_dragon']);
+
+function selectCombatSword(bot) {
+  let best, score = -Infinity;
+  for (const item of bot.inventory.items()) {
+    if (hasBuildTag(item)) continue;
+    const value = scoreMeleeWeapon(item, bot.registry);
+    if (value > score || (value === score && item === bot.heldItem && best)) {
+      best = item;
+      score = value;
+    }
+  }
+  return best;
+}
+
+function loadedCrossbow(item) {
+  const payload = item && component(item, 'charged_projectiles');
+  return item?.name === 'crossbow' && (payload?.projectiles ?? payload?.items ?? payload)?.length > 0;
+}
+
+const RANGED = new Set(['skeleton', 'bogged', 'stray', 'parched', 'pillager', 'evoker', 'illusioner', 'breeze', 'blaze', 'ghast', 'wither', 'ender_dragon']);
 const AIR_RANGE = new Map([['ghast', 128], ['blaze', 64], ['wither', 64], ['ender_dragon', 128], ['end_crystal', 128]]);
 export const combatRange = (name, range) => Math.max(range, AIR_RANGE.get(name) ?? 0);
 const isRanged = entity => RANGED.has(entity.name) || (entity.name === 'piglin' &&
   Boolean(entity.metadata?.[18] || ['crossbow', 'bow'].includes(entity.heldItem?.name ?? entity.equipment?.[0]?.name)));
-const isBoss = e => e.name === 'wither' || e.name === 'ender_dragon';
+const isBoss = e => e.name === 'warden' || e.name === 'wither' || e.name === 'ender_dragon';
 const alive = e => e.isValid !== false && (e.name === 'end_crystal' || e.metadata?.[9] !== 0);
 const UP = new Vec3(0, 1, 0);
 const perBot = new WeakMap();
+export const combatDigLocked = bot => Boolean(perBot.get(bot)?.digging);
 export const inTacticalCombat = bot => Boolean(perBot.get(bot)?.active);
 const gear = item => extractMillItemTag(item, ['geminicat:mill_gear'])?.id ?? item?.name;
 const ordinary = item => item && !isPersonalOpTagged(item) && !hasBuildTag(item);
 const stock = bot => bot.inventory.items().filter(ordinary);
 
 export async function equipNormanArmor(bot, signal, combat = false) {
-  const pieces = [['helmet', 'head'], ['chestplate', 'torso'], ['leggings', 'legs'], ['boots', 'feet']];
-  for (const [i, [part, dest]] of pieces.entries()) {
-    signal?.throwIfAborted();
-    const wanted = 'norman_' + part;
-    const worn = bot.inventory.slots?.[5 + i];
-    if (gear(worn) === wanted || (isInNether(bot) && worn?.name === 'golden_' + part)) continue;
-    const item = stock(bot).find(it => gear(it) === wanted);
-    if (item) await bot.equip(item, dest);
-  }
+  return equipBestArmor(bot, { signal, preserveElytra: !combat });
+}
+
+const PURSUIT_RANGE = 56;
+
+export function pursuitRange(bot, range) {
+  const state = perBot.get(bot);
+  const pursuing = state?.active && state.sniping ||
+    (Date.now() < state?.pursueUntil && state.dimension === getBotDimension(bot));
+  return pursuing ? Math.max(range, PURSUIT_RANGE) : range;
 }
 
 function rayBlock(bot, from, to) {
@@ -108,10 +132,10 @@ export function bossPhase(entity) {
     return (meta[9] ?? entity.health) <= 150 ? 'armored' : 'flying';
   }
   if (entity.name !== 'ender_dragon') return;
-  if ([5, 6, 7].includes(meta[16])) return 'perched';
+  if ([3, 4, 5, 6, 7].includes(meta[16])) return 'perched';
   if (meta[16] === 8) return 'diving';
   const { x, y, z } = entity.position;
-  return Math.hypot(x, z) <= 8 && y <= 70 ? 'perched' : 'flying';
+  return Math.hypot(x, z) <= 8 && y <= 68 ? 'perched' : 'flying';
 }
 
 // The metadata indices are from minecraft-data 1.21.11. Never treat -1 (deflating) as truthy.
@@ -119,11 +143,16 @@ export function rankThreats(bot, isHostile, range, owner, previous = new Map()) 
   const pos = bot.entity.position;
   const eye = pos.offset(0, bot.entity.eyeHeight ?? 1.62, 0);
   const threats = [];
+  const state = perBot.get(bot);
+  const search = pursuitRange(bot, range);
+  const netherRaid = isInNether(bot) && Object.values(bot.entities).some(e =>
+    e?.name === 'ghast' && alive(e) && e.position?.distanceTo(pos) <= 128);
+  const surface = b => /_(?:log|wood|leaves)$|^(?:grass_block|dirt|coarse_dirt|rooted_dirt|podzol|mud|sand|gravel)$/.test(b?.name);
   for (const entity of Object.values(bot.entities)) {
     if (!entity?.position || entity === bot.entity || !isHostile(entity) || !alive(entity)) continue;
     const d = entity.position.distanceTo(pos);
     const ownerDist = owner ? entity.position.distanceTo(owner) : Infinity;
-    const limit = combatRange(entity.name, range);
+    const limit = combatRange(entity.name, netherRaid ? Math.max(36, search) : search);
     if (d > limit && (ownerDist > 8 || d > limit + 6)) continue;
     const spider = entity.name === 'spider' || entity.name === 'cave_spider';
     const brute = entity.name === 'piglin_brute';
@@ -140,7 +169,7 @@ export function rankThreats(bot, isHostile, range, owner, previous = new Map()) 
       ? entity.position.offset(0, (entity.height || 1.6) - 0.06, 0) : null;
     const front = rayBlock(bot, eye, strike ?? aimAt(entity));
     let blocked = Boolean(front);
-    const leaf = d <= 12 && front?.position && naturalLeaf(bot, front) &&
+    const leaf = (d <= 12 || search > range) && front?.position && naturalLeaf(bot, front) &&
       eye.distanceTo(front.intersect ?? front.position.offset(0.5, 0.5, 0.5)) <= 4.5 ? front : null;
     // 低顶修脚掩体（胸口 y+1 横梁遮住上身，但脚底 y 留 1 格缝隙）：若近距离脚部可视则允许直接修脚攻击
     if (blocked && d <= 4.2 && !isBoss(entity) && entity.name !== 'end_crystal' &&
@@ -152,27 +181,49 @@ export function rankThreats(bot, isHostile, range, owner, previous = new Map()) 
     }
     // Retain nearby targets behind a single screen. A reverse ray that
     // hits a different block is usually a separate room or cave.
-    if (blocked && !leaf && !(danger && swelling) && entity.name !== 'end_crystal' && !isBoss(entity)) {
-      if (d > 14 || Math.abs(pos.y - entity.position.y) > 4) continue;
-      const to = aimAt(entity);
-      const delta = to.minus(eye);
-      const back = bot.world.raycast(to, delta.normalize().scaled(-1), delta.norm());
-      if (front?.position && back?.position && front.position.distanceTo(back.position) > 1) continue;
+    const trackedGhast = netherRaid && entity.name === 'ghast' && state?.active && state.ledger?.targets.has(entity);
+    if (blocked && !trackedGhast && !leaf && !(danger && swelling) && entity.name !== 'end_crystal' && !isBoss(entity)) {
+      const pursuing = search >= PURSUIT_RANGE && d <= PURSUIT_RANGE;
+      const dy = Math.abs(pos.y - entity.position.y);
+      if (!pursuing && (d > 14 || dy > 4)) continue;
+      const back = rayBlock(bot, aimAt(entity), eye);
+      const span = front.position && back?.position ? front.position.distanceTo(back.position) : 0;
+      const highView = state?.active && state.sniping;
+      const nearSurface = surface(front) && (!back || surface(back));
+      // A low ridge or several tree trunks can screen either end of a ray.
+      // Keep the target blocked until a later scan actually has a clear shot.
+      const thin = span <= 2.5 && (dy <= 12 || highView || state?.ledger?.targets.has(entity));
+      if (pursuing ? !(nearSurface || thin || ownBlock(bot, front)) : span > 1) continue;
     }
-    const urgent = danger || brute ? 1000 : (entity.name === 'ghast' && d < 25) ? 920 :
+    const urgent = entity.name === 'vex' && d < 4 ? 1400 : entity.name === 'evoker' ? 1200 :
+      danger || brute ? 1000 : (entity.name === 'ghast' && d < 25) ? 920 :
       spider && d < 4.5 ? 850 : d < 3.1 ? 800 :
       creeper && (swelling || ownerDist < 4) ? 750 : d < 5 ? 650 :
       creeper ? 560 : ranged ? 520 : spider ? 450 : 300;
-    const score = urgent + (swelling ? 25 : 0) + (ownerDist < 3 ? 20 : 0) - d;
-    threats.push({ entity, d, brute, reachable: !blocked && meleeReach(bot, entity),
+    const score = (blocked ? 0 : urgent) + (swelling ? 25 : 0) + (ownerDist < 3 ? 20 : 0) - d;
+    threats.push({ entity, d, horizontal: horizontal(pos, entity.position), dy: pos.y - entity.position.y, brute, reachable: !blocked && meleeReach(bot, entity),
       belowPerch: pos.y - entity.position.y >= (brute ? 3 : 2),
       danger, swelling, creeper, spider, ranged, score, blocked, leaf, strike });
   }
   return threats.sort((a, b) => b.score - a.score);
 }
 
+const isSkeletonArcher = t => ['skeleton', 'stray', 'bogged', 'parched'].includes(t.entity.name);
+
+function heavyAirRaid(threats, nether) {
+  const ghasts = threats.filter(t => t.entity.name === 'ghast');
+  if (!ghasts.length) return false;
+  if (nether) return ghasts.length >= 2 || threats.length >= 5;
+  return ghasts.filter(t => t.d <= 45).length >= 2 || threats.filter(t => t.d <= 36).length >= 5;
+}
+
+function unsafeToStack(threats, health) {
+  return health <= 11 || threats.filter(t => !t.ranged && !t.creeper && !t.blocked &&
+    !t.belowPerch && t.d <= 3.2).length >= 2;
+}
+
 export function decideTactics(threats, { health, canBuild, canShoot, canEat, elevated, canRecover,
-  pillarHeight = 5, hazard, withered, canShield, retreatMs = 0, countered = false, kiting = false }) {
+  pillarHeight = 5, nether = false, hazard, withered, canShield, retreatMs = 0, countered = false, kiting = false }) {
   if (hazard && hazard.action !== 'dodge') return { action: hazard.action, target: hazard };
   const first = threats[0];
   if (!first) return { action: 'clear' };
@@ -191,7 +242,8 @@ export function decideTactics(threats, { health, canBuild, canShoot, canEat, ele
   const close = ground.filter(t => !t.creeper && !t.blocked && t.d <= 4.2)
     .sort((a, b) => Number(b.reachable) - Number(a.reachable) || a.d - b.d)[0];
   const lowCeiling = !elevated && pillarHeight < 3;
-  const emergencyMeal = canEat && (health <= (wither ? 14 : 13) || (withered && health <= 16));
+  const exposed = unsafeToStack(threats, health);
+  const emergencyMeal = canEat && (health <= (airRaid && elevated ? 15 : wither ? 14 : 13) || (withered && health <= 16));
   if (emergencyMeal && !threats.some(t => t.creeper && t.d <= 3.5) &&
       (wither || !lowCeiling || !close?.reachable || countered)) return { action: 'eat', target: wither ?? first };
   if (explosive) {
@@ -200,6 +252,30 @@ export function decideTactics(threats, { health, canBuild, canShoot, canEat, ele
       (crisis || explosive.swelling || threats.filter(t => t.danger).length >= 2);
     return { action: shield ? 'blast_cover' : 'sprint', target: explosive };
   }
+  if (exposed) canBuild = false;
+  if (dragon && bossPhase(dragon.entity) === 'perched') return { action: 'melee', target: dragon };
+  if (exposed && close?.reachable) return { action: 'melee', target: close };
+  const vex = threats.find(t => t.entity.name === 'vex' && t.reachable);
+  if (vex) return { action: 'melee', target: vex };
+  const warden = threats.find(t => t.entity.name === 'warden');
+  const evoker = threats.find(t => t.entity.name === 'evoker' && !t.blocked);
+  if (warden) {
+    if (!elevated && warden.dy <= 20 && canShoot && canBuild && pillarHeight >= 21 && warden.horizontal > 3) return { action: 'pillar', target: warden };
+    if (!elevated && warden.dy <= 20 && warden.horizontal < (kiting ? 22 : 18) && canShoot) {
+      return { action: 'kite', target: warden };
+    }
+    if (canEat && elevated && health < 16) return { action: 'eat' };
+    const shot = evoker ?? archers.find(t => !t.blocked) ??
+      threats.find(t => !t.blocked && t !== warden) ?? warden;
+    if (shot.reachable && shot !== warden) return { action: 'melee', target: shot };
+    if (!canShoot) return { action: elevated ? 'descend' : 'melee', target: shot };
+    if (shot.blocked) return { action: elevated ? 'peek' : 'flank', target: shot };
+    return { action: 'bow', target: shot };
+  }
+  if (nether && !wither && !dragon && !lowCeiling && !elevated && canBuild && heavyAirRaid(threats, true)) {
+    return { action: 'pillar', target: rush[0] ?? first };
+  }
+  if (evoker && !close?.reachable) return { action: canShoot ? 'bow' : 'melee', target: evoker };
   if (elevated && !wither && !dragon) {
     const climber = threats.find(t => t.spider && t.d < 3.5 && !t.blocked && t.reachable);
     if (climber) return { action: 'melee', target: climber };
@@ -213,16 +289,23 @@ export function decideTactics(threats, { health, canBuild, canShoot, canEat, ele
       if (ghast) return { action: 'approach', target: ghast };
     }
   }
+  const heavyRaid = heavyAirRaid(threats, nether);
+  const advancing = rush.filter(t => t.d < 28);
   if (airRaid && !wither && !dragon && !lowCeiling && !elevated && canBuild &&
-      (rush.length >= 3 || rush.some(t => t.entity.name === 'zombified_piglin'))) {
-    return { action: 'pillar', target: rush[0] };
+      (heavyRaid || advancing.length >= 3 || advancing.some(t => t.entity.name === 'zombified_piglin'))) {
+    return { action: 'pillar', target: advancing[0] ?? first };
   }
-  if (dragon && bossPhase(dragon.entity) === 'perched') return { action: 'melee', target: dragon };
   if (close && close.entity.name === 'enderman' && close.reachable) return { action: 'melee', target: close };
   if (hazard && !elevated && !close?.reachable) return { action: hazard.action, target: hazard };
   if (dragon && bossPhase(dragon.entity) === 'diving' && dragon.d < 14) return { action: 'dodge', target: dragon };
-  const crystal = threats.filter(t => t.entity.name === 'end_crystal' && !t.deferred)
-    .sort((a, b) => Number(!!a.caged) - Number(!!b.caged) || Number(!!a.blocked) - Number(!!b.blocked) || a.d - b.d)[0];
+  const crystals = threats.filter(t => t.entity.name === 'end_crystal');
+  if (dragon && crystals.length <= 2 && radiusFromAltar(dragon.entity.position) <= 12 &&
+      dragon.entity.position.y <= 76 && (dragon.entity.velocity?.y < -0.05 || dragon.entity.metadata?.[16] === 3)) {
+    return { action: 'melee', target: dragon };
+  }
+  const priority = t => t.caged ? 1 : (t.blocked || t.d > 84) ? 2 : 0;
+  const crystal = crystals.filter(t => !t.deferred)
+    .sort((a, b) => priority(a) - priority(b) || a.d - b.d)[0];
   if (wither || dragon || crystal) {
     const target = wither ?? crystal ?? dragon;
     const phase = bossPhase(target.entity);
@@ -300,6 +383,21 @@ export function decideTactics(threats, { health, canBuild, canShoot, canEat, ele
   return melee ? { action: 'melee', target: melee } : { action: 'sprint', target: first };
 }
 
+// Fractional surfaces (soul sand, mud, paths) occupy the floored cell.
+// Keep the real position for physics and use the free cell for block work.
+function feetCell(bot) {
+  const pos = bot.entity.position;
+  const cell = pos.floored();
+  const fraction = pos.y - cell.y;
+  if (!fraction) return cell;
+  const block = bot.blockAt(cell);
+  if (block?.boundingBox !== 'block') return cell;
+  if (fraction >= 0.75) return cell.plus(UP);
+  // Lower slabs and snow layers can also be the supporting block.
+  return bot.entity.onGround && block.shapes?.some(shape => Math.abs(shape[4] - fraction) < 0.001)
+    ? cell.plus(UP) : cell;
+}
+
 export function walkable(bot, p) {
   const floor = bot.blockAt(p.offset(0, -1, 0));
   if (floor?.boundingBox !== 'block' || /magma|fire|lava|cactus|powder_snow|wither_rose/.test(floor.name)) return false;
@@ -312,9 +410,21 @@ function inBreath(p, cloud, margin = 1) {
     Math.hypot(delta.x, delta.z) < (cloud.metadata?.[8] || 3) + margin);
 }
 
-export function combatLanding(bot, p) {
-  return walkable(bot, p) && !Object.values(bot.entities).some(e =>
-    e.name === 'area_effect_cloud' && e.position && inBreath(p, e));
+// A destination must be clear. An intermediate path node may still be in
+// breath if each step increases clearance from the nearest cloud.
+export function combatLanding(bot, p, from) {
+  if (!walkable(bot, p)) return false;
+  const clouds = Object.values(bot.entities).filter(e =>
+    e.name === 'area_effect_cloud' && e.position && e.isValid !== false);
+  if (!clouds.length) return true;
+  const next = from ? p.offset(0.5, 0, 0.5) : p;
+  if (!clouds.some(e => inBreath(next, e))) return true;
+  if (!from || p.y - from.y > 1 || from.y - p.y > 2) return false;
+  const pos = bot.entity.position;
+  const start = feetCell(bot).equals(from) ? pos : from.offset(0.5, 0, 0.5);
+  const clearance = point => Math.min(...clouds.map(e => horizontal(point, e.position)));
+  return clouds.some(e => inBreath(pos, e) && inBreath(start, e)) &&
+    clearance(next) > clearance(start) + 0.2;
 }
 
 export function combatHazard(bot, state = perBot.get(bot)) {
@@ -323,11 +433,12 @@ export function combatHazard(bot, state = perBot.get(bot)) {
   for (const e of Object.values(bot.entities)) {
     if (!e?.position || e.isValid === false) continue;
     const d = e.position.distanceTo(pos);
-    if (e.name === 'area_effect_cloud' && (inBreath(pos, e, 1.5) || (state?.escapingCloud && d < 6.5))) {
+    if (e.name === 'area_effect_cloud' && !(bot.entity.onGround && pos.y >= e.position.y + 1) &&
+        (inBreath(pos, e, 1.5) || (state?.escapingCloud && d < 6.5))) {
       if (!cloud || d < cloud.d) cloud = { action: 'sprint', entity: e, d, danger: true };
       continue;
     }
-    if (!['fireball', 'small_fireball', 'wither_skull', 'dragon_fireball'].includes(e.name) || d > 10) continue;
+    if (!['fireball', 'large_fireball', 'small_fireball', 'wither_skull', 'dragon_fireball'].includes(e.name) || d > 10) continue;
     const offset = pos.offset(0, 1, 0).minus(e.position);
     const v = e.velocity;
     if (v && Math.hypot(v.x, v.y, v.z) > 0.001) {
@@ -335,11 +446,14 @@ export function combatHazard(bot, state = perBot.get(bot)) {
       const along = dir.dot(offset);
       if (along <= 0 || offset.minus(dir.scaled(along)).norm() > 2.4) continue;
     } else if (d > 4) continue;
-    const parry = e.name === 'fireball' && d <= 8 && v && Math.hypot(v.x, v.y, v.z) > 0.001;
-    if (!closest || d < closest.d) closest = { action: parry ? 'parry' : 'dodge', entity: e, d };
+    const parry = (e.name === 'fireball' || e.name === 'large_fireball') && d <= 8 && v && Math.hypot(v.x, v.y, v.z) > 0.001;
+    if (!closest || (parry && closest.action !== 'parry') ||
+        (Boolean(parry) === (closest.action === 'parry') && d < closest.d)) {
+      closest = { action: parry ? 'parry' : 'dodge', entity: e, d };
+    }
   }
   if (state) state.escapingCloud = Boolean(cloud);
-  return closest?.action === 'parry' ? closest : cloud ?? closest;
+  return cloud ?? closest;
 }
 
 function safeAir(block) {
@@ -350,10 +464,22 @@ function walkableSpace(bot, p) {
   return safeAir(bot.blockAt(p)) && safeAir(bot.blockAt(p.plus(UP)));
 }
 
-// Check the entire fall column. Never look through lava, fire or an
-// obstruction for a seemingly safe floor farther down.
-function safeStepDown(bot, p) {
-  for (let drop = 0; drop <= 3; drop++) {
+// Leave room for lateral drift and one more tick of forward momentum.
+// A wall beside the lane is fine, an unknown floor or a hot block is not.
+function safeMargin(bot, p, dir) {
+  for (const side of CARDINAL) {
+    if (side.dot(dir) < -0.01) continue;
+    const q = p.plus(side);
+    const block = bot.blockAt(q);
+    if (block?.boundingBox === 'block' && !/lava|fire|magma|cactus|powder_snow/.test(block.name)) continue;
+    if (!safeStepDown(bot, q)) return false;
+  }
+  return true;
+}
+
+// Check the entire fall column, including the landing surface.
+function safeStepDown(bot, p, maxDrop = 3) {
+  for (let drop = 0; drop <= maxDrop; drop++) {
     const floor = bot.blockAt(p.minus(UP));
     if (floor?.boundingBox === 'block') return walkable(bot, p);
     if (!safeAir(floor) || !walkableSpace(bot, p)) return false;
@@ -366,11 +492,14 @@ export function safeCombatLane(bot, direction) {
   const dir = new Vec3(direction.x, 0, direction.z).normalize();
   if (!dir.norm()) return false;
   const side = new Vec3(-dir.z, 0, dir.x).scaled(0.29);
+  const height = feetCell(bot).y;
   const clouds = Object.values(bot.entities ?? {}).filter(e => e.name === 'area_effect_cloud' && e.position);
   for (let step = 1; step <= 6; step++) {
     const p = bot.entity.position.plus(dir.scaled(step / 2));
     if (clouds.some(e => inBreath(p, e) && p.distanceTo(e.position) <= bot.entity.position.distanceTo(e.position))) return false;
-    if (![p, p.plus(side), p.minus(side)].every(q => safeStepDown(bot, q.floored()))) return false;
+    const cell = new Vec3(p.x, height, p.z);
+    if (![cell, cell.plus(side), cell.minus(side)].every(q => safeStepDown(bot, q.floored()))) return false;
+    if (step >= 2 && !safeMargin(bot, cell.floored(), dir)) return false;
   }
   return true;
 }
@@ -378,68 +507,94 @@ export function safeCombatLane(bot, direction) {
 const radiusFromAltar = p => Math.hypot(p.x, p.z);
 const onMainIsland = bot => getBotDimension(bot) === 'the_end' && radiusFromAltar(bot.entity.position) <= 128;
 
-// When overlapping clouds block every normal lane, relax only the cloud
-// exclusion. Require solid ground under the whole route, including its edges.
-function cloudEscape(bot, clouds) {
+// Check both shoulders at half-block intervals. Keep the takeoff height
+// fixed so a sequence of ledges cannot disguise a cliff or a two-high wall.
+function escapeStride(bot, dir, clouds, fleeingBreath) {
   const pos = bot.entity.position;
-  let best, clearance = -Infinity;
+  const feet = feetCell(bot);
+  const headroom = free(bot, feet.offset(0, 2, 0));
+  const side = new Vec3(-dir.z, 0, dir.x).scaled(0.29);
+  let jump = false, best;
+  for (let step = 1; step <= 6; step++) {
+    const p = pos.plus(dir.scaled(step / 2));
+    const cell = new Vec3(Math.floor(p.x), feet.y, Math.floor(p.z));
+    if (!fleeingBreath && clouds.some(e => inBreath(p, e) && p.distanceTo(e.position) <= pos.distanceTo(e.position))) break;
+    const valid = [p, p.plus(side), p.minus(side)].every(q => {
+      const at = new Vec3(Math.floor(q.x), feet.y, Math.floor(q.z));
+      if (safeStepDown(bot, at, 2)) return !jump || free(bot, at.offset(0, 2, 0));
+      if (!headroom || !walkable(bot, at.plus(UP))) return false;
+      if (step <= 3) jump = true;
+      return true;
+    });
+    if (!valid || (step >= 2 && !fleeingBreath && !safeMargin(bot, cell, dir))) break;
+    if (step % 2 === 0) best = { point: jump ? p.plus(UP) : p, step };
+  }
+  return best;
+}
+
+// Prefer long supported lanes through gaps in the crowd. A short stride is
+// still useful in breath or between trees when no full lane is available.
+export function escapeLane(bot, threats) {
+  const pos = bot.entity.position;
+  const breath = threats[0]?.entity.name === 'area_effect_cloud';
+  const clouds = Object.values(bot.entities).filter(e =>
+    e.name === 'area_effect_cloud' && e.position && e.isValid !== false);
+  if (breath && !clouds.length) clouds.push(threats[0].entity);
+  const archers = threats.filter(t => t.ranged);
+  const blockers = threats.filter(t => !t.ranged && !t.blocked && t.d <= 2.6 && t.entity.name !== 'area_effect_cloud')
+    .map(t => t.entity.position.minus(pos));
+  let best = null, bestScore = -Infinity;
   for (let i = 0; i < 16; i++) {
     const angle = i * Math.PI / 8;
     const dir = new Vec3(Math.cos(angle), 0, Math.sin(angle));
-    const side = new Vec3(-dir.z, 0, dir.x).scaled(0.29);
-    for (let step = 1; step <= 4; step++) {
-      const p = pos.plus(dir.scaled(step / 2));
-      if (![p, p.plus(side), p.minus(side)].every(q => walkable(bot, q.floored()))) break;
-      if (step % 2) continue;
-      const distance = Math.min(...clouds.map(c => p.distanceTo(c.position)));
-      if (distance > clearance) {
-        clearance = distance;
-        best = p;
-      }
-    }
-  }
-  return best;
-}
-
-// Evaluate a short, supported escape lane. Prefer a corner that actually cuts
-// skeleton sightlines and maximize the minimum distance from both creepers.
-export function escapeLane(bot, threats) {
-  const pos = bot.entity.position;
-  const archers = threats.filter(t => t.ranged);
-  let best = null, bestScore = -Infinity;
-  for (let i = 0; i < 12; i++) {
-    const angle = i * Math.PI / 6;
-    const dir = new Vec3(Math.cos(angle), 0, Math.sin(angle));
-    if (threats.some(t => (t.brute || t.danger) && t.d < 5 &&
+    if (!breath && threats.some(t => (t.brute || t.danger) && t.d < 5 &&
         dir.dot(t.entity.position.minus(pos)) > 0.01)) continue;
-    if (!safeCombatLane(bot, dir)) continue;
-    const p = pos.plus(dir.scaled(3));
-    const clearance = Math.min(...threats.map(t => p.distanceTo(t.entity.position) - (t.creeper || t.brute ? 4 : 0)));
+    if (breath && clouds.length === 1 && dir.dot(pos.minus(clouds[0].position)) < 0) continue;
+    const stride = escapeStride(bot, dir, clouds, breath);
+    if (!stride || (!breath && stride.step < 6 && (isInNether(bot) || !blockers.length))) continue;
+    const { point: p, step } = stride;
+    const clearance = breath ? Math.min(...clouds.map(c => horizontal(p, c.position))) :
+      Math.min(...threats.map(t => p.distanceTo(t.entity.position) - (t.creeper || t.brute ? 4 : 0)));
     const cover = archers.filter(t => !clearRay(bot, p.offset(0, 1.6, 0), aimAt(t.entity))).length;
-    const inward = onMainIsland(bot) && radiusFromAltar(p) > 38 ? (radiusFromAltar(p) - 38) * 4 : 0;
-    const score = clearance + cover * 2 - inward;
+    const inward = !breath && onMainIsland(bot) && radiusFromAltar(p) > 38 ? (radiusFromAltar(p) - 38) * 4 : 0;
+    const blocked = blockers.filter(v => dir.dot(v) > 0 && Math.abs(dir.x * v.z - dir.z * v.x) < 0.8).length;
+    const score = clearance + step * 0.2 + cover * 2 - inward - blocked * 3;
     if (score > bestScore) { best = p; bestScore = score; }
   }
-  if (!best) {
-    const clouds = Object.values(bot.entities).filter(e =>
-      e.name === 'area_effect_cloud' && e.position && e.isValid !== false);
-    if (clouds.some(e => inBreath(pos, e, 2) || pos.distanceTo(e.position) <= 6.5)) {
-      return cloudEscape(bot, clouds) ?? null;
-    }
+  if (!best && !breath) {
+    const cloud = clouds.find(e => inBreath(pos, e, 2) || pos.distanceTo(e.position) <= 6.5);
+    if (cloud) return escapeLane(bot, [{ entity: cloud }]);
   }
   return best;
 }
 
-async function sprintAway(bot, threats, signal) {
-  bot.clearControlStates();
+const JUMP_HOLD_MS = 540;
+
+async function sprintAway(bot, threats, signal, surround = false) {
   const cloud = threats[0]?.entity.name === 'area_effect_cloud';
-  const lane = escapeLane(bot, cloud ? [threats[0]] : threats);
-  if (!lane && cloud) return moveOutOfHazard(bot, threats[0], signal);
-  if (!lane) return false;
-  await bot.lookAt(lane.offset(0, 1.6, 0), true);
+  const state = perBot.get(bot);
+  const last = state.escapeStep;
+  const pos = bot.entity.position;
+  if (!surround && last?.cloud === cloud && Date.now() < last.until) return true;
+  const lane = escapeLane(bot, threats);
+  if (!lane) {
+    if (!bot.entity.onGround && last) return true;
+    state.escapeStep = null;
+    bot.setControlState('forward', false);
+    bot.setControlState('sprint', false);
+    bot.setControlState('jump', false);
+    return false;
+  }
+  const stuck = last?.cloud === cloud && horizontal(pos, last.pos) < 0.12;
+  const jump = bot.entity.onGround && (lane.y > pos.y || ((surround || stuck) && free(bot, feetCell(bot).offset(0, 2, 0))));
+  await bot.lookAt(new Vec3(lane.x, pos.y + 1.6, lane.z), true);
   signal.throwIfAborted();
+  for (const key of ['sneak', 'back', 'left', 'right']) bot.setControlState(key, false);
   bot.setControlState('forward', true);
   bot.setControlState('sprint', true);
+  bot.setControlState('jump', Boolean(jump));
+  state.escapeStep = { cloud, jump, surround, pos: pos.clone(), direction: lane.minus(pos),
+    until: Date.now() + (surround ? 950 : jump ? JUMP_HOLD_MS : 180) };
   return true;
 }
 
@@ -462,15 +617,22 @@ async function moveOutOfHazard(bot, threat, signal, diagonal = false) {
     for (const offset of offsets) {
       const yaw = angle + sign * offset * Math.PI / 6;
       const dir = new Vec3(Math.cos(yaw), 0, Math.sin(yaw));
-      const cell = pos.plus(dir.scaled(length)).floored();
-      const jump = length === 1 && walkable(bot, cell.plus(UP)) && free(bot, pos.floored().offset(0, 2, 0));
+      const feet = feetCell(bot);
+      const cell = new Vec3(pos.x, feet.y, pos.z).plus(dir.scaled(length)).floored();
+      if (threat.entity.name === 'area_effect_cloud' &&
+          horizontal(cell.offset(0.5, 0, 0.5), threat.entity.position) <= horizontal(pos, threat.entity.position) + 0.2) continue;
+      const jump = length === 1 && walkable(bot, cell.plus(UP)) && free(bot, feet.offset(0, 2, 0));
       if (length === 3 ? !safeCombatLane(bot, dir) : !jump && !safeStepDown(bot, cell)) continue;
+      if (length === 1 && isInNether(bot) && !safeMargin(bot, cell, dir)) continue;
       bot.clearControlStates();
       await bot.lookAt(pos.plus(dir.scaled(3)).offset(0, 1.62, 0), true);
       signal.throwIfAborted();
       bot.setControlState('forward', true);
       bot.setControlState('sprint', true);
-      if (jump) bot.setControlState('jump', true);
+      if (jump) {
+        bot.setControlState('jump', true);
+        perBot.get(bot).escapeStep = { cloud: threat.entity.name === 'area_effect_cloud', jump, until: Date.now() + JUMP_HOLD_MS };
+      }
       return true;
     }
   }
@@ -532,7 +694,7 @@ async function swimToSafety(bot, signal, state) {
 
 async function hold(bot, item, signal, allowPersonal = false) {
   signal.throwIfAborted();
-  if (!item) return false;
+  if (!item || combatDigLocked(bot)) return false;
   if (!bot.heldItem || bot.heldItem.slot !== item.slot || gear(bot.heldItem) !== gear(item)) await bot.equip(item, 'hand');
   signal.throwIfAborted();
   return gear(bot.heldItem) === gear(item) && (allowPersonal || ordinary(bot.heldItem));
@@ -541,7 +703,7 @@ async function hold(bot, item, signal, allowPersonal = false) {
 const protectedAt = (bot, p) => Boolean(bot._isProtectedBuildingBlock?.(p.x, p.y, p.z));
 
 function ownBlock(bot, block) {
-  if (!block || protectedAt(bot, block.position)) return false;
+  if (!block?.position || protectedAt(bot, block.position)) return false;
   const key = block.position.toString();
   const state = perBot.get(bot);
   return state?.placedByBot.has(key) && state.material.get(key) === block.name;
@@ -570,7 +732,8 @@ async function buildCover(bot, target, height, signal, antiBlast = false) {
   const delta = target.position.minus(pos);
   const horizontal = Math.hypot(delta.x, delta.z);
   if (horizontal < 1) return;
-  const p = pos.plus(new Vec3(delta.x / horizontal, 0, delta.z / horizontal).scaled(1.35)).floored();
+  const p = new Vec3(pos.x, feetCell(bot).y, pos.z)
+    .plus(new Vec3(delta.x / horizontal, 0, delta.z / horizontal).scaled(1.35)).floored();
   const center = p.offset(0.5, 0, 0.5);
   if (Math.abs(center.x - pos.x) < 0.81 && Math.abs(center.z - pos.z) < 0.81) return;
   if (await stackBlock(bot, p, signal) && height === 2 && !needsLavaEscape(bot)) {
@@ -579,7 +742,7 @@ async function buildCover(bot, target, height, signal, antiBlast = false) {
 }
 
 async function buildLintel(bot, target, signal) {
-  const feet = bot.entity.position.floored();
+  const feet = feetCell(bot);
   const d = target.position.minus(bot.entity.position);
   const forward = Math.abs(d.x) > Math.abs(d.z) ? new Vec3(Math.sign(d.x), 0, 0) : new Vec3(0, 0, Math.sign(d.z));
   const side = new Vec3(-forward.z, 0, forward.x);
@@ -597,7 +760,7 @@ async function buildLintel(bot, target, signal) {
 // Two adjacent firing slits. Without a roof leave a low parapet on the
 // open faces and build full-height cover on the other two sides.
 async function buildLowBunker(bot, target, signal, antiBlast = false) {
-  const feet = bot.entity.position.floored();
+  const feet = feetCell(bot);
   const d = target.position.minus(bot.entity.position);
   const dirs = [...CARDINAL].sort((a, b) => b.dot(d) - a.dot(d));
   const equip = () => hold(bot, tacticalBlock(bot.inventory.items(), antiBlast), signal);
@@ -627,7 +790,7 @@ function wallPressure(bot, feet) {
 // Never open an exit while a brute or a crowd can rush around the corner.
 // Place the lintel on the intact wall before mining its middle block.
 async function openCover(bot, enemy, signal) {
-  const feet = bot.entity.position.floored();
+  const feet = feetCell(bot);
   const danger = wallPressure(bot, feet);
   const delta = (danger ?? enemy).position.minus(bot.entity.position);
   const dirs = [...CARDINAL].sort((a, b) => b.dot(delta) - a.dot(delta));
@@ -663,7 +826,7 @@ function naturalLeaf(bot, b) {
     String(b.getProperties?.()?.persistent) !== 'true';
 }
 
-export function pillarHeight(bot, requested, feet = bot.entity.position.floored()) {
+export function pillarHeight(bot, requested, feet = feetCell(bot)) {
   let height = 0;
   while (height < requested) {
     const b = bot.blockAt(feet.offset(0, height + 2, 0));
@@ -675,7 +838,7 @@ export function pillarHeight(bot, requested, feet = bot.entity.position.floored(
 
 // Count standing feet, not the block below them. Scan each column from
 // below to avoid treating a solid roof over a cave as a nearby hillside.
-export function pillarSite(bot, feet = bot.entity.position.floored()) {
+export function pillarSite(bot, feet = feetCell(bot)) {
   let localMaxY = feet.y, cliff = false;
   for (let x = -5; x <= 5; x++) for (let z = -5; z <= 5; z++) {
     const radius = Math.hypot(x, z);
@@ -716,6 +879,7 @@ async function centerPerch(bot, state, signal, aim) {
   const p = nearestPerch(state, feet);
   if (!p) return false;
   const offset = perchOffset(feet, p);
+  if (state.peek && offset <= 0.77) return false;
   state.returning = offset > (state.returning ? 0.16 : 0.32);
   if (!state.returning) return false;
   bot.setControlState('sneak', true);
@@ -737,26 +901,141 @@ async function centerPerch(bot, state, signal, aim) {
 }
 
 function noCloseGhasts(enemies, feet) {
-  const ghasts = enemies.filter(e => e.name === 'ghast');
+  const ghasts = enemies.filter(e => e.name === 'ghast' && e.position.distanceTo(feet) <= 64);
   return !ghasts.length || (ghasts.length === 1 && ghasts[0].position.distanceTo(feet) > 45);
 }
 
 const horizontal = (a, b) => Math.hypot(a.x - b.x, a.z - b.z);
 
-function safeToDescend(bot, state) {
+function safeToDescend(bot, state, relocateRaid = false) {
   const base = state.columnBase.offset(0.5, 0, 0.5);
   const enemies = state.enemies();
-  if (bot.health < 13 || !noCloseGhasts(enemies, bot.entity.position) ||
+  if (bot.health < 13 || (!relocateRaid && !noCloseGhasts(enemies, bot.entity.position)) ||
       enemies.some(e => e.name === 'creeper' && horizontal(e.position, base) <= 3.5)) return false;
   const crowd = enemies.filter(e => !isRanged(e) && e.position.y < bot.entity.position.y &&
     horizontal(e.position, base) <= 12);
   return crowd.length < 10 || bot.entity.position.y - base.y > 3;
 }
 
+function descentDanger(bot, state, stepping = false) {
+  return bot.health < 13 || combatHazard(bot) || state.enemies().some(e =>
+    (!stepping && e.name !== 'end_crystal' && meleeReach(bot, e)) || (e.name === 'creeper' && e.position.distanceTo(bot.entity.position) < 4));
+}
+
+// Prefer a natural ledge. In open air, hang a step two blocks lower from
+// our own scaffold. Require a clear fall column down to a safe floor even
+// before placing a step, and verify the new support before releasing sneak.
+async function stepOffPerch(bot, state, feet, signal, cage = null) {
+  const height = feet.y - (cage?.groundY ?? state.columnBase.y);
+  const low = height <= 3;
+  const bucket = !low && ['overworld', 'the_end'].includes(getBotDimension(bot)) &&
+    bot.inventory.items().find(i => i.name === 'water_bucket');
+  if (cage && !low && !bucket) return false;
+  const block = tacticalBlock(stock(bot), true);
+  const options = [];
+  const depthLimit = low ? Math.min(4, Math.max(3, height + 2)) : height + 2;
+  for (const dir of low ? NEIGHBORS : CARDINAL) {
+    const edge = feet.plus(dir);
+    if (dir.x && dir.z && (!walkableSpace(bot, feet.offset(dir.x, 0, 0)) ||
+        !walkableSpace(bot, feet.offset(0, 0, dir.z)))) continue;
+    const ground = groundBelow(bot, edge, depthLimit);
+    if (!ground || !combatLanding(bot, ground) || !walkableSpace(bot, edge)) continue;
+    const drop = feet.y - ground.y;
+    const clutch = Boolean(bucket && drop >= 4 && !occupied(bot, ground) && !protectedAt(bot, ground));
+    if (cage && drop > 3 && !clutch) continue;
+    if (drop < 1 || (drop > 3 && !block && !clutch)) continue;
+    const depth = drop <= 3 || clutch ? drop : Math.min(2, height - 3);
+    if (depth <= 0) continue;
+    const next = edge.offset(0, -depth, 0);
+    const occupiedStep = occupied(bot, next);
+    if (!low && (occupiedStep || protectedAt(bot, next.minus(UP)))) continue;
+    options.push({ next, dir, depth, clutch, occupiedStep, build: depth < drop });
+  }
+  const step = options.sort((a, b) => Number(b.clutch) - Number(a.clutch) || Number(a.build) - Number(b.build) ||
+    Number(a.occupiedStep) - Number(b.occupiedStep) || (low ? a.depth - b.depth : b.depth - a.depth))[0];
+  if (!step || descentDanger(bot, state, low)) return false;
+  const { next, dir, depth, build, clutch } = step;
+  if (clutch && !await hold(bot, bucket, signal, true)) return false;
+  if (build) {
+    if (!await hold(bot, block, signal)) return false;
+    let anchor = bot.blockAt(feet.minus(UP));
+    for (let i = 0; i < depth; i++) {
+      const p = anchor.position.minus(UP);
+      if (!ownBlock(bot, bot.blockAt(p))) {
+        if (!free(bot, p) || !await placeCombatBlock(bot, anchor, UP.scaled(-1), signal)) return false;
+      }
+      anchor = bot.blockAt(p);
+    }
+    if (!ownBlock(bot, anchor) || !free(bot, next.minus(UP)) ||
+        !await placeCombatBlock(bot, anchor, dir, signal)) return false;
+  }
+  if (!combatLanding(bot, next) || descentDanger(bot, state, low)) return false;
+  await bot.lookAt(next.offset(0.5, depth + 1.62, 0.5), true);
+  signal.throwIfAborted();
+  const until = Date.now() + (clutch ? 2200 : low ? 320 : 1050);
+  let usedWater = false;
+  bot.setControlState('sneak', false);
+  if (low) bot.setControlState('sprint', true);
+  bot.setControlState('forward', true);
+  try {
+    while (Date.now() < until) {
+      const pos = bot.entity.position;
+      if (clutch && !bot.entity.onGround) {
+        // Brake the initial walking momentum before it carries us past the
+        // verified column. Face the landing only when it is in bucket reach.
+        const speed = bot.entity.velocity?.dot?.(dir) ?? 0;
+        const remaining = next.offset(0.5, 0, 0.5).minus(pos).dot(dir);
+        bot.setControlState('back', !usedWater && speed > 0.025 && speed * 5 > remaining);
+        bot.setControlState('forward', false);
+        if (pos.y - next.y <= 3 && !usedWater && combatLanding(bot, next) &&
+            Math.abs(pos.x - next.x - 0.5) <= 0.5 && Math.abs(pos.z - next.z - 0.5) <= 0.5) {
+          bot.setControlState('back', false);
+          await bot.lookAt(next.offset(0.5, 0, 0.5), true);
+          signal.throwIfAborted();
+          bot.activateItem();
+          usedWater = true;
+        }
+        if (usedWater && pos.y - next.y < 0.9 && bot.blockAt(next)?.name === 'water') {
+          await scoopPlacedWater(bot, signal);
+          break;
+        }
+      }
+      if ((!usedWater && !combatLanding(bot, next)) || (bot.entity.onGround && descentDanger(bot, state, low))) break;
+      if (horizontal(pos, next.offset(0.5, 0, 0.5)) < 0.2) bot.setControlState('forward', false);
+      if (bot.entity.onGround && feetCell(bot).equals(next)) break;
+      await delay(20, null, { signal });
+    }
+  } finally {
+    bot.setControlState('forward', false);
+    if (low) bot.setControlState('sprint', false);
+    if (clutch) bot.setControlState('back', false);
+    if (!signal.aborted) bot.setControlState('sneak', true);
+  }
+  if (usedWater && bot.heldItem?.name === 'bucket' && feetCell(bot).equals(next)) {
+    await scoopPlacedWater(bot, signal);
+  }
+  if (cage) {
+    cage.done = bot.entity.onGround && feetCell(bot).equals(next);
+    return true;
+  }
+  if (!bot.entity.onGround || !feetCell(bot).equals(next)) return true;
+  if (build) {
+    state.perch = next;
+    state.perchCells = [next];
+    state.columnBase = new Vec3(next.x, state.columnBase.y, next.z);
+  } else {
+    state.perch = null;
+    state.perchCells = [];
+    state.sniping = state.descending = false;
+    state.buildAfter = Date.now() + 8000;
+  }
+  return true;
+}
+
 // Rescan between cuts. Never mine the side extension, a replacement block,
 // or a support with an unverified landing immediately underneath.
 async function lowerPerch(bot, state, signal) {
-  const feet = bot.entity.position.floored();
+  const feet = feetCell(bot);
   const base = state.columnBase;
   const center = new Vec3(base.x, feet.y, base.z);
   bot.setControlState('sneak', true);
@@ -768,9 +1047,15 @@ async function lowerPerch(bot, state, signal) {
   }
   const support = bot.blockAt(feet.minus(UP));
   const below = bot.blockAt(feet.offset(0, -2, 0));
-  if (feet.y <= base.y || !ownBlock(bot, support) || below?.boundingBox !== 'block' ||
+  const height = feet.y - base.y;
+  if (height <= 0 || !ownBlock(bot, support) || descentDanger(bot, state, height <= 3)) return;
+  if ((height <= 3 || (!isInNether(bot) && bot.inventory.items().some(i => i.name === 'water_bucket')) ||
+       (bot.digTime?.(support) > 2500 && !bestPickaxe(bot, support))) &&
+      await stepOffPerch(bot, state, feet, signal)) return !state.perch;
+  if (height <= 3 && !bestPickaxe(bot, support) && bot.digTime?.(support) > 2500) return;
+  if (below?.boundingBox !== 'block' ||
       /magma|lava|fire|cactus|powder_snow/.test(below.name)) return;
-  const safe = () => safeToDescend(bot, state) && bot.entity.position.floored().equals(feet) &&
+  const safe = () => !descentDanger(bot, state) && feetCell(bot).equals(feet) &&
     bot.blockAt(below.position)?.name === below.name;
   if (!await digCombatBlock(bot, support, signal, 'own', safe)) return;
   const next = feet.minus(UP);
@@ -778,15 +1063,10 @@ async function lowerPerch(bot, state, signal) {
   while ((!bot.entity.onGround || bot.entity.position.y >= feet.y) && Date.now() < landedBy) {
     await delay(25, null, { signal });
   }
-  const canWalkOff = next.y - base.y <= 2 && CARDINAL.some(dir => {
-    const p = next.plus(dir);
-    const landing = walkableSpace(bot, p) && groundBelow(bot, p, 2);
-    return landing && combatLanding(bot, landing);
-  });
-  if (canWalkOff || next.y <= base.y) {
+  if (next.y <= base.y) {
     state.perch = null;
     state.perchCells = [];
-    state.descending = false;
+    state.sniping = state.descending = false;
     state.buildAfter = Date.now() + 8000;
     return true;
   }
@@ -811,6 +1091,30 @@ async function reinforcePerch(bot, perch, threats, signal) {
     if (n && free(bot, base.position.plus(dir)) && await hold(bot, block, signal) &&
         await placeCombatBlock(bot, base, dir, signal)) {
       perBot.get(bot).perchCells.push(perch.plus(dir));
+      const ghasts = threats.filter(t => t.entity.name === 'ghast');
+      if (ghasts.length < 2) return;
+      // Keep both standing cells clear. Extend the footing one block beyond
+      // them and raise the outer lip, leaving a firing lane to at least one ghast.
+      let support = bot.blockAt(base.position.plus(dir));
+      for (const face of [dir, UP, UP]) {
+        const incoming = combatHazard(bot);
+        if (incoming?.action === 'parry') {
+          await bot.lookAt(incoming.entity.position, true);
+          signal.throwIfAborted();
+          bot.attack(incoming.entity);
+        }
+        const p = support.position.plus(face);
+        if (p.y === perch.y + 1 && !ghasts.some(t => {
+          const delta = aimAt(t.entity).minus(bot.entity.position);
+          const forward = delta.dot(dir);
+          return forward <= 0 || Math.abs(delta.z * dir.x - delta.x * dir.z) > forward / 2 ||
+            delta.y - 1.3 > forward * 0.5;
+        })) break;
+        const next = tacticalBlock(stock(bot), true);
+        if (!free(bot, p) || !RESISTANT.has(next?.name) || !await hold(bot, next, signal) ||
+            !await placeCombatBlock(bot, support, face, signal)) break;
+        support = bot.blockAt(p);
+      }
       return;
     }
   }
@@ -821,12 +1125,14 @@ function occupied(bot, cell) {
     Math.abs(p.y - cell.y) < 1.6 && Math.hypot(p.x - cell.x - 0.5, p.z - cell.z - 0.5) < 1.4);
 }
 
-async function jumpStack(bot, signal, interrupted, height, antiBlast = false) {
+async function jumpStack(bot, signal, interrupted, height, antiBlast = false, clearance = 3.2) {
   const state = perBot.get(bot);
   if (Date.now() < state.stackRetryAt) return 0;
   let placed = 0;
-  const start = bot.entity.position.floored();
-  const unsafe = () => interrupted(placed) || occupied(bot, start.offset(0, placed, 0));
+  const start = feetCell(bot);
+  const unsafe = () => (bot.health <= 11 && !state.escapingCloud) || interrupted(placed) || occupied(bot, start.offset(0, placed, 0)) ||
+    state.enemies().filter(e => !isRanged(e) && e.name !== 'creeper' &&
+      e.position.distanceTo(bot.entity.position) < clearance && meleeReach(bot, e)).length >= 2;
   for (let i = 0; i < height; i++) {
     const p = start.offset(0, i, 0);
     if (!bot.entity.onGround || unsafe() || !free(bot, p) || protectedAt(bot, p)) break;
@@ -868,10 +1174,12 @@ async function jumpStack(bot, signal, interrupted, height, antiBlast = false) {
     }
   }
   if (!placed) {
-    state.stackRetryAt = state.buildAfter = Date.now() + 2200;
-    const sword = selectCombatSword(bot, stock(bot));
+    const retry = [2500, 5500, 9000];
+    state.stackFailures = Math.min((state.stackFailures ?? 0) + 1, retry.length);
+    state.stackRetryAt = state.buildAfter = Date.now() + retry[state.stackFailures - 1];
+    const sword = selectCombatSword(bot);
     if (sword) await hold(bot, sword, signal, true);
-  }
+  } else state.stackFailures = 0;
   return placed;
 }
 
@@ -888,7 +1196,8 @@ function strafeForShot(bot, target, threats, now) {
   for (const sign of [preferred, -preferred]) {
     const end = pos.plus(right.scaled(1.35 * sign));
     if (endFight && radiusFromAltar(pos) <= 18 && radiusFromAltar(end) > 18) continue;
-    if (!safeCombatLane(bot, right.scaled(sign))) continue;
+    if (!safeCombatLane(bot, right.scaled(sign)) ||
+        !safeMargin(bot, end.floored(), right.scaled(sign))) continue;
     const eye = end.offset(0, 1.62, 0);
     if (!clearRay(bot, eye, aimAt(target.entity))) continue;
     if (threats.some(t => t.creeper && end.distanceTo(t.entity.position) < 5)) continue;
@@ -928,13 +1237,14 @@ export function bowAim(bot, t) {
   const inherited = witherClose
     ? new Vec3(0, 0, 0)
     : new Vec3(self?.x || 0, bot.entity.onGround ? 0 : self?.y || 0, self?.z || 0);
-  let ticks = eye.distanceTo(center) / 3, aim = center;
+  const speed = bot.heldItem?.name === 'crossbow' ? 3.15 : 3;
+  let ticks = eye.distanceTo(center) / speed, aim = center;
   for (let i = 0; i < 8; i++) {
     const travel = (1 - 0.99 ** ticks) * 100;
     const maxLead = t.entity.name === 'wither' ? 3 : t.entity.name === 'ender_dragon' ? 14 : flying ? 26 : 8;
     aim = center.plus(lead.scaled(Math.min(ticks, maxLead))).minus(inherited.scaled(travel))
       .offset(0, 5 * (ticks - travel), 0);
-    ticks = Math.log(1 - Math.min(0.55, eye.distanceTo(aim) / 300)) / Math.log(0.99);
+    ticks = Math.log(1 - Math.min(0.55, eye.distanceTo(aim) / (100 * speed))) / Math.log(0.99);
   }
   return aim;
 }
@@ -968,15 +1278,6 @@ function meleeReach(bot, entity) {
 
 export const SWORD_COOLDOWN_MS = 625;
 
-function activeEffect(bot, name, fallback) {
-  const id = bot.registry?.effectsByName?.[name]?.id ?? fallback;
-  return Object.entries(bot.entity.effects ?? {}).find(([key, e]) => {
-    if (!e || e.duration === 0) return false;
-    const effect = String(e.name ?? key).replace(/^minecraft:/, '').toLowerCase();
-    const value = Number(e.id ?? key);
-    return effect === name.toLowerCase() || value === id || (name === 'Strength' && value === 5);
-  })?.[1];
-}
 const hasEffect = (bot, name, fallback) => Boolean(activeEffect(bot, name, fallback));
 
 export function combatConsumable(bot, threats, ledger, now = Date.now()) {
@@ -984,31 +1285,65 @@ export function combatConsumable(bot, threats, ledger, now = Date.now()) {
   const items = bot.inventory.items();
   const wither = threats.find(t => t.entity.name === 'wither');
   const boss = ledger.boss || threats.some(t => isBoss(t.entity));
+  const warden = threats.some(t => t.entity.name === 'warden');
   const apple = !ledger.apple && items.find(i => i.name === 'enchanted_golden_apple');
+  const ordinaryApple = items.find(i => i.name === 'golden_apple');
   const falling = bot.entity.velocity?.y < -0.7;
+  const pot = (...types) => types.map(type => items.find(i => combatPotion(i) === type)).find(Boolean);
+  const need = (name, id) => !hasEffect(bot, name, id) && !(now < ledger[name]);
+  const heal = pot('strong_healing', 'healing');
+  if (heal && bot.health <= 12 && need('Healing') && (bot.health <= 8 || heal.name === 'splash_potion')) return heal;
   if (apple && (wither ? bot.health <= 16 :
-    bot.health <= 13 || (boss && (falling || bot.health <= 15 || hasEffect(bot, 'Wither', 19))))) return apple;
-  if (threats.some(t => t.entity.name === 'blaze') && !hasFireResistanceEffect(bot) && !(now < ledger.fireUntil)) {
-    const fire = items.find(i => ['long_fire_resistance', 'fire_resistance'].includes(combatPotion(i)));
+    bot.health <= (ordinaryApple && !boss ? 8 : 13) || (boss && (falling || bot.health <= 15 || hasEffect(bot, 'Wither', 19))))) return apple;
+  if (bot.health <= 12) {
+    const gold = need('Absorption', 21) && ordinaryApple;
+    if (gold) return gold;
+    if (heal && need('Healing')) return heal;
+  }
+  if (!warden && threats.some(t => ['blaze', 'ghast', 'magma_cube'].includes(t.entity.name)) &&
+      !hasFireResistanceEffect(bot) && need('FireResistance', 11)) {
+    const fire = pot('long_fire_resistance', 'fire_resistance');
     if (fire) return fire;
   }
-  if (!hasEffect(bot, 'Strength', 4) && !(now < ledger.strengthUntil) && (ledger.drunk ?? 0) < (boss ? 3 : 1)) {
-    const strength = items.find(i => combatPotion(i) === 'strong_strength') ??
-      items.find(i => ['strength', 'long_strength'].includes(combatPotion(i)));
+  if (need('Strength', 4) && (ledger.drunk ?? 0) < (boss ? 3 : 1)) {
+    const strength = pot('strong_strength', 'strength', 'long_strength');
     if (strength) return strength;
   }
-  if (wither && apple && bossPhase(wither.entity) !== 'charging') return apple;
+  if (apple && (warden || (wither && bossPhase(wither.entity) !== 'charging'))) return apple;
+  const hard = boss || threats.length >= 4 || threats.some(t => t.brute || ['evoker', 'ravager'].includes(t.entity.name));
+  if (bot.health <= 15 && need('Regeneration', 9)) {
+    const regen = pot('strong_regeneration', 'long_regeneration', 'regeneration');
+    if (regen) return regen;
+  }
+  if (hard && need('Resistance', 10)) {
+    const resist = pot('strong_resistance', 'long_resistance', 'resistance');
+    if (resist) return resist;
+    // Turtle Master also slows us. Never drink it while trying to outrun a warden.
+    if (!warden && (bot.health <= 10 || threats.some(t => t.belowPerch && t.d < 6))) {
+      const turtle = pot('strong_turtle_master', 'long_turtle_master', 'turtle_master');
+      if (turtle) return turtle;
+    }
+  }
+  if (hard && !threats.some(t => t.reachable) && need('Speed', 0)) {
+    return pot('strong_swiftness', 'long_swiftness', 'swiftness');
+  }
 }
+
+const potionEffects = {
+  strength: ['Strength', 4], fire_resistance: ['FireResistance', 11], healing: ['Healing'],
+  regeneration: ['Regeneration', 9], swiftness: ['Speed', 0], turtle_master: ['Resistance', 10],
+  resistance: ['Resistance', 10],
+};
 
 // Mineflayer can finish its eatingTask on the equip acknowledgement alone.
 // Keep exclusive ownership of the hand until the server confirms consumption.
 export async function consumeCombatItem(bot, item, ledger, signal, move) {
   const potion = combatPotion(item);
-  const apple = item.name === 'enchanted_golden_apple';
+  const apple = item.name.endsWith('golden_apple');
   const food = !potion && !apple;
-  const fire = potion?.endsWith('fire_resistance');
-  const effect = () => fire ? activeEffect(bot, 'FireResistance', 11) :
-    potion ? activeEffect(bot, 'Strength', 4) : apple ? activeEffect(bot, 'Absorption', 21) : null;
+  const splash = item.name === 'splash_potion';
+  const [name, id] = apple ? ['Absorption', 21] : potionEffects[potion?.replace(/^(strong|long)_/, '')] ?? [];
+  const effect = () => name && activeEffect(bot, name, id);
   const matches = it => it?.name === item.name && (!potion || combatPotion(it) === potion);
   const count = () => bot.inventory.items().reduce((n, it) => n + (matches(it) ? it.count ?? 1 : 0), 0);
   if (!await hold(bot, item, signal, true)) return false;
@@ -1018,6 +1353,10 @@ export async function consumeCombatItem(bot, item, ledger, signal, move) {
   const duration = beforeEffect?.duration, amplifier = beforeEffect?.amplifier;
   const start = Date.now();
   try {
+    if (splash) {
+      await bot.lookAt(bot.entity.position, true);
+      signal.throwIfAborted();
+    }
     if (bot.activateItem) bot.activateItem();
     else await bot.consume();
     while (!(bot.health <= 0)) {
@@ -1028,17 +1367,15 @@ export async function consumeCombatItem(bot, item, ledger, signal, move) {
       const eaten = food && elapsed >= 1550 && (bot.food > beforeFood || bot.food >= 20);
       if (count() < beforeCount || refreshed || eaten ||
           (elapsed >= 1550 && (!bot.heldItem || (potion && bot.heldItem.name === 'glass_bottle')))) {
-        if (apple) ledger.apple = true;
-        else if (fire) ledger.fireUntil = Date.now() + 1500;
-        else if (potion) {
+        if (item.name === 'enchanted_golden_apple') ledger.apple = true;
+        if (name) ledger[name] = Date.now() + (apple ? 20000 : 2000);
+        if (name === 'Strength') {
           ledger.drunk = (ledger.drunk ?? 0) + 1;
-          if (potion === 'strong_strength') ledger.strongDrunk = (ledger.strongDrunk ?? 0) + 1;
-          ledger.strengthUntil = Date.now() + 1500;
         }
         return true;
       }
       if (elapsed >= 2200) break;
-      await move?.();
+      if (!splash) await move?.();
       await delay(Math.min(80, 2200 - elapsed), null, { signal });
     }
     return false;
@@ -1048,6 +1385,7 @@ export async function consumeCombatItem(bot, item, ledger, signal, move) {
 }
 
 const CARDINAL = [new Vec3(1, 0, 0), new Vec3(-1, 0, 0), new Vec3(0, 0, 1), new Vec3(0, 0, -1)];
+const NEIGHBORS = [...CARDINAL, ...CARDINAL.slice(0, 2).flatMap(x => CARDINAL.slice(2).map(z => x.plus(z)))];
 function cageBars(bot, center, side) {
   return [0, 1].map(y => bot.blockAt(center.plus(side.scaled(2)).offset(0, y, 0)))
     .filter(b => b?.name === 'iron_bars');
@@ -1071,7 +1409,7 @@ export function cageRoute(bot, crystal, missed = false) {
   const options = [];
   for (const side of sides.length ? sides : CARDINAL) {
     for (const radius of [3, 4, 5, 6]) {
-      const base = groundBelow(bot, center.plus(side.scaled(radius)));
+      const base = groundBelow(bot, center.plus(side.scaled(radius)), 64);
       if (!base || base.y >= center.y || !free(bot, base.offset(0, 2, 0))) continue;
       options.push({ center, side, base, groundY: base.y, top: base.y, crystal, distance: pos.distanceTo(base) + (radius - 3) * 4 });
       break;
@@ -1090,7 +1428,7 @@ function bestPickaxe(bot, block) {
 
 async function digCombatBlock(bot, block, signal, kind = 'own', safe) {
   if (!block || protectedAt(bot, block.position)) return false;
-  const tool = kind === 'leaf' ? selectCombatSword(bot, stock(bot)) : bestPickaxe(bot, block);
+  const tool = kind === 'leaf' ? selectCombatSword(bot) : bestPickaxe(bot, block);
   if (tool && !await hold(bot, tool, signal, true)) return false;
   if (safe && !safe()) return false;
   signal.throwIfAborted();
@@ -1098,15 +1436,18 @@ async function digCombatBlock(bot, block, signal, kind = 'own', safe) {
   if (fresh?.name !== block.name || protectedAt(bot, block.position)) return false;
   if (kind === 'own' ? !ownBlock(bot, fresh) :
       kind === 'leaf' ? !naturalLeaf(bot, fresh) : fresh.name !== 'iron_bars') return false;
+  const state = perBot.get(bot);
+  if (state.digging) return false;
+  state.digging = true;
   const cancel = () => bot.stopDigging?.();
-  const guard = safe && setInterval(() => {
-    if (!safe() || protectedAt(bot, block.position)) cancel();
+  const guard = setInterval(() => {
+    if ((safe && !safe()) || protectedAt(bot, block.position) ||
+        (kind !== 'own' && combatHazard(bot)?.entity.name === 'area_effect_cloud')) cancel();
   }, 40);
   signal.addEventListener('abort', cancel, { once: true });
   try {
     await bot.dig(fresh, true);
     if (!free(bot, block.position)) return false;
-    const state = perBot.get(bot);
     state.placedByBot.delete(block.position.toString());
     state.material.delete(block.position.toString());
     return true;
@@ -1114,6 +1455,7 @@ async function digCombatBlock(bot, block, signal, kind = 'own', safe) {
     signal.throwIfAborted();
     return false;
   } finally {
+    state.digging = false;
     clearInterval(guard);
     signal.removeEventListener('abort', cancel);
   }
@@ -1122,18 +1464,18 @@ async function digCombatBlock(bot, block, signal, kind = 'own', safe) {
 function interruptCage(bot, route) {
   return !alive(route.crystal) || bot.health < 10 || Object.values(bot.entities).some(e =>
     e.position && alive(e) && (bossPhase(e) === 'perched' ||
-      (e.name === 'area_effect_cloud' && bot.entity.position.distanceTo(e.position) < 4.5)));
+      (e.name === 'area_effect_cloud' && inBreath(bot.entity.position, e, 1.5))));
 }
 
 async function workCage(bot, route, signal) {
   const { center, side, groundY } = route;
-  const feet = bot.entity.position.floored();
+  const feet = feetCell(bot);
   if (!bot.entity.onGround) return;
   route.lastProgressAt ??= Date.now();
   const workY = Math.max(groundY, center.y - 2);
   if (!route.down && feet.y < workY) {
     await jumpStack(bot, signal, () => interruptCage(bot, route), Math.min(3, workY - feet.y), true);
-    const after = bot.entity.position.floored().y;
+    const after = feetCell(bot).y;
     if (after > route.top) {
       route.top = after;
       route.lastProgressAt = Date.now();
@@ -1155,8 +1497,11 @@ async function workCage(bot, route, signal) {
   }
   const support = bot.blockAt(feet.minus(UP));
   if (ownBlock(bot, support)) {
+    // Clear the blast radius before taking the shot through the opened bars.
+    if (await stepOffPerch(bot, perBot.get(bot), feet, signal, route)) return;
     if (await digCombatBlock(bot, support, signal)) route.lastProgressAt = Date.now();
-  } else if (feet.y <= groundY + 1 || !route.onColumn) {
+  } else {
+    // Knockback or a replaced support leaves no owned scaffold to descend.
     route.done = true;
   }
 }
@@ -1164,7 +1509,7 @@ async function workCage(bot, route, signal) {
 // Only step off a high ledge onto a verified End-stone landing. A clear
 // vertical column, including headroom, is mandatory even with a bucket.
 export function endDrop(bot, goal) {
-  const feet = bot.entity.position.floored();
+  const feet = feetCell(bot);
   const delta = goal.minus(bot.entity.position);
   const bucket = bot.inventory.items().some(i => i.name === 'water_bucket');
   for (const dir of [...CARDINAL].sort((a, b) => b.dot(delta) - a.dot(delta))) {
@@ -1213,7 +1558,7 @@ function crystalGround(bot, point) {
 // Find a solid step in the direction of travel. The last block is a normal
 // jump. At a four-block wall the remaining two-block step is checked again.
 function cliffStep(bot, goal) {
-  const feet = bot.entity.position.floored();
+  const feet = feetCell(bot);
   const delta = goal.minus(bot.entity.position);
   if (!combatLanding(bot, feet) || protectedAt(bot, feet) || !tacticalBlock(stock(bot))) return;
   for (const dir of [...CARDINAL].sort((a, b) => b.dot(delta) - a.dot(delta))) {
@@ -1249,10 +1594,12 @@ function dragonFlank(bot, dragon) {
     new Vec3(-1, 0, -1).normalize(),
   ];
   const goals = [];
-  for (const radius of [3.2, 4.2, 5.2]) {
+  const landing = [3, 4].includes(dragon.metadata?.[16]);
+  const center = landing || radiusFromAltar(dragon.position) > 8 ? new Vec3(0, 76, 0) : dragon.position;
+  for (const radius of [2.5, 3.2, 4.2, 5.2]) {
     for (const dir of dirs) {
-      const p = groundBelow(bot, dragon.position.plus(dir.scaled(radius)).floored().offset(0, 4, 0), 10);
-      if (p && !Object.values(bot.entities).some(e => e.name === 'area_effect_cloud' && inBreath(p, e))) {
+      const p = groundBelow(bot, center.plus(dir.scaled(radius)).floored().offset(0, 4, 0), 32);
+      if (p && combatLanding(bot, p) && horizontal(bot.entity.position, p.offset(0.5, 0, 0.5)) > 1) {
         goals.push(p);
       }
     }
@@ -1265,7 +1612,7 @@ async function cushionFall(bot, signal) {
   if (bot.entity.onGround || bot.entity.velocity?.y >= -0.6 || isInNether(bot)) return false;
   const bucket = bot.inventory.items().find(i => i.name === 'water_bucket');
   if (!bucket) return false;
-  const landing = groundBelow(bot, bot.entity.position.floored(), 3);
+  const landing = groundBelow(bot, feetCell(bot), 3);
   if (!landing || !await hold(bot, bucket, signal, true)) return false;
   await bot.lookAt(landing.offset(0.5, 0, 0.5), true);
   signal.throwIfAborted();
@@ -1278,7 +1625,7 @@ async function scoopPlacedWater(bot, signal) {
   if (isInNether(bot)) return false;
   const emptyBucket = bot.inventory.items().find(i => i.name === 'bucket');
   if (!emptyBucket) return false;
-  const feet = bot.entity.position.floored();
+  const feet = feetCell(bot);
   let source = null;
   for (const dx of [0, 1, -1]) {
     for (const dz of [0, 1, -1]) {
@@ -1303,11 +1650,13 @@ async function scoopPlacedWater(bot, signal) {
   return true;
 }
 
-export async function runTacticalCombat(bot, { scan, chase, isHostile, plainBow = () => true, bowPower = () => 0,
-  maxRange = 20, protectPlayer, signal, autoCombatSupplies = true, timeoutMs = 180000 }) {
+export async function runTacticalCombat(bot, { scan, chase, isHostile,
+  maxRange = 20, protectPlayer, signal, autoCombatSupplies = true, timeoutMs }) {
   const state = perBot.get(bot) ?? { ready: 0, buildAfter: 0, blastAfter: 0 };
   if (state.active) return { ok: false, reason: 'combat_active' };
   perBot.set(bot, state);
+  state.escapeStep = null;
+  state.peek = state.sniping = false;
   state.placedByBot = new Set();
   state.perchCells = [];
   state.perch = null;
@@ -1329,12 +1678,13 @@ export async function runTacticalCombat(bot, { scan, chase, isHostile, plainBow 
   const active = signal ? AbortSignal.any([signal, controller.signal]) : controller.signal;
   const previous = new Map();
   const seen = new Map();
+  const encountered = new Set();
   const motion = new WeakMap();
   const crystals = new Map();
   let ledger, tower, chasingAt, lastMoveAt, lastMovePos, retreatSince, lastHitAt = 0;
   let kiting = false, closingGhast, volleyUntil = 0, leafRetryAt = 0;
-  let rallyPendingCount, viewpoint, viewTarget, viewUntil = 0;
-  let lastReductionAt = Date.now();
+  let rallied = false, rallyPendingCount, viewpoint, viewTarget, viewUntil = 0;
+  let lastReductionAt = Date.now(), lastClearGhastAt, relocateRaid = false;
   let cell, stationarySince, lastShotAt = 0, relocateUntil = 0, exitUntil = 0, exitEnemy;
   let manualSteerUntil = 0, manualSteerGoal = null, stuckTicks = 0;
   const auto = bot.autoEat?.enabled;
@@ -1343,7 +1693,7 @@ export async function runTacticalCombat(bot, { scan, chase, isHostile, plainBow 
     // Releasing a drawn bow actually fires. Switch slots to cancel a shot.
     if (using?.action === 'bow' && !fire && bot.setQuickBarSlot) {
       const start = bot.inventory.hotbarStart ?? 36;
-      const sword = selectCombatSword(bot, stock(bot));
+      const sword = selectCombatSword(bot);
       const slot = sword?.slot - start;
       const fallback = Array.from({ length: 9 }, (_, i) => i).find(i =>
         i !== bot.quickBarSlot && !bot.inventory.slots?.[start + i]?.name?.endsWith('arrow'));
@@ -1388,8 +1738,8 @@ export async function runTacticalCombat(bot, { scan, chase, isHostile, plainBow 
         stuckTicks = 0;
         return;
       }
-      const support = bot.blockAt(pos.floored().minus(UP));
-      const below = bot.blockAt(pos.floored().offset(0, -2, 0));
+      const support = bot.blockAt(feetCell(bot).minus(UP));
+      const below = bot.blockAt(feetCell(bot).offset(0, -2, 0));
       if (!state.perch && ownBlock(bot, support) && below?.boundingBox === 'block' &&
           !/lava|magma|cactus|fire/.test(below.name) && await digCombatBlock(bot, support, active)) {
         state.perch = null;
@@ -1415,11 +1765,11 @@ export async function runTacticalCombat(bot, { scan, chase, isHostile, plainBow 
       const c = Math.cos(ang), s = Math.sin(ang);
       dir = new Vec3(dir.x * c - dir.z * s, 0, dir.x * s + dir.z * c);
     }
-    const ahead = pos.plus(dir.scaled(1.0)).floored();
+    const ahead = new Vec3(pos.x, feetCell(bot).y, pos.z).plus(dir).floored();
     const dropGround = groundBelow(bot, ahead.offset(0, 2, 0), 5);
     const cloud = dropGround && Object.values(bot.entities).find(e =>
       e.name === 'area_effect_cloud' && e.position && e.isValid !== false && inBreath(dropGround, e));
-    if (cloud) {
+    if (cloud && !combatLanding(bot, dropGround, feetCell(bot))) {
       return sprintAway(bot, [{ entity: cloud, danger: true, d: pos.distanceTo(cloud.position) }], active);
     }
     if (!dropGround) return;
@@ -1432,6 +1782,9 @@ export async function runTacticalCombat(bot, { scan, chase, isHostile, plainBow 
     const needJump = (stepBlock && stepBlock.boundingBox === 'block') ||
       Math.hypot(bot.entity.velocity?.x || 0, bot.entity.velocity?.z || 0) < 0.08;
     bot.setControlState('jump', Boolean(needJump && bot.entity.onGround));
+    if (cloud && needJump && bot.entity.onGround) {
+      state.escapeStep = { jump: true, cloud: true, until: Date.now() + JUMP_HOLD_MS };
+    }
   };
   const pursue = async (key, goal = key, tolerance = 1) => {
     if (!goal?.position) return;
@@ -1467,6 +1820,7 @@ export async function runTacticalCombat(bot, { scan, chase, isHostile, plainBow 
     chasingAt = now;
   };
   const reset = () => {
+    state.escapeStep = null;
     release();
     stopChase(true);
     bot.clearControlStates();
@@ -1488,11 +1842,12 @@ export async function runTacticalCombat(bot, { scan, chase, isHostile, plainBow 
     if (bot.autoEat?.isEating) bot.autoEat.cancelEat();
     checkFence();
     active.throwIfAborted();
-    let armored = false;
+    let gearCheck = 0;
+    let budget = timeoutMs ?? 180000;
     const rescue = {};
-    let recoveringUntil = 0;
-    while (bot.health > 0 && (Date.now() - start < timeoutMs || (tower && Date.now() - tower.lastProgressAt < 12000))) {
-      if (tower && Date.now() - start >= timeoutMs) tower.down = true;
+    let recoveringUntil = 0, escapingBreath = false, breathStall, breathGoal;
+    while (bot.health > 0 && (Date.now() - start < budget || (tower && Date.now() - tower.lastProgressAt < 12000))) {
+      if (tower && Date.now() - start >= budget) tower.down = true;
       checkFence();
       active.throwIfAborted();
       if (needsLavaEscape(bot)) {
@@ -1506,23 +1861,123 @@ export async function runTacticalCombat(bot, { scan, chase, isHostile, plainBow 
         bot.clearControlStates();
         rescue.swimFrom = null;
       }
-      if (!armored) {
-        await equipNormanArmor(bot, active, true);
-        armored = true;
+      // Breath preempts every ground action, including alignment, equipment
+      // updates and cooldowns. Never sprint off an elevated scaffold blindly.
+      const danger = combatHazard(bot);
+      const breath = danger?.entity.name === 'area_effect_cloud';
+      // Keep the takeoff direction through the physics ticks of a jump,
+      // even if we cross the cloud boundary before landing.
+      const step = state.escapeStep;
+      if ((step?.jump || step?.surround) && Date.now() < step.until && (step.cloud || !breath) && danger?.action !== 'parry') {
+        // Keep facing the gap. Only swing at an attacker already in front.
+        if (step.surround && Date.now() >= state.ready && bot.heldItem && bot.heldItem === selectCombatSword(bot)) {
+          const front = scan().find(t => t.reachable && !t.creeper &&
+            step.direction.dot(t.entity.position.minus(bot.entity.position)) > t.d * 2);
+          if (front) {
+            bot.attack(front.entity);
+            hits++;
+            lastHitAt = Date.now();
+            state.ready = lastHitAt + SWORD_COOLDOWN_MS;
+          }
+        }
+        await delay(Math.max(1, Math.min(50, step.until - Date.now())), null, { signal: active });
         continue;
+      }
+      if (breath) {
+        if (!escapingBreath && !step?.cloud) reset();
+        escapingBreath = true;
+        if (tower) tower.down = true;
+        const pos = bot.entity.position;
+        if (!breathStall || horizontal(pos, breathStall.pos) > 0.6) {
+          breathStall = { pos: pos.clone(), at: Date.now() };
+        }
+        const escape = async () => await sprintAway(bot, [danger], active) || moveOutOfHazard(bot, danger, active);
+        if (breathGoal && (Date.now() - breathGoal.started >= 1500 ||
+            Date.now() - breathStall.at >= 600)) {
+          stopChase(true);
+          breathGoal = null;
+          breathStall = { pos: pos.clone(), at: Date.now() };
+        }
+        if (breathGoal) {
+          await pursue(breathGoal, breathGoal);
+        } else if (bot.entity.onGround && Date.now() - breathStall.at >= 800) {
+          reset();
+          const raised = tacticalBlock(stock(bot), true) && await jumpStack(bot, active, () => needsLavaEscape(bot), 2, true);
+          if (!raised) {
+            for (let i = 0; i < 16 && !breathGoal; i++) {
+              const angle = i * Math.PI / 8;
+              const cell = feetCell(bot).offset(10 * Math.cos(angle), 4, 10 * Math.sin(angle)).floored();
+              const ground = groundBelow(bot, cell, 8);
+              if (ground && bot.blockAt(ground.minus(UP))?.name === 'end_stone' && combatLanding(bot, ground)) {
+                breathGoal = { position: ground, started: Date.now() };
+                await pursue(breathGoal, breathGoal);
+              }
+            }
+          }
+          breathStall = null;
+        } else if (!await escape()) {
+          bot.setControlState('sneak', true);
+        } else if (bot.health <= 13 && !ledger?.apple) {
+          const apple = bot.inventory.items().find(i => i.name === 'enchanted_golden_apple');
+          if (apple) await consumeCombatItem(bot, apple, ledger ??= { targets: new WeakSet() }, active, escape);
+        }
+        await delay(200, null, { signal: active });
+        continue;
+      }
+      if (escapingBreath || step?.cloud) {
+        escapingBreath = false;
+        if (breathGoal) stopChase(true);
+        breathGoal = breathStall = null;
+        state.escapeStep = null;
+        bot.clearControlStates();
+      }
+      if (!using && !bot.targetDigBlock && Date.now() >= gearCheck) {
+        await equipNormanArmor(bot, active, true);
+        gearCheck = Date.now() + 1500;
       }
       const now = Date.now();
       const threats = scan(previous);
       const hazard = combatHazard(bot);
       const cloud = hazard?.entity.name === 'area_effect_cloud';
+      const warden = threats.find(t => t.entity.name === 'warden');
+      if (warden && timeoutMs == null) budget = 240000;
       const boss = threats.some(t => isBoss(t.entity));
+      for (const t of threats) encountered.add(t.entity.id);
+      if (boss || ledger?.boss || state.sniping || encountered.size >= 4 ||
+          threats.some(t => ['evoker', 'ravager'].includes(t.entity.name))) {
+        state.pursueUntil = Math.max(state.pursueUntil || 0, now + 35000);
+        state.dimension = getBotDimension(bot);
+      }
       const perched = threats.find(t => bossPhase(t.entity) === 'perched');
       const wither = threats.find(t => t.entity.name === 'wither');
-      const airRaid = threats.some(t => t.entity.name === 'ghast');
+      const airRaid = threats.some(t => t.entity.name === 'ghast' && (!isInNether(bot) || t.d <= 64));
       const antiBlast = threats.some(t => ['ghast', 'wither'].includes(t.entity.name));
+      if (tower && bot.entity.onGround && (cloud || perched) &&
+          (bot.entity.position.y <= tower.groundY || !ownBlock(bot, bot.blockAt(feetCell(bot).minus(UP))))) {
+        const info = crystals.get(tower.crystal);
+        if (info) {
+          info.route = null;
+          info.deferredUntil = now + 3000;
+          info.missed = true;
+        }
+        tower = null;
+        stopChase(true);
+      }
       if (tower && !tower.down) {
+        // Arrival at the scaffold ends the approach timer even on a delayed
+        // position update. From here only a lack of construction progress counts.
+        if (tower.lastProgressAt == null && feetCell(bot).equals(tower.base)) {
+          tower.lastProgressAt = now;
+        }
+        // A long run to the next obsidian pillar can exceed six seconds.
+        // Only time out if we actually stop closing the distance.
+        const distance = horizontal(bot.entity.position, tower.base);
+        if (tower.lastProgressAt == null && (tower.bestDistance == null || distance < tower.bestDistance - 0.6)) {
+          tower.bestDistance = distance;
+          tower.approachAt = now;
+        }
         const stalled = tower.lastProgressAt == null
-          ? now - tower.approachAt > 20000
+          ? now - tower.approachAt > 6000
           : now - tower.lastProgressAt > 12000;
         if (stalled || interruptCage(bot, tower)) tower.down = true;
       }
@@ -1530,7 +1985,7 @@ export async function runTacticalCombat(bot, { scan, chase, isHostile, plainBow 
         // A scheduler retry with the same live targets is still this encounter.
         if (!ledger) {
           const recent = state.ledger;
-          if (recent && now - recent.last < 10000 && threats.some(t => recent.targets.has(t.entity))) {
+          if (recent && now - recent.last < 10000 && !(now - recent.checkedAt >= 90000) && threats.some(t => recent.targets.has(t.entity))) {
             ledger = recent;
           } else {
             ledger = { targets: new WeakSet() };
@@ -1544,7 +1999,7 @@ export async function runTacticalCombat(bot, { scan, chase, isHostile, plainBow 
           ledger.targets.add(t.entity);
           // Relative-move packets update position without necessarily
           // refreshing velocity. Sample across multiple network ticks.
-          if (t.ranged && AIR_RANGE.has(t.entity.name)) {
+          if (t.ranged && (AIR_RANGE.has(t.entity.name) || state.sniping)) {
             const sample = motion.get(t.entity);
             const elapsed = now - sample?.time;
             if (!sample || elapsed >= 150) {
@@ -1559,42 +2014,33 @@ export async function runTacticalCombat(bot, { scan, chase, isHostile, plainBow 
             info = { shots: 0 };
             crystals.set(t.entity, info);
           }
-          t.deferred = now < info.deferredUntil;
+          t.deferred = now < info.deferredUntil && (t.blocked || info.missed);
           if (!t.deferred && !info.route && !(now < info.checkAfter)) {
             info.route = cageRoute(bot, t.entity);
             info.checkAfter = now + 750;
           }
           t.caged = Boolean(info.route && !info.route.done);
-          // Give a screened crystal a bounded search, then let another
-          // crystal (including a cage) or the dragon take priority.
-          if (!t.caged && !t.deferred && (t.blocked || info.shots >= 3)) {
-            info.searchAt ??= now;
-            if (now - info.searchAt >= 6500) {
-              info.deferredUntil = now + 9000;
-              info.shots = 0;
-              info.searchAt = null;
-              t.deferred = true;
-            } else if (info.shots >= 3 && now - info.searchAt < 2300) t.blocked = true;
-          } else info.searchAt = null;
+          // Only charge search time to the crystal actually being pursued.
+          if (!t.caged && !t.deferred && (info.shots >= 3 ||
+              (t.blocked && now - info.searchAt >= 5000))) {
+            info.deferredUntil = now + 9000;
+            info.missed = info.shots >= 3;
+            info.shots = 0;
+            info.searchAt = undefined;
+            t.deferred = true;
+          } else if (!t.blocked && !t.deferred) info.searchAt = undefined;
         }
         if (autoCombatSupplies && threats.length) supplyCombatItems(bot, ledger, ledger.boss);
       }
       const inventory = stock(bot);
-      const sword = selectCombatSword(bot, inventory);
-      const isNormanTrialKit = Boolean(sword && gear(sword) === 'norman_sword');
+      const sword = selectCombatSword(bot);
       const block = tacticalBlock(inventory, antiBlast);
-      const food = inventory.find(it => it.name === 'cooked_beef') ?? inventory.find(it => FOOD.has(it.name));
-      const bows = inventory.filter(it => it.name === 'bow');
-      const elevatedHorde = state.perch && threats.some(t => t.ranged);
-      const bow = (ledger?.boss || airRaid || elevatedHorde ? bows.sort((a, b) => bowPower(b) - bowPower(a))[0] : bows.find(plainBow)) ??
-        (!isNormanTrialKit && bot.inventory.items().find(it => it.name === 'bow'));
-      const canShoot = bow && (
-        isNormanTrialKit
-          ? (inventory.some(it => it.name === 'arrow') &&
-             ![...bot.inventory.items(), bot.inventory.slots?.[45]].some(it =>
-               it && (['spectral_arrow', 'tipped_arrow'].includes(it.name) || (it.name === 'arrow' && !ordinary(it)))))
-          : bot.inventory.items().some(it => it?.name === 'arrow' || it?.name === 'spectral_arrow' || it?.name === 'tipped_arrow')
-      );
+      const food = combatFood(bot, inventory);
+      const weapons = bot.inventory.items();
+      const ammo = [...weapons, bot.inventory.slots?.[45]].some(i =>
+        ['arrow', 'spectral_arrow', 'tipped_arrow'].includes(i?.name));
+      const bow = selectBestBow(ammo ? weapons : weapons.filter(loadedCrossbow), bot.registry, true);
+      const canShoot = Boolean(bow);
       const withered = hasEffect(bot, 'Wither', 19);
       const canEat = food && bot.food < 20 && (bot.health < 16 || (withered && bot.health <= 16) || bot.food < 16);
       const archer = threats.find(t => t.ranged || t.entity.name === 'wither');
@@ -1604,14 +2050,27 @@ export async function runTacticalCombat(bot, { scan, chase, isHostile, plainBow 
       if (state.perch && bot.entity.onGround) {
         state.perchCells = state.perchCells.filter(p => ownBlock(bot, bot.blockAt(p.minus(UP))));
         state.perch = nearestPerch(state, feet);
-        if (!state.perch || feet.y !== state.perch.y || perchOffset(feet, state.perch) > 0.81) {
+        if (!state.perch || feetCell(bot).y !== state.perch.y || perchOffset(feet, state.perch) > 0.81) {
           state.perch = null;
+          state.sniping = false;
           state.returning = false;
           state.buildAfter = 0;
           stopChase();
         }
       }
-      const elevated = Boolean(state.perch) && !boss && !threats.some(t => t.brute && !t.belowPerch);
+      const elevated = Boolean(state.perch) && (!boss || Boolean(warden)) && !threats.some(t => t.brute && !t.belowPerch);
+      const ghasts = threats.filter(t => t.entity.name === 'ghast');
+      const clearGhast = canShoot && ghasts.some(t => t.d <= 60 && !t.blocked && !playerInShot(bot, bowAim(bot, t)));
+      if (clearGhast || !ghasts.length) {
+        lastClearGhastAt = now;
+        relocateRaid = false;
+      } else if (elevated && isInNether(bot)) {
+        lastClearGhastAt ??= now;
+        if (now - lastClearGhastAt >= 10000) relocateRaid = true;
+      }
+      const archersLeft = !boss && !tower && sword && threats.some(isSkeletonArcher) &&
+        threats.filter(t => !t.ranged && t.horizontal <= 12).length <= 2 &&
+        threats.every(t => isSkeletonArcher(t) || (!t.creeper && !t.brute && !t.ranged));
       // Sight-line churn and missed arrows are not progress. Count only
       // tracked enemies that actually died or left the loaded world.
       for (const [id, entity] of seen) {
@@ -1624,12 +2083,16 @@ export async function runTacticalCombat(bot, { scan, chase, isHostile, plainBow 
       if (threats.length) lastSeen = now;
       const hidden = [...seen.values()]
         .filter(e => alive(e) && bot.entities[e.id] === e && !threats.some(t => t.entity === e) &&
-          e.position.distanceTo(feet) <= combatRange(e.name, maxRange) + 6)
+          e.position.distanceTo(feet) <= combatRange(e.name, pursuitRange(bot, maxRange)) + 6)
         .sort((a, b) => feet.distanceTo(a.position) - feet.distanceTo(b.position))[0];
-      if (!cloud && !tower && !(elevated && hidden) && (!lastSeen || now - lastSeen > (hidden ? 8000 : 2600))) break;
+      const returningDown = elevated && !threats.length && !hidden && (state.sniping || feet.y - state.columnBase.y <= 3);
+      if (!returningDown && !cloud && !tower && !(elevated && hidden) && (!lastSeen || now - lastSeen > (hidden ? 8000 : 2600))) break;
       const drawing = using?.action === 'bow';
       const offset = elevated && perchOffset(feet, state.perch);
-      if (elevated && !state.descending && bot.entity.onGround && !cloud && hazard?.action !== 'parry' &&
+      // A steep downward shot can require a crouched step toward the rim.
+      // Keep that footing through release, then return to the column centre.
+      if (!elevated || !state.sniping || now >= state.peekUntil || threats.some(t => t.reachable)) state.peek = false;
+      if (elevated && !state.peek && !state.descending && bot.entity.onGround && !cloud && hazard?.action !== 'parry' &&
           (drawing ? offset > 0.42 : offset > (state.returning ? 0.16 : 0.32))) {
         if (!drawing) release();
         stopChase(true);
@@ -1659,7 +2122,7 @@ export async function runTacticalCombat(bot, { scan, chase, isHostile, plainBow 
         await delay(40, null, { signal: active });
         continue;
       }
-      if (!urgent && bot.health > 13 && !tower && !boss && !airRaid && bot.entity.onGround && now >= leafRetryAt &&
+      if (!urgent && !(archersLeft && elevated) && bot.health > 13 && !tower && !boss && !airRaid && bot.entity.onGround && now >= leafRetryAt &&
           !threats.some(t => t.reachable) && !(using?.action === 'bow' && threats.some(t => !t.blocked))) {
         const leaf = threats.find(t => t.leaf)?.leaf;
         if (leaf) {
@@ -1671,15 +2134,31 @@ export async function runTacticalCombat(bot, { scan, chase, isHostile, plainBow 
       }
       // The apple is the one consumable we can start during a breath escape.
       // Keep the hand free for an imminent parry or a swelling creeper.
-      const rescueApple = (cloud || threats.length) && bot.health <= 13 && !ledger?.apple && hazard?.action !== 'parry' &&
+      const rescueApple = (cloud || tower || perched) && bot.health <= 13 && !ledger?.apple && hazard?.action !== 'parry' &&
         !threats.some(t => t.danger || (t.creeper && t.d < 3.5)) &&
         bot.inventory.items().find(i => i.name === 'enchanted_golden_apple');
-      const supply = rescueApple || (!urgent && !tower && !perched && combatConsumable(bot, threats, ledger, now));
+      const closeVex = threats.some(t => t.entity.name === 'vex' && t.reachable);
+      const openingRaid = !relocateRaid && !boss && !tower && !elevated && isInNether(bot) && heavyAirRaid(threats, true) &&
+        block && !unsafeToStack(threats, bot.health) && !(now < state.stackRetryAt) && pillarHeight(bot, 3) >= 3;
+      // Delay optional buffs until the platform is up. Avoid drawing a bow
+      // while a hit has briefly lifted the bot off the starting cell.
+      const openingStrength = openingRaid && !ledger.drunk && !hasEffect(bot, 'Strength', 4) &&
+        inventory.find(i => combatPotion(i) === 'strong_strength');
+      const supply = rescueApple || (!urgent && !tower && !closeVex && (!perched || bot.health <= 12) &&
+        (openingRaid ? openingStrength : combatConsumable(bot, threats, ledger, now)));
       const useItem = async item => {
-        reset();
+        if (state.escapeStep) release();
+        else reset();
         const move = async () => {
           const danger = combatHazard(bot);
           if (danger?.entity.name === 'area_effect_cloud') return sprintAway(bot, [danger], active);
+          if (danger?.action === 'parry') {
+            await bot.lookAt(danger.entity.position, true);
+            active.throwIfAborted();
+            bot.attack(danger.entity);
+            return;
+          }
+          if (openingRaid) return;
           if (elevated) {
             bot.setControlState('sneak', true);
             if (!await centerPerch(bot, state, active)) bot.setControlState('forward', false);
@@ -1688,7 +2167,9 @@ export async function runTacticalCombat(bot, { scan, chase, isHostile, plainBow 
           if (tower || !bot.entity.onGround) return;
           const live = scan(previous);
           const melee = live.filter(t => !t.ranged && !t.blocked && t.d <= 10);
-          if (wither && bot.entity.position.distanceTo(wither.entity.position) < 18) {
+          if (warden && horizontal(bot.entity.position, warden.entity.position) < 20) {
+            await moveOutOfHazard(bot, warden, active);
+          } else if (wither && bot.entity.position.distanceTo(wither.entity.position) < 18) {
             await moveOutOfHazard(bot, wither, active, true);
           } else if (melee.length) {
             if (!await sprintAway(bot, melee, active)) await moveOutOfHazard(bot, melee[0], active, true);
@@ -1698,17 +2179,25 @@ export async function runTacticalCombat(bot, { scan, chase, isHostile, plainBow 
         };
         await move();
         await consumeCombatItem(bot, item, ledger, active, move);
-        bot.clearControlStates();
-        if (bot.heldItem?.name === 'glass_bottle' || bot.heldItem?.name === item.name) {
+        if (!state.escapeStep?.jump) {
+          state.escapeStep = null;
+          bot.clearControlStates();
+        }
+        if (!openingRaid && (bot.heldItem?.name === 'glass_bottle' || bot.heldItem?.name === item.name)) {
           const readyWeapon = elevated && canShoot && !threats.some(t => !t.ranged && t.reachable)
             ? bow : sword ?? (canShoot ? bow : null);
           if (readyWeapon) await hold(bot, readyWeapon, active, true);
         }
       };
-      const canBuild = block && bot.entity.onGround && !(now < state.stackRetryAt) && now >= exitUntil && now >= (threats.some(t => t.danger) ? state.blastAfter : state.buildAfter);
-      const heightLimit = pillarHeight(bot, airRaid ? 8 : 5);
+      const canBuild = !relocateRaid && !archersLeft && block && !unsafeToStack(threats, bot.health) && bot.entity.onGround &&
+        !(now < state.stackRetryAt) && (openingRaid || (now >= exitUntil &&
+          now >= (threats.some(t => t.danger) ? state.blastAfter : state.buildAfter)));
+      const needed = warden ? Math.max(0, 22 - Math.floor(warden.dy)) : 0;
+      const enough = warden && inventory.reduce((n, i) => n + (blockRank(i.name) >= 0 ? i.count ?? 1 : 0), 0) >= needed + 4;
+      const heightLimit = pillarHeight(bot, enough ? Math.max(3, needed) : airRaid ? 8 : 5);
+      const safeTower = enough && heightLimit + warden.dy >= 21;
       // Heavy crossfire calls for a bunker even when the potion was already drunk.
-      if (!rescueApple && !tower && !urgent && heightLimit < 3 && !elevated && canBuild &&
+      if (!warden && !rescueApple && !tower && !urgent && heightLimit < 3 && !elevated && canBuild &&
           threats.some(t => t.brute) && !threats.some(t => t.reachable && !t.blocked) &&
           (threats.filter(t => t.ranged).length >= 2 || threats.filter(t => t.brute).length >= 2)) {
         reset();
@@ -1718,23 +2207,26 @@ export async function runTacticalCombat(bot, { scan, chase, isHostile, plainBow 
       }
       if (supply) {
         await useItem(supply);
-        await delay(60, null, { signal: active });
+        if (!openingRaid) await delay(60, null, { signal: active });
         continue;
       }
       const shield = bot.inventory.slots?.[45]?.name === 'shield' ? bot.inventory.slots[45] :
         bot.inventory.items().find(i => i.name === 'shield');
       if (!elevated || bot.health >= 14) recoveringUntil = 0;
       let { action, target } = decideTactics(threats, {
-        health: bot.health, canBuild, canShoot, canEat, elevated, hazard,
-        canShield: Boolean(shield), pillarHeight: heightLimit, withered, kiting,
+        health: bot.health, canBuild, canShoot, canEat, elevated, hazard, nether: isInNether(bot),
+        canShield: Boolean(shield), pillarHeight: warden ? (safeTower ? 21 : 0) : heightLimit, withered, kiting,
         retreatMs: retreatSince ? now - retreatSince : 0, countered: now - lastHitAt < 1200,
         canRecover: bot.food >= 18 && (!recoveringUntil || now < recoveringUntil),
       });
+      if (openingRaid && !urgent && !bot.entity.onGround) action = 'hold';
       kiting = action === 'kite';
+      if (warden && elevated && warden.dy <= 20 && enough && heightLimit >= needed && canShoot && canBuild &&
+          !urgent && !threats.some(t => t.reachable)) action = 'pillar';
       // Stop the building cycle before switching hands. While the cell is
       // occupied, sweep the nearest visible attacker and run between swings.
       const crowded = !boss && !tower && !elevated && !urgent && sword &&
-        (occupied(bot, feet.floored()) || now < state.stackRetryAt);
+        (occupied(bot, feetCell(bot)) || now < state.stackRetryAt);
       const counter = crowded && threats.filter(t => !t.creeper && !t.blocked && t.reachable)
         .sort((a, b) => a.d - b.d)[0];
       if (counter) {
@@ -1743,6 +2235,9 @@ export async function runTacticalCombat(bot, { scan, chase, isHostile, plainBow 
       } else if (crowded && action === 'pillar') {
         action = 'sprint';
       }
+      if (step?.surround && !urgent && !boss && !elevated && !airRaid && heightLimit >= 3 &&
+          bot.entity.onGround && block && bot.health > 11 && !(now < state.stackRetryAt) &&
+          threats.length && threats.every(t => t.d >= 2.5 && !t.creeper)) action = 'pillar';
       const dragon = threats.find(t => t.entity.name === 'ender_dragon');
       if (dragon && !perched && !tower && !hazard && ['approach', 'bow', 'cage'].includes(action)) {
         const pending = threats.filter(t => t.entity.name === 'end_crystal' && !t.deferred);
@@ -1750,9 +2245,13 @@ export async function runTacticalCombat(bot, { scan, chase, isHostile, plainBow 
           (!pending.some(t => t.caged) && [...crystals.values()].some(c => c.route?.open || now < c.deferredUntil));
         // Return between tower runs, with a short volley before resuming
         // crystal work. Never pull an active builder away from its scaffold.
-        if (lateFight && radiusFromAltar(feet) > 18 && (!pending.length || pending.length !== rallyPendingCount)) {
+        const clearShot = target?.entity.name === 'end_crystal' && action === 'bow';
+        if (radiusFromAltar(feet) <= 18) rallied = true;
+        const remainingCages = action === 'cage' && pending.every(t => t.caged) && crystals.size > pending.length;
+        if (!rallied && !remainingCages && !clearShot && radiusFromAltar(feet) > 18 && target.d > 13) action = 'rally';
+        else if (action !== 'cage' && !clearShot && lateFight && radiusFromAltar(feet) > 18 && (!pending.length || pending.length !== rallyPendingCount)) {
           action = 'rally';
-        } else if (lateFight) {
+        } else if (!clearShot && lateFight && action !== 'cage') {
           if (pending.length !== rallyPendingCount) {
             rallyPendingCount = pending.length;
             volleyUntil = now + 3200;
@@ -1764,16 +2263,19 @@ export async function runTacticalCombat(bot, { scan, chase, isHostile, plainBow 
         }
       }
       if (!hazard && !threats.length && canEat && bot.entity.onGround) action = 'eat';
+      else if (returningDown && !hazard && safeToDescend(bot, state)) action = 'descend';
       if (!tower && action === 'cage') {
         tower = crystals.get(target.entity).route;
         tower.approachAt = now;
         if (interruptCage(bot, tower)) tower.down = true;
       }
-      if (tower && (!cloud || (tower.onColumn && feet.y > tower.groundY))) {
+      if (tower && !cloud) {
         action = 'cage';
-        const here = feet.floored();
+        const here = feetCell(bot);
         const dx = here.x - tower.base.x, dz = here.z - tower.base.z;
-        tower.onColumn = !dx && !dz;
+        tower.onColumn = !dx && !dz && here.y >= tower.groundY;
+        if (tower.onColumn && here.y > tower.groundY && !ownBlock(bot, bot.blockAt(here.minus(UP))) &&
+            bot.entity.onGround) tower.down = true;
         if (!tower.onColumn && !bot.entity.onGround && !tower.down && tower.top === tower.groundY) {
           action = 'align';
         } else if (!tower.onColumn && bot.entity.onGround) {
@@ -1788,11 +2290,13 @@ export async function runTacticalCombat(bot, { scan, chase, isHostile, plainBow 
         } else if (!tower.down && feet.y === tower.base.y &&
                    feet.distanceTo(tower.base.offset(0.5, 0, 0.5)) > 0.35) action = 'align';
       }
+      if (action === 'approach' && target.entity.name === 'end_crystal' && target.blocked) {
+        crystals.get(target.entity).searchAt ??= now;
+      }
       if (dragon && !hazard && !perched && !state.perch) {
-        const stalled = now - stationarySince > 1800;
+        const stalled = now - stationarySince > 1400;
         const screened = action === 'approach' && target.blocked;
-        const stuckApproach = stalled && (action === 'approach' || action === 'rally' ||
-          (action === 'align' && tower.top === tower.groundY));
+        const stuckApproach = stalled && (action === 'align' || action === 'approach' || action === 'rally');
         if (screened || stuckApproach) {
           const focus = action === 'align' ? tower.crystal : action === 'rally' ? dragon.entity : target.entity;
           if (focus !== viewTarget || now >= viewUntil || !viewpoint ||
@@ -1803,6 +2307,10 @@ export async function runTacticalCombat(bot, { scan, chase, isHostile, plainBow 
           }
           if (viewpoint) action = 'orbit';
         }
+      }
+      if (perched && !tower && !cloud && !hazard && bot.entity.onGround && action !== 'eat') {
+        action = 'melee';
+        target = perched;
       }
       if (action === 'approach' && target.entity.name === 'ghast') closingGhast = target.entity;
       if (action === 'bow' && target.entity === closingGhast) {
@@ -1816,18 +2324,20 @@ export async function runTacticalCombat(bot, { scan, chase, isHostile, plainBow 
       if (action === 'clear' && hidden && now - lastSeen > 200) {
         if (elevated) action = 'hold';
         else if (hidden.name !== 'creeper' && bot.health > (elevated ? 14 : 10) &&
-                 (!protectPlayer || hidden.position.distanceTo(bot.players[protectPlayer].entity.position) <= combatRange(hidden.name, maxRange))) {
+                 (!protectPlayer || hidden.position.distanceTo(bot.players[protectPlayer].entity.position) <= combatRange(hidden.name, pursuitRange(bot, maxRange)))) {
           action = 'reacquire';
         }
       }
       if (action === 'melee' && elevated && canShoot && !target.blocked && !meleeReach(bot, target.entity)) action = 'bow';
-      if (elevated && !tower && !urgent && (threats.length || hidden) &&
-          noCloseGhasts(state.enemies(), feet)) {
+      if (elevated && !tower && !urgent && !(warden && canShoot) &&
+          !(state.sniping && canShoot && threats.some(t => !t.blocked)) &&
+          (threats.length || hidden) &&
+          (relocateRaid || noCloseGhasts(state.enemies(), feet))) {
         const ground = [...seen.values()].filter(e => e.name !== 'ghast' &&
-          e.position.distanceTo(feet) <= maxRange + 6);
+          e.position.distanceTo(feet) <= pursuitRange(bot, maxRange) + 6);
         const steep = ground.length && ground.every(e =>
           horizontal(e.position, feet) < 3.5 && feet.y - e.position.y >= 3);
-        const finish = steep || now - lastReductionAt >= 12000 || (airRaid && !ground.length);
+        const finish = relocateRaid || archersLeft || state.descending || steep || now - lastReductionAt >= 12000 || (airRaid && !ground.length);
         const blind = threats.length ? threats.every(t => t.blocked) : now - lastSeen > 3500;
         const idle = now - Math.max(start, lastHitAt, lastShotAt) > 7000;
         const unreachable = threats.length && threats.every(t =>
@@ -1839,7 +2349,7 @@ export async function runTacticalCombat(bot, { scan, chase, isHostile, plainBow 
           state.descending = false;
           action = 'melee';
           target = contact;
-        } else if (finish && action !== 'eat' && safeToDescend(bot, state)) {
+        } else if (finish && action !== 'eat' && safeToDescend(bot, state, relocateRaid)) {
           state.descending = true;
           action = 'descend';
         } else if (attack && (state.descending || (idle && action !== 'eat'))) {
@@ -1854,7 +2364,19 @@ export async function runTacticalCombat(bot, { scan, chase, isHostile, plainBow 
           state.descending = false;
         }
       } else state.descending = false;
-      const here = feet.floored();
+      // Keep moving after leaving cover. Rebuild only once there is a shot.
+      if (!elevated && !urgent && !hazard && !boss && !tower && action !== 'eat' && (relocateRaid || archersLeft)) {
+        const ground = threats.filter(t => t.entity.name !== 'ghast' && !t.creeper)
+          .sort((a, b) => Number(b.reachable) - Number(a.reachable) || a.d - b.d)[0];
+        if (ground && sword) {
+          action = 'melee';
+          target = ground;
+        } else if (!ground && ghasts.length) {
+          target = ghasts.reduce((a, b) => a.d < b.d ? a : b);
+          action = target.blocked && target.horizontal <= 12 ? 'flank' : 'approach';
+        }
+      }
+      const here = feetCell(bot);
       if (!cell?.equals(here)) {
         cell = here;
         stationarySince = now;
@@ -1909,7 +2431,13 @@ export async function runTacticalCombat(bot, { scan, chase, isHostile, plainBow 
         release();
         if (cancelBow && sword && !cloud && !elevated && action !== 'parry') await hold(bot, sword, active, true);
       }
-      if (!chasing && now >= manualSteerUntil && action !== 'sprint') bot.clearControlStates();
+      const breakout = action === 'melee' && !boss && !elevated && target.reachable &&
+        (bot.health <= 13 || threats.filter(t => !t.ranged && !t.creeper && !t.blocked && t.d <= 3.8).length >= 3);
+      const chargingDragon = action === 'melee' && target.entity.name === 'ender_dragon' && !target.reachable;
+      if (action !== 'sprint' && !breakout) {
+        state.escapeStep = null;
+        if (!chasing && now >= manualSteerUntil && !chargingDragon) bot.clearControlStates();
+      }
       if (action === 'orbit') {
         await pursue(viewpoint, { position: viewpoint }, 1);
       } else if (action === 'rally') {
@@ -1957,7 +2485,8 @@ export async function runTacticalCombat(bot, { scan, chase, isHostile, plainBow 
         if (tower.done) {
           const info = crystals.get(tower.crystal);
           if (!tower.open && alive(tower.crystal)) {
-            info.deferredUntil = now + 30000;
+            info.missed = true;
+            info.deferredUntil = now + 9000;
             info.route = null;
           }
           tower = null;
@@ -1996,6 +2525,10 @@ export async function runTacticalCombat(bot, { scan, chase, isHostile, plainBow 
         if (corner) await pursue(corner.toString(), { position: corner });
         else await pursue(e);
       } else if (action === 'peek') {
+        if (state.sniping) {
+          state.peek = true;
+          state.peekUntil = now + 1800;
+        }
         await bot.lookAt(aimAt(target?.entity ?? hidden), true);
         active.throwIfAborted();
         bot.setControlState('sneak', true);
@@ -2036,8 +2569,8 @@ export async function runTacticalCombat(bot, { scan, chase, isHostile, plainBow 
           await delay(90, null, { signal: active });
         }
         const high = !airRaid && canShoot && threats.length >= 6 && threats.every(t => t.d >= 7);
-        const site = airRaid && pillarSite(bot);
-        if (site.cliff && now >= relocateUntil) {
+        const site = airRaid && !warden && pillarSite(bot);
+        if (site.cliff && !openingRaid && now >= relocateUntil) {
           const open = CARDINAL.map(dir => here.plus(dir)).filter(p => combatLanding(bot, p) &&
             !protectedAt(bot, p) && pillarHeight(bot, 8, p) >= 4).find(p => !pillarSite(bot, p).cliff);
           if (open) {
@@ -2046,26 +2579,33 @@ export async function runTacticalCombat(bot, { scan, chase, isHostile, plainBow 
             active.throwIfAborted();
             bot.setControlState('forward', true);
             const until = Date.now() + 380;
-            while (!bot.entity.position.floored().equals(open) && Date.now() < until) {
+            while (!feetCell(bot).equals(open) && Date.now() < until) {
               await delay(30, null, { signal: active });
             }
             bot.clearControlStates();
             continue;
           }
         }
-        const pillarTarget = airRaid ? site.height : high ? heightLimit : 3;
+        const groundOnly = isInNether(bot) && !airRaid;
+        const pillarTarget = warden ? heightLimit : groundOnly || step?.surround ? 3 : airRaid ? site.height : high ? heightLimit : 3;
+        const base = state.sniping && state.perch ? state.columnBase : here;
+        if (warden) state.sniping = true;
         const placed = await jumpStack(bot, active, () => needsLavaEscape(bot) ||
-          scan().some(t => t.danger || isBoss(t.entity) ||
+          scan().some(t => t.danger || (isBoss(t.entity) && t.entity.name !== 'warden') ||
+            (t.entity.name === 'vex' && t.reachable) ||
             (t.spider && t.reachable && t.d < 3.5) || (t.brute && t.d < 2.8 && !t.belowPerch)),
-        pillarTarget, antiBlast);
-        state.perch = placed >= 3 && bot.entity.onGround ? bot.entity.position.floored() : null;
-        if (placed) state.buildAfter = Date.now() + (state.perch ? (airRaid ? 750 : 6000) : 250);
-        else if (bot.entity.onGround && !needsLavaEscape(bot)) await sprintAway(bot, threats, active);
-        state.columnBase = here;
+        pillarTarget, antiBlast || step?.surround, step?.surround ? 2.5 : 3.2);
+        const top = feetCell(bot);
+        state.perch = top.y - base.y >= 1 && ownBlock(bot, bot.blockAt(top.minus(UP))) ? top : null;
+        if (placed) state.buildAfter = Date.now() + (warden ? 0 : state.perch ? (airRaid ? 750 : 6000) : 250);
+        else if (!state.perch && bot.entity.onGround && !needsLavaEscape(bot)) await sprintAway(bot, threats, active);
+        state.sniping = Boolean(warden && state.perch);
+        state.columnBase = base;
         lastReductionAt = Date.now();
         state.perchCells = state.perch ? [state.perch] : [];
         state.returning = false;
-        if (state.perch && airRaid && !needsLavaEscape(bot)) {
+        if (state.perch && airRaid && !warden && !needsLavaEscape(bot)) {
+          lastClearGhastAt = Date.now();
           await reinforcePerch(bot, state.perch, threats, active);
         }
         if (!needsLavaEscape(bot)) {
@@ -2076,7 +2616,7 @@ export async function runTacticalCombat(bot, { scan, chase, isHostile, plainBow 
         await useItem(food);
       } else if (action === 'bow') {
         if (elevated) bot.setControlState('sneak', true);
-        if (await hold(bot, bow, active, !isNormanTrialKit)) {
+        if (await hold(bot, bow, active, true)) {
           const aim = bowAim(bot, target);
           await bot.lookAt(aim, true);
           active.throwIfAborted();
@@ -2087,11 +2627,27 @@ export async function runTacticalCombat(bot, { scan, chase, isHostile, plainBow 
           } else if (archer && !elevated && bot.entity.onGround) {
             strafeForShot(bot, target, threats, now);
           }
-          if (!using) {
+          const crossbow = bow.name === 'crossbow';
+          const quick = crossbow && normalizeItemEnchants(bow, bot.registry).find(e => e.name === 'quick_charge')?.lvl;
+          const drawMs = crossbow ? Math.max(250, 1250 - 250 * (quick || 0)) + 50 : 1000;
+          if (crossbow && loadedCrossbow(bot.heldItem)) {
+            if (using) release(true);
+            bot.activateItem();
+            bot.deactivateItem();
+            shots++;
+            lastShotAt = now;
+            const info = crystals.get(target.entity);
+            if (info) info.shots++;
+          } else if (!using) {
             bot.activateItem();
             using = { action, since: Date.now() };
-          } else if (now - using.since >= 1000) {
+          } else if (now - using.since >= drawMs) {
             release(true);
+            if (crossbow) {
+              // Loading and firing are two separate uses in Java Edition.
+              await delay(80, null, { signal: active });
+              continue;
+            }
             shots++;
             lastShotAt = Date.now();
             const info = crystals.get(target.entity);
@@ -2105,7 +2661,8 @@ export async function runTacticalCombat(bot, { scan, chase, isHostile, plainBow 
           stopChase();
           if (!elevated) await sprintAway(bot, threats, active);
         } else {
-          const holdingSword = Boolean(bot.heldItem && (bot.heldItem.slot === sword.slot || gear(bot.heldItem) === gear(sword)));
+          const holdingSword = bot.heldItem === sword ||
+            (sword.slot != null && bot.heldItem?.slot === sword.slot && gear(bot.heldItem) === gear(sword));
           if (!holdingSword) {
             if (await hold(bot, sword, active, true) && !cornered && !counter) state.ready = Date.now() + SWORD_COOLDOWN_MS;
           }
@@ -2113,13 +2670,13 @@ export async function runTacticalCombat(bot, { scan, chase, isHostile, plainBow 
           const crowd = threats.filter(t => !t.creeper && t.d <= 4.5).length >= 2;
           if (close || elevated) {
             stopChase();
-            bot.clearControlStates();
+            if (!breakout) bot.clearControlStates();
             if (elevated) bot.setControlState('sneak', true);
-            if (boss && close && bot.entity.onGround && state.ready - now > 300 && heightLimit >= 3) {
+            if (!elevated && boss && close && bot.entity.onGround && state.ready - now > 300 && heightLimit >= 3) {
               bot.setControlState('jump', true);
-            } else if (counter && state.ready - now > 160) {
+            } else if (!breakout && counter && state.ready - now > 160) {
               if (!await sprintAway(bot, threats, active)) await moveOutOfHazard(bot, target, active, true);
-            } else if (!counter && !boss && !cornered && !elevated && state.ready - now > 140 && target.d < 2.8) {
+            } else if (!breakout && !counter && !boss && !cornered && !elevated && state.ready - now > 140 && target.d < 2.8) {
               await bot.lookAt(aimAt(enemy), true);
               if (safeCombatLane(bot, feet.minus(enemy.position))) bot.setControlState('back', true);
               else strafeForShot(bot, target, threats, now);
@@ -2131,27 +2688,52 @@ export async function runTacticalCombat(bot, { scan, chase, isHostile, plainBow 
               const settled = bot.entity.onGround && Math.hypot(v?.x || 0, v?.z || 0) <= 0.1;
               const allyNear = Object.values(bot.players ?? {}).some(p =>
                 p.entity && p.entity !== bot.entity && p.entity.position?.distanceTo(enemy.position) < 1.8);
-              const sweeping = crowd && ((elevated && target.spider) || counter);
+              const sweeping = !breakout && crowd && ((elevated && target.spider) || counter);
               if (!needsLavaEscape(bot) && (!sweeping || settled) &&
-                  (boss || cornered || !crowd || settled || now - state.ready > 180) &&
+                  (breakout || boss || cornered || !crowd || settled || now - state.ready > 180) &&
                   alive(target.entity) && meleeReach(bot, enemy)) {
-                if (!counter && !boss && !cornered && (!crowd || allyNear) && !elevated && safeCombatLane(bot, enemy.position.minus(bot.entity.position))) {
+                if (!breakout && !counter && !boss && !cornered && (!crowd || allyNear) && !elevated && safeCombatLane(bot, enemy.position.minus(bot.entity.position))) {
                   bot.setControlState('forward', true);
                   bot.setControlState('sprint', true);
                 }
                 bot.attack(enemy);
                 hits++;
                 lastHitAt = Date.now();
-                state.ready = lastHitAt + SWORD_COOLDOWN_MS;
+                state.ready = lastHitAt + (sword.name === 'mace' ? 1670 :
+                  sword.name === 'trident' || sword.name.endsWith('_axe') ? 1000 : SWORD_COOLDOWN_MS);
               }
             }
+            // Restore the running direction immediately after looking at the
+            // sword target. A sprint hit does not require a stationary sweep.
+            if (breakout) {
+              const surround = threats.filter(t => !t.ranged && !t.creeper && !t.blocked && t.d <= 3.5).length >= 3;
+              if (!await sprintAway(bot, threats, active, surround)) await moveOutOfHazard(bot, target, active, true);
+            }
           } else if (dragon) {
-            const flank = dragonFlank(bot, target.entity);
-            if (flank) await pursue(flank.toString(), { position: flank });
-            else await pursue(target.entity);
+            const flank = dragonFlank(bot, enemy);
+            const goal = flank?.offset(0.5, 0, 0.5) ?? new Vec3(0.5, feet.y, 0.5);
+            const dir = new Vec3(goal.x - feet.x, 0, goal.z - feet.z).normalize();
+            const clouds = Object.values(bot.entities).filter(e => e.name === 'area_effect_cloud' && e.position && e.isValid !== false);
+            const stride = escapeStride(bot, dir, clouds, false);
+            // A second rise can hide the altar and shorten the sampled
+            // lane. Commit to the first safe step, then rescan on landing.
+            const uphill = stride && stride.point.y > feet.y && goal.y > feet.y;
+            if (now - stationarySince < 900 && now >= manualSteerUntil &&
+                (uphill || (stride?.step === 6 && clearRay(bot, feet.offset(0, 1.5, 0), goal.offset(0, 1.5, 0))))) {
+              stopChase(true);
+              await bot.lookAt(new Vec3(goal.x, feet.y + 1.62, goal.z), true);
+              active.throwIfAborted();
+              for (const key of ['back', 'left', 'right', 'sneak']) bot.setControlState(key, false);
+              bot.setControlState('forward', true);
+              const jump = bot.entity.onGround && stride.point.y > feet.y;
+              bot.setControlState('jump', jump);
+              if (jump) state.escapeStep = { jump, until: Date.now() + JUMP_HOLD_MS };
+            } else await pursue(goal.toString(), { position: goal });
             bot.setControlState('sprint', true);
           } else {
             await pursue(enemy);
+            active.throwIfAborted();
+            if (archersLeft || relocateRaid) bot.setControlState('sprint', true);
           }
         }
       }
