@@ -5,7 +5,8 @@
  * give（定向或批量递交资源）、goto、follow、flee、equipBestArmor、defendNearbyHostiles
  */
 import { isSpawner, protectSpawners } from './companionSafety.js';
-import { combatLanding, combatRange, rankThreats, runTacticalCombat } from './tacticalCombat.js';
+import { combatDigLocked, combatLanding, combatRange, pursuitRange, rankThreats, runTacticalCombat } from './tacticalCombat.js';
+import { extractMillItemTag } from './millenaireItemTag.js';
 import pathfinderPkg from 'mineflayer-pathfinder';
 import minecraftData from 'minecraft-data';
 import { Vec3 } from 'vec3';
@@ -239,7 +240,7 @@ const HOSTILE_THREAT_MOBS = new Set([
   'endermite',
   'pillager',
   'vindicator',
-  'evoker',
+  'evoker', 'illusioner', 'parched',
   'ravager',
   'vex',
   'breeze',
@@ -275,6 +276,10 @@ export function isHostileThreatEntity(entity) {
   if (!name || name === 'item' || name === 'experience_orb' || name === 'xp_orb') return false;
   // 1.21.11 Mob.DATA_MOB_FLAGS_ID bit 2 means aggressive. A held
   // crossbow alone is not evidence of hostility toward a gold-clad player.
+  if (['camel_husk', 'zombie_nautilus', 'zombie_horse'].includes(name)) {
+    return Boolean(entity.isAggressive || (entity.metadata?.[15] & 4) ||
+      entity.passengers?.some(rider => HOSTILE_THREAT_MOBS.has(rider?.name)));
+  }
   if (name === 'piglin' || name === 'zombified_piglin') {
     return Boolean((entity.metadata?.[15] & 4) || entity.isAggressive || entity.isAngry ||
       (name === 'piglin' && entity.metadata?.[18]));
@@ -346,8 +351,11 @@ export function detectImmediateHazard(bot) {
 export function isEntityReachableForCombat(bot, entity, maxRange = 10, anchorPos = null) {
   if (!entity?.position || !bot.entity?.position) return false;
   const anchor = anchorPos || bot.entity.position;
-  const range = combatRange(entity.name, maxRange);
-  if (entity.position.distanceTo(anchor) > range) return false;
+  const search = pursuitRange(bot, maxRange);
+  if (entity.position.distanceTo(anchor) > combatRange(entity.name, search)) return false;
+  if (search > maxRange && combatTarget(entity)) {
+    return nearbyThreats(bot, maxRange, anchorPos).some(t => t.entity === entity);
+  }
   if (combatRange(entity.name, 0) === 0 && Math.abs(entity.position.y - bot.entity.position.y) > 3.5) return false;
   return hasLineOfSight(bot, entity.position);
 }
@@ -507,21 +515,10 @@ const FOOD_ITEMS = new Set([
   'golden_carrot', 'carrot', 'sweet_berries', 'melon_slice', 'pumpkin_pie', 'cookie',
 ]);
 
-const COMBAT_HOSTILES = new Set([
-  'zombie', 'husk', 'drowned', 'zombie_villager',
-  'skeleton', 'stray', 'bogged', 'wither_skeleton',
-  'spider', 'cave_spider',
-  'witch', 'pillager', 'vindicator', 'evoker', 'ravager', 'vex',
-  'phantom', 'slime', 'magma_cube', 'silverfish', 'endermite', 'breeze',
-  'creaking', 'blaze', 'hoglin', 'zoglin', 'piglin_brute', 'piglin', 'zombified_piglin',
-  'guardian', 'elder_guardian', 'shulker',
-  'ghast', 'wither', 'ender_dragon', 'end_crystal', 'enderman',
-]);
+const COMBAT_HOSTILES = new Set([...HOSTILE_THREAT_MOBS, 'piglin', 'zombified_piglin', 'enderman',
+  'camel_husk', 'zombie_nautilus', 'zombie_horse']);
 
-export const NON_ENGAGEABLE_HOSTILES = new Set([
-  'creeper',
-  'warden',
-]);
+export const NON_ENGAGEABLE_HOSTILES = new Set(['creeper']);
 
 /** 护卫和主动防御共用，近战或远程由战术层决定。 */
 export function isEngageableHostile(entity) {
@@ -531,7 +528,7 @@ export function isEngageableHostile(entity) {
   return COMBAT_HOSTILES.has(name);
 }
 
-const ARMOR_TIERS = ['netherite', 'diamond', 'iron', 'chainmail', 'golden', 'leather'];
+const ARMOR_TIERS = ['netherite', 'diamond', 'iron', 'chainmail', 'copper', 'golden', 'leather'];
 
 function isEnvFlagEnabled(name, defaultEnabled = true) {
   const raw = process.env[name];
@@ -894,7 +891,8 @@ export async function gotoWithAbort(
 }
 
 /** 自动穿戴背包里最高等级的防具与副手盾牌（支持飞行期保留鞘翅 & 下界保留防猪灵金甲） */
-export async function equipBestArmor(bot, { preserveElytra = false, requireGoldInNether = true } = {}) {
+export async function equipBestArmor(bot, { preserveElytra = false, requireGoldInNether = true, signal } = {}) {
+  if (combatDigLocked(bot)) return false;
   const items = bot.inventory?.items() ?? [];
   const slots = [
     { suffix: '_helmet', dest: 'head', slotIdx: 5 },
@@ -912,7 +910,9 @@ export async function equipBestArmor(bot, { preserveElytra = false, requireGoldI
 
   const scoreArmorItem = (item) => {
     if (!item?.name) return -Infinity;
-    const rank = tierRank(item.name);
+    const norman = extractMillItemTag(item, ['geminicat:mill_gear'])?.id?.startsWith('norman_') ||
+      item.name.startsWith('norman_');
+    const rank = norman ? Math.min(1, tierRank(item.name)) : tierRank(item.name);
     if (rank >= 99) return -Infinity;
     let score = (10 - rank) * 100;
     for (const e of normalizeItemEnchants(item, bot.registry)) {
@@ -935,12 +935,13 @@ export async function equipBestArmor(bot, { preserveElytra = false, requireGoldI
   const keepElytra = Boolean(preserveElytra || bot?.entity?.elytraFlying);
   let equippedAny = false;
   for (const s of slots) {
+    signal?.throwIfAborted();
     const worn = bot.inventory?.slots?.[s.slotIdx];
     if (keepElytra && s.dest === 'torso' && worn?.name === 'elytra') {
       continue;
     }
     // 下界保护：如果该槽位是身上唯一一件金质防具，禁止被铁/钻甲顶掉以免激怒猪灵
-    if (inNether && String(worn?.name || '').startsWith('golden_') && countWornGoldPieces() <= 1) {
+    if (inNether && String(worn?.name || '').startsWith('golden_') && (s.dest === 'feet' || countWornGoldPieces() <= 1)) {
       continue;
     }
 
@@ -976,19 +977,15 @@ export async function equipBestArmor(bot, { preserveElytra = false, requireGoldI
     }
   }
 
-  // 副手盾牌
+  signal?.throwIfAborted();
   const offhand = bot.inventory?.slots?.[45];
-  if (!offhand || offhand.name !== 'shield') {
-    const shield = items.find((i) => i.name === 'shield');
-    if (shield) {
-      try {
-        await bot.equip(shield, 'off-hand');
-        equippedAny = true;
-        console.log('[Equip] 自动装备副手盾牌');
-      } catch {
-        // ignore
-      }
-    }
+  const defense = items.find(i => i.name === 'totem_of_undying') ??
+    (!offhand && items.find(i => i.name === 'shield'));
+  if (defense && offhand?.name !== 'totem_of_undying') {
+    try {
+      await bot.equip(defense, 'off-hand');
+      equippedAny = true;
+    } catch { /* retry on the next inventory scan */ }
   }
   return equippedAny;
 }
@@ -998,23 +995,26 @@ export function scoreMeleeWeapon(item, registry = null) {
   if (!item?.name) return -Infinity;
   const name = String(item.name).toLowerCase();
   let base = -Infinity;
-  if (name === 'trident') {
+  if (name === 'mace') {
+    base = 450;
+  } else if (name === 'trident') {
     base = 460;
   } else if (name.endsWith('_sword') || name.endsWith('_axe')) {
     const isSword = name.endsWith('_sword');
     const tier = name.slice(0, isSword ? -6 : -4);
-    const tierScore = TOOL_TIER_SCORE[tier] || 0;
+    const tierScore = tier === 'copper' ? 350 : TOOL_TIER_SCORE[tier] || 0;
     if (tierScore > 0) {
       base = tierScore + (isSword ? 40 : 10);
     }
   }
   if (!Number.isFinite(base)) return -Infinity;
 
-  let score = base;
+  let score = extractMillItemTag(item, ['geminicat:mill_gear'])?.id === 'norman_sword'
+    ? Math.max(540, base) : base;
   for (const e of normalizeItemEnchants(item, registry)) {
     const en = String(e.name || '').toLowerCase();
     const lvl = Number(e.lvl || 1);
-    if (en === 'sharpness') score += lvl * 35;
+    if (en === 'sharpness' || en === 'density' || en === 'breach') score += lvl * 35;
     else if (en === 'smite' || en === 'bane_of_arthropods' || en === 'impaling') score += lvl * 20;
     else if (en === 'fire_aspect') score += lvl * 28;
     else if (en === 'sweeping_edge') score += lvl * 20;
@@ -1026,17 +1026,19 @@ export function scoreMeleeWeapon(item, registry = null) {
 }
 
 /** 优选背包中附魔最佳的弓 */
-export function selectBestBow(items, registry = null) {
+export function selectBestBow(items, registry = null, includeCrossbow = false) {
   if (!Array.isArray(items) || !items.length) return null;
   let best = null;
   let bestScore = -Infinity;
   for (const item of items) {
-    if (!item || item.name !== 'bow') continue;
-    let score = 100;
+    if (!item || (item.name !== 'bow' && !(includeCrossbow && item.name === 'crossbow'))) continue;
+    let score = item.name === 'crossbow' ? 95 : 100;
     for (const e of normalizeItemEnchants(item, registry)) {
       const en = String(e.name || '').toLowerCase();
       const lvl = Number(e.lvl || 1);
       if (en === 'power') score += lvl * 35;
+      else if (en === 'multishot') score += 45;
+      else if (en === 'quick_charge' || en === 'piercing') score += lvl * 20;
       else if (en === 'flame') score += 28;
       else if (en === 'punch') score += lvl * 15;
       else if (en === 'infinity') score += 25;
@@ -1053,6 +1055,7 @@ export function selectBestBow(items, registry = null) {
 
 /** 装备背包中最佳近战武器（综合比较材质与附魔，支持剑/斧/三叉戟） */
 export async function equipBestWeapon(bot) {
+  if (combatDigLocked(bot)) return false;
   const items = bot.inventory?.items() ?? [];
   let best = null;
   let bestScore = -Infinity;
@@ -1320,6 +1323,7 @@ function isMismatchedDurabilityTool(heldItem, requiredSuffix, exactName) {
 
 /** 统一挖掘切手助手（供 macros / chores / millenaireBuilder 复用：自动按需补发耗尽的 OP 随身工具，且绝不用错工具如石镐敲土块） */
 export async function equipBestToolForBlock(bot, block, { baseState = null, allowAutoRefill = true } = {}) {
+  if (combatDigLocked(bot)) return;
   if (!bot || !block) return null;
   const bName = String(block?.name || '').toLowerCase().replace(/^minecraft:/, '');
   const { suffix, exactName } = resolveToolRequirementForBlock(bName, bot.registry);
@@ -3096,8 +3100,6 @@ export async function defendNearbyHostiles(bot, { maxRange = 20, protectPlayer, 
     maxRange, protectPlayer, signal, autoCombatSupplies, timeoutMs,
     isHostile: combatTarget,
     scan: previous => nearbyThreats(bot, maxRange, bot.players?.[protectPlayer]?.entity?.position, previous),
-    plainBow: item => normalizeItemEnchants(item, bot.registry).length === 0,
-    bowPower: item => normalizeItemEnchants(item, bot.registry).find(e => e.name === 'power')?.lvl ?? 0,
     chase(entity, tolerance = 1) {
       // Filter each landing, including diagonal steps and drops (which bypass
       // exclusionAreasStep). Keep the cached follow movements untouched.
@@ -3106,7 +3108,7 @@ export async function defendNearbyHostiles(bot, { maxRange = 20, protectPlayer, 
       movements.infiniteLiquidDropdownDistance = false;
       const neighbors = movements.getNeighbors.bind(movements);
       movements.getNeighbors = node => neighbors(node).filter(next =>
-        node.y - next.y < 4 && combatLanding(bot, next));
+        node.y - next.y < 4 && combatLanding(bot, next, node));
       bot.pathfinder.setMovements(movements);
       // Two blocks of tolerance can stop a chase on the wrong ledge.
       bot.pathfinder.setGoal(new GoalFollow(entity, Math.max(1, tolerance)), true);
