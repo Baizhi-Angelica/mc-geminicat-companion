@@ -78,6 +78,7 @@ import { EMOTE_PRESETS, attachBodyLanguage } from '../src/bodyLanguage.js';
 import * as choresMod from '../src/chores.js';
 import {
   decideTactics, runTacticalCombat, equipNormanArmor, tacticalBlock, pillarHeight, safeCombatLane, escapeLane,
+  bossPhase, combatHazard, combatConsumable, consumeCombatItem, bowAim, cageRoute, combatLanding,
 } from '../src/tacticalCombat.js';
 import { nearbyThreats, defendNearbyHostiles } from '../src/macros.js';
 import { attachMiningPartner, createHazardCooldown } from '../src/miningPartner.js';
@@ -95,6 +96,7 @@ import {
 import {
   isProtectedPersonalGear,
   computeWarehouseIronCount,
+  combatPotion, supplyCombatItems,
 } from '../src/opKitManager.js';
 import { StructuredMemoryManager } from '../src/structuredMemory.js';
 import {
@@ -1269,7 +1271,7 @@ async function checkCavePartnerAndTactics() {
     assert.ok(side && Math.abs(side.z - origin.z) > 1 && safeCombatLane(bot, side.minus(origin)));
     map.clear();
   }
-  for (const [ceiling, expected] of [[3, 0], [4, 2], [5, 3], [6, 3], [7, 5]]) {
+  for (const [ceiling, expected] of [[3, 0], [4, 0], [5, 3], [6, 3], [7, 5]]) {
     put(new Vec3(0, 24 + ceiling, 0), 'stone');
     assert.equal(pillarHeight(bot, 5), expected);
     map.clear();
@@ -1408,15 +1410,15 @@ async function checkCavePartnerAndTactics() {
   await tick();
   jumping.abort();
   await assert.rejects(tower, { name: 'AbortError' });
-  assert.deepEqual(placements.slice(-2), [new Vec3(0, 24, 0), new Vec3(0, 25, 0)]);
+  assert.deepEqual(placements.slice(-3), [24, 25, 26].map(y => new Vec3(0, y, 0)));
   map.clear();
 
   put(new Vec3(0, 28, 0), 'blackstone');
   const rushing = mob('piglin_brute', 5, 56);
-  const pair = Object.assign(new EventEmitter(), jumper, {
+  const pair = Object.assign(new EventEmitter(), indoor, {
     entity: { position: origin, onGround: true }, entities: { 56: rushing },
     async placeBlock(base, face) {
-      await jumper.placeBlock.call(this, base, face);
+      await putBlock(base, face);
       rushing.position = origin.offset(0.8, 0, 0);
     },
   });
@@ -1425,7 +1427,8 @@ async function checkCavePartnerAndTactics() {
   await tick();
   stacking.abort();
   await assert.rejects(finish, { name: 'AbortError' });
-  assert.equal(pair.entity.position.y, 26);
+  assert.equal(pair.entity.position.y, 24);
+  assert.deepEqual(placements.slice(-2), [new Vec3(1, 24, 0), new Vec3(1, 25, 0)]);
   assert.equal(pair.heldItem, sword);
   map.clear();
 
@@ -1433,10 +1436,11 @@ async function checkCavePartnerAndTactics() {
   scan([mob('zombie', 9, 2)]);
   const eating = new AbortController();
   const meal = defendNearbyHostiles(bot, { signal: eating.signal });
-  await tick();
+  await new Promise(resolve => setTimeout(resolve, 180));
   assert.equal(uses.at(-1)?.name, 'bread');
   scan([mob('creeper', 4, 3)]);
   await new Promise(resolve => setTimeout(resolve, 150));
+  assert.equal(uses.at(-1)?.name, 'bread', 'a rescan must not switch hands while eating');
   eating.abort();
   await assert.rejects(meal, { name: 'AbortError' });
   assert.equal(uses.at(-1), 'release');
@@ -1561,6 +1565,403 @@ async function checkCavePartnerAndTactics() {
   }
   return { ownerFence: 128, interruptedDig: true, spawnerProtected: true, invitations: messages.length,
     wave: wave.length, swordCooldownMs: 625, survivalOnly: true, interruptedStack: jumps, ledgeRecovery: true };
+}
+
+async function checkIssue100Combat() {
+  const registry = minecraftData('1.21.11');
+  const origin = new Vec3(0.5, 64, 0.5);
+  const mob = (name, d, id = 1, y = 0) => ({
+    name, id, position: origin.offset(d, y, 0), metadata: {}, velocity: new Vec3(0, 0, 0),
+  });
+  const bottle = (potionId = 36, slot = 12) => ({
+    name: 'potion', slot, componentMap: new Map([['potion_contents', { type: 'potion_contents', data: { potionId } }]]),
+  });
+  const apple = { name: 'enchanted_golden_apple', slot: 15 };
+  const sword = { name: 'iron_sword', slot: 16, custom_data: { 'geminicat:mill_gear': 'norman_sword' } };
+  const power = { name: 'bow', enchants: [{ name: 'power', lvl: 4 }], slot: 17 };
+  const kit = [sword, { name: 'bow', slot: 18 }, power, { name: 'arrow', slot: 19 },
+    { name: 'netherrack', slot: 20 }, { name: 'cobblestone', slot: 21 }, { name: 'iron_pickaxe', slot: 22 }];
+  const commands = [], used = [], placed = [], dug = [], controls = new Set();
+  const terrain = new Map();
+  let items = [], consuming = false;
+  const bot = {
+    username: 'TrialCat', version: '1.21.11', registry, players: {}, game: {}, health: 20, food: 20,
+    entity: { position: origin, effects: {}, onGround: true }, entities: {}, world: { raycast: () => null },
+    inventory: { slots: [], items: () => items, emptySlotCount: () => 10 },
+    blockAt(p) {
+      const position = p.floored();
+      const name = terrain.get(position.toString()) ?? (position.y < 64 ? 'stone' : 'air');
+      return { name, position, boundingBox: name === 'air' ? 'empty' : 'block' };
+    },
+    chat(command) { commands.push(command); },
+    async lookAt(point) { this.aim = point; },
+    async equip(item) { assert.equal(consuming, false, 'interrupted consume'); this.heldItem = item; },
+    async consume() {}, // false completion on the slot acknowledgement
+    async placeBlock(base, face) {
+      const cell = base.position.plus(face);
+      placed.push(cell);
+      terrain.set(cell.toString(), this.heldItem.name);
+      if (controls.has('jump')) {
+        this.entity.position = cell.offset(0.5, 1, 0.5);
+        this.entity.onGround = true;
+      }
+    },
+    async dig(block) {
+      dug.push(block.name);
+      terrain.delete(block.position.toString());
+      if (block.name !== 'iron_bars') this.entity.position = this.entity.position.offset(0, -1, 0);
+    },
+    setControlState(key, pressed) {
+      if (pressed) controls.add(key);
+      else controls.delete(key);
+      if (key === 'jump' && pressed && ['cobblestone', 'netherrack'].includes(this.heldItem?.name)) {
+        this.entity.onGround = false;
+        this.entity.position = this.entity.position.offset(0, 1.15, 0);
+      }
+    },
+    clearControlStates() { controls.clear(); },
+    pathfinder: { setGoal() {}, setMovements() {} },
+    activateItem() {
+      const item = this.heldItem;
+      if (item.name === 'bow') return used.push(item);
+      consuming = true;
+      this.useTimer = setTimeout(() => {
+        assert.equal(this.heldItem, item);
+        items.splice(items.indexOf(item), 1);
+        used.push(item);
+        if (item.name === 'potion') this.entity.effects[4] = { id: 4, duration: 1800 };
+        if (item.name === 'cooked_beef') this.food = 20;
+      }, this.useDuration ?? 160);
+    },
+    deactivateItem() {
+      clearTimeout(this.useTimer);
+      consuming = false;
+    },
+    quickBarSlot: 0, setQuickBarSlot(slot) { this.quickBarSlot = slot; },
+  };
+  const scan = list => {
+    bot.entities = Object.fromEntries(list.map(e => [e.id, e]));
+    return nearbyThreats(bot, 20);
+  };
+  const plan = (list, options = {}) => decideTactics(scan(list), {
+    health: 20, canBuild: true, canShoot: true, hazard: combatHazard(bot), ...options,
+  });
+  const potionCommand = '/minecraft:give TrialCat minecraft:potion[minecraft:potion_contents={potion:"minecraft:strong_strength"}] ';
+  const appleCommand = '/minecraft:give TrialCat minecraft:enchanted_golden_apple 1';
+  assert.equal(combatPotion(bottle()), 'strong_strength');
+  const named = { name: 'potion', components: [{ type: 'potion_contents', data: { potion: 'minecraft:strong_strength' } }] };
+  assert.equal(combatPotion(named), 'strong_strength');
+  for (const [initial, boss, expected] of [
+    [[], false, [potionCommand + 1]], [[named], false, []], [[bottle(34)], false, [potionCommand + 1]],
+    [[], true, [potionCommand + 3, appleCommand]], [[named, apple], true, [potionCommand + 2]],
+    [[bottle(), named, bottle(), apple], true, []],
+  ]) {
+    items = initial;
+    commands.length = 0;
+    const ledger = {};
+    supplyCombatItems(bot, ledger, boss);
+    items = [];
+    supplyCombatItems(bot, ledger, boss);
+    assert.deepEqual(commands, expected);
+  }
+  const ledger = {};
+  supplyCombatItems(bot, ledger, false);
+  supplyCombatItems(bot, ledger, true);
+  assert.deepEqual(commands, [potionCommand + 1, potionCommand + 2, appleCommand]);
+  commands.length = 0;
+  bot.health = 0;
+  supplyCombatItems(bot, {}, true);
+  assert.deepEqual(commands, []);
+  bot.health = 20;
+  const brute = mob('piglin_brute', 6);
+  const skeleton = mob('wither_skeleton', 7, 2);
+  const blaze = mob('blaze', 9, 3);
+  const low = { pillarHeight: 0 };
+  assert.equal(plan([brute], low).action, 'wall');
+  assert.equal(plan([mob('piglin_brute', 2)], low).action, 'melee');
+  assert.equal(plan([mob('piglin_brute', 2)], { ...low, health: 8, canEat: true }).action, 'melee');
+  assert.equal(plan([mob('piglin_brute', 2)], { ...low, health: 8, canEat: true, countered: true }).action, 'eat');
+  assert.equal(plan([mob('piglin_brute', 4.2)], { ...low, health: 10 }).action, 'melee');
+  assert.equal(plan([brute], { ...low, retreatMs: 1300 }).action, 'melee');
+  bot.world.raycast = () => ({ position: new Vec3(1, 65, 0) });
+  assert.equal(plan([brute], low).action, 'flank');
+  assert.equal(scan([brute])[0].blocked, true);
+  bot.world.raycast = () => null;
+  for (const dy of [2, 3]) assert.equal(scan([mob('piglin_brute', 1, 1, -dy)])[0].belowPerch, dy === 3);
+  assert.equal(plan([skeleton, blaze], low).action, 'lintel');
+  assert.equal(plan([skeleton, blaze], { ...low, canBuild: false }).target.entity, blaze);
+  assert.equal(plan([skeleton, blaze], { ...low, health: 12, withered: true, canEat: true }).action, 'eat');
+  const wave = [...Array(10).fill('zombie'), ...Array(3).fill('skeleton'), 'creeper', 'creeper', 'spider', 'spider']
+    .map((name, id) => mob(name, 12, id));
+  assert.equal(plan(wave, low).action, 'wall');
+  wave[13].position = origin.offset(2, 0, 0);
+  wave[13].metadata[16] = 1;
+  assert.equal(plan(wave, low).action, 'blast_cover');
+  assert.equal(plan(wave, { ...low, canShield: true }).action, 'shield');
+  terrain.set(origin.offset(-2, -1, 0).floored().toString(), 'lava');
+  assert.equal(safeCombatLane(bot, new Vec3(-1, 0, 0)), false);
+  assert.ok(Math.abs(escapeLane(bot, scan([brute])).z - origin.z) > 1);
+  terrain.clear();
+  for (const name of ['ghast', 'wither', 'blaze', 'end_crystal', 'ender_dragon']) {
+    const limit = name.startsWith('end') || name === 'ghast' ? 128 : 64;
+    assert.equal(scan([mob(name, limit)]).length, 1);
+    assert.equal(scan([mob(name, limit + 0.1)]).length, 0);
+  }
+  for (const name of ['cobblestone', 'cobbled_deepslate', 'blackstone', 'stone_bricks', 'polished_blackstone_bricks']) {
+    assert.equal(tacticalBlock(['netherrack', 'oak_planks', 'dirt', name].map(name => ({ name })), true).name, name);
+  }
+  const ghasts = Array.from({ length: 9 }, (_, id) => mob('ghast', 122 - 8 * id, id));
+  assert.equal(scan(ghasts).length, 9);
+  const air = [...ghasts, ...Array.from({ length: 22 }, (_, i) => ({
+    ...mob(i < 5 ? 'piglin' : 'zombified_piglin', 10, i + 10), isAngry: true,
+    equipment: [{ name: i < 5 ? 'crossbow' : 'golden_sword' }],
+  }))];
+  assert.equal(scan(air).length, 31);
+  assert.equal(plan(air).action, 'pillar');
+  assert.equal(plan(air, { canBuild: false }).target.entity.name, 'piglin');
+  assert.equal(plan(ghasts).action, 'approach');
+  assert.equal(plan([mob('ghast', 40)]).action, 'bow');
+  assert.equal(plan([mob('zombified_piglin', 1), ...ghasts]).action, 'approach', 'neutral piglins stay neutral');
+  const stacked = { ...mob('zombified_piglin', 1, 105, -3), height: 1.95, isAngry: true };
+  assert.equal(plan([...air, stacked], { elevated: true }).target.entity, stacked);
+  assert.equal(plan([...air, stacked], { elevated: true }).action, 'melee');
+  const ball = mob('fireball', 2, 77, 1);
+  ball.velocity.x = -1;
+  assert.equal(plan([...ghasts, ball]).action, 'parry');
+  ball.velocity.x = 1;
+  assert.equal(plan([...ghasts, ball]).action, 'approach');
+  const ghast = mob('ghast', 60, 88, 20);
+  ghast.velocity.z = 0.1;
+  const eye = origin.offset(0, 1.62, 0);
+  let arrow = eye.offset(0, -0.1, 0);
+  let velocity = bowAim(bot, scan([ghast])[0]).minus(eye).normalize().scaled(3);
+  let miss = Infinity;
+  for (let tick = 1; tick <= 35; tick++) {
+    const delta = ghast.position.offset(0, 2, 0.1 * tick).minus(arrow);
+    const fraction = Math.max(0, Math.min(1, delta.dot(velocity) / velocity.dot(velocity)));
+    miss = Math.min(miss, delta.minus(velocity.scaled(fraction)).norm());
+    arrow = arrow.plus(velocity);
+    velocity = velocity.scaled(0.99).offset(0, -0.05, 0);
+  }
+  assert.ok(miss < 0.2, 'moving ghast center missed by ' + miss);
+
+  const wither = mob('wither', 12, 101);
+  wither.metadata = { 9: 100, 19: 180 };
+  assert.equal(plan([wither]).action, 'sprint');
+  items = [apple];
+  wither.metadata[19] = 30;
+  assert.equal(combatConsumable(bot, scan([wither]), {}), undefined);
+  wither.metadata = { 9: 151, 19: 0 };
+  assert.equal(combatConsumable(bot, scan([wither]), {}), apple);
+  assert.equal(plan([wither]).action, 'bow');
+  wither.position = origin.offset(4, 0, 0);
+  assert.equal(plan([wither]).action, 'bow');
+  wither.position = origin.offset(5, 0, 0);
+  assert.equal(plan([wither], { health: 14, canEat: true }).action, 'eat');
+  assert.equal(plan([wither], { health: 16, canEat: true, withered: true }).action, 'eat');
+  wither.position = origin.offset(6.5, 0, 0);
+  assert.equal(plan([wither]).action, 'bow');
+  wither.position = origin.offset(17, 0, 0);
+  assert.equal(plan([wither]).action, 'bow');
+  wither.metadata[9] = 150;
+  assert.equal(plan([wither]).action, 'melee');
+  const dragon = mob('ender_dragon', 3, 201);
+  const crystal = mob('end_crystal', 35, 202, 12);
+  crystal.metadata[9] = 0; // show_bottom, not health
+  assert.equal(bossPhase(dragon), 'perched');
+  assert.equal(plan([dragon, crystal]).target.entity, dragon);
+  dragon.position = origin.offset(20, 15, 0);
+  assert.equal(plan([dragon, crystal]).target.entity, crystal);
+  assert.equal(plan([dragon, mob('end_crystal', 8, 203)]).action, 'sprint');
+  const cloud = mob('area_effect_cloud', 1, 204);
+  cloud.metadata[8] = 4;
+  assert.equal(plan([dragon, cloud, crystal]).target.entity, cloud);
+  assert.equal(combatLanding(bot, origin.floored()), false);
+  assert.equal(plan([dragon, mob('dragon_fireball', 3, 205)]).action, 'dodge');
+  dragon.metadata[16] = 8;
+  dragon.position = origin.offset(11, 0, 0);
+  assert.equal(plan([dragon]).action, 'dodge');
+  dragon.metadata[16] = 0;
+  assert.equal(plan([dragon]).action, 'bow');
+  dragon.metadata[16] = 5;
+  assert.equal(plan([dragon, crystal]).action, 'melee');
+  items = [bottle(), apple, bottle(12)];
+  const regular = scan([brute]);
+  for (const effect of [{ id: 4 }, { id: 5 }, { name: 'minecraft:strength' }]) {
+    bot.entity.effects = { active: effect };
+    assert.equal(combatConsumable(bot, regular, {}), undefined);
+  }
+  bot.entity.effects = {};
+  assert.equal(combatPotion(combatConsumable(bot, scan([blaze]), {})), 'long_fire_resistance');
+  for (const drunk of [0, 1, 2]) assert.equal(combatConsumable(bot, scan([dragon]), { drunk }), items[0]);
+  assert.equal(combatConsumable(bot, scan([dragon]), { drunk: 3 }), undefined);
+  bot.health = 6;
+  assert.equal(combatConsumable(bot, regular, {}), apple);
+  bot.health = 20;
+
+  // A heldItemChanged event may resolve consume() at t=0. Neither it nor
+  // an unrelated inventory packet is evidence of a server-side item use.
+  const failedUse = {}, testBottle = bottle();
+  items = [testBottle];
+  let activatedAt, releasedAt;
+  const fastAck = {
+    ...bot, async consume() {}, activateItem() { activatedAt = Date.now(); },
+    deactivateItem() { releasedAt = Date.now(); },
+  };
+  assert.equal(await consumeCombatItem(fastAck, testBottle, failedUse, AbortSignal.timeout(4000)), false);
+  assert.deepEqual(failedUse, {});
+  assert.ok(releasedAt - activatedAt >= 2150);
+  const confirmedUse = {};
+  bot.useDuration = 1600;
+  const drinking = consumeCombatItem(bot, testBottle, confirmedUse, AbortSignal.timeout(4000));
+  await new Promise(resolve => setTimeout(resolve, 300));
+  assert.equal(consuming, true);
+  assert.deepEqual(confirmedUse, {});
+  assert.equal(await drinking, true);
+  assert.equal(confirmedUse.drunk, 1);
+  assert.equal(consuming, false);
+  bot.entity.effects = {};
+  used.length = 0;
+  delete bot.useDuration;
+
+  // Exercise actual hand, movement, and attack transitions in the controller.
+  const until = async (list, done, options = {}) => {
+    scan(list);
+    const stop = new AbortController();
+    let success = false;
+    const timer = setInterval(() => { if (done()) { success = true; stop.abort(); } }, 10);
+    try {
+      await assert.rejects(defendNearbyHostiles(bot, {
+        signal: AbortSignal.any([stop.signal, AbortSignal.timeout(3000)]), ...options,
+      }), { name: 'AbortError' });
+      assert.equal(success, true, 'timed out on ' + list[0].name);
+      assert.equal(controls.size, 0);
+    } finally { clearInterval(timer); }
+  };
+  items = [...kit];
+  for (const dx of [-1, 0, 1]) for (const dz of [-1, 0, 1]) {
+    terrain.set(origin.offset(dx, 3, dz).floored().toString(), 'bedrock');
+  }
+  const attacks = [];
+  bot.attack = e => attacks.push([e.id, bot.heldItem.name]);
+  bot.health = 9;
+  await until([mob('piglin_brute', 2, 67), mob('piglin_brute', 2.5, 68)],
+    () => attacks.length > 0, { autoCombatSupplies: false });
+  assert.deepEqual(attacks.shift(), [67, 'iron_sword']);
+  bot.health = 20;
+  await until([skeleton], () => placed.length >= 3, { autoCombatSupplies: false });
+  assert.deepEqual(commands, []);
+  assert.ok(placed.every(p => p.y === 66));
+  terrain.clear();
+  placed.length = 0;
+  await until(air, () => placed.length >= 4);
+  assert.deepEqual(commands, [potionCommand + 1]);
+  assert.deepEqual(placed, [64, 65, 66, 67].map(y => new Vec3(0, y, 0)));
+  assert.ok(placed.every(p => bot.blockAt(p).name === 'cobblestone'));
+  bot.entity.position = origin;
+  terrain.clear();
+  const steak = { name: 'cooked_beef', slot: 24 };
+  items = [...kit, steak];
+  wither.metadata[9] = 230;
+  wither.position = origin.offset(5, 0, 0);
+  bot.health = 16;
+  bot.food = 17;
+  bot.entity.effects = { 19: { id: 19, duration: 60 } };
+  bot.useDuration = 1600;
+  const skull = mob('wither_skull', 3, 999, 1);
+  skull.velocity.x = -0.5;
+  let ranWhileEating = false;
+  await until([wither, skull], () => {
+    ranWhileEating ||= consuming && controls.has('forward') && controls.has('sprint');
+    return bot.food === 20 && !consuming;
+  }, { autoCombatSupplies: false });
+  assert.ok(ranWhileEating && used.includes(steak));
+  delete bot.useDuration;
+  bot.entity.effects = {};
+  bot.health = 20;
+  wither.position = origin.offset(6.5, 0, 0);
+  await until([wither], () => used.includes(power), { autoCombatSupplies: false });
+  wither.position = origin.offset(17, 0, 0);
+  // 激怒的末影人必须识别为敌对目标，和平末影人忽略
+  const calmEnderman = mob('enderman', 4, 290);
+  assert.equal(scan([calmEnderman]).length, 0);
+  calmEnderman.metadata[16] = true;
+  assert.equal(scan([calmEnderman]).length, 1);
+  used.length = 0;
+  const regularEnemy = mob('zombie', 11, 300);
+  items = [...kit, bottle()];
+  await until([regularEnemy], () => used.some(it => it.name === 'potion'));
+  assert.deepEqual(commands, [potionCommand + 1], 'existing bottle should cover the new encounter');
+  await until([regularEnemy], () => used.some(it => it.name === 'bow'));
+  assert.deepEqual(commands, [potionCommand + 1], 'retry after drinking must not reissue');
+  for (const boss of [wither, dragon]) {
+    commands.length = used.length = attacks.length = 0;
+    bot.entity.effects = {};
+    items = [...kit];
+    bot.chat = command => {
+      commands.push(command);
+      if (command === appleCommand) items.push(apple);
+      if (command === potionCommand + 3) items.push(bottle(), bottle(36, 13), bottle(36, 14));
+    };
+    if (boss === wither) boss.metadata[9] = 300;
+    else boss.metadata[16] = 0;
+    await until(boss === dragon ? [boss, crystal] : [boss], () => {
+      if (used.includes(power)) {
+        boss.position = origin.offset(2, 0, 0);
+        if (boss === wither) boss.metadata[9] = 150;
+        else boss.metadata[16] = 6;
+      }
+      return attacks.length > 0;
+    });
+    assert.deepEqual(commands, [potionCommand + 3, appleCommand]);
+    assert.equal(used[0].name, 'potion');
+    assert.equal(used.includes(apple), boss === wither);
+    assert.ok(used.includes(power));
+    assert.deepEqual(attacks[0], [boss.id, 'iron_sword']);
+  }
+  const caged = mob('end_crystal', 3, 303, 3);
+  for (const y of [67, 68]) terrain.set(new Vec3(1, y, 0).toString(), 'iron_bars');
+  assert.deepEqual(cageRoute(bot, caged).base, origin.floored());
+  await until([caged], () => dug.length === 3, { autoCombatSupplies: false });
+  assert.deepEqual(dug, ['iron_bars', 'iron_bars', 'cobblestone']);
+  assert.deepEqual(bot.entity.position, origin);
+  assert.equal(plan([caged]).action, 'sprint', 'do not detonate a nearby crystal after descent');
+
+  // A stationary path can still report isMoving=true. Reissue the same
+  // goal and verify a real movement pulse, including the jump.
+  const distant = mob('end_crystal', 17, 502, 6);
+  for (const y of [70, 71]) terrain.set(new Vec3(15, y, 0).toString(), 'iron_bars');
+  const goals = [];
+  bot.pathfinder.isMoving = () => true;
+  bot.pathfinder.setGoal = goal => goals.push(goal);
+  await until([distant], () => goals.filter(Boolean).length >= 2 &&
+    controls.has('forward') && controls.has('jump'), { autoCombatSupplies: false });
+  const firstPath = goals.findIndex(Boolean);
+  assert.ok(goals[firstPath].rangeSq >= 1 && goals[firstPath + 1] === null && goals[firstPath + 2]);
+  terrain.clear();
+  const escape = {};
+  cloud.position = origin.offset(4.7, 0, 0);
+  cloud.metadata[8] = 1;
+  scan([dragon, cloud]);
+  assert.equal(combatHazard(bot, escape).entity, cloud);
+  cloud.position = origin.offset(6.4, 0, 0);
+  assert.equal(combatHazard(bot, escape).entity, cloud);
+  cloud.position = origin.offset(6.5, 0, 0);
+  assert.equal(combatHazard(bot, escape), undefined);
+  cloud.position = origin.offset(3, 0, 0);
+  sword.slot = 40;
+  bot.inventory.slots[40] = sword;
+  dragon.position = origin.offset(14, 10, 0);
+  dragon.metadata[16] = 0;
+  used.length = 0;
+  await until([dragon], () => {
+    if (used.includes(power)) bot.entities[cloud.id] = cloud;
+    return used.includes(power) && controls.has('forward') && controls.has('sprint') && bot.aim.x < origin.x;
+  }, { autoCombatSupplies: false });
+  assert.equal(bot.quickBarSlot, 4, 'cancelled bow should switch to the sword');
+  return { regularQuota: 1, bossQuota: [3, 1], lowCeiling: true, airRaid: air.length,
+    witherPhases: true, dragonPhases: true, cageDescent: true, confirmedConsumption: true,
+    stalledPathReset: true, breathEscape: true, armoredCounterattack: true };
 }
 
 function checkHazardCooldown() {
@@ -4376,6 +4777,7 @@ async function main() {
     report.checks.voiceDefaults = checkVoiceDefaults();
     report.checks.hazardCooldown = checkHazardCooldown();
     report.checks.cavePartnerAndTactics = await checkCavePartnerAndTactics();
+    report.checks.issue100 = await checkIssue100Combat();
     report.checks.digTime121Patch = check121DigTimePatch();
     report.checks.choresNullSafety = await checkChoresNullSafety();
     report.checks.mineAndFishEndToEnd = await checkMineAndFishEndToEnd();

@@ -23,6 +23,41 @@ export function isOpSelfKitEnabled() {
   return !['0', 'false', 'no', 'off'].includes(String(raw).trim().toLowerCase());
 }
 
+// Java 1.21.11 SlotComponent uses a zero-based potion registry id. Also accept
+// named components from inventory adapters and saved items.
+const combatPotions = new Map([[11, 'fire_resistance'], [12, 'long_fire_resistance'],
+  [34, 'strength'], [35, 'long_strength'], [36, 'strong_strength']]);
+
+export function combatPotion(item) {
+  if (item?.name !== 'potion') return;
+  const component = item.componentMap?.get?.('potion_contents') ??
+    item.components?.find?.(c => c.type === 'potion_contents') ?? item.potionContents;
+  const contents = component?.data ?? component;
+  const key = contents?.potionId ?? contents?.potion ?? item.nbt?.value?.Potion?.value;
+  return typeof key === 'number' ? combatPotions.get(key) : key?.replace?.(/^minecraft:/, '');
+}
+
+// Reserve the whole quota at first contact, including stock already present.
+// Do not reissue on delayed inventory packets, consumption or a missed command.
+export function supplyCombatItems(bot, ledger, boss) {
+  const quota = boss ? 3 : 1;
+  if (ledger.quota >= quota || !bot.username || !bot.chat || !(bot.health > 0)) return;
+  const items = bot.inventory.items();
+  const count = predicate => items.reduce((n, it) => n + (predicate(it) ? it.count ?? 1 : 0), 0);
+  const stock = count(it => combatPotion(it) === 'strong_strength');
+  const missing = quota - Math.max(ledger.quota ?? 0, stock + (ledger.strongDrunk ?? 0));
+  let space = bot.inventory.emptySlotCount?.() ?? Infinity;
+  const apple = boss && !ledger.apple && !count(it => it.name === 'enchanted_golden_apple');
+  ledger.quota = quota;
+  const bottles = Math.min(missing, Math.max(0, space - (apple && space > 1 ? 1 : 0)));
+  if (bottles > 0) {
+    ledger.awaitStockUntil = Date.now() + 240;
+    bot.chat(`/minecraft:give ${bot.username} minecraft:potion[minecraft:potion_contents={potion:"minecraft:strong_strength"}] ${bottles}`);
+    space -= bottles;
+  }
+  if (apple && space > 0) bot.chat(`/minecraft:give ${bot.username} minecraft:enchanted_golden_apple 1`);
+}
+
 export function getIronUpgradeThreshold() {
   const parsed = Number(process.env.IRON_UPGRADE_THRESHOLD);
   return Number.isFinite(parsed) && parsed > 0 ? parsed : 64;

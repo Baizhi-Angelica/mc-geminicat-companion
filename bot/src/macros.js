@@ -5,7 +5,7 @@
  * give（定向或批量递交资源）、goto、follow、flee、equipBestArmor、defendNearbyHostiles
  */
 import { isSpawner, protectSpawners } from './companionSafety.js';
-import { rankThreats, runTacticalCombat, walkable } from './tacticalCombat.js';
+import { combatLanding, combatRange, rankThreats, runTacticalCombat } from './tacticalCombat.js';
 import pathfinderPkg from 'mineflayer-pathfinder';
 import minecraftData from 'minecraft-data';
 import { Vec3 } from 'vec3';
@@ -255,6 +255,7 @@ const HOSTILE_THREAT_MOBS = new Set([
   'shulker',
   'wither',
   'ender_dragon',
+  'end_crystal',
 ]);
 
 const UNDEAD_SUN_BURNERS = new Set([
@@ -277,6 +278,9 @@ export function isHostileThreatEntity(entity) {
   if (name === 'piglin' || name === 'zombified_piglin') {
     return Boolean((entity.metadata?.[15] & 4) || entity.isAggressive || entity.isAngry ||
       (name === 'piglin' && entity.metadata?.[18]));
+  }
+  if (name === 'enderman') {
+    return Boolean(entity.metadata?.[16] || entity.metadata?.[17] || entity.isAggressive || entity.isAngry);
   }
   return HOSTILE_THREAT_MOBS.has(name);
 }
@@ -340,8 +344,9 @@ export function detectImmediateHazard(bot) {
 export function isEntityReachableForCombat(bot, entity, maxRange = 10, anchorPos = null) {
   if (!entity?.position || !bot.entity?.position) return false;
   const anchor = anchorPos || bot.entity.position;
-  if (entity.position.distanceTo(anchor) > maxRange) return false;
-  if (Math.abs(entity.position.y - bot.entity.position.y) > 3.5) return false;
+  const range = combatRange(entity.name, maxRange);
+  if (entity.position.distanceTo(anchor) > range) return false;
+  if (combatRange(entity.name, 0) === 0 && Math.abs(entity.position.y - bot.entity.position.y) > 3.5) return false;
   return hasLineOfSight(bot, entity.position);
 }
 
@@ -500,7 +505,7 @@ const FOOD_ITEMS = new Set([
   'golden_carrot', 'carrot', 'sweet_berries', 'melon_slice', 'pumpkin_pie', 'cookie',
 ]);
 
-const MELEE_HOSTILES = new Set([
+const COMBAT_HOSTILES = new Set([
   'zombie', 'husk', 'drowned', 'zombie_villager',
   'skeleton', 'stray', 'bogged', 'wither_skeleton',
   'spider', 'cave_spider',
@@ -508,22 +513,20 @@ const MELEE_HOSTILES = new Set([
   'phantom', 'slime', 'magma_cube', 'silverfish', 'endermite', 'breeze',
   'creaking', 'blaze', 'hoglin', 'zoglin', 'piglin_brute', 'piglin', 'zombified_piglin',
   'guardian', 'elder_guardian', 'shulker',
+  'ghast', 'wither', 'ender_dragon', 'end_crystal', 'enderman',
 ]);
 
 export const NON_ENGAGEABLE_HOSTILES = new Set([
   'creeper',
   'warden',
-  'ghast',
-  'wither',
-  'ender_dragon',
 ]);
 
-/** 判断实体是否属于可主动近战迎击的敌对生物（与 guardMode / defendNearbyHostiles 保持完全一致） */
+/** 护卫和主动防御共用，近战或远程由战术层决定。 */
 export function isEngageableHostile(entity) {
   if (!isHostileThreatEntity(entity)) return false;
   const name = String(entity.name || '').toLowerCase();
   if (NON_ENGAGEABLE_HOSTILES.has(name)) return false;
-  return MELEE_HOSTILES.has(name);
+  return COMBAT_HOSTILES.has(name);
 }
 
 const ARMOR_TIERS = ['netherite', 'diamond', 'iron', 'chainmail', 'golden', 'leather'];
@@ -3076,7 +3079,7 @@ export async function sleepMacro(bot, { radius = 20, signal } = {}) {
 }
 
 function combatTarget(entity) {
-  return isEngageableHostile(entity) || (['creeper', 'ghast'].includes(entity.name) && isHostileThreatEntity(entity));
+  return isEngageableHostile(entity) || (entity.name === 'creeper' && isHostileThreatEntity(entity));
 }
 
 export function nearbyThreats(bot, range, owner, previous) {
@@ -3084,14 +3087,15 @@ export function nearbyThreats(bot, range, owner, previous) {
 }
 
 /** One controller owns movement, the hand and attack timing throughout an encounter. */
-export async function defendNearbyHostiles(bot, { maxRange = 20, protectPlayer, signal } = {}) {
+export async function defendNearbyHostiles(bot, { maxRange = 20, protectPlayer, signal, autoCombatSupplies, timeoutMs } = {}) {
   checkAborted(signal);
   stopFollowMacro(bot);
   return runTacticalCombat(bot, {
-    maxRange, protectPlayer, signal,
+    maxRange, protectPlayer, signal, autoCombatSupplies, timeoutMs,
     scan: previous => nearbyThreats(bot, maxRange, bot.players?.[protectPlayer]?.entity?.position, previous),
     plainBow: item => normalizeItemEnchants(item, bot.registry).length === 0,
-    chase(entity) {
+    bowPower: item => normalizeItemEnchants(item, bot.registry).find(e => e.name === 'power')?.lvl ?? 0,
+    chase(entity, tolerance = 1) {
       // Filter each landing, including diagonal steps and drops (which bypass
       // exclusionAreasStep). Keep the cached follow movements untouched.
       const movements = createSafeMovements(bot, { allowParkour: false });
@@ -3099,10 +3103,10 @@ export async function defendNearbyHostiles(bot, { maxRange = 20, protectPlayer, 
       movements.infiniteLiquidDropdownDistance = false;
       const neighbors = movements.getNeighbors.bind(movements);
       movements.getNeighbors = node => neighbors(node).filter(next =>
-        node.y - next.y < 4 && walkable(bot, next));
+        node.y - next.y < 4 && combatLanding(bot, next));
       bot.pathfinder.setMovements(movements);
       // Two blocks of tolerance can stop a chase on the wrong ledge.
-      bot.pathfinder.setGoal(new GoalFollow(entity, 1), true);
+      bot.pathfinder.setGoal(new GoalFollow(entity, Math.max(1, tolerance)), true);
     },
   });
 }
