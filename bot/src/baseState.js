@@ -335,6 +335,7 @@ function isProtectedFromEviction(chest) {
 const DEFAULT_STATE = {
   home: null, // { x, y, z, setAt }
   sharedChestsEnabled: true,
+  warehouses: [],
   sharedChests: [], // [{ x, y, z, secondary?, pairKey?, isDouble?, facing?, discoveredAt, lastDiscoveredAt, contentSyncedAt, lastSyncedAt, lastSeenAt, category?, autoCategory?, items: { oak_log: 32, ... } }]
   introducedTips: [], // ['bundle', 'shield', ...]
   offlineAccomplishments: [], // ['砍树并存箱子', ...]
@@ -366,6 +367,7 @@ export class BaseStateManager {
         ...parsed,
         sharedChestsEnabled: parsed.sharedChestsEnabled !== undefined ? Boolean(parsed.sharedChestsEnabled) : true,
         sharedChests: Array.isArray(parsed.sharedChests) ? parsed.sharedChests : [],
+        warehouses: Array.isArray(parsed.warehouses) ? parsed.warehouses : [],
         introducedTips: Array.isArray(parsed.introducedTips) ? parsed.introducedTips : [],
         offlineAccomplishments: Array.isArray(parsed.offlineAccomplishments) ? parsed.offlineAccomplishments : [],
         ironKitUnlocked: Boolean(parsed.ironKitUnlocked),
@@ -487,13 +489,15 @@ export class BaseStateManager {
   }
 
   _enforceChestCap(maxChests = 20) {
+    // The discovery cap applies only to loose chests, never to the warehouse itself.
+    maxChests += this.state.sharedChests.filter(c => this.isWarehouseChest(c)).length;
     while (this.state.sharedChests.length > maxChests) {
       // Prefer evicting oldest auto-discovered (non-tagged, non-named) chests first
       let evictIdx = -1;
       let oldestTs = Infinity;
       for (let i = 0; i < this.state.sharedChests.length; i++) {
         const c = this.state.sharedChests[i];
-        if (isProtectedFromEviction(c)) continue;
+        if (this.isWarehouseChest(c) || isProtectedFromEviction(c)) continue;
         const ts = parseTimestampMs(c.lastDiscoveredAt || c.discoveredAt || c.contentSyncedAt || c.lastSeenAt);
         if (ts < oldestTs) {
           oldestTs = ts;
@@ -504,6 +508,7 @@ export class BaseStateManager {
         // All chests are manually tagged/named; evict the oldest among them
         for (let i = 0; i < this.state.sharedChests.length; i++) {
           const c = this.state.sharedChests[i];
+          if (this.isWarehouseChest(c)) continue;
           const ts = parseTimestampMs(c.lastDiscoveredAt || c.discoveredAt || c.contentSyncedAt || c.lastSeenAt);
           if (ts < oldestTs) {
             oldestTs = ts;
@@ -640,8 +645,9 @@ export class BaseStateManager {
     let best = null;
     let bestSyncMs = Infinity;
 
-    for (const c of this.state.sharedChests) {
+    for (const c of this.getSharedChests()) {
       if (!c) continue;
+      if (best && this.isWarehouseChest(best) && !this.isWarehouseChest(c)) break;
       if (botPos) {
         const d1 = Math.hypot((c.x - botPos.x), (c.y - botPos.y), (c.z - botPos.z));
         const d2 = c.secondary
@@ -707,8 +713,25 @@ export class BaseStateManager {
     return next;
   }
 
+  setWarehouses(warehouses) {
+    if (JSON.stringify(this.state.warehouses) === JSON.stringify(warehouses)) return;
+    this.state.warehouses = warehouses;
+    this._save();
+  }
+
+  getWarehouses() {
+    return this.state.warehouses;
+  }
+
+  isWarehouseChest(pos, warehouses = this.state.warehouses) {
+    return warehouses.some(w => [pos, pos?.secondary].some(p => p &&
+      p.x >= w.minX && p.x <= w.maxX && p.y >= w.minY && p.y <= w.maxY &&
+      p.z >= w.minZ && p.z <= w.maxZ));
+  }
+
   getSharedChests() {
-    return this.state.sharedChests;
+    return [...this.state.sharedChests].sort((a, b) =>
+      Number(this.isWarehouseChest(b)) - Number(this.isWarehouseChest(a)));
   }
 
   /** 汇总所有已知共享箱子的库存（按规范化 pairKey 去重，绝不将双箱两半重复计数） */

@@ -93,14 +93,16 @@ function supplyCombatPickaxe(bot, ledger, space, now) {
     ledger.pickRequested = false;
     return;
   }
-  if (!space || ledger.pickRequested) return;
+  if (space <= 0 || (ledger.pickRequested && (ledger.pickRetries >= 2 || now - ledger.pickAt < 5000))) return;
   // Share the acknowledgement window with the on-demand tool supplier.
   const cooldowns = toolRefillCooldowns.get(bot) ?? new Map();
   if (now - cooldowns.get('_pickaxe') < 1500) return;
   const base = bot._opKitContext?.baseState;
   const iron = base?.isIronKitUnlocked?.() || computeWarehouseIronCount(base, bot) >= getIronUpgradeThreshold() ||
     [5, 6, 7, 8].some(slot => /^(iron|norman|diamond|netherite)_/.test(bot.inventory.slots?.[slot]?.name));
+  ledger.pickRetries = ledger.pickRequested ? ledger.pickRetries + 1 : 0;
   ledger.pickRequested = true;
+  ledger.pickAt = now;
   cooldowns.set('_pickaxe', now);
   toolRefillCooldowns.set(bot, cooldowns);
   bot.chat(`/minecraft:give ${bot.username} minecraft:${iron ? 'iron' : 'stone'}_pickaxe 1`);
@@ -117,7 +119,8 @@ export function supplyCombatItems(bot, ledger, boss) {
     return;
   }
   if (ledger.generation != null && ledger.generation !== life.generation) {
-    ledger.quota = ledger.drunk = ledger.Strength = 0;
+    for (const key of ['quota', 'drunk', 'Strength', 'Regeneration', 'Healing', 'Absorption',
+      'FireResistance', 'Speed', 'Resistance', 'awaitStockUntil', 'checkedAt']) delete ledger[key];
     ledger.apple = ledger.pickRequested = false;
   }
   ledger.generation = life.generation;
@@ -138,11 +141,12 @@ export function supplyCombatItems(bot, ledger, boss) {
   const covered = Math.max(stock, recent?.quota ?? 0, ledger.quota ?? 0);
   const missing = !upgrading && activeEffect(bot, 'Strength', 4) ? 0 : Math.max(0, quota - covered);
   const apple = boss && !recent?.apple && !ledger.apple && !count(it => it.name === 'enchanted_golden_apple');
-  ledger.quota = quota;
-  ledger.checkedAt = now;
   const bottles = Math.min(missing, Math.max(0, space - (apple && space > 1 ? 1 : 0)));
+  // A full inventory is not an acknowledgement. Only reserve what fits.
+  ledger.quota = quota - missing + bottles;
+  ledger.checkedAt ??= now;
   if (bottles || (apple && space > 0) || (!recent && stock >= quota)) {
-    recentSupply.set(bot, { at: now, quota: Math.max(covered, stock + bottles, upgrading ? covered + bottles : 0),
+    recentSupply.set(bot, { at: now, quota: covered + bottles,
       apple: boss && (!apple || space > bottles) });
   }
   if (bottles > 0) {
@@ -513,6 +517,9 @@ export async function ensurePersonalToolForSuffix(
         ? Boolean(ctx.isEnabled())
         : isOpSelfKitEnabled();
   if (!enabled) return null;
+  const existing = getAllBotHeldItems(bot).find(i => i.name?.endsWith(suffix));
+  if (existing) return existing;
+  if (bot.inventory?.emptySlotCount?.() === 0 || bot.inventory?.selectedItem?.name?.endsWith(suffix)) return null;
 
   const now = Date.now();
   let botCooldowns = toolRefillCooldowns.get(bot);

@@ -5,7 +5,7 @@
  * give（定向或批量递交资源）、goto、follow、flee、equipBestArmor、defendNearbyHostiles
  */
 import { isSpawner, protectSpawners } from './companionSafety.js';
-import { combatDigLocked, combatLanding, combatRange, pursuitRange, rankThreats, runTacticalCombat } from './tacticalCombat.js';
+import { combatDigLocked, combatLanding, combatRange, inTacticalCombat, pursuitRange, rankThreats, runTacticalCombat } from './tacticalCombat.js';
 import { extractMillItemTag } from './millenaireItemTag.js';
 import pathfinderPkg from 'mineflayer-pathfinder';
 import minecraftData from 'minecraft-data';
@@ -573,6 +573,7 @@ function checkAborted(signal) {
 
 export function resolveMineTargets(rawTarget) {
   const key = String(rawTarget || 'log').trim().toLowerCase();
+  if (key === 'chop' || key === 'woodcut') return MINE_ALIASES.log;
   if (MINE_ALIASES[key]) return MINE_ALIASES[key];
   return [key];
 }
@@ -656,6 +657,9 @@ function getBotDimensionNormalized(bot) {
   return 'overworld';
 }
 
+const woodenDoor = name => name?.endsWith('_door') && name !== 'iron_door' && !name.includes('copper');
+const openDoor = b => woodenDoor(b?.name) && String(b.getProperties?.()?.open) === 'true';
+
 function createSafeMovements(
   bot,
   { allowClearFoliage = false, canOpenDoors = true, allowParkour = true, netherMode = false } = {}
@@ -670,6 +674,18 @@ function createSafeMovements(
   movements.allowParkour = Boolean(allowParkour);
   movements.allowSprinting = true;
   movements.canOpenDoors = canOpenDoors;
+  // Pathfinder only handles gates. Both halves of an open door retain a collision shape.
+  const getBlock = movements.getBlock.bind(movements);
+  movements.getBlock = (...args) => {
+    const block = getBlock(...args);
+    if (openDoor(block)) {
+      block.safe = true;
+      block.physical = false;
+      block.openable = false;
+      block.height = block.position ? block.position.y : (args[0]?.y ?? 0) + (args[2] ?? 0);
+    }
+    return block;
+  };
   movements.liquidCost = netherMode ? 16 : 8;
   if (netherMode) {
     movements.maxDropDown = 2;
@@ -701,6 +717,11 @@ function createSafeMovements(
   }
 
   movements.canDig = true;
+  movements.exclusionAreasBreak.push(b => {
+    const p = b.position ?? b;
+    return bot._isProtectedBuildingBlock?.(p.x, p.y, p.z) ||
+      (b.name?.endsWith('_leaves') && String(b.getProperties?.()?.persistent) === 'true') ? 100 : 0;
+  });
   movements.digCost = 3;
   const registry = bot.registry;
   if (registry?.blocksArray) {
@@ -786,11 +807,26 @@ export async function gotoWithAbort(
     thinkTimeout = 1500,
     searchRadius = 48,
     stuckTimeoutMs = 2800,
+    careful = false,
     signal,
   } = {}
 ) {
   checkAborted(signal);
-  const movements = buildSafeMovements(bot, { allowClearFoliage, canOpenDoors, allowParkour });
+  const movements = careful ? createSafeMovements(bot, { canOpenDoors, allowParkour: false }) :
+    buildSafeMovements(bot, { allowClearFoliage, canOpenDoors, allowParkour });
+  if (careful) {
+    // Parkour and ordinary one-block jumps are separate pathfinder moves.
+    movements.allowSprinting = false;
+    movements.infiniteLiquidDropdownDistance = false;
+    const neighbors = movements.getNeighbors.bind(movements);
+    movements.getNeighbors = node => neighbors(node).filter(next => {
+      const floor = bot.blockAt(next.offset(0, -1, 0));
+      if (!isSafeInteractFloor(floor) || floor.getProperties?.()?.waterlogged === true) return false;
+      if (next.y !== node.y && (Math.abs(next.y - node.y) > 1 ||
+          floor.name === 'farmland' || bot.blockAt(node.offset(0, -1, 0))?.name === 'farmland')) return false;
+      return !/water|lava|fire|powder_snow/.test(bot.blockAt(next)?.name);
+    });
+  }
   bot.pathfinder.thinkTimeout = thinkTimeout;
   bot.pathfinder.searchRadius = searchRadius;
   bot.pathfinder.setMovements(movements);
@@ -890,9 +926,31 @@ export async function gotoWithAbort(
   }
 }
 
-/** 自动穿戴背包里最高等级的防具与副手盾牌（支持飞行期保留鞘翅 & 下界保留防猪灵金甲） */
-export async function equipBestArmor(bot, { preserveElytra = false, requireGoldInNether = true, signal } = {}) {
-  if (combatDigLocked(bot)) return false;
+const stowingShield = new WeakSet();
+
+export async function stowShield(bot) {
+  const slots = bot.inventory?.slots;
+  if (slots?.[45]?.name !== 'shield' || bot.currentWindow || bot.inventory.selectedItem ||
+      stowingShield.has(bot) || inTacticalCombat(bot) || bot._client?.ended || bot.health <= 0) return false;
+  // Only move to a free backpack/hotbar slot. Never drop a shield to free the hand.
+  let slot = 9;
+  while (slot <= 44 && slots[slot]) slot++;
+  if (slot > 44) return false;
+  stowingShield.add(bot);
+  try {
+    if (bot.moveSlotItem) await bot.moveSlotItem(45, slot);
+    else await bot.unequip('off-hand');
+    return slots[45]?.name !== 'shield';
+  } catch {
+    return false; // Retry after the next inventory update.
+  } finally {
+    stowingShield.delete(bot);
+  }
+}
+
+/** 日常穿甲收盾，只有战斗整理才装备副手防具。 */
+export async function equipBestArmor(bot, { preserveElytra = false, requireGoldInNether = true, signal, combat = false } = {}) {
+  if (combatDigLocked(bot) || (!combat && inTacticalCombat(bot))) return false;
   const items = bot.inventory?.items() ?? [];
   const slots = [
     { suffix: '_helmet', dest: 'head', slotIdx: 5 },
@@ -978,7 +1036,12 @@ export async function equipBestArmor(bot, { preserveElytra = false, requireGoldI
   }
 
   signal?.throwIfAborted();
+  if (!combat) {
+    await stowShield(bot);
+    return equippedAny;
+  }
   const offhand = bot.inventory?.slots?.[45];
+  if (offhand && offhand.name !== 'shield') return equippedAny;
   const defense = items.find(i => i.name === 'totem_of_undying') ??
     (!offhand && items.find(i => i.name === 'shield'));
   if (defense && offhand?.name !== 'totem_of_undying') {
@@ -1055,7 +1118,7 @@ export function selectBestBow(items, registry = null, includeCrossbow = false) {
 
 /** 装备背包中最佳近战武器（综合比较材质与附魔，支持剑/斧/三叉戟） */
 export async function equipBestWeapon(bot) {
-  if (combatDigLocked(bot)) return false;
+  if (inTacticalCombat(bot) || combatDigLocked(bot)) return false;
   const items = bot.inventory?.items() ?? [];
   let best = null;
   let bestScore = -Infinity;
@@ -1323,7 +1386,7 @@ function isMismatchedDurabilityTool(heldItem, requiredSuffix, exactName) {
 
 /** 统一挖掘切手助手（供 macros / chores / millenaireBuilder 复用：自动按需补发耗尽的 OP 随身工具，且绝不用错工具如石镐敲土块） */
 export async function equipBestToolForBlock(bot, block, { baseState = null, allowAutoRefill = true } = {}) {
-  if (combatDigLocked(bot)) return;
+  if (inTacticalCombat(bot) || combatDigLocked(bot)) return;
   if (!bot || !block) return null;
   const bName = String(block?.name || '').toLowerCase().replace(/^minecraft:/, '');
   const { suffix, exactName } = resolveToolRequirementForBlock(bName, bot.registry);
@@ -1499,8 +1562,8 @@ async function walkDirectlyToDrop(bot, drop, { maxMs = 950, signal } = {}) {
  * 2. 跳过挂在树冠高处（|dy|>2.5）不可达的掉落物；
  * 3. <=3.5 格直接朝向直走拾取（不走 A*），更远关闭 allowClearFoliage 且单物超时压到 2000ms。
  */
-export async function collectNearbyDrops(bot, originPos, signal, { radius = 8, maxDrops = 6 } = {}) {
-  await sleep(550);
+export async function collectNearbyDrops(bot, originPos, signal, { radius = 8, maxDrops = 6, careful = false, waitMs = 550, accept } = {}) {
+  await sleepWithAbort(waitMs, signal);
   if (signal?.aborted || !bot.entity?.position) return;
 
   const anchor = originPos || bot.entity.position;
@@ -1509,6 +1572,7 @@ export async function collectNearbyDrops(bot, originPos, signal, { radius = 8, m
     return Object.values(bot.entities ?? {})
       .filter((e) => {
         if (!isDroppedItemEntity(e)) return false;
+        if (accept && !accept(e)) return false;
         if (Math.abs(e.position.y - botPos.y) > 2.5) return false;
         return e.position.distanceTo(anchor) <= radius || e.position.distanceTo(botPos) <= radius - 1;
       })
@@ -1527,12 +1591,12 @@ export async function collectNearbyDrops(bot, originPos, signal, { radius = 8, m
     pickedAttempts += 1;
 
     const curDist = drop.position.distanceTo(bot.entity.position);
-    if (curDist <= 1.25) {
+    if (curDist <= (careful ? 0.85 : 1.25)) {
       await sleep(160);
       continue;
     }
 
-    if (curDist <= 3.5 && Math.abs(drop.position.y - bot.entity.position.y) <= 1.8) {
+    if (!careful && curDist <= 3.5 && Math.abs(drop.position.y - bot.entity.position.y) <= 1.8) {
       await walkDirectlyToDrop(bot, drop, { maxMs: 950, signal });
       await sleep(120);
       continue;
@@ -1544,6 +1608,7 @@ export async function collectNearbyDrops(bot, originPos, signal, { radius = 8, m
         new GoalNear(drop.position.x, drop.position.y, drop.position.z, 1),
         {
           allowClearFoliage: false,
+          careful,
           timeoutMs: 2000,
           thinkTimeout: 700,
           searchRadius: 16,
@@ -1557,8 +1622,9 @@ export async function collectNearbyDrops(bot, originPos, signal, { radius = 8, m
 
     // 抵近后若掉落物仍在 3.5 格内，直走靠拢触发 MC 吸物碰撞箱
     const live = bot.entities?.[drop.id];
+    if (careful && live && live.position.distanceTo(bot.entity.position) <= 1.5) await sleepWithAbort(180, signal);
     if (
-      live &&
+      live && !careful &&
       !signal?.aborted &&
       live.position.distanceTo(bot.entity.position) <= 3.5 &&
       Math.abs(live.position.y - bot.entity.position.y) <= 1.6
@@ -1569,6 +1635,59 @@ export async function collectNearbyDrops(bot, originPos, signal, { radius = 8, m
   }
 }
 
+export function choreThreat(bot) {
+  return inTacticalCombat(bot) || Object.values(bot.entities ?? {}).some(e =>
+    e !== bot.entity && isHostileThreatEntity(e) && e.metadata?.[9] !== 0 &&
+    e.position.distanceTo(bot.entity.position) <= 7 && isEntityReachableForCombat(bot, e, 7));
+}
+
+export async function guardChore(bot, signal) {
+  checkAborted(signal);
+  if (!choreThreat(bot)) return;
+  const tool = bot.heldItem;
+  if (!inTacticalCombat(bot)) {
+    await defendNearbyHostiles(bot, { signal, maxRange: 8, timeoutMs: 25000 });
+  }
+  while (inTacticalCombat(bot)) await sleepWithAbort(100, signal);
+  checkAborted(signal);
+  if (bot.health <= 0 || bot._client?.ended || choreThreat(bot)) throw new Error('worksite_unsafe');
+  await stowShield(bot);
+  const restored = tool && (bot.inventory.items().find(i => i === tool) ?? bot.inventory.items().find(i => i.name === tool.name));
+  if (restored && restored !== bot.heldItem) await bot.equip(restored, 'hand');
+}
+
+// Continuous work samples inventory between macro calls. End a productive batch
+// before unloading, then let the caller sample the lower baseline separately.
+export function choreStorage(bot, chore, signal, baseState, sampled = false) {
+  const state = baseState ?? bot._opKitContext?.baseState;
+  const counted = name => chore === 'tree' ? name.endsWith('_log') :
+    chore === 'fish' && ['cod', 'salmon', 'tropical_fish', 'pufferfish'].includes(name);
+  let triedAt = Infinity;
+  const storage = { deposited: 0, yieldBatch: false, async ready(progress) {
+    checkAborted(signal);
+    const free = bot.inventory.emptySlotCount?.() ?? 36;
+    if (free > 2 || free >= triedAt || !isSharedChestsEnabled(state, bot)) return free > 0;
+    const separate = signal && sampled && !baseState && state && bot.inventory.items().some(i => counted(i.name));
+    if (separate && progress) return false;
+    const back = bot.entity.position.floored();
+    const result = await depositMacro(bot, { signal, baseState: state, chore });
+    storage.deposited += result.deposited ?? 0;
+    checkAborted(signal);
+    if (bot.entity.position.distanceTo(back) > 2) {
+      const distance = bot.entity.position.distanceTo(back);
+      await gotoWithAbort(bot, new GoalNear(back.x, back.y, back.z, 1), {
+        careful: true, signal, searchRadius: Math.ceil(distance) + 24, timeoutMs: Math.max(9000, distance * 600),
+      });
+    }
+    await stowShield(bot);
+    const after = bot.inventory.emptySlotCount();
+    triedAt = after > 2 ? Infinity : after;
+    storage.yieldBatch = Boolean(separate && result.ok);
+    return !storage.yieldBatch && after > 0;
+  } };
+  return storage;
+}
+
 /** 砍树后在原树根处自动补种树苗（受 REPLANT_SAPLINGS 开关控制，默认开启；失败静默跳过） */
 async function tryReplantSapling(bot, rootPos, logName, signal) {
   if (!isEnvFlagEnabled('REPLANT_SAPLINGS', true)) return false;
@@ -1577,14 +1696,13 @@ async function tryReplantSapling(bot, rootPos, logName, signal) {
   try {
     const items = bot.inventory?.items() ?? [];
     const preferredName = LOG_TO_SAPLING[logName];
-    const sapling =
-      (preferredName ? items.find((i) => i.name === preferredName) : null) ||
-      items.find((i) => i.name.endsWith('_sapling'));
+    const sapling = items.find(i => i.name === preferredName);
     if (!sapling) return false;
 
     const soil = bot.blockAt(rootPos.offset(0, -1, 0));
     const space = bot.blockAt(rootPos);
-    if (!soil || !SAPLING_SOIL_BLOCKS.has(soil.name)) return false;
+    if (!soil || !SAPLING_SOIL_BLOCKS.has(soil.name) || isLikelyBuildingStructureLog(bot, rootPos) ||
+        bot._isProtectedBuildingBlock?.(soil.position.x, soil.position.y, soil.position.z)) return false;
     if (!space || (space.name !== 'air' && space.name !== 'cave_air' && space.name !== 'void_air')) {
       return false;
     }
@@ -1592,11 +1710,133 @@ async function tryReplantSapling(bot, rootPos, logName, signal) {
 
     await bot.equip(sapling, 'hand');
     await bot.lookAt(soil.position.offset(0.5, 1.0, 0.5), true);
+    if (signal?.aborted || bot.heldItem?.name !== preferredName || isLikelyBuildingStructureLog(bot, rootPos)) return false;
     await bot.placeBlock(soil, new Vec3(0, 1, 0));
     console.log(`[Macro:mine] 已自动补种树苗 ${sapling.name} @ (${rootPos.x},${rootPos.y},${rootPos.z})`);
     return true;
   } catch {
     return false;
+  }
+}
+
+// Resolve the full vertical columns before the first cut. Removing a lower
+// log must never hide the evidence of a protected post higher up the trunk.
+function treeColumns(bot, pos, name) {
+  let root = pos;
+  while (root.y > pos.y - 32 && bot.blockAt(root.offset(0, -1, 0))?.name === name) root = root.offset(0, -1, 0);
+  const candidates = [root];
+  for (const x of [-1, 1]) for (const z of [-1, 1]) {
+    const others = [root.offset(x, 0, 0), root.offset(x, 0, z), root.offset(0, 0, z)];
+    if (candidates.length === 1 && others.every(p => bot.blockAt(p)?.name === name &&
+        bot.blockAt(p.offset(0, 1, 0))?.name === name)) candidates.push(...others);
+  }
+  const columns = [];
+  for (const base of candidates) {
+    const soil = bot.blockAt(base.offset(0, -1, 0));
+    if (!SAPLING_SOIL_BLOCKS.has(soil?.name) && !['mud', 'mangrove_roots', 'mycelium', 'snow_block'].includes(soil?.name)) return [];
+    const logs = [];
+    for (let y = 0; y <= 32; y++) {
+      const p = base.offset(0, y, 0);
+      if (bot.blockAt(p)?.name !== name) break;
+      if (y === 32 || isLikelyBuildingStructureLog(bot, p)) return [];
+      logs.push(p);
+    }
+    columns.push(logs);
+  }
+  return columns;
+}
+
+async function fellTree(bot, columns, name, signal, onLog) {
+  let leaves = 4;
+  const cut = async p => {
+    await guardChore(bot, signal);
+    const center = p.offset(0.5, 0.5, 0.5);
+    const eye = () => bot.entity.position.offset(0, 1.62, 0);
+    if (eye().distanceTo(center) > 4.5) {
+      const feet = bot.entity.position.floored();
+      if (p.y - feet.y > 5) return false;
+      try {
+        await gotoWithAbort(bot, new GoalNear(p.x, feet.y, p.z, 1), {
+          signal, allowParkour: false, timeoutMs: 2400, stuckTimeoutMs: 1200,
+        });
+      } catch { checkAborted(signal); }
+    }
+    if (eye().distanceTo(center) > 4.5) return false;
+    while (bot.world?.raycast) {
+      const delta = center.minus(eye());
+      const hit = bot.world.raycast(eye(), delta.normalize(), delta.norm());
+      if (!hit || hit.position.equals(p)) break;
+      if (leaves <= 0 || !hit.name.endsWith('_leaves') || String(hit.getProperties?.()?.persistent) === 'true' ||
+          isLikelyBuildingStructureLog(bot, hit.position) || !bot.canDigBlock(hit)) return false;
+      leaves--;
+      await equipBestToolForBlock(bot, hit, { allowAutoRefill: false });
+      checkAborted(signal);
+      const fresh = bot.blockAt(hit.position);
+      if (fresh?.name !== hit.name || isLikelyBuildingStructureLog(bot, hit.position) ||
+          String(fresh.getProperties?.()?.persistent) === 'true') return false;
+      await bot.dig(fresh, true);
+    }
+    const log = bot.blockAt(p);
+    if (log?.name !== name || !bot.canDigBlock(log) || isLikelyBuildingStructureLog(bot, p)) return false;
+    await equipBestToolForBlock(bot, log);
+    await bot.lookAt(center, true);
+    checkAborted(signal);
+    if (bot.entity.position.floored().offset(0, -1, 0).equals(p) ||
+        bot.blockAt(p)?.name !== name || isLikelyBuildingStructureLog(bot, p) ||
+        hasAdjacentHazard(bot, p, { checkCollapseAndWater: false })) return false;
+    await bot.dig(log, true);
+    onLog();
+    return true;
+  };
+  const roots = columns.map(c => c[0]);
+  const height = Math.max(...columns.map(c => c.length));
+  // Leave natural steps for tall trees. Ascend a 2x2 trunk in a spiral,
+  // then walk down the same staircase before removing each support.
+  const steps = [];
+  const levels = Math.min(columns.length === 4 ? 24 : 1, height - 6);
+  const removed = new Set();
+  const chop = async p => {
+    if (!p || removed.has(p)) return true;
+    if (!await cut(p)) return false;
+    removed.add(p);
+    return true;
+  };
+  for (let y = 0; y < levels; y++) {
+    const col = columns[y % columns.length];
+    if (!col[y] || !await chop(col[y + 1]) || !await chop(col[y + 2])) break;
+    const stand = col[y].offset(0, 1, 0);
+    try {
+      await gotoWithAbort(bot, new GoalBlock(stand.x, stand.y, stand.z), { signal, allowParkour: false, timeoutMs: 2300 });
+    } catch { checkAborted(signal); break; }
+    if (!bot.entity.position.floored().equals(stand)) break;
+    steps.push(col[y]);
+  }
+  const first = Math.max(0, steps.length - 1);
+  for (let y = first; y < height; y++) {
+    const row = columns.map(c => c[y]).filter(p => p && !steps.includes(p));
+    row.sort((a, b) => a.distanceTo(bot.entity.position) - b.distanceTo(bot.entity.position));
+    for (const p of row) await chop(p);
+  }
+  while (steps.length) {
+    const support = steps.pop();
+    const lower = steps.at(-1)?.offset(0, 1, 0);
+    const goal = lower ? new GoalBlock(lower.x, lower.y, lower.z) : new GoalCompositeAny(
+      [[1, 0], [-1, 0], [0, 1], [0, -1]].map(([x, z]) => new GoalBlock(support.x + x, support.y, support.z + z)));
+    try {
+      await gotoWithAbort(bot, goal, { signal, allowParkour: false, timeoutMs: 2500 });
+    } catch { checkAborted(signal); break; }
+    await chop(support);
+    if (lower) {
+      for (const col of columns) {
+        const p = col[support.y - roots[0].y - 1];
+        if (p !== steps.at(-1)) await chop(p);
+      }
+    }
+  }
+  if (!removed.size) return;
+  await collectNearbyDrops(bot, roots[0], signal, { careful: true, radius: 6, maxDrops: 10 });
+  for (const root of roots) {
+    if (removed.has(root)) await tryReplantSapling(bot, root, name, signal);
   }
 }
 
@@ -1609,7 +1849,7 @@ const RARE_ORE_BLOCKS = new Set([
 ]);
 
 /** 采集/砍树/挖矿宏（砍树支持 24->64->128 异步分级扫描与分段长途导航；挖矿保持<=48格露天过滤；防岩浆/防卡死/自动捡物/补种树苗） */
-export async function mineMacro(bot, { target = 'log', count = 4, maxDistance, onRareMine, signal } = {}) {
+export async function mineMacro(bot, { target = 'log', count = 4, maxDistance, onRareMine, signal, baseState } = {}) {
   checkAborted(signal);
   patchBotDigTimeFor121(bot);
   protectSpawners(bot);
@@ -1637,6 +1877,7 @@ export async function mineMacro(bot, { target = 'log', count = 4, maxDistance, o
   const failedOreClusters = [];
   let mined = 0;
   let queuedTargets = [];
+  const storage = choreStorage(bot, 'tree', signal, baseState, Boolean(onRareMine));
 
   const isCandidateEligible = (p, botPos, feet) => {
     if (failedKeys.has(`${p.x},${p.y},${p.z}`)) return false;
@@ -1717,6 +1958,10 @@ export async function mineMacro(bot, { target = 'log', count = 4, maxDistance, o
 
   for (let attempt = 0; attempt < desired * 3 && mined < desired; attempt++) {
     checkAborted(signal);
+    if (isTreeTarget) {
+      await guardChore(bot, signal);
+      if (!await storage.ready(mined)) break;
+    }
     const botPos = bot.entity.position;
     const feet = botPos.floored();
 
@@ -1821,6 +2066,13 @@ export async function mineMacro(bot, { target = 'log', count = 4, maxDistance, o
         continue;
       }
 
+      if (isTreeTarget) {
+        const columns = treeColumns(bot, pos, fresh.name);
+        failedColumns.add(colKey);
+        for (const [root] of columns) failedColumns.add(root.x + ',' + root.z);
+        if (columns.length) await fellTree(bot, columns, fresh.name, signal, () => mined++);
+        continue;
+      }
       if (bot.entity.position.distanceTo(pos) > 4.6 || !bot.canDigBlock(fresh)) {
         failedKeys.add(key);
         if (isTreeTarget) failedColumns.add(colKey);
@@ -1836,48 +2088,11 @@ export async function mineMacro(bot, { target = 'log', count = 4, maxDistance, o
       await sleepWithAbort(80, signal);
       checkAborted(signal);
       const minedLogName = fresh.name;
-      let lowestLogPos = pos;
       await bot.dig(fresh, true);
       mined += 1;
       console.log(`[Macro:mine] 已挖掘 ${minedLogName} (${mined}/${desired})`);
       if (RARE_ORE_BLOCKS.has(minedLogName) && typeof onRareMine === 'function') {
         Promise.resolve(onRareMine({ block: minedLogName, pos })).catch(() => {});
-      }
-
-      if (isTreeTarget && mined < desired) {
-        for (const dy of [-1, 1, 2, 3, 4, 5]) {
-          if (mined >= desired) break;
-          checkAborted(signal);
-          const upPos = pos.offset(0, dy, 0);
-          const curFeet = bot.entity.position.floored();
-          if (upPos.x === curFeet.x && upPos.z === curFeet.z && upPos.y === curFeet.y - 1) continue;
-          if (
-            (typeof bot._isProtectedBuildingBlock === 'function' && bot._isProtectedBuildingBlock(upPos.x, upPos.y, upPos.z)) ||
-            isLikelyBuildingStructureLog(bot, upPos)
-          ) {
-            if (dy > 0) break;
-            continue;
-          }
-          const upBlock = bot.blockAt(upPos);
-          if (!upBlock || !targetNames.has(upBlock.name)) {
-            if (dy > 0) break;
-            continue;
-          }
-          if (bot.entity.position.offset(0, 1.6, 0).distanceTo(upPos.offset(0.5, 0.5, 0.5)) > 4.5 || !bot.canDigBlock(upBlock)) {
-            if (dy > 0) break;
-            continue;
-          }
-          await equipBestToolForBlock(bot, upBlock);
-          checkAborted(signal);
-          await bot.lookAt(upPos.offset(0.5, 0.5, 0.5), true);
-          checkAborted(signal);
-          await bot.dig(upBlock, true);
-          if (dy === -1 && upPos.y < lowestLogPos.y) {
-            lowestLogPos = upPos;
-          }
-          mined += 1;
-          console.log(`[Macro:mine] 顺手砍树干 ${upBlock.name} (${mined}/${desired})`);
-        }
       }
 
       // 矿石 3x3x3 矿脉 BFS 连锁挖掘：一口气采完当前伸手可达的同矿簇再统一拾取掉落物
@@ -1928,10 +2143,7 @@ export async function mineMacro(bot, { target = 'log', count = 4, maxDistance, o
       }
 
       inDigPhase = false;
-      await collectNearbyDrops(bot, lowestLogPos, signal);
-      if (isTreeTarget) {
-        await tryReplantSapling(bot, lowestLogPos, minedLogName, signal);
-      }
+      await collectNearbyDrops(bot, pos, signal);
     } catch (err) {
       if (err.name === 'AbortError' || signal?.aborted) throw err;
       failedKeys.add(key);
@@ -1945,6 +2157,8 @@ export async function mineMacro(bot, { target = 'log', count = 4, maxDistance, o
     }
   }
 
+  if (storage.yieldBatch) return { ok: true, target, mined, deposited: storage.deposited };
+  if (isTreeTarget && mined >= desired) await storage.ready(mined);
   const normalizedMineKey = isTreeTarget ? 'log' : String(target || '').trim().toLowerCase();
   if (!bot._unreachableMineTargets) {
     bot._unreachableMineTargets = new Map();
@@ -1960,7 +2174,7 @@ export async function mineMacro(bot, { target = 'log', count = 4, maxDistance, o
   }
 
   console.log(`[Macro:mine] 完成挖掘 ${target}: ${mined}/${desired}`);
-  return { ok: mined > 0, target, mined, reason: mined > 0 ? 'ok' : 'none_reachable' };
+  return { ok: mined > 0, target, mined, deposited: storage.deposited, reason: mined > 0 ? 'ok' : 'none_reachable' };
 }
 
 /** 自动将背包里的任意种类原木手搓成木板 */
@@ -2045,11 +2259,11 @@ async function placeUtilityBlockNearBot(bot, itemName, signal) {
 function isPassableInteractSpace(block) {
   if (!block) return false;
   if (block.name === 'lava' || block.name === 'flowing_lava') return false;
-  return block.boundingBox === 'empty' || EXPOSED_AIR_BLOCKS.has(block.name);
+  return block.boundingBox === 'empty' || openDoor(block) || EXPOSED_AIR_BLOCKS.has(block.name);
 }
 
 function isSafeInteractFloor(block) {
-  if (!block || block.boundingBox !== 'block') return false;
+  if (!block || block.boundingBox !== 'block' || block.name?.endsWith('_door')) return false;
   return (
     block.name !== 'lava' &&
     block.name !== 'flowing_lava' &&
@@ -2083,7 +2297,7 @@ function canDirectlySeeBlock(bot, targetBlock) {
 export async function navigateToInteractableBlock(
   bot,
   targetBlock,
-  { maxReach = 3.8, allowClearFoliage = true, canOpenDoors = true, timeoutMs = 10000, signal } = {}
+  { maxReach = 3.8, allowClearFoliage = true, canOpenDoors = true, timeoutMs = 10000, searchRadius = 48, stuckTimeoutMs = 2800, signal, careful } = {}
 ) {
   checkAborted(signal);
   if (!bot?.entity?.position || !targetBlock?.position) {
@@ -2187,9 +2401,12 @@ export async function navigateToInteractableBlock(
 
   try {
     await gotoWithAbort(bot, goal, {
+      careful,
       allowClearFoliage,
       canOpenDoors,
+      searchRadius,
       timeoutMs,
+      stuckTimeoutMs,
       signal,
     });
   } catch (err) {
@@ -2272,15 +2489,175 @@ function summarizeContainer(container) {
   return summary;
 }
 
-function findNearbyChestBlocks(bot, radius = 24) {
-  const chestIds = ['chest', 'barrel']
+const sharedContainers = new Set(['chest', 'barrel', 'trapped_chest']);
+
+function sharedChestGroups(bot, baseState, radius) {
+  const chestIds = [...sharedContainers]
     .map((n) => bot.registry?.blocksByName?.[n]?.id)
     .filter((id) => id !== undefined);
-  if (!chestIds.length) return [];
-  const positions = bot.findBlocks({ matching: chestIds, maxDistance: radius, count: 10 });
   const origin = bot.entity.position;
-  positions.sort((a, b) => a.distanceTo(origin) - b.distanceTo(origin));
-  return positions.filter(p => !bot.isTempChestPos?.(p)).map(p => bot.blockAt(p)).filter(Boolean);
+  const warehouses = (baseState?.getWarehouses?.() || []).filter(w =>
+    w.dimension === getBotDimensionNormalized(bot) && w.world === (bot.game?.worldName || 'world'));
+  const primary = [], fallback = [], seen = new Set();
+  const add = (p, known = false) => {
+    const key = p.toString();
+    if (seen.has(key) || bot.isTempChestPos?.(p)) return;
+    const inside = warehouses.length && baseState.isWarehouseChest(p, warehouses);
+    if (known && !inside && (!warehouses.length || baseState.isWarehouseChest(p))) return;
+    const block = bot.blockAt(p);
+    if (block ? !sharedContainers.has(block.name) : !known) return;
+    seen.add(key);
+    (inside ? primary : fallback).push(block || { position: p });
+  };
+  const find = options => chestIds.length ? bot.findBlocks?.({ matching: chestIds, ...options }) || [] : [];
+  // Also discover player-added containers outside the bot's local search radius.
+  for (const w of warehouses) {
+    const point = new Vec3((w.minX+w.maxX)/2, (w.minY+w.maxY)/2, (w.minZ+w.maxZ)/2).floored();
+    const maxDistance = Math.ceil(point.distanceTo(new Vec3(w.maxX, w.maxY, w.maxZ))) + 1;
+    const count = (w.maxX-w.minX+1)*(w.maxY-w.minY+1)*(w.maxZ-w.minZ+1);
+    for (const p of find({ point, maxDistance, count })) {
+      if (baseState.isWarehouseChest(p, [w])) add(p);
+    }
+  }
+  for (const p of find({ maxDistance: radius, count: 10 })) add(p);
+  if (warehouses.length) {
+    for (const c of baseState.getSharedChests()) add(new Vec3(c.x, c.y, c.z), true);
+    for (const { position } of primary) baseState.registerSharedChest(position);
+  }
+  const nearest = (a, b) => a.position.distanceTo(origin) - b.position.distanceTo(origin);
+  return [primary.sort(nearest), fallback.sort(nearest)].filter(group => group.length);
+}
+
+async function stepThroughOpenDoor(bot, doorPos, chestPos, warehouse, signal) {
+  if (typeof bot.lookAt !== 'function' || typeof bot.setControlState !== 'function') return false;
+  const { minX, maxX, minZ, maxZ } = warehouse;
+  const center = new Vec3((minX + maxX) / 2, doorPos.y, (minZ + maxZ) / 2);
+  const candidates = [
+    new Vec3(1, 0, 0),
+    new Vec3(-1, 0, 0),
+    new Vec3(0, 0, 1),
+    new Vec3(0, 0, -1),
+  ]
+    .map(d => ({ dir: d, pos: doorPos.plus(d) }))
+    .filter(({ pos: n }) => {
+      if (n.x < minX || n.x > maxX || n.z < minZ || n.z > maxZ) return false;
+      const low = bot.blockAt(n);
+      const high = bot.blockAt(n.offset(0, 1, 0));
+      const floor = bot.blockAt(n.offset(0, -1, 0));
+      return isPassableInteractSpace(low) && isPassableInteractSpace(high) && isSafeInteractFloor(floor);
+    })
+    .sort((a, b) => (a.pos.distanceTo(chestPos) + a.pos.distanceTo(center)) - (b.pos.distanceTo(chestPos) + b.pos.distanceTo(center)));
+  const pick = candidates[0];
+  if (!pick) return false;
+  const { dir, pos: inside } = pick;
+  // Offset away from the open door leaf (0.1875 thick) along the perpendicular axis.
+  let offX = 0.5;
+  let offZ = 0.5;
+  const shape = bot.blockAt(doorPos)?.shapes?.[0];
+  if (Array.isArray(shape) && shape.length >= 6) {
+    if (dir.z !== 0) {
+      if (shape[0] >= 0.5) offX = 0.35;
+      else if (shape[3] <= 0.5) offX = 0.65;
+    } else if (dir.x !== 0) {
+      if (shape[2] >= 0.5) offZ = 0.35;
+      else if (shape[5] <= 0.5) offZ = 0.65;
+    }
+  }
+  const outsideEntry = doorPos.minus(dir).offset(offX, 0, offZ);
+  const insideTarget = inside.offset(offX, 0, offZ);
+  if (bot.entity.position.distanceTo(insideTarget) <= 0.7) return true;
+  const walkTo = async (pt, maxMs, tol) => {
+    await bot.lookAt(pt.offset(0, 1.62, 0), true);
+    checkAborted(signal);
+    bot.setControlState('sprint', false);
+    bot.setControlState('forward', true);
+    const deadline = Date.now() + maxMs;
+    while (Date.now() < deadline) {
+      checkAborted(signal);
+      if (Math.hypot(bot.entity.position.x - pt.x, bot.entity.position.z - pt.z) <= tol) break;
+      await bot.lookAt(pt.offset(0, 1.62, 0), true);
+      await sleep(50);
+    }
+    bot.setControlState('forward', false);
+  };
+  try {
+    bot.pathfinder?.setGoal?.(null);
+    // Align in front of the clear doorway gap first so side fences/door leaf never snag the hitbox.
+    if (bot.entity.position.distanceTo(outsideEntry) <= 2.2) {
+      await walkTo(outsideEntry, 800, 0.25);
+    }
+    await walkTo(insideTarget, 1400, 0.5);
+  } finally {
+    bot.setControlState('forward', false);
+  }
+  return Math.hypot(bot.entity.position.x - insideTarget.x, bot.entity.position.z - insideTarget.z) <= 1.0;
+}
+
+async function openWarehouseDoor(bot, chest, warehouse, options) {
+  if (!bot.activateBlock || !bot.findBlocks) return false;
+  const matching = bot.registry.blocksArray.filter(b => woodenDoor(b.name)).map(b => b.id);
+  const { minX, minY, minZ, maxX, maxY, maxZ } = warehouse;
+  const point = new Vec3(minX, minY, minZ).plus(new Vec3(maxX, maxY, maxZ)).scaled(0.5).floored();
+  const maxDistance = Math.ceil(point.distanceTo(new Vec3(maxX, maxY, maxZ))) + 1;
+  const origin = bot.entity.position;
+  const cost = p => origin.distanceTo(p) + p.distanceTo(chest.position);
+  const doors = bot.findBlocks({ point, matching, maxDistance, count: 64 })
+    .filter(p => p.x >= minX && p.x <= maxX && p.y >= minY && p.y <= maxY && p.z >= minZ && p.z <= maxZ)
+    .sort((a,b) => cost(a) - cost(b));
+  for (const p of doors) {
+    checkAborted(options.signal);
+    const door = bot.blockAt(p);
+    if (!woodenDoor(door?.name) || door.getProperties()?.half !== 'lower') continue;
+    try {
+      if (bot.entity.position.distanceTo(p) > 2.5 || !canDirectlySeeBlock(bot, door)) {
+        await gotoWithAbort(bot, new GoalGetToBlock(p.x, p.y, p.z), options);
+      }
+      const fresh = bot.blockAt(p);
+      if (fresh?.name !== door.name || bot.entity.position.distanceTo(p) > 2.5) continue;
+      if (!openDoor(fresh)) {
+        if (!canDirectlySeeBlock(bot, fresh)) continue;
+        checkAborted(options.signal);
+        await bot.activateBlock(fresh);
+        for (let tick = 0; tick < 20; tick++) {
+          await sleep(50);
+          checkAborted(options.signal);
+          if (openDoor(bot.blockAt(p))) break;
+        }
+      }
+      if (openDoor(bot.blockAt(p))) {
+        await stepThroughOpenDoor(bot, p, chest.position, warehouse, options.signal);
+        return true;
+      }
+    } catch (err) {
+      if (err?.name === 'AbortError' || options.signal?.aborted) throw err;
+    }
+  }
+  return false;
+}
+
+async function approachSharedChest(bot, chest, signal, baseState, careful = false) {
+  const distance = bot.entity.position.distanceTo(chest.position);
+  const warehouse = baseState?.getWarehouses?.().find(w =>
+    w.dimension === getBotDimensionNormalized(bot) && w.world === (bot.game?.worldName || 'world') &&
+    baseState.isWarehouseChest(chest.position, [w]));
+  const options = {
+    careful,
+    signal,
+    searchRadius: Math.max(48, Math.ceil(distance) + 16),
+    timeoutMs: Math.max(10000, Math.ceil(distance * 500)),
+    stuckTimeoutMs: warehouse ? 5500 : 2800,
+  };
+  let nav = await navigateToInteractableBlock(bot, chest, options);
+  if (!nav.ok && warehouse) {
+    if (await openWarehouseDoor(bot, chest, warehouse, { ...options, careful: false })) {
+      await sleep(150);
+    }
+    nav = await navigateToInteractableBlock(bot, chest, { ...options, careful: false, stuckTimeoutMs: 6000 });
+  }
+  if (!nav.ok) return nav;
+  const block = bot.blockAt(chest.position);
+  return sharedContainers.has(block?.name) && !bot.isTempChestPos?.(chest.position)
+    ? { ok: true, block } : { ok: false, reason: 'missing_chest' };
 }
 
 /** 带超时保护的容器打开封装，防止 mineflayer 默认 20s windowOpen 卡死并抛出未捕获异常 */
@@ -2378,7 +2755,7 @@ export async function withdrawMacro(bot, { item, count = 1, maxCap = 512, radius
   }
   const cap = Math.max(1, Number(maxCap) || 512);
   const desired = Math.max(1, Math.min(cap, Number(count) || 1));
-  const chests = findNearbyChestBlocks(bot, radius);
+  const chests = sharedChestGroups(bot, baseState, radius).flat();
   if (!chests.length) {
     return { ok: false, reason: 'no_chest', item: key, withdrawn: 0 };
   }
@@ -2396,7 +2773,7 @@ export async function withdrawMacro(bot, { item, count = 1, maxCap = 512, radius
     checkAborted(signal);
     if (withdrawn >= desired) break;
 
-    const nav = await navigateToInteractableBlock(bot, chestBlock, { allowClearFoliage: true, signal });
+    const nav = await approachSharedChest(bot, chestBlock, signal, baseState);
     if (!nav.ok) {
       console.log(`[Macro:withdraw] 无法到达箱子可视开阔侧 (${nav.reason})，跳过该箱子`);
       continue;
@@ -2743,7 +3120,7 @@ export async function smeltMacro(bot, { item, count = 4, baseState, signal } = {
 }
 
 /** 存箱子宏：优先按多箱分类标签（矿石/木材/作物/装备附魔/建筑/杂项）分门别类入库，未分类或箱满时回退通用箱 */
-export async function depositMacro(bot, { radius = 24, baseState, say, signal } = {}) {
+export async function depositMacro(bot, { radius = 24, baseState, say, signal, chore } = {}) {
   checkAborted(signal);
   if (!isSharedChestsEnabled(baseState, bot)) {
     const message = '共享箱功能当前已关闭，已跳过存箱操作。';
@@ -2751,7 +3128,7 @@ export async function depositMacro(bot, { radius = 24, baseState, say, signal } 
     say?.(message);
     return { ok: false, reason: 'shared_chests_disabled', message, depositedTypes: 0, deposited: 0, byCategory: {} };
   }
-  const chests = findNearbyChestBlocks(bot, radius);
+  const chests = sharedChestGroups(bot, baseState, radius);
 
   if (!chests.length) {
     console.log(`[Macro:store] 附近 ${radius} 格没有找到共享箱子或木桶`);
@@ -2759,45 +3136,36 @@ export async function depositMacro(bot, { radius = 24, baseState, say, signal } 
   }
 
   const ironKitUnlocked = Boolean(baseState?.isIronKitUnlocked?.());
-  const isDepositableItem = (item, state) => {
-    if (
-      isEssentialBotItem(item.name) ||
-      isProtectedPersonalGear(item, { ironKitUnlocked }) ||
-      hasBuildTag(item)
-    ) {
-      return false;
-    }
-    if (item.name === 'dirt' && !state.keptDirt) {
-      state.keptDirt = true;
-      return false;
-    }
-    return true;
+  const protectedItem = item => isProtectedPersonalGear(item, { ironKitUnlocked }) || hasBuildTag(item) ||
+    (isEssentialBotItem(item.name) && !(chore === 'farm' && item.name === 'carrot'));
+  // Keep a single planting reserve per species across all stacks and both routing passes.
+  const remaining = new Map();
+  for (const item of bot.inventory.items()) {
+    if (protectedItem(item)) continue;
+    const reserve = chore === 'farm' && ['wheat_seeds', 'carrot', 'potato', 'beetroot_seeds', 'nether_wart'].includes(item.name)
+      ? 8 : chore === 'tree' && /(_sapling|mangrove_propagule)$/.test(item.name) ? 4 : 0;
+    remaining.set(item.name, (remaining.get(item.name) ?? -reserve) + item.count);
+  }
+  const amount = item => protectedItem(item) ? 0 : Math.min(item.count, remaining.get(item.name) ?? 0);
+  const record = (item, itemCat, moved) => {
+    remaining.set(item.name, remaining.get(item.name) - moved);
+    depositedTypes++;
+    depositedTotal += moved;
+    depositedByCategory[itemCat] = (depositedByCategory[itemCat] || 0) + moved;
   };
-
-  // 检查附近箱子是否配置了分类标签（手动标签或内容自动推断）
-  const chestEntries = chests.slice(0, 6).map((block) => ({
-    block,
-    category: baseState?.getChestEffectiveCategory?.(block.position) || 'misc',
-  }));
-  const hasSpecializedChests = chestEntries.some((entry) => entry.category && entry.category !== 'misc');
 
   let depositedTypes = 0;
   let depositedTotal = 0;
   let openTimeouts = 0;
   const depositedByCategory = {};
-  const depositState = { keptDirt: false };
+  const dirt = bot.inventory.items().find(i => i.name === 'dirt' && !protectedItem(i));
+  if (dirt) remaining.set('dirt', remaining.get('dirt') - dirt.count);
 
   const depositIntoChest = async (chestBlock, filterCat = null) => {
     checkAborted(signal);
     const itemsNow = bot.inventory.items();
     const candidates = itemsNow.filter((item) => {
-      if (
-        isEssentialBotItem(item.name) ||
-        isProtectedPersonalGear(item, { ironKitUnlocked }) ||
-        hasBuildTag(item)
-      ) {
-        return false;
-      }
+      if (!(amount(item) > 0)) return false;
       if (filterCat) {
         const itemCat = classifyItemCategory(item.name, normalizeItemEnchants(item, bot.registry));
         if (itemCat !== filterCat) return false;
@@ -2806,7 +3174,7 @@ export async function depositMacro(bot, { radius = 24, baseState, say, signal } 
     });
     if (!candidates.length) return { visited: false, chestFull: false };
 
-    const nav = await navigateToInteractableBlock(bot, chestBlock, { allowClearFoliage: true, signal });
+    const nav = await approachSharedChest(bot, chestBlock, signal, baseState, Boolean(chore));
     if (!nav.ok) {
       console.log(`[Macro:store] 无法到达箱子可视开阔侧 (${nav.reason})，跳过该箱子`);
       return { visited: false, chestFull: true, obstructed: true };
@@ -2832,16 +3200,15 @@ export async function depositMacro(bot, { radius = 24, baseState, say, signal } 
       const allInv = bot.inventory.items();
       for (const item of allInv) {
         checkAborted(signal);
-        if (!isDepositableItem(item, depositState)) continue;
+        const qty = amount(item);
+        if (!(qty > 0)) continue;
         const itemCat = classifyItemCategory(item.name, normalizeItemEnchants(item, bot.registry));
         if (filterCat && itemCat !== filterCat) continue;
         const hasEarlierProtected = (bot.inventory?.items?.() ?? []).some(
           (other) =>
             other.type === item.type &&
             other.slot < item.slot &&
-            (isProtectedPersonalGear(other, { ironKitUnlocked }) ||
-              hasBuildTag(other) ||
-              isEssentialBotItem(other.name))
+            protectedItem(other)
         );
         try {
           if (hasEarlierProtected) {
@@ -2849,7 +3216,7 @@ export async function depositMacro(bot, { radius = 24, baseState, say, signal } 
               typeof item.slot === 'number' && item.slot >= 9 && item.slot <= 44
                 ? Number(container.inventoryStart || 27) + (item.slot - 9)
                 : -1;
-            if (winSlot >= 0 && typeof bot.clickWindow === 'function') {
+            if (qty === item.count && winSlot >= 0 && typeof bot.clickWindow === 'function') {
               const beforeCount = container.slots?.[winSlot]?.count ?? item.count;
               await bot.clickWindow(winSlot, 0, 1);
               const afterCount = container.slots?.[winSlot]?.count ?? 0;
@@ -2858,23 +3225,19 @@ export async function depositMacro(bot, { radius = 24, baseState, say, signal } 
                 chestFull = true;
                 break;
               }
-              depositedTypes += 1;
-              depositedTotal += moved;
-              depositedByCategory[itemCat] = (depositedByCategory[itemCat] || 0) + moved;
+              record(item, itemCat, moved);
             }
             continue;
           }
-          await container.deposit(item.type, null, item.count);
-          depositedTypes += 1;
-          depositedTotal += item.count;
-          depositedByCategory[itemCat] = (depositedByCategory[itemCat] || 0) + item.count;
+          await container.deposit(item.type, null, qty);
+          record(item, itemCat, qty);
         } catch {
           chestFull = true;
           break;
         }
       }
       if (isSharedChestsEnabled(baseState)) {
-        baseState?.upsertSharedChest(chestBlock.position, summarizeContainer(container));
+        baseState?.upsertSharedChest?.(chestBlock.position, summarizeContainer(container));
       }
     } finally {
       try {
@@ -2888,7 +3251,11 @@ export async function depositMacro(bot, { radius = 24, baseState, say, signal } 
     return { visited: true, chestFull };
   };
 
-  if (hasSpecializedChests) {
+  // 大仓库内先分类、再溢出，最后才轮到仓外箱子（包括带分类标签的旧箱）。
+  for (const group of chests) {
+    const chestEntries = group.map(block => ({
+      block, category: baseState?.getChestEffectiveCategory?.(block.position) || 'misc',
+    }));
     // Pass 1：先将匹配分类的物品分别送入对应分类箱
     for (const entry of chestEntries) {
       if (!entry.category || entry.category === 'misc') continue;
@@ -2898,13 +3265,8 @@ export async function depositMacro(bot, { radius = 24, baseState, say, signal } 
     const fallbackChests = [
       ...chestEntries.filter((e) => !e.category || e.category === 'misc'),
       ...chestEntries.filter((e) => e.category && e.category !== 'misc'),
-    ].slice(0, 3);
+    ];
     for (const entry of fallbackChests) {
-      const res = await depositIntoChest(entry.block, null);
-      if (res.visited && !res.chestFull) break;
-    }
-  } else {
-    for (const entry of chestEntries.slice(0, 3)) {
       const res = await depositIntoChest(entry.block, null);
       if (res.visited && !res.chestFull) break;
     }
@@ -3095,8 +3457,12 @@ export function nearbyThreats(bot, range, owner, previous) {
 /** One controller owns movement, the hand and attack timing throughout an encounter. */
 export async function defendNearbyHostiles(bot, { maxRange = 20, protectPlayer, signal, autoCombatSupplies, timeoutMs } = {}) {
   checkAborted(signal);
+  if (inTacticalCombat(bot)) return { ok: false, reason: 'combat_active' };
+  const follow = smoothFollowSessions.get(bot);
   stopFollowMacro(bot);
-  return runTacticalCombat(bot, {
+  if (follow) pausedFollow.set(bot, follow);
+  try {
+    return await runTacticalCombat(bot, {
     maxRange, protectPlayer, signal, autoCombatSupplies, timeoutMs,
     isHostile: combatTarget,
     scan: previous => nearbyThreats(bot, maxRange, bot.players?.[protectPlayer]?.entity?.position, previous),
@@ -3113,7 +3479,15 @@ export async function defendNearbyHostiles(bot, { maxRange = 20, protectPlayer, 
       // Two blocks of tolerance can stop a chase on the wrong ledge.
       bot.pathfinder.setGoal(new GoalFollow(entity, Math.max(1, tolerance)), true);
     },
-  });
+    });
+  } finally {
+    if (follow && pausedFollow.get(bot) === follow) {
+      pausedFollow.delete(bot);
+      if (!signal?.aborted && bot.health > 0 && !bot._client?.ended && !isFollowActive(bot)) {
+        followMacro(bot, follow.username, follow.range, follow.opts);
+      }
+    }
+  }
 }
 
 function findPlayerRecord(bot, targetName) {
@@ -3433,6 +3807,7 @@ export async function gotoMacro(bot, { x, y, z, player, range = 2, signal } = {}
 }
 
 const smoothFollowSessions = new WeakMap();
+const pausedFollow = new WeakMap();
 
 function resolveFollowTarget(bot, username) {
   if (!username) return null;
@@ -3486,6 +3861,7 @@ export function isFollowActive(bot) {
 
 export function stopFollowMacro(bot) {
   if (!bot) return;
+  pausedFollow.delete(bot);
   const session = smoothFollowSessions.get(bot);
   if (session) {
     smoothFollowSessions.delete(bot);
@@ -3512,7 +3888,7 @@ export function followMacro(bot, username, range = 2, opts = {}) {
     bot.pathfinder.setMovements(movements);
     bot.pathfinder.setGoal(new GoalFollow(target, range), true);
     smoothFollowSessions.set(bot, {
-      username,
+      username, range, opts,
       mode: 'pathfinder',
       stop() {
         bot.pathfinder?.setGoal(null);
@@ -3569,7 +3945,7 @@ export function followMacro(bot, username, range = 2, opts = {}) {
         bot.pathfinder.setMovements(movements);
         bot.pathfinder.setGoal(new GoalFollow(liveTarget, range), true);
         smoothFollowSessions.set(bot, {
-          username,
+          username, range, opts,
           mode: 'pathfinder',
           stop() {
             bot.pathfinder?.setGoal(null);
@@ -3662,7 +4038,7 @@ export function followMacro(bot, username, range = 2, opts = {}) {
   };
 
   const session = {
-    username,
+    username, range, opts,
     stop() {
       if (stopped) return;
       stopped = true;
