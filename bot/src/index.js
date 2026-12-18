@@ -61,6 +61,7 @@ import {
   sleepMacro,
   defendNearbyHostiles,
   equipBestArmor,
+  stowShield,
   giveMacro,
   gotoMacro,
   followMacro,
@@ -3405,6 +3406,9 @@ function startBotSession() {
           return;
         }
 
+        if (!inTacticalCombat(bot) && bot.inventory?.slots?.[45]?.name === 'shield' && !getActiveFoodOffer()) {
+          await stowShield(bot);
+        }
         // The 100 ms companion loop owns both kinds of follow, including combat and recovery.
         if (followWork() || inTacticalCombat(bot)) return;
 
@@ -3668,7 +3672,7 @@ function startBotSession() {
     }
   });
 
-  // 拾取玩家丢来的装备/工具时自动穿戴护甲与盾牌
+  // 拾取玩家丢来的装备/工具时自动穿戴护甲
   bot.on('playerCollect', async (collector) => {
     if (!isSessionActive()) return;
     if (collector !== bot.entity || !featureFlags.autoArmorEquip) return;

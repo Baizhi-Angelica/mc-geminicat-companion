@@ -31,6 +31,7 @@ import {
 } from '../src/millenaireBuilder.js';
 import {
   depositMacro,
+  withdrawMacro,
   giveMacro,
   isEngageableHostile,
   isHostileThreatEntity,
@@ -80,7 +81,7 @@ import {
   decideTactics, runTacticalCombat, equipNormanArmor, tacticalBlock, pillarHeight, pillarSite, endDrop, safeCombatLane, escapeLane,
   bossPhase, combatHazard, combatFood, combatConsumable, consumeCombatItem, bowAim, cageRoute, combatLanding,
 } from '../src/tacticalCombat.js';
-import { nearbyThreats, defendNearbyHostiles } from '../src/macros.js';
+import { nearbyThreats, defendNearbyHostiles, guardChore, followMacro, stopFollowMacro, isFollowActive } from '../src/macros.js';
 import { attachMiningPartner, createHazardCooldown } from '../src/miningPartner.js';
 import {
   normalizeEchoText,
@@ -205,7 +206,7 @@ function checkSyntaxAll() {
   return { checkedFiles: files.length };
 }
 
-function checkBlueprintsAndRotation() {
+async function checkBlueprintsAndRotation() {
   const mcData = minecraftData('1.21.11');
   assert.ok(mcData && mcData.blocksByName, 'minecraft-data 1.21.11 blocksByName missing');
 
@@ -605,6 +606,7 @@ function checkBlueprintsAndRotation() {
 
   return {
     blueprints: catalog.length,
+    issue104: await checkUpgradePairs(catalog),
     millBlocks: blocksReg.length,
     millFoods: foodsReg.length,
     totalBlocksChecked,
@@ -617,6 +619,163 @@ function checkBlueprintsAndRotation() {
     notreDameBlocks: marvelBlocks.length,
     marvelOrientationsVerified,
   };
+}
+
+async function checkUpgradePairs(catalog) {
+  const anchor = { x: 80, y: 64, z: -110 };
+  const directions = { east: [1,0], west: [-1,0], north: [0,-1], south: [0,1] };
+  const partner = t => {
+    const [x,z] = directions[t.props.facing] || [0,0];
+    const sign = t.props.part === 'head' || t.props.half === 'upper' ? -1 : 1;
+    return t.name.endsWith('_bed') ? [t.dx+x*sign,t.dy,t.dz+z*sign].join(',')
+      : [t.dx,t.dy+sign,t.dz].join(',');
+  };
+  let plans = 0, pairs = 0;
+  for (const bp of catalog) for (const facing of Object.keys(directions)) {
+    const accumulated = new Map();
+    for (const { level } of bp.levels) {
+      const options = { anchor, facing, targetLevel: level };
+      const delta = buildTransformedPlan(bp, { ...options, isUpgrade: level > 0 });
+      const full = buildTransformedPlan(bp, { ...options, isUpgrade: false });
+      const label = bp.id + '/' + facing + '/' + level;
+      for (const [key,t] of delta.allGrid) {
+        if (t.isAirCarve) accumulated.delete(key);
+        else accumulated.set(key,t);
+        if (!/_(bed|door)$/.test(t.name)) continue;
+        const other = delta.allGrid.get(partner(t));
+        assert.equal(other?.name, t.name, label + ' ' + key);
+        assert.equal(other.props.facing, t.props.facing, label);
+        assert.equal(partner(other), key, label);
+        pairs++;
+      }
+      for (const [key,t] of full.allGrid) {
+        if (t.isAirCarve) continue;
+        assert.equal(accumulated.get(key)?.name, t.name, label + ' ' + key);
+        assert.deepEqual(accumulated.get(key).props, t.props, label + ' ' + key);
+      }
+      assert.equal(accumulated.size, [...full.allGrid.values()].filter(t => !t.isAirCarve).length, label);
+      plans++;
+    }
+  }
+
+  // Real command path, including execute guards, coupled destruction, an update
+  // lost after the first read, and a checkpoint trusting just one half.
+  const forge = catalog.find(b => b.id === 'norman_forge');
+  const facing = 'north';
+  const plan = (bp, level, isUpgrade = false) =>
+    buildTransformedPlan(bp, { anchor, facing, targetLevel: level, isUpgrade });
+  const root = fs.mkdtempSync(path.join(tempRoot, 'upgrade-pairs-'));
+  const buildingsPath = path.join(root, 'village_buildings.json');
+  const catalogPath = path.join(root, 'catalog.json');
+  const cells = new Map(), commands = [];
+  const xyz = t => [t.wx,t.wy,t.wz].join(',');
+  const put = t => cells.set(xyz(t), { name: t.name.replace('minecraft:', ''), props: t.props });
+  let dropOnce = true, loseHead = false;
+  const bot = {
+    entity: {}, game: { dimension: 'overworld' },
+    blockAt(position) {
+      const c = cells.get([position.x,position.y,position.z].join(','));
+      return { position, name: c?.name || 'air', getProperties: () => c?.props || {},
+        boundingBox: c ? 'block' : 'empty' };
+    },
+    chat(cmd) {
+      if (!cmd.includes('run minecraft:setblock')) return;
+      const m = cmd.match(/if block ([-\d ]+) minecraft:(\w+) run minecraft:setblock \1 minecraft:(\w+)(?:\[([^\]]+)\])? (strict|replace)$/);
+      assert.ok(m, cmd);
+      const [,pos,old,name,state,mode] = m;
+      const key = pos.replaceAll(' ', ',');
+      if ((cells.get(key)?.name || 'air') !== old) return;
+      const props = Object.fromEntries(state ? state.split(',').map(p => p.split('=')) : []);
+      commands.push({ name, props, mode, key });
+      if (loseHead && name === 'white_bed' && props.part === 'head') return;
+      if (name === 'note_block' && mode !== 'strict') props.powered = 'false';
+      if (mode !== 'strict' && /_(bed|door)$/.test(name)) {
+        cells.delete(key);
+        return;
+      }
+      if (name === 'air') cells.delete(key);
+      else cells.set(key, { name, props });
+      if (name === 'white_bed' && props.part === 'foot' && dropOnce) {
+        dropOnce = false;
+        setTimeout(() => cells.delete(key), 70);
+      }
+    },
+  };
+  async function upgrade(bp, level, completedKeys = []) {
+    const before = plan(bp, level-1);
+    const building = { id: 'existing', blueprintId: bp.id, anchor, facing, level: level-1,
+      width: before.rotWidth, depth: before.rotDepth, height: before.height };
+    const activeJob = { id: bp.id, buildingId: building.id, anchor, facing, world: 'world',
+      level, isUpgrade: true, phase: 'pass2', completedKeys };
+    fs.writeFileSync(buildingsPath, JSON.stringify({ buildings: [building], activeJob }));
+    fs.writeFileSync(catalogPath, JSON.stringify([bp]));
+    const builder = createMillenaireBuilder({ bot, buildingsPath, catalogPath, customBlueprintsDir: root + '/none',
+      marvelBlueprintPath: root + '/none', getStepDelayMs: () => 0 });
+    const result = await builder.resumeBuild();
+    assert.ok(result.ok, bp.id + ' Lv.' + level + ' ' + result.message);
+    assert.equal(result.placed, result.total);
+    assert.equal(result.stats.placementWarnings ?? 0, loseHead ? 1 : 0);
+    for (const t of plan(bp, level).pass2.filter(t => /_(bed|door)$|peony|wall_torch/.test(t.name))) {
+      if (loseHead && t.props?.part === 'head') continue;
+      assert.equal(cells.get(xyz(t))?.name, t.name.slice(10), xyz(t));
+      assert.deepEqual(cells.get(xyz(t)).props, t.props);
+    }
+  }
+  for (const t of plan(forge, 0).allGrid.values()) if (!t.isAirCarve) put(t);
+  for (let level = 1; level <= 4; level++) {
+    if (level === 4) {
+      commands.length = 0;
+      dropOnce = true;
+      for (const t of plan(forge, 4, true).pass2.filter(t => t.name.endsWith('white_bed'))) {
+        if (cells.get(xyz(t))?.name === 'white_bed') cells.delete(xyz(t));
+      }
+    }
+    await upgrade(forge, level);
+  }
+  const beds = commands.filter(c => c.name === 'white_bed');
+  assert.ok(beds.length >= 3 && beds.every(c => c.mode === 'strict'));
+  assert.deepEqual(beds.slice(0,2).map(c => c.props.part), ['foot','head']);
+  assert.ok(commands.some(c => c.name === 'note_block'));
+  assert.ok(commands.every(c => c.name !== 'note_block' || c.mode === 'strict'));
+  commands.length = 0;
+  const fixture = { id: 'delta', width: 5, depth: 3, height: 3, levels: [
+    { level: 0, blocks: [
+      { x:0,y:1,z:0,name:'white_bed',props:{part:'foot',facing:'east'} },
+      { x:2,y:1,z:0,name:'oak_door',props:{half:'lower',facing:'east'} },
+      { x:3,y:1,z:0,name:'stone' }, { x:4,y:1,z:0,name:'wall_torch',props:{facing:'east'} },
+    ] },
+    { level: 1, blocks: [
+      ...[1, 2].map(x => ({ x, y:1, z:2, name:'note_block',
+        props:{instrument:'banjo', note:'4', powered:'true'} })),
+      { x:0,y:1,z:1,name:'white_bed',props:{part:'head',facing:'south'} },
+      { x:2,y:2,z:0,name:'oak_door',props:{half:'upper',facing:'south'} },
+      { x:3,y:1,z:0,name:'bricks' }, { x:4,y:1,z:1,name:'peony',props:{half:'lower'} },
+    ] },
+  ] };
+  cells.clear();
+  for (const t of plan(fixture, 0).allGrid.values()) put(t);
+  cells.delete('84,65,-110');
+  await upgrade(fixture, 1);
+  const notes = commands.filter(c => c.name === 'note_block' && c.props.instrument === 'banjo');
+  assert.equal(notes.length, 2);
+  assert.ok(notes.every(c => c.mode === 'strict' && c.props.powered === 'true'));
+  cells.get(notes[0].key).props.powered = 'false';
+  assert.ok(!cells.has('81,65,-110'));
+  cells.delete('80,65,-109');
+  await upgrade(fixture, 1, ['p2:0,1,0', 'p2:1,1,2', 'p2:2,1,2']);
+  assert.equal(commands.filter(c => c.key === notes[0].key && c.mode === 'strict').length, 2);
+  assert.equal(cells.get(notes[0].key).props.powered, 'true');
+  commands.length = 0;
+  loseHead = true;
+  for (const t of plan(fixture, 1).pass2) {
+    if (t.props?.part === 'head') cells.delete(xyz(t));
+    if (t.props?.part === 'foot') cells.set(xyz(t), { name: 'red_bed', props: {} });
+    if (t.props?.half === 'lower') cells.set(xyz(t), { name: 'spruce_door', props: {} });
+  }
+  await upgrade(fixture, 1);
+  assert.equal(commands.filter(c => c.props.part === 'head').length, 3);
+  assert.ok(commands.every(c => c.mode === 'strict'));
+  return { plans, pairs: pairs / 2, forgeLevels: 5, whiteBedWrites: beds.length, halfResume: true };
 }
 
 async function checkBuilderAuthorityAndPersistence() {
@@ -1283,6 +1442,56 @@ async function checkCavePartnerAndTactics() {
 
   // Bastion regression: a brute closes while we are on the first block.
   const closeBrute = mob('piglin_brute', 1.3, 55);
+  {
+    const shield = { name: 'shield' }, slots = [];
+    slots[9] = shield;
+    const swaps = [];
+    const fighter = Object.assign(new EventEmitter(), bot, {
+      entities: { 55: closeBrute }, heldItem: items[0],
+      inventory: { slots, items: () => [items[0], ...slots.slice(9,45).filter(Boolean)] },
+      async equip(item, dest) {
+        if (dest === 'off-hand') {
+          swaps.push(item.name);
+          const from = slots.indexOf(item);
+          [slots[from], slots[45]] = [slots[45], item];
+        } else this.heldItem = item;
+      },
+      async moveSlotItem(src,dst) {
+        assert.equal(src,45);
+        assert.ok(dst >= 9 && dst <= 44 && !slots[dst]);
+        slots[dst] = slots[src];
+        slots[src] = null;
+      },
+      attack() {},
+    });
+    await equipBestArmor(fighter);
+    assert.equal(slots[45], undefined);
+    const combat = new AbortController();
+    const fighting = defendNearbyHostiles(fighter, { signal: combat.signal, autoCombatSupplies: false });
+    await tick();
+    const during = slots[45];
+    combat.abort();
+    await assert.rejects(fighting, { name: 'AbortError' });
+    assert.equal(during, shield);
+    assert.equal(slots[9], shield);
+    assert.equal(slots[45], null);
+    fighter.entities = {};
+    await defendNearbyHostiles(fighter, { timeoutMs: 50 });
+    assert.deepEqual(swaps, ['shield']);
+    slots[45] = shield;
+    slots.fill({ name: 'stone' }, 9, 45);
+    await equipBestArmor(fighter);
+    assert.equal(slots[45], shield);
+    slots[11] = null;
+    await equipBestArmor(fighter);
+    assert.equal(slots[11], shield);
+    for (const name of ['totem_of_undying','bread']) {
+      slots[45] = { name };
+      await equipBestArmor(fighter);
+      await equipNormanArmor(fighter, undefined, true);
+      assert.equal(slots[45].name, name);
+    }
+  }
   let counterHit;
   const stranded = Object.assign(new EventEmitter(), bot, {
     entity: { position: origin.offset(0, 1, 0), onGround: true },
@@ -1572,7 +1781,7 @@ async function checkCavePartnerAndTactics() {
     assert.doesNotMatch(fs.readFileSync(path.join(BOT_ROOT, 'src', file), 'utf8'),
       /\/(?:minecraft:)?(?:give|effect|summon|setblock|item|millgear)\b/i);
   }
-  return { ownerFence: 128, interruptedDig: true, spawnerProtected: true, invitations: messages.length,
+  return { shieldLifecycle: true, ownerFence: 128, interruptedDig: true, spawnerProtected: true, invitations: messages.length,
     wave: wave.length, swordCooldownMs: 625, survivalOnly: true, interruptedStack: jumps, ledgeRecovery: true };
 }
 
@@ -1888,6 +2097,29 @@ async function checkIssue100Combat() {
   assert.equal(combatConsumable(bot, regular, {}), apple);
   bot.health = 20;
 
+  // Full slots must not spend the supply quota. Missing acknowledgements
+  // allow bounded pick retries, sharing the on-demand cooldown.
+  {
+    const sent = [], book = {};
+    let free = 0;
+    const supplier = { ...bot, chat: msg => sent.push(msg), inventory: {
+      items: () => [], slots: [], emptySlotCount: () => free,
+    } };
+    supplyCombatItems(supplier, book, false);
+    assert.equal(sent.length, 0);
+    free = 3;
+    supplyCombatItems(supplier, book, false);
+    assert.deepEqual(sent, [potionCommand + 1, stoneGive]);
+    const real = Date.now;
+    try {
+      for (const delta of [5200, 5600, 10600, 18000]) {
+        Date.now = () => real() + delta;
+        supplyCombatItems(supplier, book, false);
+      }
+    } finally { Date.now = real; }
+    assert.deepEqual(sent, [potionCommand + 1, stoneGive, stoneGive, stoneGive]);
+  }
+
   // A heldItemChanged event may resolve consume() at t=0. Neither it nor
   // an unrelated inventory packet is evidence of a server-side item use.
   const failedUse = {}, testBottle = bottle();
@@ -1919,11 +2151,16 @@ async function checkIssue100Combat() {
     actor.entities = bot.entities;
     const stop = new AbortController();
     let success = false;
-    const timer = setInterval(() => { if (done()) { success = true; stop.abort(); } }, 10);
+    let failure;
+    const timer = setInterval(() => {
+      try { if (done()) { success = true; stop.abort(); } }
+      catch (err) { failure = err; stop.abort(); }
+    }, 10);
     try {
       await assert.rejects(defendNearbyHostiles(actor, {
         signal: AbortSignal.any([stop.signal, AbortSignal.timeout(timeout)]), ...options,
       }), { name: 'AbortError' });
+      if (failure) throw failure;
       assert.equal(success, true, 'timed out on ' + JSON.stringify({
         name: list[0].name, id: list[0].id, pos: bot.entity.position, held: bot.heldItem?.name,
         placed: placed.length, attacks: attacks.length, jumpsWithBlocks,
@@ -2076,6 +2313,42 @@ async function checkIssue100Combat() {
     items = [...kit];
   };
 
+  resetArena();
+  const altarDragon = mob('ender_dragon', 4, 1401, 3);
+  altarDragon.metadata[16] = 6;
+  const altarBot = { ...bot, heldItem: sword };
+  for (const d of [5.8, 5.81]) {
+    altarDragon.position = origin.offset(d, 0, 0);
+    assert.equal(scan([altarDragon])[0].reachable, d <= 5.8);
+  }
+  altarDragon.position = origin.offset(4, 3, 0);
+  await until([altarDragon], () => attacks.length >= 2, offline, 2600, altarBot);
+  assert.ok(altarBot.aim.y < altarDragon.position.y + 1);
+  assert.deepEqual(attacks, [[1401, 'iron_sword'], [1401, 'iron_sword']]);
+
+  resetArena();
+  const rod = { name: 'fishing_rod', slot: 11 };
+  const guardSlots = [];
+  guardSlots[9] = { name: 'shield', slot: 9 };
+  const worker = { ...bot, username: '', heldItem: rod, players: { Alice: { entity: { position: origin } } },
+    entities: { 1402: mob('zombie', 2, 1402) },
+    inventory: { slots: guardSlots, items: () => [rod, sword, ...guardSlots.slice(9, 45).filter(Boolean)] },
+    async equip(item, dest) {
+      if (dest === 'off-hand') { guardSlots[45] = item; guardSlots[9] = null; }
+      else this.heldItem = item;
+    },
+    async moveSlotItem(src, dst) { guardSlots[dst] = guardSlots[src]; guardSlots[src] = null; },
+    attack(e) { assert.equal(this.heldItem, sword); e.isValid = false; },
+  };
+  followMacro(worker, 'Alice', 3, { smoothEnabled: false });
+  await guardChore(worker, AbortSignal.timeout(6000));
+  assert.equal(worker.heldItem, rod);
+  assert.equal(guardSlots[45], null);
+  assert.equal(guardSlots[9].name, 'shield');
+  assert.ok(isFollowActive(worker));
+  stopFollowMacro(worker);
+  goals.length = 0;
+
   // The natural stone at the rear and a newly protected firing slit must
   // survive. The remaining slit gives a walkable exit in a single cut.
   resetArena();
@@ -2209,12 +2482,11 @@ async function checkIssue100Combat() {
   assert.equal(placed.length, 5);
 
   // Misses cannot reset the kill clock. A single remote ghast must not
-  // pin a healthy archer above the mob pile. Hold height three while
-  // the crowd is alive, then descend again to chase the last ghast.
+  // pin a healthy archer above the mob pile when a safe drop is available.
   resetArena();
   goals.length = 0;
   function stepToFloor() {
-    if (!controls.has('forward') || controls.has('sneak') || bot.entity.position.y > 67 || bot.entity.position.y <= 64) return;
+    if (!controls.has('forward') || controls.has('sneak') || bot.entity.position.y <= 64) return;
     const dest = new Vec3(Math.floor(bot.aim.x), 64, Math.floor(bot.aim.z));
     if (combatLanding(bot, dest)) bot.entity.position = dest.offset(0.5, 0, 0.5);
   }
@@ -2222,7 +2494,7 @@ async function checkIssue100Combat() {
   const pack = Array.from({ length: 12 }, (_, i) =>
     ({ ...mob('zombified_piglin', 6 + i / 3, 681 + i), height: 1.95, isAngry: true }));
   const clock = Date.now;
-  let advance = 0, strikesAtThree = false;
+  let advance = 0;
   try {
     Date.now = () => clock() + advance;
     await until([distantGhast, ...pack], () => {
@@ -2231,29 +2503,25 @@ async function checkIssue100Combat() {
         advance = 12500;
         pack[0].position = origin.offset(1, 0, 0);
       }
-      if (attacks.length >= 2 && !strikesAtThree) {
-        strikesAtThree = bot.entity.position.y === 67 && dugAt.length === 1;
-        for (const e of pack) e.isValid = false;
-      }
-      if (strikesAtThree) stepToFloor();
+      if (advance === 12500) stepToFloor();
+      if (bot.entity.position.y === 64 && advance) for (const e of pack) e.isValid = false;
       return bot.entity.position.y === 64 && goals.some(Boolean);
     }, offline, 4500);
   } finally { Date.now = clock; }
-  assert.ok(strikesAtThree);
-  assert.deepEqual(dugAt, [cell(0, 3)]);
-  assert.deepEqual(attacks.slice(0, 2), [[681, 'iron_sword'], [681, 'iron_sword']]);
-  assert.equal(goals.filter(Boolean).at(-1).entity.position.x, 68.5);
+  assert.deepEqual(dugAt, []);
+  assert.ok(advance >= 12500);
 
   resetArena();
   const closePile = pack.slice(0, 3).map(e => ({ ...e, isValid: true, position: origin.offset(8, 0, 0) }));
   await until([{ ...distantGhast }, ...closePile], () => {
     if (used.length) closePile.forEach(e => { e.position = origin.offset(1, 0, 0); });
-    return attacks.length > 0;
+    stepToFloor();
+    return used.length && bot.entity.position.y === 64;
   }, offline);
-  assert.deepEqual(dugAt, [cell(0, 3)], 'a steep blind spot warrants immediate descent');
+  assert.deepEqual(dugAt, [], 'walk off the four-block perch without mining');
 
   // Start on the extension after the last ghast dies. Return to the
-  // column before digging, and never mine through a protected support.
+  // column before walking off. Leave even unprotected supports intact.
   for (const protect of [false, true]) {
     resetArena();
     goals.length = 0;
@@ -2261,7 +2529,7 @@ async function checkIssue100Combat() {
     const lastGhast = mob('ghast', 18, 640, 10);
     const stragglers = Array.from({ length: 4 }, (_, i) =>
       ({ ...mob('zombified_piglin', 9 + i, 641 + i), isAngry: true }));
-    let clearedAt, backOnColumn = false, stoppedAt;
+    let clearedAt, backOnColumn = false;
     await until([lastGhast, ...stragglers], () => {
       if (!clearedAt && used.length) {
         clearedAt = Date.now();
@@ -2274,13 +2542,11 @@ async function checkIssue100Combat() {
         backOnColumn = true;
         bot.entity.position = origin.offset(0, 8, 0);
       }
-      if (protect && bot.entity.position.y === 68) stoppedAt ??= Date.now();
-      if (!protect) stepToFloor();
-      return protect ? Date.now() - stoppedAt >= 250 : bot.entity.position.y === 64 && goals.some(Boolean);
+      if (backOnColumn) stepToFloor();
+      return backOnColumn && bot.entity.position.y === 64 && goals.some(Boolean);
     }, offline, 6000);
     assert.ok(backOnColumn);
-    assert.deepEqual(dugAt, Array.from({ length: protect ? 4 : 5 }, (_, i) => cell(0, 7 - i)));
-    assert.ok(digTools.every(name => name === 'iron_pickaxe'));
+    assert.deepEqual(dugAt, []);
     assert.equal(bot.blockAt(cell(1, 7)).name, 'cobblestone');
     if (protect) assert.equal(bot.blockAt(cell(0, 3)).name, 'cobblestone');
     else assert.equal(bot.heldItem, sword);
@@ -2303,7 +2569,7 @@ async function checkIssue100Combat() {
   assert.equal(bot.entity.position.y, 69);
 
   // A distant projectile must not abort ascent. Interrupt a second ascent
-  // by perching the dragon. Incoming fire prevents an exposed step off.
+  // by perching the dragon. Both routes have a safe direct landing.
   for (const interrupt of [false, true]) {
     resetArena();
     const high = mob('end_crystal', 3, 607, 14);
@@ -2317,11 +2583,12 @@ async function checkIssue100Combat() {
     await until([high, dragon], () => {
       if (placed.length >= 3) bot.entities[projectile.id] = projectile;
       if (interrupt && placed.length >= 6) dragon.metadata[16] = 6;
-      return placed.length >= 6 && bot.entity.position.equals(origin);
+      if (placed.length >= 6) stepToFloor();
+      return placed.length >= 6 && bot.entity.position.y === 64;
     }, offline);
     assert.equal(placed.length, interrupt ? 6 : 12);
     assert.equal(dug.filter(n => n === 'iron_bars').length, interrupt ? 0 : 2);
-    assert.deepEqual(dugAt.slice(interrupt ? 0 : 2), [...placed].reverse());
+    assert.deepEqual(dugAt.slice(interrupt ? 0 : 2), []);
   }
 
   // Simulate an 18 s walk followed by repeated 7 s stretches of upward
@@ -2343,13 +2610,13 @@ async function checkIssue100Combat() {
         lastHeight = placed.length;
         elapsed += 7000;
       }
-      if (dug.includes('cobblestone')) stepToFloor();
-      return dugAt.length >= 17 && bot.entity.position.y === 64 && bot.heldItem === sword;
+      if (dug.includes('iron_bars')) stepToFloor();
+      return dug.length >= 2 && bot.entity.position.y === 64 && !controls.has('forward');
     }, offline, 4500);
   } finally { Date.now = realNow; }
   assert.ok(elapsed > 25000);
   assert.deepEqual(dug.slice(0, 2), ['iron_bars', 'iron_bars']);
-  assert.deepEqual(dugAt.slice(2), placed.slice(3).reverse());
+  assert.equal(dugAt.length, 2);
 
   resetArena();
   bot.entity.position = origin.offset(0, 5, 0);
@@ -2597,8 +2864,7 @@ async function checkIssue100Combat() {
   }
 
   resetArena();
-  // With no pick, leave the central support in place. Simulate the physics
-  // tick only after a walkable step exists, and reject the lava-facing side.
+  // No pick or bucket. Step straight down eight blocks away from lava.
   const dropWave = () => [mob('ghast', 19, 1080, 10),
     ...Array.from({ length: 4 }, (_, i) => mob('zombie', 8 + i, 1081 + i))];
   const dropEnemies = dropWave();
@@ -2615,7 +2881,7 @@ async function checkIssue100Combat() {
     if (used.length && controls.has('forward') && !controls.has('sneak') && walker.entity.position.y > 64) {
       const start = walker.entity.position.floored();
       const dest = walker.aim.floored();
-      for (let dy = 1; dy <= 3; dy++) {
+      for (let dy = 1; dy <= 20; dy++) {
         const next = new Vec3(dest.x, start.y - dy, dest.z);
         if (!combatLanding(walker, next)) continue;
         steps.push(dy);
@@ -2625,12 +2891,16 @@ async function checkIssue100Combat() {
     }
     return steps.length > 0 && walker.entity.position.y <= 67;
   }, offline, 4000, walker);
-  assert.ok(steps.reduce((a, b) => a + b, 0) >= 5);
+  assert.deepEqual(steps, [8]);
   assert.ok(placed.every(p => p.x !== -1));
   assert.equal(dug.length, 0);
 
   resetArena();
+  // With no safe landing, mine only our own support and retain the tool lock.
   const lockEnemies = dropWave();
+  for (let x = -1; x <= 1; x++) for (let z = -1; z <= 1; z++) {
+    if (x || z) put(x, -1, z, 'lava');
+  }
   let locked = false;
   const digger = { ...bot, async dig(b) {
     const before = this.heldItem;
@@ -2648,6 +2918,25 @@ async function checkIssue100Combat() {
   }, offline, 3000, digger);
   assert.equal(locked, true);
   resetArena();
+  const baseRaid = dropWave();
+  const baseGuard = { ...bot, game: { dimension: 'the_nether' }, heldItem: sword };
+  const pair = baseRaid.slice(1, 3);
+  items.push({ name: 'water_bucket', slot: 29 });
+  await until(baseRaid, () => {
+    if (used.length && baseRaid[0].isValid !== false) {
+      for (const e of baseRaid) e.isValid = pair.includes(e);
+      for (const [i, e] of pair.entries()) e.position = origin.offset(i ? 1.5 : -1.5, 0, 0);
+      baseGuard.health = 12;
+    }
+    if (used.length && controls.has('forward') && !controls.has('sneak')) {
+      assert.notEqual(baseGuard.heldItem?.name, 'water_bucket');
+      assert.equal(baseGuard.entity.position.y, 68);
+      baseGuard.entity.position = new Vec3(baseGuard.aim.x, 64, baseGuard.aim.z);
+    }
+    return used.length && bot.entity.position.y === 64;
+  }, offline, 5000, baseGuard);
+  assert.equal(dug.length, 0);
+  resetArena();
   const meal = { name: 'rabbit_stew', slot: 30 };
   const custom = { name: 'festival_dish', custom_data: { 'geminicat:mill_food': 'tripes' }, slot: 31 };
   const poison = { name: 'pufferfish' };
@@ -2657,7 +2946,7 @@ async function checkIssue100Combat() {
   assert.equal(combatFood(bot, [poison]), undefined);
   assert.equal(combatFood(bot, [{ name: 'salmon_bucket' }]), undefined);
   assert.equal(combatFood({ ...bot, registry: null, mcData: registry }, [meal]), meal);
-  assert.equal(combatFood({ ...bot, food: 2 }, [poison]), poison);
+  assert.equal(combatFood({ ...bot, food: 2 }, [poison]), undefined, 'do not poison a starving fighter');
   const ration = { name: 'ration', componentMap: new Map([['food', { data: { nutrition: 10, saturation: 18 } }]]) };
   assert.equal(combatFood(bot, [meal, ration]), ration);
   items.push(custom);
@@ -2784,6 +3073,17 @@ async function checkIssue100Combat() {
     return retrieved && goals.some(g => g?.entity === lastCaster);
   }, offline, 4500, diver);
   assert.ok(poured && retrieved && dropped);
+  const pond = { ...bot, heldItem: empty, game: { dimension: 'overworld' },
+    blockAt(p) { return { ...bot.blockAt(p), metadata: 0 }; },
+    activateItem() { assert.fail('must never scoop an unrelated natural source'); } };
+  bot.entity.position = origin;
+  put(1, 0, 0, 'water');
+  items.push(empty);
+  pond.entities = { 1411: mob('zombie', 2, 1411) };
+  await defendNearbyHostiles(pond, { ...offline, timeoutMs: 120 });
+  items.splice(items.indexOf(empty), 1);
+  assert.equal(bot.blockAt(cell(1, 0)).name, 'water');
+  terrain.delete(cell(1, 0).toString());
   assert.equal(dug.length, 0);
   assert.equal(nearbyThreats(diver, 16)[0].entity, lastCaster);
   lastCaster.position = origin.offset(45, 0, 0);
@@ -2800,7 +3100,7 @@ async function checkIssue100Combat() {
   resetArena();
   // Even with an iron pick available, leave the scaffold intact. Include
   // the four-block threshold, a taller End cage, and an unsafe lava edge.
-  for (const height of [4, 12, 0]) {
+  for (const height of [4, 12, 20, 0]) {
     resetArena();
     items.push(water);
     poured = retrieved = dropped = false;
@@ -2828,14 +3128,36 @@ async function checkIssue100Combat() {
     assert.deepEqual(dug, height ? ['iron_bars', 'iron_bars'] : []);
     assert.equal(placed.filter(p => !p.x && !p.z).length, height || 4);
   }
+  // No bucket, 20-block End cage. The only valid floor is on the south side.
+  for (const hp of [20, 12]) {
+    resetArena();
+    const climber = { ...bot, game: { dimension: 'the_end' }, health: hp };
+    for (const y of [22, 23]) put(1, y, 0, 'iron_bars');
+    for (let x = -1; x <= 1; x++) for (let z = -1; z <= 1; z++) {
+      if (x === 0 && z >= 0) continue;
+      if (z === -1) for (let y = -1; y >= -24; y--) put(x, y, z, 'air');
+      else put(x, -1, z, x < 0 ? 'lava' : 'fire');
+    }
+    await until([mob('end_crystal', 3, 1470, 22)], () => {
+      if (dug.length >= 2 && controls.has('forward') && !controls.has('sneak')) {
+        assert.equal(hp, 20, 'low health must not risk a lethal fall');
+        assert.equal(climber.entity.position.y, 84);
+        assert.equal(Math.floor(climber.aim.x), 0);
+        assert.equal(Math.floor(climber.aim.z), 1);
+        climber.entity.position = origin.offset(0, 0, 1);
+      }
+      return hp === 20 ? dug.length >= 2 && climber.entity.position.y === 64 : dug.includes('cobblestone');
+    }, offline, 4500, climber);
+    if (hp === 20) assert.deepEqual(dug, ['iron_bars', 'iron_bars']);
+  }
   resetArena();
   const forestBot = { ...bot };
   const sentries = Array.from({ length: 7 }, (_, i) => mob('skeleton', 9 + i, 1130 + i));
   const straggler = mob('skeleton', 49.14, 1140);
   goals.length = 0;
-  await until(sentries, () => goals.some(g => g?.entity === sentries[0]) && controls.has('sprint'), offline, 3000, forestBot);
-  assert.equal(forestBot.heldItem, sword);
-  assert.equal(placed.length + used.length, 0);
+  await until(sentries, () => used.includes(power), offline, 3000, forestBot);
+  assert.equal(placed.length, 0);
+  assert.equal(goals.some(Boolean), false);
   forestBot.entities = { 1140: straggler, 1141: mob('zombie', 56.1, 1141) };
   forestBot.world.raycast = from => ({ name: 'dark_oak_log', position: cell(from.x < 10 ? 4 : 36, 1) });
   const tracked = nearbyThreats(forestBot, 16);
@@ -2844,12 +3166,21 @@ async function checkIssue100Combat() {
   assert.equal(isEntityReachableForCombat(forestBot, straggler, 16), true);
   assert.equal(decideTactics(tracked, { health: 20, canShoot: true }).action, 'flank');
   goals.length = 0;
-  await until([straggler], () => goals.some(g => g?.entity === straggler), offline, 3000, forestBot);
+  let trunkTime = 0;
+  try {
+    Date.now = () => clock() + trunkTime;
+    await until([straggler], () => {
+      if (goals.some(g => g?.entity === straggler) && trunkTime < 2300) trunkTime += 100;
+      return trunkTime >= 2200 && ['forward','jump','sprint'].every(k => controls.has(k)) &&
+        Math.abs(forestBot.aim.z - origin.z) >= 4 && Math.abs(forestBot.aim.x - origin.x) < 0.1;
+    }, offline, 3000, forestBot);
+  } finally { Date.now = clock; }
   assert.equal(attacks.length, 0);
+  assert.equal(dug.length, 0);
 
   resetArena();
   // After the melee wave dies, step off a low pillar and cut the leaf
-  // screening the last archer before charging with the sword.
+  // screening the last archer, take the shot, then close with the sword.
   resetArena();
   goals.length = 0;
   const bowman = mob('skeleton', 9, 1320);
@@ -2864,11 +3195,48 @@ async function checkIssue100Combat() {
     if (placed.length && controls.has('forward') && !controls.has('sneak') && ranger.entity.position.y === 67) {
       ranger.entity.position = new Vec3(ranger.aim.x, 64, ranger.aim.z);
     }
-    return dug.includes('dark_oak_leaves') && controls.has('sprint') && goals.some(g => g?.entity === bowman);
+    if (used.length >= 2) bowman.position = origin.offset(2, 0, 0);
+    return attacks.some(([id, weapon]) => id === bowman.id && weapon === 'iron_sword');
   }, offline, 3000, ranger);
   assert.equal(placed.length, 3);
   assert.equal(ranger.entity.position.y, 64);
   assert.deepEqual(dug, ['dark_oak_leaves']);
+  assert.deepEqual(used.slice(0, 2), [power, power]);
+  resetArena();
+  await until([mob('spider', 7, 1403)], () => used.length >= 2, offline);
+  assert.deepEqual(used, [power, power]);
+
+  // A jumping piglin two blocks below the archer must not interrupt the draw.
+  resetArena();
+  const jumperPig = { ...mob('zombified_piglin', 8, 1410), height: 1.95, isAngry: true };
+  const raidSniper = { ...netherBot, heldItem: sword };
+  await until([mob('ghast', 22, 1411, 8), mob('ghast', 30, 1412, 9), jumperPig], () => {
+    if (raidSniper.entity.position.y >= 68) jumperPig.position = raidSniper.entity.position.offset(1, -2, 0);
+    assert.equal(cancelledDraws, 0, 'uninterrupted until the test aborts the second draw');
+    return used.length >= 2;
+  }, offline, 4000, raidSniper);
+  assert.ok(raidSniper.entity.position.y >= 68 && raidSniper.aim.x > 15);
+  assert.equal(attacks.length, 0);
+
+  // Trigger a timed descent while one wounded-bot threat remains on a lower ledge.
+  resetArena();
+  const ledgeRaid = Array.from({ length: 13 }, (_, i) => mob('zombie', 9, 1420 + i));
+  const ledgeSentry = { ...netherBot, heldItem: sword };
+  let ledgeTime = 0;
+  try {
+    Date.now = () => clock() + ledgeTime;
+    await until(ledgeRaid, () => {
+      if (placed.length === 3 && !ledgeTime) {
+        ledgeSentry.health = 15;
+        ledgeRaid[0].position = origin.offset(5.5, -3, 0);
+        for (const e of ledgeRaid.slice(1)) e.isValid = false;
+        ledgeTime = 13000;
+      } else if (ledgeTime && used.length) ledgeTime += 1000;
+      return used.length >= 2 && ledgeTime > 26000;
+    }, offline, 3500, ledgeSentry);
+  } finally { Date.now = clock; }
+  assert.equal(ledgeSentry.entity.position.y, 67);
+  assert.equal(dug.length, 0);
 
   // Two screened ghasts cannot pin the bot above a crossbow piglin.
   resetArena();
@@ -2884,13 +3252,13 @@ async function checkIssue100Combat() {
         raider.world.raycast = (from, dir) => dir.y > 0 ? { name: 'blackstone', position: cell(9, 6) } : null;
         raidTime = 10100;
       }
-      if (dug.length && controls.has('forward') && !controls.has('sneak')) {
+      if (raidTime && controls.has('forward') && !controls.has('sneak')) {
         raider.entity.position = new Vec3(raider.aim.x, 64, raider.aim.z);
       }
       return raider.entity.position.y === 64 && goals.some(g => g?.entity === gunner) && controls.has('sprint');
     }, offline, 3200, raider);
   } finally { Date.now = clock; }
-  assert.deepEqual(dug, ['cobblestone']);
+  assert.deepEqual(dug, []);
   assert.equal(placed.length, 8);
 
   resetArena();
@@ -3056,25 +3424,43 @@ async function checkIssue100Combat() {
     assert.ok(rise === 1 ? heldJump : turned);
   }
   resetArena();
-  // Successive rises hide the altar behind the second step.
+  // Keep sprinting through a delayed position update, then close to sword range.
   const resting = mob('ender_dragon', 0, 1314, 1);
   resting.metadata[16] = 6;
   const uphillRunner = { ...bot, heldItem: sword, game: { dimension: 'the_end' } };
+  bot.entity.position = origin.offset(36, 0, 0);
+  goals.length = 0;
+  let rushStart;
+  await until([resting], () => {
+    if (attacks.length >= 2) return true;
+    if (!controls.has('forward') || !controls.has('sprint')) return false;
+    rushStart ??= clock();
+    if (clock() - rushStart < 1100) return false;
+    assert.ok(uphillRunner.aim.x < 6);
+    bot.entity.position = bot.entity.position.offset(-0.5, 0, 0);
+    return false;
+  }, offline, 3500, uphillRunner);
+  assert.ok(!goals.some(Boolean));
+  resetArena();
+  // Successive rises hide the altar behind the second step.
   for (let x = 5; x <= 10; x++) for (let z = -3; z <= 3; z++) {
     const floor = Math.max(-4, 5 - x);
     for (let y = -1; y >= floor; y--) put(x, y, z, 'air');
     put(x, floor - 1, z, 'end_stone');
   }
   bot.entity.position = origin.offset(9, -4, 0);
-  let climbed = 0, nextRise = 0;
-  await until([resting], () => {
-    if (controls.has('forward') && controls.has('sprint') && controls.has('jump') &&
-        uphillRunner.aim.x < bot.entity.position.x && climbed < 4 && Date.now() >= nextRise) {
+  // Advance once per jump command. Sampling held keys on a separate 550 ms
+  // timer can miss a 540 ms jump or count the same takeoff twice.
+  let climbed = 0;
+  uphillRunner.setControlState = function (key, pressed) {
+    bot.setControlState.call(this, key, pressed);
+    if (key === 'jump' && pressed && controls.has('forward') && this.aim.x < this.entity.position.x && climbed < 4) {
       climbed++;
-      nextRise = Date.now() + 550;
       bot.entity.position = origin.offset(9 - climbed, climbed - 4, 0);
     }
-    if (climbed === 4 && Date.now() >= nextRise && controls.has('forward')) bot.entity.position = origin.offset(3, 0, 0);
+  };
+  await until([resting], () => {
+    if (controls.has('jump')) assert.ok(controls.has('sprint'));
     return attacks.some(([id]) => id === resting.id);
   }, offline, 4500, uphillRunner);
   assert.equal(climbed, 4);
@@ -3121,7 +3507,7 @@ async function checkIssue100Combat() {
     return attacks.filter(([id]) => id === approaching.id).length >= 2;
   }, offline, 4500, duelist);
   assert.ok(aligned && escaped && rushed);
-  assert.ok(bot.entity.position.distanceTo(approaching.position) <= 4.5);
+  assert.ok(bot.entity.position.distanceTo(approaching.position) <= 5.8);
   assert.deepEqual(attacks[0], [approaching.id, 'iron_sword']);
   resetArena();
   // A frozen approach to a cage must switch to an island viewpoint.
@@ -3132,6 +3518,26 @@ async function checkIssue100Combat() {
   await until([mob('ender_dragon', 24, 1261, 16), inBars],
     () => goals.some(g => g?.entity.position.x === 13) &&
       goals.some(g => g && Math.abs(g.entity.position.z) > 3), offline, 3200, blockedBuilder);
+
+  goals.length = 0;
+  bot.entity.position = origin.offset(0, 0, 36);
+  const outerRunner = { ...bot, game: { dimension: 'the_end' } };
+  let offsetMs = 0;
+  try {
+    Date.now = () => clock() + offsetMs;
+    await until([mob('ender_dragon', 24, 1404, 16), inBars], () => {
+      if (!goals.some(Boolean)) return false;
+      offsetMs += 120;
+      // Pathfinder can retry a stalled goal. Count actual destination changes.
+      const path = goals.filter(Boolean).map(g => g.entity.position)
+        .filter((p, i, all) => i === 0 || !p.equals(all[i - 1]));
+      if (offsetMs < 6000 || path.at(-1)?.x !== 13) return false;
+      assert.ok(path.filter(p => Math.abs(p.z) <= 5 && Math.abs(p.x) <= 5).length <= 2);
+      assert.ok(path.filter(p => Math.abs(p.z) > 5).length <= 2);
+      return true;
+    }, offline, 3000, outerRunner);
+  } finally { Date.now = clock; }
+  resetArena();
 
   // Once only cages remain, keep advancing to the scaffold even when
   // crossing the island takes longer than the approach timeout.
@@ -3217,9 +3623,10 @@ async function checkIssue100Combat() {
   } finally {
     bot.placeBlock = originalPlace;
   }
-  return { pillarDescent: true, protectedSupport: true, canopySightline: true,
+  return { altarReach: 5.8, limitedOrbit: true, netherDirectDrop: true, safeDrop20: true, forestBowSword: true,
+    followAndToolRestored: true, boundedPickRetries: true, pillarDescent: true, protectedSupport: true, canopySightline: true,
     cageProgressMs: elapsed, airborneJumpReleased: released, guardedWindow: true, perchRecovery: phase === 6,
-    continuousDraw, stagnantDescent: strikesAtThree, overlappingCloudEscape: true,
+    continuousDraw, stagnantDescent: advance >= 12500, overlappingCloudEscape: true,
     noPickSteps: steps, digLocked: locked, registryFood: true, potionsAndOffhand: true, wardenSniper: aimedDown, supplyReentry: true,
     breathProgress: true, uphillRush: climbed, screenedGhastDescent: true, archerRush: true,
     combatPickaxe: true, bucketDescent: true, trappedBreath: true, sustainedBreakout: true, netherSweepHeight: 3,
@@ -3367,8 +3774,10 @@ async function checkChoresNullSafety() {
   let findBlocksCalledWith = null;
 
   const blockMap = new Map([
-    ['1,63,1', { name: 'water', position: new Vec3(1, 63, 1) }],
-    ['1,64,1', { name: 'stone', position: new Vec3(1, 64, 1) }], // covered water -> skip
+    ['0,63,0', { name: 'grass_block', boundingBox: 'block' }],
+    ['-1,63,1', { name: 'water', position: new Vec3(-1, 63, 1) }],
+    ['-1,64,1', { name: 'stone', position: new Vec3(-1, 64, 1) }], // covered water -> skip
+    ['2,63,3', { name: 'water' }], ['3,63,2', { name: 'water' }], ['3,63,3', { name: 'water' }],
     ['10,63,10', { name: 'water', position: new Vec3(10, 63, 10) }],
     ['10,64,10', { name: 'air', position: new Vec3(10, 64, 10) }],
     ['2,63,2', { name: 'water', position: new Vec3(2, 63, 2) }],
@@ -3387,13 +3796,13 @@ async function checkChoresNullSafety() {
     },
     findBlocks(opts) {
       findBlocksCalledWith = opts;
-      return [new Vec3(1, 63, 1), new Vec3(10, 63, 10), new Vec3(2, 63, 2)];
+      return [new Vec3(-1, 63, 1), new Vec3(10, 63, 10), new Vec3(2, 63, 2)];
     },
     blockAt(pos) {
       if (!pos) return null;
       return blockMap.get(`${pos.x},${pos.y},${pos.z}`) || { name: 'air', position: pos };
     },
-    async equip() {},
+    async equip(item) { this.heldItem = item; },
     async lookAt(pos) {
       lookedAtPos = pos;
     },
@@ -3423,6 +3832,161 @@ async function checkChoresNullSafety() {
   return { fishingWaterId: waterId, selectedWater: [2, 63, 2] };
 }
 
+async function checkIssue104Chores() {
+  const registry = minecraftData('1.21.11');
+  const home = new Vec3(0, 64, 0);
+  const hall = home.offset(-3, 0, 0), old = home.offset(-1, 0, 0);
+  const baseState = {
+    getWarehouses: () => [{ dimension: 'overworld', world: 'world', minX: -3, maxX: -3,
+      minY: 64, maxY: 64, minZ: 0, maxZ: 0 }],
+    isWarehouseChest: p => p.equals(hall), getSharedChests: () => [hall, old],
+    registerSharedChest() {}, upsertSharedChest() {},
+  };
+  const bag = [], opened = [], dug = [], planted = [], cells = new Map();
+  const add = (name, count = 1, attrs) => {
+    const item = { name, count, type: registry.itemsByName[name].id, slot: bag.length + 9, ...attrs };
+    bag.push(item);
+    return item;
+  };
+  const put = (p, name, props = {}) => cells.set(p.toString(), {
+    position: p, name, type: registry.blocksByName[name].id, boundingBox: registry.blocksByName[name].boundingBox,
+    getProperties: () => props,
+  });
+  const bot = Object.assign(new EventEmitter(), {
+    registry, game: { dimension: 'overworld' }, health: 20, entities: {}, _opKitContext: { baseState },
+    entity: { position: home, onGround: true, id: 10 },
+    inventory: { items: () => [...bag], slots: [], emptySlotCount: () => bag.length >= 3 ? 2 : 5 },
+    blockAt(p) {
+      const name = p.y === 63 ? 'grass_block' : 'air';
+      return cells.get(p.floored().toString()) ?? { position: p.floored(), name, boundingBox: p.y === 63 ? 'block' : 'empty' };
+    },
+    findBlocks({ matching }) {
+      return [...cells.values()].filter(b => typeof matching === 'function' ? matching(b) :
+        Array.isArray(matching) ? matching.includes(b.type) : matching === b.type).map(b => b.position);
+    },
+    pathfinder: { setGoal() {}, setMovements(m) { this.moves = m; }, async goto(g) {
+      if (g.goals) g = g.goals[0];
+      bot.entity.position = new Vec3(g.x, g.y, g.z);
+    } },
+    async openContainer({ position }) {
+      opened.push(position);
+      return { close() {}, containerItems: () => [], async deposit(type, _, qty) {
+        const i = bag.findIndex(it => it.type === type);
+        assert.ok(i >= 0 && qty <= bag[i].count);
+        bag[i].count -= qty;
+        if (!bag[i].count) bag.splice(i, 1);
+      } };
+    },
+    canSeeBlock: () => true, canDigBlock: () => true, clearControlStates() {},
+    async equip(item) { this.heldItem = item; }, async lookAt() {},
+    async dig(b) {
+      dug.push(b.name);
+      put(b.position, 'air');
+      if (b.name === 'nether_wart') add('nether_wart', 3);
+      if (b.name.endsWith('_log')) add(b.name);
+    },
+    async placeBlock(soil, face) {
+      const name = this.heldItem.name;
+      planted.push(name);
+      put(soil.position.plus(face), name === 'wheat_seeds' ? 'wheat' : name, { age: 0 });
+      this.heldItem.count--;
+    },
+  });
+  const reset = () => {
+    cells.clear();
+    bot.entity.position = home;
+    bot.heldItem = null;
+    opened.length = dug.length = planted.length = bag.length = 0;
+    put(old, 'chest');
+    put(hall, 'barrel');
+  };
+  reset();
+  const seeds = add('wheat_seeds', 16);
+  const hoe = add('iron_hoe');
+  add('wheat', 20);
+  put(home.offset(4, 0, 0), 'wheat', { age: 7 });
+  put(home.offset(4, -1, 0), 'farmland');
+  put(home.offset(5, 0, 0), 'nether_wart', { age: 3 });
+  put(home.offset(5, -1, 0), 'soul_sand');
+  const farm = await choresMod.runFarmingChore(bot);
+  assert.equal(farm.harvested, 2);
+  assert.equal(farm.replanted, 2);
+  assert.deepEqual(planted, ['wheat_seeds', 'nether_wart']);
+  assert.ok(bag.includes(hoe) && seeds.count === 7);
+  assert.ok(opened.length && opened.every(p => hall.equals(p)));
+  assert.equal(bot.pathfinder.moves.allowParkour, false);
+  assert.equal(bot.pathfinder.moves.allowSprinting, false);
+  reset();
+  const axe = add('iron_axe'), saplings = add('dark_oak_sapling', 12);
+  add('dark_oak_log', 20);
+  for (const x of [1, 2]) for (const z of [0, 1]) for (const y of [0, 1, 2]) {
+    put(home.offset(x, y, z), 'dark_oak_log', { axis: 'y' });
+  }
+  const leaf = home.offset(0, 1, 1);
+  put(leaf, 'dark_oak_leaves', { persistent: false });
+  bot.world = { raycast: () => bot.blockAt(leaf).name === 'air' ? null : bot.blockAt(leaf) };
+  put(home.offset(0, 0, -2), 'oak_log', { axis: 'x' });
+  put(home.offset(0, 0, -3), 'birch_log', { axis: 'y' });
+  bot._isProtectedBuildingBlock = (x, y, z) => z === -3;
+  const wood = await mineMacro(bot, { target: 'woodcut', count: 1 });
+  assert.equal(wood.mined, 12);
+  assert.equal(dug[0], 'dark_oak_leaves');
+  assert.ok(dug.slice(1).every(n => n === 'dark_oak_log'));
+  assert.deepEqual(planted, Array(4).fill('dark_oak_sapling'));
+  assert.ok(bag.includes(axe) && saplings.count === 0);
+  assert.ok(opened.length && opened.every(p => hall.equals(p)));
+  assert.equal((await mineMacro(bot, { target: 'log', count: 1 })).mined, 0);
+  reset();
+  add('iron_axe');
+  add('oak_sapling', 2);
+  for (let y = 0; y < 7; y++) put(home.offset(1, y, 0), 'oak_log', { axis: 'y' });
+  const tall = await mineMacro(bot, { target: 'chop', count: 1 });
+  assert.equal(tall.mined, 7, 'use the stump to reach the final high log');
+  assert.deepEqual(planted, ['oak_sapling']);
+  reset();
+  const plain = add('fishing_rod');
+  const best = add('fishing_rod', 1, { componentMap: new Map([['enchantments', { data: {
+    levels: { 'minecraft:luck_of_the_sea': 2, lure: 3, mending: 1, unbreaking: 3 },
+  } }]]) });
+  add('cod', 16);
+  for (const x of [2, 3]) for (const z of [0, 1]) put(home.offset(x, -1, z), 'water');
+  put(home.offset(1, -1, -1), 'lava');
+  const water = home.offset(2, -1, 0);
+  assert.equal(choresMod.scoreOpenWaterSpot(bot, home.offset(1, -1, 0)), 0);
+  const sky = choresMod.scoreOpenWaterSpot(bot, water);
+  put(water.offset(0, 4, 0), 'stone');
+  assert.ok(choresMod.scoreOpenWaterSpot(bot, water) < sky);
+  put(water.offset(0, 4, 0), 'air');
+  let tries = 0, reeled = 0;
+  bot.entities[21] = { name: 'fishing_bobber', ownerId: 11, position: water };
+  bot.activateItem = () => { reeled++; delete bot.entities[22]; };
+  bot.fish = async () => {
+    assert.equal(bot.heldItem, best);
+    tries++;
+    if (tries === 2) bot.entities[22] = { name: 'fishing_bobber', ownerId: 10, position: home };
+    if (tries < 3) return new Promise(() => {});
+    add('cod');
+  };
+  const fish = await choresMod.runFishingChore(bot, { maxCasts: 2 });
+  assert.deepEqual([tries, reeled, fish.casts, fish.caught], [4, 1, 2, 2]);
+  assert.ok(bot.entities[21] && bag.includes(plain) && bag.includes(best));
+  assert.ok(opened.length && opened.every(p => hall.equals(p)));
+  // Reproduce index.js sampling before and after each batch with the same
+  // work signal. A deposit between two catches must not erase either one.
+  const retries = tries - fish.casts;
+  const options = { signal: AbortSignal.timeout(8000), maxCasts: 2, onRareLoot() {} };
+  let counted = 0, previous = 0;
+  for (let i = 0; i < 3; i++) {
+    const batch = await choresMod.runFishingChore(bot, options);
+    const current = bag.filter(item => item.name === 'cod').reduce((sum, it) => sum + it.count, 0);
+    counted += Math.max(0, current - previous);
+    previous = current;
+    assert.equal(batch.casts, i === 1 ? 0 : 1);
+  }
+  assert.equal(counted, 2);
+  return { farm, wood, tall, fish, counted, bobberRetries: retries };
+}
+
 async function checkMineAndFishEndToEnd() {
   const mcData = minecraftData('1.21.11');
   const makeBlock = (name, pos) => ({
@@ -3442,6 +4006,11 @@ async function checkMineAndFishEndToEnd() {
 
   // 1) Tree chopping + 2) Ore mining with MC 1.21.11 non-iterable enchants
   const blockMap = new Map([
+    ['2,63,0', makeBlock('dirt', new Vec3(2, 63, 0))],
+    ['0,63,0', makeBlock('grass_block', new Vec3(0, 63, 0))],
+    ['2,63,3', makeBlock('water', new Vec3(2, 63, 3))],
+    ['3,63,2', makeBlock('water', new Vec3(3, 63, 2))],
+    ['3,63,3', makeBlock('water', new Vec3(3, 63, 3))],
     ['2,64,0', makeBlock('oak_log', new Vec3(2, 64, 0))],
     ['2,65,0', makeBlock('oak_log', new Vec3(2, 65, 0))],
     ['-2,64,0', makeBlock('coal_ore', new Vec3(-2, 64, 0))],
@@ -4974,6 +5543,128 @@ async function checkCoopMealsAndOutfits() {
   return { initiatorFirst: true, ownerFallback: true, armorSets: sets.length, slotVerification: true };
 }
 
+async function checkWarehousePriority() {
+  const root = fs.mkdtempSync(path.join(tempRoot, 'warehouse-priority-'));
+  const buildingsPath = path.join(root, 'village_buildings.json');
+  const catalogPath = path.join(root, 'catalog.json');
+  const statePath = path.join(root, 'base_state.json');
+  const id = 'geminicat_warehouse', anchor = { x: 40, y: 64, z: 0 };
+  const old = new Vec3(1,64,0), hall = new Vec3(40,64,0), wood = new Vec3(42,64,0);
+  const blocks = [{ x:0, y:0, z:0, name:'barrel' }, { x:2, y:0, z:0, name:'chest' }];
+  fs.writeFileSync(catalogPath, JSON.stringify([{ id, name: '共享大仓库', blocks }]));
+  fs.writeFileSync(buildingsPath, JSON.stringify({ buildings: [], activeJob: {
+    id, anchor, level:0, facing:'north', phase:'pass2', world:'world', completedKeys: [],
+  } }));
+  let baseState = new BaseStateManager(statePath);
+  baseState.registerSharedChest(old);
+  baseState.setChestCategory(old, '矿石');
+  const bag = [], opened = [], full = new Set();
+  const ore = () => ({ name: 'raw_iron', type: 1, count: 5 });
+  const cells = new Map([[old.x, 'chest']]);
+  const bot = Object.assign(new EventEmitter(), {
+    registry: minecraftData('1.21.11'), game: { dimension: 'overworld' }, entity: {},
+    inventory: { items: () => [...bag] },
+    chat(cmd) {
+      const m = cmd.match(/run minecraft:setblock (\d+) 64 0 minecraft:(chest|barrel)/);
+      if (m) cells.set(Number(m[1]), m[2]);
+    },
+    findBlocks: () => [old], // local search cannot see the warehouse
+    blockAt(position) {
+      const name = position.y === 64 && position.z === 0 && cells.get(position.x) || 'air';
+      return { position, name, boundingBox: name === 'air' ? 'empty' : 'block' };
+    },
+    canSeeBlock: () => true,
+    pathfinder: { setMovements() {}, async goto(goal) {
+      bot.entity.position = new Vec3(goal.x,goal.y,goal.z).offset(0,0,1);
+    } },
+    async openContainer({position}) {
+      opened.push(position.x);
+      return {
+        containerItems: () => [ore()],
+        async deposit(type) {
+          if (full.has(position.x)) throw new Error('full');
+          bag.splice(bag.findIndex(i => i.type === type), 1);
+        },
+        async withdraw(type, meta, count) { assert.equal(count,3); },
+        close() {},
+      };
+    },
+  });
+  const load = () => createMillenaireBuilder({ bot, baseState, buildingsPath, catalogPath,
+    marvelBlueprintPath: root + '/none', customBlueprintsDir: root + '/none', getStepDelayMs: () => 0 });
+  const result = await load().resumeBuild();
+  assert.ok(result.ok, result.message);
+  assert.equal(baseState.getSharedChests()[0].x, hall.x);
+  baseState = new BaseStateManager(statePath);
+  assert.ok(baseState.isWarehouseChest(wood));
+  baseState = new BaseStateManager(path.join(root, 'rebuilt.json'));
+  baseState.registerSharedChest(old);
+  baseState.setChestCategory(old, '矿石');
+  load();
+  assert.ok(baseState.isWarehouseChest(hall));
+  assert.equal(baseState.pickStaleSharedChest().x, hall.x);
+  const door = new Vec3(41,64,0);
+  let doorOpen = false, pushes = 0, crossings = 0;
+  bot.canSeeBlock = b => b.position.x !== hall.x || crossings > 0;
+  const originalBlockAt = bot.blockAt;
+  bot.blockAt = p => p.equals(hall.offset(0,-1,1)) ? { name:'stone', position:p, boundingBox:'block' }
+    : p.x === door.x && !p.z && [64,65].includes(p.y)
+    ? { name:'oak_door', position:p, boundingBox:'block', shapes:[[0,0,0,1,1,0.1875]],
+        getProperties: () => ({ half:p.y === 64 ? 'lower' : 'upper', open:doorOpen }) }
+    : originalBlockAt(p);
+  bot.findBlocks = ({matching}) => matching.includes(bot.registry.blocksByName.oak_door.id) ? [door] : [old];
+  bot.activateBlock = async block => {
+    assert.ok(block.position.equals(door) && bot.entity.position.distanceTo(door) <= 2.5);
+    pushes++;
+    setTimeout(() => { doorOpen = true; }, 25);
+  };
+  const goto = bot.pathfinder.goto;
+  bot.pathfinder.setMovements = m => { bot.pathfinder.movements = m; };
+  bot.pathfinder.goto = async goal => {
+    if (goal.x === door.x) {
+      bot.entity.position = door.offset(0,0,-1);
+      return;
+    }
+    if (goal.x === hall.x && !doorOpen) throw new Error('closed door');
+    if (goal.x === hall.x && !crossings) {
+      for (const dy of [0,1]) {
+        const b = bot.pathfinder.movements.getBlock(door,0,dy,0);
+        assert.ok(b.safe && !b.physical && !b.openable);
+      }
+      crossings++;
+    }
+    await goto(goal);
+  };
+  const reset = () => {
+    bot.entity.position = new Vec3(0,64,0);
+    opened.length = 0;
+  };
+  reset();
+  bag.push(ore());
+  assert.equal((await depositMacro(bot, {baseState})).deposited,5);
+  assert.deepEqual(opened,[40]);
+  assert.deepEqual([pushes, crossings], [1, 1]);
+  bot.blockAt = originalBlockAt;
+  bot.pathfinder.goto = goto;
+  reset();
+  baseState.setChestCategory(hall, '矿石');
+  baseState.setChestCategory(wood, '木材');
+  bag.push(ore(), { type:2, name:'oak_log', count:2 });
+  assert.equal((await depositMacro(bot, {baseState})).deposited,7);
+  assert.deepEqual(opened,[40,42]);
+  reset();
+  assert.equal((await withdrawMacro(bot, {baseState, item:'raw_iron', count:3})).withdrawn,3);
+  assert.deepEqual(opened,[40]);
+  reset();
+  full.add(hall.x);
+  full.add(wood.x);
+  bag.push(ore());
+  assert.equal((await depositMacro(bot, {baseState})).deposited,5);
+  assert.equal(opened.at(-1),old.x);
+  assert.ok(opened.includes(hall.x) && opened.includes(wood.x));
+  return { completion: true, restart: true, remoteBarrel: true, categories: true, withdraw: true, fullFallback: true };
+}
+
 async function checkCategorizedChestsAndGear() {
   // 1. Item category classification & chest auto-inference
   assert.equal(classifyItemCategory('raw_iron'), 'ores');
@@ -5277,14 +5968,14 @@ async function checkConstructionSafety() {
   const upgrade = { ...request(), action:'upgrade_building', clickedPos: anchor, buildingId: fixture.id };
   assert.equal((await accept(builder, { ...upgrade, buildingId:'stale' })).ok, false);
   cells.set('0,64,0','diamond_block');
-  assert.equal((await accept(builder, upgrade)).reason, 'foreign_block');
-  cells.set('0,64,0','stone');
   assert.ok((await accept(builder, upgrade)).ok);
   assert.equal(builder.getStatus().activeJob.level, 1);
+  assert.ok((await builder.resumeBuild()).ok);
+  assert.equal(cells.get('0,64,0'), 'bricks');
 
   // AUD-02. Full footprint, unloaded cells, and both halves of paired placements.
   builder = reset();
-  for (const name of ['chest','barrel','red_shulker_box','white_bed','blast_furnace','hopper']) {
+  for (const name of ['chest','barrel','red_shulker_box','blast_furnace','hopper']) {
     cells.set('9,64,9',name);
     const result = await accept(builder, request());
     assert.equal(result.reason, 'protected_block');
@@ -5394,38 +6085,36 @@ async function checkConstructionSafety() {
   await builder.cancelBuild();
   assert.deepEqual(regions.at(-1),[null, normal.jobId]);
 
-  // AUD-08. Real command path, no packet on the injected failure, then replay from disk.
+  // AUD-08. A lost packet is replayed in the same job, including the last block.
   for (const nth of [10,32,100]) {
     builder = reset();
     failAt = nth;
     completedBy = null;
     assert.ok((await accept(builder, { ...request(), player: 'Friend' })).accepted);
-    const failed = await builder.resumeBuild();
-    assert.equal(failed.reason,'repair',failed.message);
-    const job = JSON.parse(fs.readFileSync(buildingsPath)).activeJob;
-    assert.equal(job.placed, nth-1, failed.message);
-    assert.equal(job.completedKeys.filter(k => k.startsWith('p1:')).length, nth-1);
-    assert.equal(builder.getStatus().buildings.length,0);
-    const repaired = await reload().resumeBuild();
-    assert.ok(repaired.ok,repaired.message);
+    const built = await builder.resumeBuild();
+    assert.ok(built.ok, built.message);
+    assert.equal(built.stats.placementWarnings ?? 0, 0);
     assert.equal(completedBy, 'Friend');
     assert.equal(cells.size,100);
     assert.equal(attempts,101);
   }
-  // Losing an earlier verified block must prevent completion and invalidate its saved key.
-  builder = reset();
-  assert.ok((await accept(builder,request())).ok);
   const chat = bot.chat;
-  bot.chat = cmd => {
-    chat(cmd);
-    if (attempts === 100) cells.delete('0,64,0');
-  };
-  assert.equal((await builder.resumeBuild()).reason,'repair');
-  assert.equal(reload().getStatus().activeJob.placed,99);
-  assert.equal(builder.getStatus().buildings.length,0);
-  bot.chat = chat;
-  assert.ok((await reload().resumeBuild()).ok);
-  assert.equal(cells.size,100);
+  for (const persistent of [false, true]) {
+    builder = reset();
+    assert.ok((await accept(builder,request())).ok);
+    bot.chat = cmd => {
+      chat(cmd);
+      if (persistent || attempts === 100) cells.delete('0,64,0');
+    };
+    const built = await builder.resumeBuild();
+    bot.chat = chat;
+    assert.ok(built.ok, built.message);
+    assert.equal(built.stats.placementWarnings ?? 0, persistent ? 1 : 0);
+    assert.equal(attempts, persistent ? 102 : 101);
+    assert.equal(cells.size, persistent ? 99 : 100);
+    assert.equal(reload().getStatus().activeJob, null);
+    assert.equal(reload().getStatus().buildings.length, 1);
+  }
   return { preview:true, protectedCells:true, crateIsolation:true, demolitionReceipts:true,
     marvelRecovery:true, placementRetries:[10,32,100], selectionDistances:[0,1,2,3,4] };
 }
@@ -5643,10 +6332,6 @@ async function checkIssues77_72_73_75() {
   assert.ok(javaSrc.includes('broadcastCpmGesture(target, emoteId, true)'), 'Missing CPM gesture start broadcast');
   assert.ok(javaSrc.includes('broadcastCpmGesture(target, emoteId, false)'), 'Missing CPM gesture stop broadcast');
   assert.ok(javaSrc.includes('broadcastCpmGesture(target, "offer_food", false)'), 'Missing offer_food stop broadcast');
-
-  const builderSrc = fs.readFileSync(path.join(PROJECT_ROOT, 'bot/src/millenaireBuilder.js'), 'utf8');
-  assert.ok(builderSrc.includes('checkUpgradeBlockReplacement'), 'Missing unified upgrade replacement check');
-  assert.ok(builderSrc.includes('isNaturalUpgradeClearableBlock'), 'Missing natural clearable block helper');
 
   return { issue77: true, issue72: true, issue73: true, issue75: true, emotesFixed: true };
 }
@@ -6039,8 +6724,10 @@ async function main() {
     report.checks.aud22 = await checkBotLifecycle();
     report.checks.windowsLaunchers = checkWindowsLaunchers();
     report.checks.issue71 = await checkConstructionSafety();
-    report.checks.blueprintsAndRotation = checkBlueprintsAndRotation();
+    report.checks.blueprintsAndRotation = await checkBlueprintsAndRotation();
     report.checks.builderAuthorityAndPersistence = await checkBuilderAuthorityAndPersistence();
+    report.checks.warehousePriority = await checkWarehousePriority();
+    report.checks.issue104Chores = await checkIssue104Chores();
     report.checks.jars = assetsRoot ? checkRequiredJars() : { skipped: true };
     report.checks.clientAssetsAndShaders = assetsRoot ? checkClientAssetsAndShaders() : { skipped: true };
     report.checks.opKitManager = await checkOpKitManager();

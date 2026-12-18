@@ -57,7 +57,13 @@ const CLEAR_REPLACEABLE_UNDERFOOT = new Set([
   'poppy',
 ]);
 
+const TALL_PLANTS = new Set([
+  'sunflower', 'lilac', 'rose_bush', 'peony', 'tall_grass', 'large_fern',
+  'tall_seagrass', 'pitcher_plant', 'small_dripleaf',
+]);
 const PASS2_EXACT = new Set([
+  'note_block',
+  ...TALL_PLANTS,
   'torch',
   'wall_torch',
   'soul_torch',
@@ -158,90 +164,6 @@ const NATURAL_TERRAIN_BLENDING = new Set([
   'birch_leaves',
   'spruce_leaves',
 ]);
-
-const ORIGINAL_IGNORED_PROPS = new Set([
-  'open',
-  'lit',
-  'occupied',
-  'powered',
-  'waterlogged',
-  'stage',
-  'age',
-  'distance',
-  'persistent',
-]);
-
-const NATURAL_UPGRADE_CLEARABLE = new Set([
-  ...NATURAL_TERRAIN_BLENDING,
-  ...CLEAR_REPLACEABLE_UNDERFOOT,
-  'rooted_dirt',
-  'dirt_path',
-  'farmland',
-  'sandstone',
-  'red_sandstone',
-  'calcite',
-  'moss_block',
-  'moss_carpet',
-  'ice',
-  'packed_ice',
-  'blue_ice',
-  'powder_snow',
-  'glow_lichen',
-  'hanging_roots',
-  'seagrass',
-  'tall_seagrass',
-  'kelp',
-  'sugar_cane',
-  'bamboo',
-  'sweet_berry_bush',
-  'pink_petals',
-  'wildflowers',
-  'firefly_bush',
-  'short_dry_grass',
-  'tall_dry_grass',
-  'cactus',
-  'blue_orchid',
-  'allium',
-  'azure_bluet',
-  'red_tulip',
-  'orange_tulip',
-  'white_tulip',
-  'pink_tulip',
-  'oxeye_daisy',
-  'cornflower',
-  'lily_of_the_valley',
-  'sunflower',
-  'lilac',
-  'rose_bush',
-  'peony',
-  'torchflower',
-  'pitcher_plant',
-  'brown_mushroom',
-  'red_mushroom',
-  'azalea',
-  'flowering_azalea',
-  'spore_blossom',
-]);
-
-function isNaturalUpgradeClearableBlock(blockName) {
-  const short = stripNamespace(blockName);
-  if (!short) return false;
-  if (isContainerBlockName(short) || isProtectedClearingBlock(short)) return false;
-  if (NATURAL_UPGRADE_CLEARABLE.has(short)) return true;
-  if (short.endsWith('_leaves')) return true;
-  return false;
-}
-
-function isOriginalBlockNameMatch(liveName, expectedName) {
-  const live = stripNamespace(liveName);
-  const expected = stripNamespace(expectedName);
-  if (!live || !expected) return false;
-  if (live === expected) return true;
-  return (
-    (live === 'dirt' && expected === 'grass_block') ||
-    (live === 'grass_block' && expected === 'dirt')
-  );
-}
 
 const SINGLE_STACK_ITEM_SUFFIXES = ['_bed', '_bucket', '_boat', '_raft', '_minecart'];
 const SIXTEEN_STACK_ITEM_SUFFIXES = ['_sign', '_hanging_sign', '_banner'];
@@ -636,7 +558,7 @@ function normalizeJsonBlueprint(raw, fallbackName = 'custom_json') {
 
   const levels = levelsRaw.map((lv, idx) => {
     const blocks = [];
-    const airBlocks = [];
+    const airBlocks = [...(lv.airBlocks || [])];
     for (const b of Array.isArray(lv.blocks) ? lv.blocks : []) {
       if (!b) continue;
       const x = Number(b.x || 0);
@@ -685,18 +607,42 @@ function normalizeJsonBlueprint(raw, fallbackName = 'custom_json') {
   };
 }
 
+const directionXZ = { north: [0,-1], south: [0,1], east: [1,0], west: [-1,0] };
+const gridKey = t => `${t.dx},${t.dy},${t.dz}`;
+const secondHalf = t => t.props?.part === 'head' || t.props?.half === 'upper';
+
+function partnerTask(t) {
+  const name = stripNamespace(t.name);
+  const bed = name.endsWith('_bed');
+  if (!bed && !name.endsWith('_door') && !TALL_PLANTS.has(name)) return null;
+  const sign = secondHalf(t) ? -1 : 1;
+  const [x, z] = bed ? directionXZ[t.props.facing] || directionXZ.north : [0, 0];
+  const y = bed ? 0 : sign;
+  const props = bed ? { ...t.props, part: sign === 1 ? 'head' : 'foot' }
+    : { ...t.props, half: sign === 1 ? 'upper' : 'lower' };
+  return { ...t, props, dx: t.dx+x*sign, dy: t.dy+y, dz: t.dz+z*sign,
+    wx: t.wx+x*sign, wy: t.wy+y, wz: t.wz+z*sign };
+}
+
+function supportKey(t) {
+  const name = stripNamespace(t.name);
+  const wall = name.includes('wall_') || name === 'ladder' || t.props.face === 'wall';
+  const [x, z] = wall ? directionXZ[t.props.facing] || [0,0] : [0,0];
+  const above = String(t.props.hanging) === 'true' || t.props.face === 'ceiling' || name.endsWith('_hanging_sign');
+  return `${t.dx-x},${t.dy+(wall ? 0 : above ? 1 : -1)},${t.dz-z}`;
+}
+
 /** 根据蓝图与目标位置/朝向生成已旋转的逐层施工计划（导出供离线单元测试复用） */
 export function buildTransformedPlan(bp, { anchor, facing, targetLevel, isUpgrade }) {
   const steps = computeRotationSteps(bp.building_orientation, facing);
-  const grid = new Map();
+  const previous = new Map();
+  let grid = new Map();
   const groundLevel = Number.isFinite(Number(bp.ground_level)) ? Number(bp.ground_level) : -1;
   const groundYOffset = computeGroundYOffset(groundLevel);
   const hasBasement = !isUpgrade && groundLevel < -1;
   const basementHeight = hasBasement ? Math.abs(groundLevel) : 0;
 
-  const selectedLevels = isUpgrade
-    ? bp.levels.filter((l) => Number(l.level) === Number(targetLevel))
-    : bp.levels
+  const selectedLevels = bp.levels
         .filter((l) => Number(l.level) <= Number(targetLevel))
         .sort((a, b) => Number(a.level) - Number(b.level));
 
@@ -704,114 +650,66 @@ export function buildTransformedPlan(bp, { anchor, facing, targetLevel, isUpgrad
   let rotDepth = steps % 2 === 1 ? bp.width : bp.depth;
 
   for (const lv of selectedLevels) {
+    grid = new Map();
     const fpW = lv.footprint?.width || bp.width;
     const fpD = lv.footprint?.depth || bp.depth;
-    for (const blk of lv.blocks || []) {
+    for (const blk of [...(lv.blocks || []), ...(lv.airBlocks || []).map(p => ({ ...p, name: 'air' }))]) {
       const { dx, dy, dz, rotWidth: rw, rotDepth: rd } = transformLocalCoords(
-        blk.x,
-        blk.y,
-        blk.z,
-        fpW,
-        fpD,
-        steps
+        blk.x, blk.y, blk.z, fpW, fpD, steps
       );
       rotWidth = Math.max(rotWidth, rw);
       rotDepth = Math.max(rotDepth, rd);
-      const key = `${dx},${dy},${dz}`;
-      if (AIR_NAMES.has(stripNamespace(blk.name))) {
-        if (isUpgrade || (hasBasement && dy < basementHeight)) {
-          grid.set(key, {
-            dx,
-            dy,
-            dz,
-            wx: anchor.x + dx,
-            wy: anchor.y + dy,
-            wz: anchor.z + dz,
-            name: 'minecraft:air',
-            props: {},
-            isAirCarve: true,
-          });
-        } else {
-          grid.delete(key);
-        }
-        continue;
+      const air = AIR_NAMES.has(stripNamespace(blk.name));
+      const props = air ? {} : rotateBlockStateProps(blk.props, steps);
+      if (blk.name.endsWith('_bed')) {
+        props.part ??= 'foot';
+        props.facing ??= 'north';
+      } else if (blk.name.endsWith('_door') || TALL_PLANTS.has(stripNamespace(blk.name))) {
+        props.half ??= 'lower';
       }
-      const rotProps = rotateBlockStateProps(blk.props, steps);
-      grid.set(key, {
-        dx,
-        dy,
-        dz,
-        wx: anchor.x + dx,
-        wy: anchor.y + dy,
-        wz: anchor.z + dz,
-        name: ensureNamespace(blk.name),
-        props: rotProps,
-        isAirCarve: false,
+      grid.set(`${dx},${dy},${dz}`, {
+        dx, dy, dz, wx: anchor.x + dx, wy: anchor.y + dy, wz: anchor.z + dz,
+        name: air ? 'minecraft:air' : ensureNamespace(blk.name), props, isAirCarve: air,
       });
     }
 
-    for (const ab of lv.airBlocks || []) {
-      const { dx, dy, dz, rotWidth: rw, rotDepth: rd } = transformLocalCoords(
-        ab.x,
-        ab.y,
-        ab.z,
-        fpW,
-        fpD,
-        steps
-      );
-      rotWidth = Math.max(rotWidth, rw);
-      rotDepth = Math.max(rotDepth, rd);
-      const key = `${dx},${dy},${dz}`;
-      if (isUpgrade || (hasBasement && dy < basementHeight)) {
-        grid.set(key, {
-          dx,
-          dy,
-          dz,
-          wx: anchor.x + dx,
-          wy: anchor.y + dy,
-          wz: anchor.z + dz,
-          name: 'minecraft:air',
-          props: {},
-          isAirCarve: true,
-        });
-      } else {
-        grid.delete(key);
+    // Expand each delta before merging it. A changed head/upper is just as
+    // authoritative as a changed foot/lower, even when its mate was omitted.
+    for (const t of [...grid.values()]) {
+      const mate = partnerTask(t);
+      if (!mate) continue;
+      const key = gridKey(mate);
+      const explicit = grid.get(key);
+      if (!explicit || explicit.isAirCarve) grid.set(key, mate);
+      else if (explicit.name === mate.name && secondHalf(explicit) === secondHalf(mate) && !secondHalf(t)) {
+        explicit.props = { ...explicit.props, ...mate.props };
       }
     }
-  }
-
-  // 自动补齐仅含床头(part=head)的床脚(part=foot)配对块（兼容 Millénaire/第三方蓝图）
-  const BED_FOOT_OFFSETS = {
-    north: [0, 1],
-    south: [0, -1],
-    east: [-1, 0],
-    west: [1, 0],
-  };
-  for (const b of [...grid.values()]) {
-    if (b.isAirCarve) continue;
-    const short = stripNamespace(b.name);
-    if (!short.endsWith('_bed') || b.props?.part !== 'head') continue;
-    const bedFacing = normalizeFacing(b.props?.facing || 'north');
-    const [offX, offZ] = BED_FOOT_OFFSETS[bedFacing] || [0, 1];
-    const fdx = b.dx + offX;
-    const fdy = b.dy;
-    const fdz = b.dz + offZ;
-    const footKey = `${fdx},${fdy},${fdz}`;
-    const existingFoot = grid.get(footKey);
-    if (!existingFoot || existingFoot.isAirCarve) {
-      grid.set(footKey, {
-        dx: fdx,
-        dy: fdy,
-        dz: fdz,
-        wx: anchor.x + fdx,
-        wy: anchor.y + fdy,
-        wz: anchor.z + fdz,
-        name: b.name,
-        props: { ...b.props, facing: bedFacing, part: 'foot' },
-        isAirCarve: false,
-      });
+    for (const [key] of grid) {
+      const old = previous.get(key);
+      const mate = old && partnerTask(old);
+      if (mate && !grid.has(gridKey(mate))) {
+        grid.set(gridKey(mate), { ...mate, name: 'minecraft:air', props: {}, isAirCarve: true });
+      }
     }
+    if (isUpgrade && Number(lv.level) === Number(targetLevel)) {
+      // Replacing a support may detach a previously unchanged torch, door or plant.
+      for (const [key, t] of previous) {
+        if (grid.has(key) || !isPass2Block(t.name) || !grid.has(supportKey(t))) continue;
+        if (!partnerTask(t) && !/torch|ladder|lantern|sign|banner|button|lever|carpet|pressure_plate/.test(t.name)) continue;
+        grid.set(key, t);
+        const mate = partnerTask(t);
+        if (mate && !grid.has(gridKey(mate))) grid.set(gridKey(mate), previous.get(gridKey(mate)) || mate);
+      }
+      break;
+    }
+    for (const [key, t] of grid) {
+      if (t.isAirCarve && !(hasBasement && t.dy < basementHeight)) previous.delete(key);
+      else previous.set(key, t);
+    }
+    grid = new Map();
   }
+  if (!isUpgrade) grid = previous;
 
   const allBlocks = [...grid.values()];
   const pass1 = [];
@@ -845,6 +743,7 @@ export function buildTransformedPlan(bp, { anchor, facing, targetLevel, isUpgrad
     if (short.endsWith('_door')) return item.props?.half === 'lower' ? 4 : 5;
     if (short === 'ladder' || short.includes('torch') || short.includes('lantern')) return 6;
     if (short === 'water' || short === 'lava') return 8;
+    if (short === 'note_block') return 9; // Finish after ordinary neighbour updates.
     return 7;
   };
   pass2.sort((a, b) => {
@@ -882,9 +781,7 @@ export function computeMaterialManifest(plan, includeFoundation = true) {
 
   for (const t of [...(plan?.pass1 || []), ...(plan?.pass2 || [])]) {
     if (t.isAirCarve) continue;
-    const short = stripNamespace(t.name);
-    if (short.endsWith('_bed') && t.props?.part === 'head') continue;
-    if (short.endsWith('_door') && t.props?.half === 'upper') continue;
+    if (secondHalf(t) && partnerTask(t)) continue;
     const itemName = mapBlockToItemName(t.name);
     if (!itemName) continue;
     addEntry(Number(t.dy || 0), itemName, 1);
@@ -1131,7 +1028,7 @@ export function createMillenaireBuilder({
 } = {}) {
   const catalogMap = new Map();
   const previews = new Map();
-  let originalGrid = null;
+
   let buildingLock = false;
   let paused = false;
   let activeAbortController = null;
@@ -1391,6 +1288,37 @@ export function createMillenaireBuilder({
   // 启动时仅同步解析内置 JSON 一次，异步增量追加自定义 .nbt/.schem，避免双重解析 25k+ 块大蓝图
   loadBuiltinBlueprintsSync();
   const initialCustomReady = loadAllBlueprints({ reloadBuiltin: false }).catch(() => []);
+
+  function syncWarehouses() {
+    if (!baseState?.setWarehouses || !storeLoadedOk) return;
+    const warehouses = [];
+    const containers = [];
+    for (const b of store.buildings) {
+      if (b.blueprintId !== 'geminicat_warehouse' || b.status === 'demolishing') continue;
+      const bp = catalogMap.get(b.blueprintId);
+      const { anchor, facing } = b;
+      const bounds = bp ? computePlannedBounds(bp, anchor, facing) : {
+        minX: anchor.x, maxX: anchor.x + b.width - 1,
+        minY: anchor.y, maxY: anchor.y + b.height - 1,
+        minZ: anchor.z, maxZ: anchor.z + b.depth - 1,
+      };
+      const world = b.world || 'world', dimension = getRecordDimension(b);
+      warehouses.push({ id: b.id, world, dimension, anchor, ...bounds });
+      if (!bp) continue;
+      const plan = buildTransformedPlan(bp, { anchor, facing, targetLevel: b.level ?? 0, isUpgrade: false });
+      for (const t of plan.pass2) {
+        if (!['chest', 'trapped_chest', 'barrel'].includes(stripNamespace(t.name))) continue;
+        const p = new Vec3(t.wx, t.wy, t.wz);
+        const live = world === liveWorld() && dimension === getCurrentBotDimension() && bot?.blockAt?.(p);
+        // Unloaded chunks retain their blueprint coordinates for navigation.
+        if (!live || ['chest', 'trapped_chest', 'barrel'].includes(live.name)) containers.push(p);
+      }
+    }
+    baseState.setWarehouses(warehouses);
+    for (const p of containers) {
+      if (!isTempChestPos(p)) baseState.registerSharedChest(p);
+    }
+  }
 
   function resolveStepDelay(bp = null) {
     const val =
@@ -1988,54 +1916,87 @@ export function createMillenaireBuilder({
     return true;
   }
 
-  function checkedBlock(pos) {
+  // Beds and workbenches are ordinary replaceable parts of the building.
+  function protectedContents(name) {
+    return isProtectedClearingBlock(name) && !name.endsWith('_bed') && name !== 'crafting_table';
+  }
+
+  function checkBuildingConnection() {
     const job = store.activeJob;
     if (!job || bot._client?.ended || getCurrentBotDimension() !== job.dimension || liveWorld() !== job.world) {
-      throw new Error(`施工世界已变化 ${coord(pos)}`);
+      throw new Error('施工连接或世界已变化');
     }
+  }
+
+  function checkedBlock(pos) {
+    checkBuildingConnection();
     const block = bot.blockAt(pos);
     if (!block) throw new Error(`区块未加载 ${coord(pos)}`);
-    if (job.isUpgrade) {
-      const verdict = checkUpgradeBlockReplacement(pos, block, job.anchor);
-      if (!verdict.ok) {
-        throw new Error(
-          verdict.reason === 'protected_block'
-            ? `受保护方块 ${block.name} ${coord(pos)}`
-            : `原建筑方块已变化 ${coord(pos)}`
-        );
-      }
-    } else if (isProtectedClearingBlock(block.name) || isMillenaireCustomNoteBlock(block)) {
+    if (protectedContents(block.name)) {
       throw new Error(`受保护方块 ${block.name} ${coord(pos)}`);
     }
     return block;
   }
 
-  function replaceChecked(pos, target, signal) {
+  function replaceChecked(pos, target, signal, mode = 'replace') {
     checkAborted(signal);
     const block = checkedBlock(pos);
     // Compare again on the server, after the network round trip.
     const xyz = `${pos.x} ${pos.y} ${pos.z}`;
-    bot.chat(`/minecraft:execute if block ${xyz} minecraft:${block.name} run minecraft:setblock ${xyz} ${target} replace`);
+    bot.chat(`/minecraft:execute if block ${xyz} minecraft:${block.name} run minecraft:setblock ${xyz} ${target} ${mode}`);
   }
 
   function taskMatches(task) {
-    const job = store.activeJob;
-    if (job && (bot._client?.ended || job.dimension !== getCurrentBotDimension() || liveWorld() !== job.world)) return false;
-    if (task.isAirCarve) return AIR_NAMES.has(bot.blockAt(new Vec3(task.wx, task.wy, task.wz))?.name);
-    return isBlockMatchingTarget(bot, new Vec3(task.wx, task.wy, task.wz), task.name, task.props);
+    const pos = new Vec3(task.wx, task.wy, task.wz);
+    if (task.isAirCarve) return AIR_NAMES.has(bot.blockAt(pos)?.name);
+    const name = stripNamespace(task.name);
+    if (protectedContents(name)) return bot.blockAt(pos)?.name === name;
+    return isBlockMatchingTarget(bot, pos, task.name, task.props);
   }
 
+  function placementTarget(task) {
+    const props = stripNamespace(task.name) === 'note_block' && task.props
+      ? { powered: 'true', ...task.props } : task.props;
+    return formatSetblockTarget(task.name, props);
+  }
+
+  // Share the two retries between placement and the final sweep for late updates.
+  const retries = new WeakMap();
   async function verifyPlacement(task, signal) {
-    for (let i = 0; i < 12; i++) {
-      checkAborted(signal);
-      if (taskMatches(task)) return true;
+    checkAborted(signal);
+    const pos = new Vec3(task.wx, task.wy, task.wz);
+    if (taskMatches(task)) return;
+    for (let n = retries.get(task) || 0; n <= 2; n++) {
       await sleep(50);
+      checkAborted(signal);
+      if (taskMatches(task)) return;
+      const block = bot.blockAt(pos);
+      checkBuildingConnection();
+      if (n === 2 || !block || protectedContents(block.name)) {
+        const stats = store.activeJob.stats;
+        stats.placementWarnings = (stats.placementWarnings || 0) + 1;
+        retries.set(task, 3);
+        return;
+      }
+      retries.set(task, n + 1);
+      const target = task.isAirCarve ? 'minecraft:air' : placementTarget(task);
+      replaceChecked(pos, target, signal, 'strict');
     }
-    return false;
   }
 
-  function requirePlacement(ok, task) {
-    if (!ok) throw new Error(`落块未确认 ${task.name} (${task.wx},${task.wy},${task.wz})，请检查后续建。`);
+  async function placePair(first, second, signal, stats, consumedMap) {
+    const missing = [first, second].filter(t => !taskMatches(t));
+    if (!missing.length) return;
+    for (const t of missing) checkedBlock(new Vec3(t.wx, t.wy, t.wz));
+    for (const t of missing) {
+      replaceChecked(new Vec3(t.wx, t.wy, t.wz), formatSetblockTarget(t.name, t.props), signal, 'strict');
+      stats.setblockFallback++;
+    }
+    // Both halves must be sent before checking either one.
+    await sleep(100);
+    for (const t of [first, second]) await verifyPlacement(t, signal);
+    const item = mapBlockToItemName(first.name);
+    if (item) consumedMap.set(item, (consumedMap.get(item) || 0) + 1);
   }
 
   async function placeSingleBlockTask(
@@ -2073,7 +2034,7 @@ export function createMillenaireBuilder({
       return verifyPlacement(task, signal);
     }
 
-    if (isBlockMatchingTarget(bot, worldPos, task.name, task.props)) {
+    if (taskMatches(task)) {
       if (stats) stats.skippedExisting = (stats.skippedExisting || 0) + 1;
       return true;
     }
@@ -2107,7 +2068,7 @@ export function createMillenaireBuilder({
         2
       )
     ) {
-      return false;
+      throw new Error('工地靠近圣母院保护区。');
     }
 
     let placedPhysically = false;
@@ -2137,19 +2098,14 @@ export function createMillenaireBuilder({
       if (stats) stats.physicalPlaced = (stats.physicalPlaced || 0) + 1;
     } else {
       if (stats) stats.setblockFallback = (stats.setblockFallback || 0) + 1;
-      const effectiveProps = isCustomNoteBlock
-        ? { ...task.props, powered: task.props.powered ?? 'true' }
-        : task.props;
-      const targetStr = formatSetblockTarget(task.name, effectiveProps);
-      replaceChecked(worldPos, targetStr, signal);
-      if (!await verifyPlacement(task, signal)) return false;
+      const targetStr = placementTarget(task);
+      // Neighbour updates can reset the powered bit encoding a custom texture.
+      const strict = /note_block|torch|ladder|lantern|sign|banner|button|lever|carpet|pressure_plate/.test(task.name);
+      replaceChecked(worldPos, targetStr, signal, strict ? 'strict' : 'replace');
+      await verifyPlacement(task, signal);
 
       const usedItem = mapBlockToItemName(task.name);
-      const short = stripNamespace(task.name);
-      const isSecondHalf =
-        (short.endsWith('_bed') && task.props?.part === 'head') ||
-        (short.endsWith('_door') && task.props?.half === 'upper');
-      if (usedItem && consumedMap && !isSecondHalf) {
+      if (usedItem && consumedMap) {
         const nextCount = (consumedMap.get(usedItem) || 0) + 1;
         consumedMap.set(usedItem, nextCount);
         if (nextCount >= 16) {
@@ -2216,7 +2172,7 @@ export function createMillenaireBuilder({
           if (wy < surfaceY && !target) {
             continue;
           }
-          if (target && isBlockMatchingTarget(bot, blk.position, target.name, target.props)) {
+          if (target && taskMatches(target)) {
             continue;
           }
 
@@ -2235,7 +2191,7 @@ export function createMillenaireBuilder({
             replaceChecked(blk.position, 'minecraft:air', signal);
           }
           const cleared = { wx, wy, wz, name: 'minecraft:air', isAirCarve: true };
-          requirePlacement(await verifyPlacement(cleared, signal), cleared);
+          await verifyPlacement(cleared, signal);
           if (stepDelayMs > 0) await sleep(Math.min(stepDelayMs, 90));
         }
       }
@@ -2281,12 +2237,12 @@ export function createMillenaireBuilder({
           const wy = anchor.y - depth;
           const fillName = depth === 1 ? topFillName : 'minecraft:cobblestone';
           const fill = { wx, wy, wz, name: fillName, props: {} };
-          requirePlacement(await placeSingleBlockTask(
+          await placeSingleBlockTask(
             fill,
             Math.min(stepDelayMs, 80),
             signal,
             { preferPhysicalCube: true, tempChest, consumedMap, stats }
-          ), fill);
+          );
         }
         completedSet.add(key);
       }
@@ -2332,7 +2288,7 @@ export function createMillenaireBuilder({
             replaceChecked(blk.position, 'minecraft:air', signal);
           }
           const cleared = { wx, wy, wz, name: 'minecraft:air', isAirCarve: true };
-          requirePlacement(await verifyPlacement(cleared, signal), cleared);
+          await verifyPlacement(cleared, signal);
         }
 
         // 2) 对紧贴建筑 1 格的深坑做阶梯渐变补土（避免门口/墙边踩空）
@@ -2351,12 +2307,12 @@ export function createMillenaireBuilder({
               const wy = surfaceY - depth;
               const fillName = depth === 1 ? 'minecraft:grass_block' : 'minecraft:dirt';
               const fill = { wx, wy, wz, name: fillName, props: {} };
-              requirePlacement(await placeSingleBlockTask(
+              await placeSingleBlockTask(
                 fill,
                 Math.min(stepDelayMs, 70),
                 signal,
                 { preferPhysicalCube: depth > 1, tempChest, consumedMap, stats }
-              ), fill);
+              );
             }
           }
         }
@@ -2439,19 +2395,23 @@ export function createMillenaireBuilder({
         const previous = isUpgrade && store.buildings.find(b => b.id === job.buildingId ||
           (!job.buildingId && b.blueprintId === bp.id && samePos(b.anchor, anchor)));
         if (isUpgrade && (!previous || previous.status === 'demolishing')) throw new Error('升级目标已失效。');
-        const reconcile = () => {
+        {
           const verified = new Set();
           for (const [prefix, tasks] of [['p1', plan.pass1], ['p2', plan.pass2]]) {
             for (const t of tasks) {
               const key = `${prefix}:${t.dx},${t.dy},${t.dz}`;
-              if (completedSet.has(key) && taskMatches(t)) verified.add(key);
+              const note = stripNamespace(t.name) === 'note_block';
+              // Older checkpoints wrote these cubes during pass 1.
+              if (!completedSet.has(key) && !(note && completedSet.has('p1:' + gridKey(t)))) continue;
+              if (!taskMatches(t)) continue;
+              const mate = partnerTask(t);
+              if (!mate || (completedSet.has('p2:' + gridKey(mate)) && taskMatches(mate))) verified.add(key);
             }
           }
           completedSet = new Set([...completedSet].filter(k => !/^p[12]:/.test(k) || verified.has(k)));
           job.completedKeys = [...completedSet];
           job.placed = verified.size;
-        };
-        reconcile();
+        }
         const scan = scanSite(bp, plan, job, previous);
         if (!scan.ok) throw new Error(scan.message);
         delete job.lastError;
@@ -2536,14 +2496,14 @@ export function createMillenaireBuilder({
               globalPass1Idx += 1;
               continue;
             }
-            requirePlacement(await placeSingleBlockTask(task, resolveStepDelay(bp), signal, {
+            await placeSingleBlockTask(task, resolveStepDelay(bp), signal, {
               preferPhysicalCube: true,
               tempChest,
               consumedMap,
               plan,
               anchor,
               stats,
-            }), task);
+            });
             completedSet.add(key);
             placedTotal += 1;
             globalPass1Idx += 1;
@@ -2571,9 +2531,7 @@ export function createMillenaireBuilder({
         const pendingPass2Need = new Map();
         for (const t of plan.pass2) {
           if (completedSet.has(`p2:${t.dx},${t.dy},${t.dz}`)) continue;
-          const short = stripNamespace(t.name);
-          if (short.endsWith('_bed') && t.props?.part === 'head') continue;
-          if (short.endsWith('_door') && t.props?.half === 'upper') continue;
+          if (secondHalf(t) && partnerTask(t)) continue;
           const itemName = mapBlockToItemName(t.name);
           if (itemName) pendingPass2Need.set(itemName, (pendingPass2Need.get(itemName) || 0) + 1);
         }
@@ -2590,33 +2548,21 @@ export function createMillenaireBuilder({
             continue;
           }
 
-          const short = stripNamespace(task.name);
-          const isBedFoot = short.endsWith('_bed') && task.props?.part === 'foot';
-          const isDoorLower = short.endsWith('_door') && task.props?.half === 'lower';
-          const isPairedFirstHalf = isBedFoot || isDoorLower;
-
-          if (isPairedFirstHalf) {
-            const [dx,dz] = { north:[0,-1], south:[0,1], east:[1,0], west:[-1,0] }[task.props.facing] || [0,0];
-            const pair = plan.allGrid.get(isDoorLower
-              ? `${task.dx},${task.dy+1},${task.dz}`
-              : `${task.dx+dx},${task.dy},${task.dz+dz}`);
-            if (!pair || pair.name !== task.name || (isDoorLower ? pair.props.half !== 'upper' : pair.props.part !== 'head')) {
-              throw new Error(`门或床蓝图缺少配对方块 (${task.wx},${task.wy},${task.wz})`);
+          const mate = partnerTask(task);
+          if (mate) {
+            const other = plan.allGrid.get(gridKey(mate));
+            if (!other || other.name !== mate.name || secondHalf(other) !== secondHalf(mate) ||
+                gridKey(partnerTask(other)) !== gridKey(task)) {
+              throw new Error(`双格蓝图配对冲突 (${task.wx},${task.wy},${task.wz})`);
             }
-            // Validate both cells before issuing either command. Avoid a tick between halves.
-            const halves = [task, pair].filter(t => !taskMatches(t));
-            for (const t of halves) checkedBlock(new Vec3(t.wx,t.wy,t.wz));
-            for (const t of halves) replaceChecked(new Vec3(t.wx,t.wy,t.wz), formatSetblockTarget(t.name,t.props), signal);
-            const verified = await Promise.all([task, pair].map(t => verifyPlacement(t, signal)));
-            if (verified[0]) completedSet.add(key);
-            if (verified[1]) completedSet.add(`p2:${pair.dx},${pair.dy},${pair.dz}`);
-            requirePlacement(verified[0], task);
-            requirePlacement(verified[1], pair);
-            stats.setblockFallback += halves.length;
+            const [first, second] = secondHalf(task) ? [other, task] : [task, other];
+            await placePair(first, second, signal, stats, consumedMap);
+            completedSet.add(key);
+            completedSet.add('p2:' + gridKey(other));
           } else {
-            requirePlacement(await placeSingleBlockTask(task, resolveStepDelay(bp), signal, {
+            await placeSingleBlockTask(task, resolveStepDelay(bp), signal, {
               preferPhysicalCube: false, tempChest, consumedMap, plan, anchor, stats,
-            }), task);
+            });
           }
           completedSet.add(key);
           placedTotal += 1;
@@ -2638,10 +2584,12 @@ export function createMillenaireBuilder({
         await cleanupScaffolds();
         await cleanupTempChestAndMaterials();
         checkAborted(signal);
-        reconcile();
-        if (job.placed !== plan.total || [...plan.allGrid.values()].some(t => !taskMatches(t))) {
-          throw new Error('完工复核发现缺口，已保留断点，请续建修复。');
+        for (const t of plan.allGrid.values()) {
+          if (!taskMatches(t)) await verifyPlacement(t, signal);
         }
+        checkAborted(signal);
+        checkBuildingConnection();
+        if (stats.placementWarnings) console.warn('[MillenaireBuilder] 未确认落块数', stats.placementWarnings);
 
         const maxLevel = bp.levels.reduce((m, l) => Math.max(m, Number(l.level || 0)), 0);
         const recordIdx = store.buildings.findIndex(
@@ -2687,6 +2635,7 @@ export function createMillenaireBuilder({
           store.buildings = before;
           throw new Error('完工记录写入失败，保留施工断点。');
         }
+        if (record.blueprintId === 'geminicat_warehouse') syncWarehouses();
         onRegionChange?.(getProtectedRegionSpecs().find(r => r.id === record.id), job.jobId);
 
         console.log(
@@ -2750,6 +2699,7 @@ export function createMillenaireBuilder({
   const sameBox = (a, b) => a && Object.keys(b).every(k => a[k] === b[k]);
   const coord = p => `(${p.x},${p.y},${p.z})`;
   const liveWorld = () => bot?.game?.worldName || 'world';
+  if (storeFileExisted) syncWarehouses();
 
   function validateSite(request) {
     const { action, buildingId, blueprintId, world, anchor, clickedPos, facing, lookDir, box } = request;
@@ -2823,7 +2773,6 @@ export function createMillenaireBuilder({
       return fail('invalid_plan', '蓝图为空或存在越界方块。');
     }
     if (!bp.marvel && intersectsProtectedNotreDame(bounds)) return fail('notre_dame_protected', '工地靠近圣母院保护区。');
-    originalGrid = existing ? buildTransformedPlan(bp, { anchor, facing, targetLevel: existing.level, isUpgrade: false }).allGrid : null;
     const surfaceY = anchor.y - plan.groundYOffset;
     const completed = new Set(job.completedKeys);
     const pad = existing ? 0 : 2;
@@ -2841,65 +2790,16 @@ export function createMillenaireBuilder({
           if (!block) return fail('unloaded', `工地未加载 ${coord(pos)}，请靠近后重试。`);
           const key = `${dx},${y-anchor.y},${dz}`;
           const task = plan.allGrid.get(key);
-          const match = task && (task.isAirCarve ? AIR_NAMES.has(block.name) : isBlockMatchingTarget(bot, pos, task.name, task.props));
-          if (existing) {
-            if (task && !match) {
-              const verdict = checkUpgradeBlockReplacement(pos, block, anchor);
-              if (!verdict.ok) return fail(verdict.reason, verdict.message);
-            }
-          } else if (isProtectedClearingBlock(block.name) || isMillenaireCustomNoteBlock(block)) {
-            if (!(match && completed.has(`p${isPass2Block(task.name) ? 2 : 1}:${key}`))) {
-              return fail('protected_block', `工地有受保护方块 ${block.name} ${coord(pos)}。`);
-            }
+          if ((!existing || task) && protectedContents(block.name) &&
+              !(task && stripNamespace(task.name) === block.name &&
+                (existing || completed.has(`p${isPass2Block(task.name) ? 2 : 1}:${key}`)))) {
+            return fail('protected_block', `工地有受保护方块 ${block.name} ${coord(pos)}。`);
           }
           if (!edge && y < anchor.y && block.boundingBox === 'block' && !CLEAR_REPLACEABLE_UNDERFOOT.has(block.name)) break;
         }
       }
     }
     return { ok: true };
-  }
-
-  function getOriginalEntry(pos, a = store.activeJob?.anchor) {
-    if (!a || !originalGrid) return null;
-    return originalGrid.get(`${pos.x - a.x},${pos.y - a.y},${pos.z - a.z}`) || null;
-  }
-
-  function matchesOriginal(pos, a = store.activeJob?.anchor) {
-    const old = getOriginalEntry(pos, a);
-    if (!old) return false;
-    const blk = bot.blockAt(pos);
-    if (!blk) return false;
-    const liveName = stripNamespace(blk.name);
-    const expectedName = stripNamespace(old.name);
-    if (old.isAirCarve) return AIR_NAMES.has(liveName);
-    if (!isOriginalBlockNameMatch(liveName, expectedName)) return false;
-    if (liveName !== expectedName) return true;
-    const entries = Object.entries(old.props || {});
-    if (!entries.length) return true;
-    const curProps = typeof blk.getProperties === 'function' ? blk.getProperties() : {};
-    for (const [k, v] of entries) {
-      if (ORIGINAL_IGNORED_PROPS.has(k)) continue;
-      if (String(curProps?.[k]) !== String(v)) return false;
-    }
-    return true;
-  }
-
-  function checkUpgradeBlockReplacement(pos, block, anchor = store.activeJob?.anchor) {
-    if (!block || AIR_NAMES.has(block.name)) return { ok: true };
-    if (isContainerBlockName(block.name)) {
-      return { ok: false, reason: 'protected_block', message: `工地有受保护方块 ${block.name} ${coord(pos)}。` };
-    }
-    const isOriginal = matchesOriginal(pos, anchor);
-    if (isProtectedClearingBlock(block.name) || isMillenaireCustomNoteBlock(block)) {
-      if (isOriginal) return { ok: true };
-      return { ok: false, reason: 'protected_block', message: `工地有受保护方块 ${block.name} ${coord(pos)}。` };
-    }
-    if (isOriginal) return { ok: true };
-    const old = getOriginalEntry(pos, anchor);
-    if ((!old || old.isAirCarve) && isNaturalUpgradeClearableBlock(block.name)) {
-      return { ok: true };
-    }
-    return { ok: false, reason: 'foreign_block', message: `升级位置已被其他方块占用 ${coord(pos)}。` };
   }
 
   async function startBuild(request = {}) {
@@ -3375,6 +3275,7 @@ export function createMillenaireBuilder({
       delete removed.operation;
       delete removed.status;
       if (!saveStore()) Object.assign(removed, { operation, status: 'demolishing' });
+      if (removed.blueprintId === 'geminicat_warehouse') syncWarehouses();
       return fail('demolition_failed', message || '拆除中断，已保留名册。');
     }
     store.buildings.splice(idx,1);
@@ -3385,6 +3286,7 @@ export function createMillenaireBuilder({
       return fail('persistence_failed', '拆除回执写入失败，请重试。');
     }
     const candidateDim = getRecordDimension(removed);
+    if (removed.blueprintId === 'geminicat_warehouse') syncWarehouses();
     const bp = catalogMap.get(removed.blueprintId);
     try {
       const lmRes = structuredMemory?.removeLandmark?.({

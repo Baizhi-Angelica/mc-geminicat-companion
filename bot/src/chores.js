@@ -3,7 +3,8 @@
  */
 import pathfinderPkg from 'mineflayer-pathfinder';
 import { Vec3 } from 'vec3';
-import { gotoWithAbort, collectNearbyDrops, equipBestToolForBlock } from './macros.js';
+import { gotoWithAbort, collectNearbyDrops, equipBestToolForBlock, normalizeItemEnchants,
+  choreStorage, guardChore, choreThreat, sleepWithAbort } from './macros.js';
 
 const { goals } = pathfinderPkg;
 const { GoalNear, GoalBlock } = goals;
@@ -58,6 +59,7 @@ const CROP_CONFIG = {
   carrots: { maxAge: 7, seed: 'carrot' },
   potatoes: { maxAge: 7, seed: 'potato' },
   beetroots: { maxAge: 3, seed: 'beetroot_seeds' },
+  nether_wart: { maxAge: 3, seed: 'nether_wart', soil: 'soul_sand' },
 };
 
 // 严格可种植种子白名单，避免副手/错槽位的 bundle 等非种子物品误右键耕地
@@ -66,6 +68,7 @@ const PLANTABLE_SEEDS = new Set([
   'carrot',
   'potato',
   'beetroot_seeds',
+  'nether_wart',
   'torchflower_seeds',
   'pitcher_pod',
 ]);
@@ -84,33 +87,7 @@ function checkAborted(signal, bot = null) {
 
 /** 兼容 1.21.11 Data Components 与旧版 NBT，提取物品附魔列表 */
 export function extractItemEnchants(item) {
-  if (!item) return [];
-  const results = [];
-
-  if (Array.isArray(item.enchants) && item.enchants.length > 0) {
-    for (const e of item.enchants) {
-      results.push({ name: e.name ?? String(e.id ?? 'unknown'), lvl: e.lvl ?? 1 });
-    }
-  }
-
-  // 1.20.5+ / 1.21.11 prismarine-item components fallback (stored_enchantments / enchantments)
-  if (results.length === 0 && Array.isArray(item.components)) {
-    for (const comp of item.components) {
-      const compType = comp?.type;
-      if (compType === 'stored_enchantments' || compType === 'enchantments') {
-        const list = comp?.data?.enchantments ?? comp?.data ?? [];
-        if (Array.isArray(list)) {
-          for (const entry of list) {
-            results.push({
-              name: entry?.name ?? entry?.id ?? String(entry),
-              lvl: entry?.level ?? entry?.lvl ?? 1,
-            });
-          }
-        }
-      }
-    }
-  }
-  return results;
+  return normalizeItemEnchants(item);
 }
 
 /** 判断一件物品是否属于值得向玩家报喜的“好货”（附魔书 / 带附魔的弓或钓竿 / 稀有宝藏） */
@@ -162,11 +139,12 @@ function findNewRareCatches(bot, beforeMap) {
   return rares;
 }
 
-async function moveNear(bot, pos, range = 2, signal, { allowParkour = true, canOpenDoors = true } = {}) {
+async function moveNear(bot, pos, range = 2, signal, { allowParkour = true, canOpenDoors = true, careful } = {}) {
   await gotoWithAbort(bot, new GoalNear(pos.x, pos.y, pos.z, range), {
     allowClearFoliage: false,
     canOpenDoors,
     allowParkour,
+    careful,
     timeoutMs: 8000,
     thinkTimeout: 1500,
     searchRadius: 36,
@@ -176,14 +154,14 @@ async function moveNear(bot, pos, range = 2, signal, { allowParkour = true, canO
 }
 
 /** 优选背包中附魔最佳的钓竿（海之眷顾 > 饵钓 > 经验修补 > 耐久，兼顾低耐久保护） */
-export function selectBestFishingRod(items) {
+export function selectBestFishingRod(items, registry) {
   if (!Array.isArray(items) || !items.length) return null;
   let best = null;
   let bestScore = -Infinity;
   for (const item of items) {
     if (!item || item.name !== 'fishing_rod') continue;
     let score = 100;
-    const enchants = extractItemEnchants(item);
+    const enchants = normalizeItemEnchants(item, registry);
     for (const e of enchants) {
       const eName = String(e.name || '').toLowerCase();
       const lvl = Number(e.lvl || 1);
@@ -192,7 +170,7 @@ export function selectBestFishingRod(items) {
       else if (eName.includes('mending')) score += 15;
       else if (eName.includes('unbreaking')) score += lvl * 6;
     }
-    const maxDur = Number(item.maxDurability || 0);
+    const maxDur = Number(item.maxDurability || registry?.itemsByName?.fishing_rod?.maxDurability || 64);
     const usedDur = Number(item.durabilityUsed);
     if (maxDur > 0 && Number.isFinite(usedDur) && maxDur - usedDur < 5) {
       score -= 500;
@@ -208,6 +186,9 @@ export function selectBestFishingRod(items) {
 /** 评估水域是否符合 1.16+ 宝藏开阔水域条件（周围 5x5 水面开阔且水深 >= 2） */
 export function scoreOpenWaterSpot(bot, pos) {
   if (!bot || !pos) return 0;
+  const open = (x, z) => bot.blockAt(pos.offset(x, 0, z))?.name === 'water' &&
+    ['air', 'cave_air'].includes(bot.blockAt(pos.offset(x, 1, z))?.name);
+  if (!open(0, 0) || ![-1, 1].some(x => [-1, 1].some(z => open(x, 0) && open(0, z) && open(x, z)))) return 0;
   let waterNeighbors3x3 = 0;
   let waterNeighbors5x5 = 0;
   let airAbove3x3 = 0;
@@ -232,7 +213,11 @@ export function scoreOpenWaterSpot(bot, pos) {
 
   // 满分宝藏开阔水域大幅加权，避免 Bot 瞄准 1 格浅水岸边永远钓不到宝藏
   const isTreasureGrade = waterNeighbors5x5 >= 21 && airAbove3x3 === 9 && deepCenter === 1;
-  return (isTreasureGrade ? 50 : 0) + waterNeighbors3x3 * 3 + waterNeighbors5x5 + deepCenter * 10;
+  let sky = 24;
+  for (let y = 2; y <= 24; y++) {
+    if (!['air', 'cave_air'].includes(bot.blockAt(pos.offset(0, y, 0))?.name)) { sky = 0; break; }
+  }
+  return sky + (isTreasureGrade ? 50 : 0) + waterNeighbors3x3 * 3 + waterNeighbors5x5 + deepCenter * 10;
 }
 
 
@@ -248,13 +233,8 @@ const BAD_SHORE_FLOOR = new Set([
 ]);
 
 function isOkShoreAir(b) {
-  return (
-    !b ||
-    b.name === 'air' ||
-    b.name === 'cave_air' ||
-    b.name === 'void_air' ||
-    (b.boundingBox === 'empty' && b.name !== 'water' && b.name !== 'lava')
-  );
+  return b && !BAD_SHORE_FLOOR.has(b.name) && !/fire|lava|water|cobweb|wither_rose/.test(b.name) &&
+    (b.name === 'air' || b.name === 'cave_air' || b.boundingBox === 'empty');
 }
 
 function isDryStandablePos(bot, pos) {
@@ -263,7 +243,7 @@ function isDryStandablePos(bot, pos) {
   const feet = bot.blockAt(pos);
   const head = bot.blockAt(pos.offset(0, 1, 0));
   if (!floor || floor.boundingBox !== 'block') return false;
-  if (BAD_SHORE_FLOOR.has(floor.name)) return false;
+  if (BAD_SHORE_FLOOR.has(floor.name) || floor.getProperties?.()?.waterlogged === true) return false;
   return isOkShoreAir(feet) && isOkShoreAir(head);
 }
 
@@ -286,6 +266,7 @@ export function findDryShoreSpot(bot, openWaterPositions, precomputedScores = nu
   const candidates = openWaterPositions.slice(0, 20);
   for (const wPos of candidates) {
     const wScore = precomputedScores?.has(wPos) ? precomputedScores.get(wPos) : scoreOpenWaterSpot(bot, wPos);
+    if (!wScore) continue;
     for (let dx = -5; dx <= 5; dx++) {
       for (let dz = -5; dz <= 5; dz++) {
         const horizDist = Math.hypot(dx, dz);
@@ -293,10 +274,7 @@ export function findDryShoreSpot(bot, openWaterPositions, precomputedScores = nu
         for (let dy = 0; dy <= 2; dy++) {
           const standPos = wPos.offset(dx, dy, dz);
           if (!isDryStandablePos(bot, standPos)) continue;
-          // 确保水面与站位之间不会被高墙挡住拋竿
-          const mid = standPos.offset(-dx * 0.5, 1, -dz * 0.5).floored();
-          const midBlk = bot.blockAt(mid);
-          if (midBlk && midBlk.boundingBox === 'block') continue;
+          if (!clearCast(bot, standPos.offset(0.5, 0, 0.5), wPos)) continue;
 
           const walkDist = standPos.distanceTo(origin);
           const totalScore = wScore - walkDist * 1.4 - Math.abs(horizDist - 3.0) * 2.5 - dy * 1.5;
@@ -321,193 +299,148 @@ function clampInt(value, defaultVal, min, max) {
   return Math.max(min, Math.min(max, Math.floor(n)));
 }
 
-export async function runFishingChore(bot, { maxCasts = 5, onRareLoot, signal } = {}) {
+function clearCast(bot, feet, target) {
+  const eye = feet.offset(0, 1.62, 0);
+  const delta = target.offset(0.5, 0.95, 0.5).minus(eye);
+  for (let i = 1; i < 16; i++) {
+    const p = eye.plus(delta.scaled(i / 16)).floored();
+    if (p.equals(target)) break;
+    const b = bot.blockAt(p);
+    if (!isOkShoreAir(b) || b.name === 'lily_pad') return false;
+  }
+  return true;
+}
+
+const isBobber = e => e?.position && e.isValid !== false &&
+  (e.name === 'fishing_bobber' || e.name === 'fishing_hook' || e.displayName === 'Fishing Bobber');
+
+async function fishOnce(bot, signal) {
+  const existing = new Set(Object.values(bot.entities ?? {}).filter(isBobber));
+  let hook, timer, abort;
+  const started = Date.now();
+  const watch = new Promise((_, reject) => {
+    abort = () => reject(Object.assign(new Error('Chore aborted'), { name: 'AbortError' }));
+    signal?.addEventListener('abort', abort, { once: true });
+    timer = setInterval(() => {
+      try {
+        const elapsed = Date.now() - started;
+        const hooks = Object.values(bot.entities ?? {}).filter(isBobber);
+        hook ??= hooks.find(e => {
+          const owner = e.ownerId ?? e.owner?.id ?? e.objectData?.intField ?? e.objectData;
+          return !existing.has(e) && e.position.distanceTo(bot.entity.position) < 16 &&
+            (!(Number(owner) > 0) || Number(owner) === bot.entity.id);
+        });
+        if (bot._client?.ended || bot.health <= 0 || bot.heldItem?.name !== 'fishing_rod' ||
+            isBotStandingInWater(bot) || choreThreat(bot)) throw new Error('cast_interrupted');
+        if (elapsed > 38000) throw new Error('cast_timeout');
+        if (elapsed < 2800) return;
+        if (!hook || !hooks.includes(hook)) throw new Error('missing_bobber');
+        const p = hook.position.floored();
+        const at = bot.blockAt(p);
+        if (Number(hook.metadata?.[8]) > 0 || at?.name === 'lily_pad' ||
+            (at?.name !== 'water' && !(isOkShoreAir(at) && bot.blockAt(p.offset(0, -1, 0))?.name === 'water'))) {
+          throw new Error('snagged_bobber');
+        }
+      } catch (err) { reject(err); }
+    }, 250);
+  });
+  try {
+    await Promise.race([bot.fish(), watch]);
+  } catch (err) {
+    // Right-clicking without a hook casts a second line. Switch away from
+    // the rod to cancel an unacknowledged cast without using a combat item.
+    if (!bot._client?.ended && bot.heldItem?.name === 'fishing_rod') {
+      if (hook && Object.values(bot.entities ?? {}).includes(hook)) bot.activateItem();
+      else if (bot.setQuickBarSlot && Number.isInteger(bot.quickBarSlot)) {
+        const slot = bot.quickBarSlot;
+        const other = Array.from({ length: 9 }, (_, i) => i).find(i =>
+          i !== slot && bot.inventory.slots?.[36 + i]?.name !== 'fishing_rod');
+        if (other != null) {
+          bot.setQuickBarSlot(other);
+          await sleep(100);
+          bot.setQuickBarSlot(slot);
+        }
+      }
+    }
+    throw err;
+  } finally {
+    clearInterval(timer);
+    signal?.removeEventListener('abort', abort);
+  }
+}
+
+export async function runFishingChore(bot, { maxCasts = 5, onRareLoot, signal, baseState } = {}) {
   checkAborted(signal, bot);
-  const safeMaxCasts = clampInt(maxCasts, 5, 1, 50);
-  const rod = selectBestFishingRod(bot.inventory.items());
-  if (!rod) {
-    console.log('[Chore:fish] 背包里没有钓竿，跳过钓鱼');
-    return { ok: false, reason: 'no_fishing_rod', casts: 0, rares: [] };
-  }
-
-  // 寻找上方为空气的露天水域，优先挑选符合 1.16+ 宝藏开阔水域（5x4x5 深水中心）的点位
+  const limit = clampInt(maxCasts, 5, 1, 50);
+  const result = { ok: false, casts: 0, rares: [], caught: 0 };
+  const rod = () => selectBestFishingRod(bot.inventory.items(), bot.registry);
+  if (!rod()) return { ...result, reason: 'no_fishing_rod' };
   const waterId = bot.registry?.blocksByName?.water?.id;
-  const waterPositions = bot.findBlocks({
-    matching: typeof waterId === 'number' ? waterId : (b) => Boolean(b && b.position && b.name === 'water'),
-    maxDistance: 28,
-    count: 96,
-  });
-  const openWaterPositions = (waterPositions || []).filter((pos) => {
-    if (!pos) return false;
-    const above = bot.blockAt(pos.offset(0, 1, 0));
-    return Boolean(above && (above.name === 'air' || above.name === 'cave_air'));
-  });
-  // 预计算每个水面的开阔度评分，避免 O(N log N) 排序与岸边搜索重复调用数万次 blockAt
-  const waterScoreMap = new Map();
-  for (const pos of openWaterPositions) {
-    waterScoreMap.set(pos, scoreOpenWaterSpot(bot, pos));
+  const positions = bot.findBlocks({
+    matching: typeof waterId === 'number' ? waterId : b => b?.name === 'water',
+    maxDistance: 28, count: 192,
+  }) ?? [];
+  const scores = new Map();
+  const origin = bot.entity.position.clone();
+  for (const p of positions) {
+    const score = scoreOpenWaterSpot(bot, p);
+    if (score) scores.set(p, score);
   }
-  if (bot.entity?.position && openWaterPositions.length > 1) {
-    const origin = bot.entity.position;
-    openWaterPositions.sort((a, b) => {
-      const scoreA = (waterScoreMap.get(a) ?? 0) - a.distanceTo(origin) * 1.8;
-      const scoreB = (waterScoreMap.get(b) ?? 0) - b.distanceTo(origin) * 1.8;
-      return scoreB - scoreA;
-    });
-  }
-  const shorePlan = findDryShoreSpot(bot, openWaterPositions, waterScoreMap);
-  const waterBlock = shorePlan
-    ? bot.blockAt(shorePlan.waterPos)
-    : (openWaterPositions.length > 0 ? bot.blockAt(openWaterPositions[0]) : null);
-
-  if (!waterBlock || !waterBlock.position) {
-    console.log('[Chore:fish] 附近 28 格没有露天水域，跳过钓鱼');
-    return { ok: false, reason: 'no_water', casts: 0, rares: [] };
-  }
-
-  const moveToShore = async () => {
-    if (shorePlan?.shorePos) {
-      const sp = shorePlan.shorePos;
-      if (bot.entity.position.distanceTo(sp) > 1.2 || isBotStandingInWater(bot)) {
-        await gotoWithAbort(bot, new GoalBlock(sp.x, sp.y, sp.z), {
-          allowClearFoliage: false,
-          canOpenDoors: true,
-          allowParkour: true,
-          timeoutMs: 8000,
-          thinkTimeout: 1500,
-          searchRadius: 36,
-          stuckTimeoutMs: 2600,
-          signal,
+  const rank = p => scores.get(p) - p.distanceTo(origin) * 1.8;
+  const candidates = [...scores.keys()].sort((a, b) => rank(b) - rank(a));
+  let plan = findDryShoreSpot(bot, candidates, scores);
+  if (!plan) return { ...result, reason: 'no_water' };
+  const storage = choreStorage(bot, 'fish', signal, baseState, Boolean(onRareLoot));
+  let failures = 0;
+  while (result.casts < limit && failures < 3) {
+    checkAborted(signal, bot);
+    await guardChore(bot, signal);
+    if (!await storage.ready(result.casts)) break;
+    const { shorePos, waterPos } = plan;
+    try {
+      if (!bot.entity.position.floored().equals(shorePos) || isBotStandingInWater(bot)) {
+        await gotoWithAbort(bot, new GoalBlock(shorePos.x, shorePos.y, shorePos.z), {
+          careful: true, signal, timeoutMs: 8000, searchRadius: 36, stuckTimeoutMs: 2600,
         });
       }
-    } else if (bot.entity.position.distanceTo(waterBlock.position) > 5.0) {
-      await moveNear(bot, waterBlock.position, 4, signal);
-    }
-  };
-
-  // 站在干燥岸边方块上钓鱼（绝不走入深水中心）
-  if (isBotStandingInWater(bot) || (shorePlan?.shorePos && bot.entity.position.distanceTo(shorePlan.shorePos) > 1.6) || (!shorePlan && bot.entity.position.distanceTo(waterBlock.position) > 5.0)) {
-    try {
-      await moveToShore();
+      checkAborted(signal, bot);
+      const feet = bot.entity.position;
+      if (isBotStandingInWater(bot) || !feet.floored().equals(shorePos) || !isDryStandablePos(bot, shorePos) ||
+          !clearCast(bot, feet, waterPos) || !scoreOpenWaterSpot(bot, waterPos)) throw new Error('unsafe_shore');
+      const activeRod = rod();
+      if (!activeRod) { result.reason = 'no_fishing_rod'; break; }
+      await bot.equip(activeRod, 'hand');
+      await bot.lookAt(waterPos.offset(0.5, 0.95, 0.5), true);
+      checkAborted(signal, bot);
+      if (bot.heldItem?.name !== 'fishing_rod' || choreThreat(bot)) throw new Error('cast_interrupted');
+      const before = snapshotItemCounts(bot);
+      await fishOnce(bot, signal);
+      result.casts++;
+      failures = 0;
+      await collectNearbyDrops(bot, shorePos, signal, { careful: true, radius: 3, maxDrops: 3, waitMs: 550 });
+      for (let i = 0; i < 4; i++) {
+        if ([...snapshotItemCounts(bot)].some(([k, n]) => n > (before.get(k) ?? 0))) break;
+        await sleepWithAbort(160, signal);
+      }
+      for (const [key, count] of snapshotItemCounts(bot)) {
+        if (/^(cod|salmon|tropical_fish|pufferfish)\|/.test(key)) result.caught += Math.max(0, count - (before.get(key) ?? 0));
+      }
+      const rares = findNewRareCatches(bot, before);
+      result.rares.push(...rares);
+      if (rares.length) await onRareLoot?.(rares[0]);
     } catch (err) {
+      checkAborted(signal, bot);
       if (err.name === 'AbortError') throw err;
-      console.log('[Chore:fish] 前往干燥岸边寻路失败:', err.message);
-      return { ok: false, reason: 'path_failed', casts: 0, rares: [] };
+      if (choreThreat(bot)) { await guardChore(bot, signal); continue; }
+      failures++;
+      if (failures >= 3) { result.reason = err.message; break; }
+      const alternatives = candidates.filter(p => p !== waterPos);
+      plan = findDryShoreSpot(bot, alternatives, scores) ?? plan;
+      await sleepWithAbort(300, signal);
     }
   }
-
-  const foundRares = [];
-  let completedCasts = 0;
-
-  for (let i = 0; i < safeMaxCasts; i++) {
-    checkAborted(signal);
-    const activeRod = selectBestFishingRod(bot.inventory.items());
-    if (!activeRod) {
-      console.log('[Chore:fish] 钓竿已耗尽，结束钓鱼');
-      break;
-    }
-
-    if (isBotStandingInWater(bot) && shorePlan?.shorePos) {
-      await moveToShore().catch(() => {});
-    }
-    checkAborted(signal);
-    await bot.equip(activeRod, 'hand');
-    checkAborted(signal);
-    await bot.lookAt(waterBlock.position.offset(0.5, 0.35, 0.5), true);
-    checkAborted(signal);
-
-    const before = snapshotItemCounts(bot);
-    let retracted = false;
-    const retractRodOnce = () => {
-      if (retracted) return;
-      retracted = true;
-      try {
-        bot.activateItem(); // 收杆
-      } catch {
-        // ignore
-      }
-    };
-
-    let castTimer = null;
-    let bobberCheckTimer = null;
-    let removeAbortReject = null;
-    try {
-      // 单杆 38 秒超时保护 + 2.8 秒浮漂落水校验（若卡在岸边/荷叶上立刻提前收杆避免干等）
-      const fishPromise = bot.fish();
-      fishPromise.catch(() => {});
-      await Promise.race([
-        fishPromise,
-        new Promise((_, reject) => {
-          const onSignalAbort = () => {
-            retractRodOnce();
-            const err = new Error('Chore aborted');
-            err.name = 'AbortError';
-            reject(err);
-          };
-          if (signal?.aborted) {
-            onSignalAbort();
-            return;
-          }
-          if (signal) {
-            signal.addEventListener('abort', onSignalAbort, { once: true });
-            removeAbortReject = () => signal.removeEventListener('abort', onSignalAbort);
-          }
-          castTimer = setTimeout(() => {
-            retractRodOnce();
-            reject(new Error('Fishing cast timed out after 38s'));
-          }, 38000);
-          bobberCheckTimer = setTimeout(() => {
-            const bobber = Object.values(bot.entities ?? {}).find(
-              (e) =>
-                e &&
-                e.position &&
-                (e.name === 'fishing_bobber' || e.displayName === 'Fishing Bobber') &&
-                e.position.distanceTo(bot.entity.position) <= 16
-            );
-            if (bobber) {
-              const bAt = bot.blockAt(bobber.position.floored());
-              const bBelow = bot.blockAt(bobber.position.floored().offset(0, -1, 0));
-              const inWater = bAt?.name === 'water' || bBelow?.name === 'water';
-              if (!inWater) {
-                retractRodOnce();
-                reject(new Error('Bobber landed outside water; reeling in early'));
-              }
-            }
-          }, 2800);
-        }),
-      ]);
-      completedCasts += 1;
-    } catch (err) {
-      if (signal?.aborted || err?.name === 'AbortError') break;
-      console.log('[Chore:fish] 钓鱼中断:', err.message);
-      if (String(err.message || '').includes('Bobber landed outside water')) {
-        await sleep(300);
-        continue;
-      }
-      break;
-    } finally {
-      if (castTimer) clearTimeout(castTimer);
-      if (bobberCheckTimer) clearTimeout(bobberCheckTimer);
-      removeAbortReject?.();
-    }
-
-    // 轮询最多 1200ms 等待水花掉落物被吸进背包
-    let rares = [];
-    for (let waitStep = 0; waitStep < 4; waitStep++) {
-      await sleep(300);
-      rares = findNewRareCatches(bot, before);
-      if (rares.length > 0) break;
-    }
-
-    if (rares.length > 0) {
-      foundRares.push(...rares);
-      if (typeof onRareLoot === 'function') {
-        await onRareLoot(rares[0]);
-      }
-    }
-  }
-
-  return { ok: completedCasts > 0, casts: completedCasts, rares: foundRares };
+  if (result.casts >= limit) await storage.ready(result.casts);
+  return { ...result, ok: result.casts > 0 || storage.yieldBatch, deposited: storage.deposited };
 }
 
 function getCropAge(block) {
@@ -527,98 +460,83 @@ function getCropAge(block) {
 /**
  * 种田杂活：收割附近成熟小麦/胡萝卜/土豆/甜菜，并自动用对应种子在原耕地补种
  */
-export async function runFarmingChore(bot, { radius = 24, maxCrops = 16, signal } = {}) {
+export async function runFarmingChore(bot, { radius = 24, maxCrops = 16, signal, baseState } = {}) {
   checkAborted(signal, bot);
-  const safeRadius = clampInt(radius, 24, 4, 64);
-  const safeMaxCrops = clampInt(maxCrops, 16, 1, 128);
-  const maturePositions = bot.findBlocks({
-    matching: (b) => {
-      if (!b || !b.name) return false;
-      const cfg = CROP_CONFIG[b.name];
-      if (!cfg) return false;
-      return getCropAge(b) >= cfg.maxAge;
-    },
-    maxDistance: safeRadius,
-    count: safeMaxCrops,
-  });
+  const mature = b => Boolean(b?.name && CROP_CONFIG[b.name] && getCropAge(b) >= CROP_CONFIG[b.name].maxAge);
+  const remaining = bot.findBlocks({ matching: mature, maxDistance: clampInt(radius, 24, 4, 64),
+    count: clampInt(maxCrops, 16, 1, 128) });
+  if (!remaining.length) return { ok: false, reason: 'no_mature_crops', harvested: 0, replanted: 0 };
 
-  if (!maturePositions.length) {
-    console.log('[Chore:farm] 附近暂未发现成熟农作物');
-    return { ok: false, reason: 'no_mature_crops', harvested: 0, replanted: 0 };
+  const storage = choreStorage(bot, 'farm', signal, baseState);
+  let harvested = 0, replanted = 0;
+  const pending = [];
+  const approach = async pos => {
+    if (bot.entity.position.distanceTo(pos) > 3.4) await moveNear(bot, pos, 2, signal, { careful: true });
+  };
+  async function plant({ pos, name }) {
+    const cfg = CROP_CONFIG[name];
+    const seed = bot.inventory.items().find(i => i.name === cfg.seed && PLANTABLE_SEEDS.has(i.name));
+    if (!seed) return false;
+    await approach(pos);
+    const soil = bot.blockAt(pos.offset(0, -1, 0));
+    if (soil?.name !== (cfg.soil ?? 'farmland') || !['air', 'cave_air'].includes(bot.blockAt(pos)?.name)) return false;
+    await bot.equip(seed, 'hand');
+    checkAborted(signal, bot);
+    if (bot.heldItem?.name !== cfg.seed) return false;
+    try {
+      await bot.placeBlock(soil, new Vec3(0, 1, 0));
+    } catch (err) {
+      checkAborted(signal, bot);
+      if (err.name === 'AbortError') throw err;
+    }
+    for (let i = 0; i < 4 && bot.blockAt(pos)?.name !== name; i++) await sleepWithAbort(60, signal);
+    return bot.blockAt(pos)?.name === name;
   }
 
-  // 动态最近邻遍历 + 禁跳防踩耕地 + 有种秒补种
-  const origin = bot.entity.position.clone();
-  const remaining = [...maturePositions];
-
-  let harvested = 0;
-  let replanted = 0;
-
-  while (remaining.length > 0) {
-    checkAborted(signal);
-    const curPos = bot.entity.position;
-    let bestIdx = 0;
-    let bestDist = remaining[0].distanceTo(curPos);
-    for (let i = 1; i < remaining.length; i++) {
-      const d = remaining[i].distanceTo(curPos);
-      if (d < bestDist) {
-        bestDist = d;
-        bestIdx = i;
-      }
-    }
-    const pos = remaining.splice(bestIdx, 1)[0];
-
-    const cropBlock = bot.blockAt(pos);
-    if (!cropBlock) continue;
-    const cfg = CROP_CONFIG[cropBlock.name];
-    if (!cfg || getCropAge(cropBlock) < cfg.maxAge) continue;
-
+  while (remaining.length) {
+    await guardChore(bot, signal);
+    if (!await storage.ready(harvested)) break;
+    const here = bot.entity.position;
+    remaining.sort((a, b) => a.distanceTo(here) - b.distanceTo(here));
+    const pos = remaining.shift();
     try {
-      if (bot.entity.position.distanceTo(pos) > 3.4) {
-        // 农田内禁用跑酷跳跃且保持 2.5 格伸手距离，避免高处走落踩坏耕地
-        await moveNear(bot, pos, 2.5, signal, { allowParkour: false });
-      }
-      await bot.dig(cropBlock);
-      harvested += 1;
-
-      // 背包已有对应种子则直接秒补种，仅缺种时短等 280ms 吸附掉落物（严格校验可种植白名单）
-      const findPlantableSeed = () =>
-        bot.inventory.items().find((i) => i.name === cfg.seed && PLANTABLE_SEEDS.has(i.name));
-      let seedItem = findPlantableSeed();
-      if (!seedItem) {
-        await sleep(280);
-        seedItem = findPlantableSeed();
-      }
-
-      // 检查下方耕地是否完好，补种前二次确认主手确为种子（严禁拿 bundle 等杂物右键耕地）
-      const soil = bot.blockAt(pos.offset(0, -1, 0));
-      const space = bot.blockAt(pos);
-      if (soil && soil.name === 'farmland' && space && (space.name === 'air' || space.name === 'cave_air') && seedItem) {
-        await bot.equip(seedItem, 'hand');
-        if (!bot.heldItem || !PLANTABLE_SEEDS.has(bot.heldItem.name)) {
-          await sleep(80);
-          const refreshedSeed = findPlantableSeed();
-          if (refreshedSeed) {
-            await bot.equip(refreshedSeed, 'hand');
-          }
-        }
-        if (bot.heldItem && PLANTABLE_SEEDS.has(bot.heldItem.name)) {
-          await bot.placeBlock(soil, new Vec3(0, 1, 0));
-          replanted += 1;
-        }
+      await approach(pos);
+      const crop = bot.blockAt(pos);
+      if (!mature(crop)) continue;
+      const name = crop.name;
+      if (bot.blockAt(pos.offset(0, -1, 0))?.name !== (CROP_CONFIG[name].soil ?? 'farmland')) continue;
+      checkAborted(signal, bot);
+      await bot.dig(crop);
+      harvested++;
+      const task = { pos, name };
+      pending.push(task);
+      // Plant from stock first. Without stock, walk to this drop and wait
+      // through the pickup delay before looking for the exact seed again.
+      const planted = await plant(task);
+      if (planted) { replanted++; pending.pop(); }
+      await collectNearbyDrops(bot, pos, signal, { careful: true, radius: 3, maxDrops: 4, waitMs: planted ? 240 : 550 });
+      if (!planted) {
+        await sleepWithAbort(120, signal);
+        if (await plant(task)) { replanted++; pending.pop(); }
       }
     } catch (err) {
+      checkAborted(signal, bot);
       if (err.name === 'AbortError') throw err;
-      console.log(`[Chore:farm] 处理农田 (${pos.x},${pos.y},${pos.z}) 跳过:`, err.message);
+      console.log('[Chore:farm] 跳过', pos, err.message);
     }
   }
-
-  if (harvested > 0) {
-    await collectNearbyDrops(bot, origin, signal, { radius: 6, maxDrops: 4 });
+  // Later plants can supply a seed missing from the first harvest.
+  for (const task of pending) {
+    await guardChore(bot, signal);
+    try {
+      if (await plant(task)) replanted++;
+    } catch (err) {
+      checkAborted(signal, bot);
+      if (err.name === 'AbortError') throw err;
+    }
   }
-
-  console.log(`[Chore:farm] 完成：收割 ${harvested} 株，补种 ${replanted} 株`);
-  return { ok: harvested > 0, harvested, replanted };
+  if (harvested) await storage.ready(harvested);
+  return { ok: harvested > 0, harvested, replanted, deposited: storage.deposited };
 }
 
 /** 检查目标位置附近 1 格内是否存在非自然方块（保护玩家房屋/箱子/装饰不被误拆） */
