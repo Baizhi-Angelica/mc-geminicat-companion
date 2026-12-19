@@ -3408,6 +3408,7 @@ async function checkIssue100Combat() {
   const ledgeRaid = Array.from({ length: 13 }, (_, i) => mob('zombie', 9, 1420 + i));
   const ledgeSentry = { ...netherBot, heldItem: sword };
   let ledgeTime = 0;
+  let drawsBeforeBlockedStep = null;
   try {
     Date.now = () => clock() + ledgeTime;
     await until(ledgeRaid, () => {
@@ -3416,11 +3417,16 @@ async function checkIssue100Combat() {
         ledgeRaid[0].position = origin.offset(5.5, -3, 0);
         for (const e of ledgeRaid.slice(1)) e.isValid = false;
         ledgeTime = 13000;
-      } else if (ledgeTime && used.length && ledgeTime < 27000) {
-        // 只推进到越过 26 秒的场景阈值。每 10ms 继续加 1s 会在真实拉弓期间耗尽 180s 战斗预算。
-        ledgeTime += 1000;
+      } else if (ledgeTime === 13000 && used.length) {
+        // 单次推进到第二次下台判定，之后保留真实的迈步和拉弓时长。
+        ledgeTime = 27000;
       }
-      return used.length >= 2 && ledgeTime > 26000;
+      if (ledgeTime && controls.has('forward') && !controls.has('sneak')) {
+        // 与下方可正常走下高台的用例相反，这里模拟被阻挡，坐标始终不变。
+        drawsBeforeBlockedStep ??= used.length;
+      }
+      return drawsBeforeBlockedStep !== null && used.length > drawsBeforeBlockedStep &&
+        used.length >= 2 && ledgeTime > 26000;
     }, offline, 3500, ledgeSentry);
   } finally { Date.now = clock; }
   assert.equal(ledgeSentry.entity.position.y, 67);

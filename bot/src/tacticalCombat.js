@@ -2728,7 +2728,13 @@ export async function runTacticalCombat(bot, { scan, chase, isHostile,
         bot.setControlState('sneak', true);
         bot.setControlState('forward', true);
       } else if (action === 'descend') {
-        if (bot.entity.onGround && await lowerPerch(bot, state, active)) {
+        const lowered = bot.entity.onGround ? await lowerPerch(bot, state, active) : undefined;
+        if (lowered === false && bot.entity.onGround && state.perch) {
+          // 已尝试迈步但仍在台上（碰撞或服务器纠偏）。重置无进展计时，让下一轮重新选射击目标。
+          // 正在回中、逐层拆柱或尚未落地时不能打断下降。
+          state.descending = false;
+          lastReductionAt = Date.now();
+        } else if (lowered) {
           const enemy = hidden ?? threats[0]?.entity;
           if (sword) await hold(bot, sword, active, true);
           bot.setControlState('sneak', false);
