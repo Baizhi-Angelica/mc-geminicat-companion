@@ -518,7 +518,8 @@ function startBotSession() {
   }
   let hasSpawned = false;
   let lastAutonomousPlannerWakeAt = 0;
-  let lastPlayerPlannerWakeAt = 0;
+  let messageSequence = 0;
+  let latestPlayerPlan = 0;
   const tracker = { proactiveTpaHistory };
   let lastProactiveTickAt = 0;
   let proactiveConsecutiveFailures = 0;
@@ -725,10 +726,10 @@ function startBotSession() {
     return '';
   }
 
-  function abortActivePlanners({ onlyAutonomous = false } = {}) {
+  function abortActivePlanners({ kind = null } = {}) {
     let abortedCount = 0;
     for (const [ctrl, meta] of [...activePlannerControllers.entries()]) {
-      if (onlyAutonomous && meta?.kind !== 'autonomous') {
+      if (kind && meta?.kind !== kind) {
         continue;
       }
       try {
@@ -741,13 +742,6 @@ function startBotSession() {
     }
     activePlanningCount = activePlannerControllers.size;
     return abortedCount;
-  }
-
-  function hasActivePlannerOfKind(kind) {
-    for (const meta of activePlannerControllers.values()) {
-      if (meta?.kind === kind) return true;
-    }
-    return false;
   }
 
   function isBotConnected() {
@@ -929,13 +923,14 @@ function startBotSession() {
     bot.pathfinder?.setGoal(null);
     activePlan = null;
     activeTaskLabel = null;
+    activeTaskSource = null;
     isBusy = false;
   }
 
-  function currentActivity({ includePlanning = true } = {}) {
+  function currentActivity({ includePlanning = true, includeCheckpoint = true } = {}) {
     const build = millenaireBuilder?.getStatus?.();
     const job = build?.activeJob;
-    if (job && !build.paused) return `盖「${job.name}」（${job.placed}/${job.total}）`;
+    if (includeCheckpoint && job && !build.paused) return `盖「${job.name}」（${job.placed}/${job.total}）`;
     if (build?.building) return '收拾工地';
     if (continuousWork?.targetStack) return describeWork(continuousWork);
     if (continuousWork?.mode === 'follow') return '跟着 ' + continuousWork.actor;
@@ -1407,14 +1402,8 @@ function startBotSession() {
         return await sethomeMacro(bot, { baseState });
 
       case 'home':
-        if (triggerEvent?.type === 'chat') {
-          bumpCancelEpoch();
-          abortActivePlanners();
-          if (millenaireBuilder?.getStatus?.()?.activeJob) {
-            buildPauseReason = 'manual_stop';
-          }
-        }
-        return await goHomeMacro(bot, { baseState });
+        // 计划中的 home 是普通步骤，不能取消本计划后续的 store/back。
+        return await goHomeMacro(bot, { baseState, signal });
 
       case 'back':
         return await goBackMacro(bot);
@@ -1759,6 +1748,11 @@ function startBotSession() {
     }
 
     const defaultSender = triggerEvent?.sender || getOnlineOwnerName() || OWNER_USERNAME || '';
+    // 稀有钓获只允许报喜和记忆，模型误返回的动作不能接管钓鱼任务。
+    if (triggerEvent?.type === 'rare_fishing_loot') {
+      if (decision.say && isOwnerOnline()) safeChat(decision.say);
+      return;
+    }
     const rawSteps = Array.isArray(decision.steps) && decision.steps.length
       ? decision.steps
       : [{ action: decision.action, args: decision.args || {} }];
@@ -1784,6 +1778,11 @@ function startBotSession() {
         s === helpStep || ['follow', 'craft', 'give', 'torch'].includes(s.action));
     } else if (following) {
       actionable = []; // 跟随途中不接远行或回家杂活。
+    }
+    // 收到实际工作指令后才抢占自主杂活，聊天和点餐不需要移动控制权。
+    if (triggerEvent?.sender && activeTaskSource === 'autonomous' &&
+        actionable.some(step => !['gift_food', 'mark_landmark'].includes(step.action))) {
+      cancelActiveTask();
     }
     const activity = triggerEvent?.sender && actionable.length && currentActivity();
     if (activity) {
@@ -1812,6 +1811,9 @@ function startBotSession() {
 
     if (!visiting && actionable.length === 1 && ['stop', 'follow', 'tpa', 'flee', 'sethome', 'home', 'back'].includes(actionable[0].action)) {
       if (!isSessionActive() || cancelEpoch !== expectedEpoch) return;
+      if (actionable[0].action === 'home' && triggerEvent?.type === 'chat') {
+        return executeLocalIntent('go_home', defaultSender);
+      }
       cancelActiveTask();
       const res = await executeSingleStep(actionable[0], defaultSender, triggerEvent, null);
       if (actionable[0].action === 'follow' && res?.ok && isSessionActive() && cancelEpoch === expectedEpoch) {
@@ -1960,29 +1962,9 @@ function startBotSession() {
       lastAutonomousPlannerWakeAt = now;
     } else if (plannerKind === 'player') {
       // 玩家显式请求绝不受自主唤醒冷却阻塞，并立即中止正在进行的自主规划
-      abortActivePlanners({ onlyAutonomous: true });
-      if (hasActivePlannerOfKind('player')) {
-        // 中止更早轮次的玩家规划，确保最新玩家指令优先
-        let abortedOlderPlayer = false;
-        for (const [ctrl, meta] of [...activePlannerControllers.entries()]) {
-          if (meta?.kind === 'player' && meta.epoch !== myEpoch) {
-            try {
-              ctrl.abort();
-            } catch {
-              // ignore
-            }
-            activePlannerControllers.delete(ctrl);
-            abortedOlderPlayer = true;
-          }
-        }
-        activePlanningCount = activePlannerControllers.size;
-        if (!abortedOlderPlayer && hasActivePlannerOfKind('player')) {
-          const busyMsg = '我还在思考刚才那个请求呢，稍等一下下喵~';
-          safeChat(busyMsg);
-          return { ok: false, reason: 'planner_busy', feedback: busyMsg };
-        }
-      }
-      lastPlayerPlannerWakeAt = now;
+      abortActivePlanners({ kind: 'autonomous' });
+      // 仅替换未完成的回复。聊天不应使执行中的计划、避险断点或语音失效。
+      abortActivePlanners({ kind: 'player' });
     }
 
     const plannerController = new AbortController();
@@ -2076,6 +2058,14 @@ function startBotSession() {
       return { ok: true, decision, epoch: myEpoch };
     }
     return { ok: false, reason: 'empty_decision' };
+  }
+
+  function checkManualResume() {
+    const status = millenaireBuilder.getStatus();
+    if (!status.activeJob) return { ok: false, reason: 'no_paused_job', message: '目前没有已暂停的建造任务呀~' };
+    const activity = currentActivity();
+    if (activity) return { ok: false, reason: 'busy', message: '我正在' + activity + '，先叫我停下再继续施工喵~' };
+    return millenaireBuilder.checkResumeSite();
   }
 
   async function executeLocalIntent(intent, username, meta = {}) {
@@ -2283,6 +2273,11 @@ function startBotSession() {
       }
     } else if (intent === 'resume_build') {
       if (!millenaireBuilder) return;
+      const check = checkManualResume();
+      if (!check.ok) {
+        safeChat(check.message);
+        return check;
+      }
       buildPauseReason = null;
       safeChat('收到，继续刚才的断点施工喵！');
       const res = await runExclusiveTask('resume_build', (signal) =>
@@ -2432,9 +2427,13 @@ function startBotSession() {
       if (isOwnerOnline()) {
         safeChat(`天亮啦喵！继续回去施工「${pausedJob.name}」~`);
       }
+      const wakeEpoch = cancelEpoch;
       scheduleSessionTimeout(() => {
+        const job = millenaireBuilder?.getStatus?.()?.activeJob;
         if (
           !isSessionActive() ||
+          !job || job.jobId !== pausedJob.jobId || job.pausedReason !== 'night' ||
+          cancelEpoch !== wakeEpoch || currentActivity() || bot.isSleeping || bot.health <= 0 ||
           pausedAtHome ||
           isSleepableNight(bot) ||
           !isOverworld(bot) ||
@@ -2991,6 +2990,8 @@ function startBotSession() {
       if (action === 'pause_resume_build' || action === 'toggle_pause') {
         const st = millenaireBuilder.getStatus();
         if (st.paused && st.activeJob) {
+          const check = checkManualResume();
+          if (!check.ok) return check;
           buildPauseReason = null;
           runExclusiveTask('wand_resume', (signal) => millenaireBuilder.resumeBuild({ signal })).catch((err) => {
             console.warn('[Wand] resumeBuild 异步任务异常:', err?.message || err);
@@ -3434,7 +3435,7 @@ function startBotSession() {
       }
       const resumable = millenaireBuilder.getResumableJob?.();
       if (
-        resumable &&
+        resumable && !currentActivity({ includeCheckpoint: false }) && !bot.isSleeping && bot.health > 0 &&
         buildPauseReason !== 'manual_stop' &&
         resumable.pausedReason !== 'manual_stop' &&
         resumable.pausedReason !== 'manual' &&
@@ -3801,6 +3802,7 @@ function startBotSession() {
     bumpCancelEpoch();
     abortActivePlanners();
     const myDeathEpoch = ++deathEpoch;
+    const recoveryEpoch = cancelEpoch;
     if (deathRecoveryTimerId) {
       clearTimeout(deathRecoveryTimerId);
       sessionTimeouts.delete(deathRecoveryTimerId);
@@ -3830,6 +3832,8 @@ function startBotSession() {
         }
         deathRecoveryTimerId = null;
         try {
+          // 必须在 try 内退出，确保 finally 唤醒等待回捡结束的续建检查。
+          if (cancelEpoch !== recoveryEpoch || !isSessionActive() || currentActivity() || bot.health <= 0) return;
           if (isDay && !lastDeathCauseWasLava && featureFlags.autoBackOnDayDeath) {
             if (isOwnerOnline()) {
               safeChat(`呜呜刚才在 ${posText} 大意倒下了，趁白天我先自己 /back 回去捡装备喵~`);
@@ -3926,7 +3930,11 @@ function startBotSession() {
 
     lastTpAcceptAt = Date.now();
     console.log(`[TPA] 检测到玩家传送请求，自动执行 /tpaccept: ${text}`);
-    cancelActiveTask();
+    // 对方传来无需抢占本地任务。只有明确要求 Bot 移动时才停止旧路径。
+    if (/that you teleport to them|请求你传送到/i.test(text)) {
+      exitGuardMode('teleport_away');
+      cancelActiveTask();
+    }
     bot.chat('/tpaccept');
   });
 
@@ -3976,7 +3984,7 @@ function startBotSession() {
         return { ok: true, accepted: false, duplicate: true, reason: 'duplicate_command', intent: cleanIntent };
       }
       if (PREEMPTING_INTENTS.has(cleanIntent)) {
-        abortActivePlanners({ onlyAutonomous: true });
+        abortActivePlanners({ kind: 'autonomous' });
       }
       const execRes = await executeLocalIntent(cleanIntent, actor, { ...meta, source });
       return {
@@ -4012,7 +4020,7 @@ function startBotSession() {
         `[FastCmd:${source}] 0ms 命中快捷指令: ${cleanMsg} -> ${fastMatched.intent}${dist !== null ? ` (dist=${dist.toFixed(1)})` : ''}`
       );
       if (PREEMPTING_INTENTS.has(fastMatched.intent)) {
-        abortActivePlanners({ onlyAutonomous: true });
+        abortActivePlanners({ kind: 'autonomous' });
       }
       const execRes = await executeLocalIntent(fastMatched.intent, actor, {
         ...fastMatched.meta,
@@ -4049,6 +4057,7 @@ function startBotSession() {
     }
 
     const startEpoch = cancelEpoch;
+    const messageId = ++messageSequence;
 
     // 1. 毫秒级唤醒门控（Boolean；来自桌面面板的直聊消息必唤醒）
     if (source !== 'panel') {
@@ -4081,7 +4090,7 @@ function startBotSession() {
     if (route && route.intent && route.intent !== 'escalate_to_planner' && route.confidence >= 0.65) {
       console.log(`[Gatekeeper:${source}] 本地直通意图: ${route.intent} (${(route.confidence * 100).toFixed(1)}%, ${route.latency_ms}ms)`);
       if (PREEMPTING_INTENTS.has(route.intent)) {
-        abortActivePlanners({ onlyAutonomous: true });
+        abortActivePlanners({ kind: 'autonomous' });
       }
       const execRes = await executeLocalIntent(route.intent, actor, { message: cleanMsg, source });
       return {
@@ -4097,12 +4106,10 @@ function startBotSession() {
       };
     }
 
-    // 3. 复杂规划/多步合成/1.21科普与送道具/深度聊天 -> 唤醒慢规划层（玩家指令推进新 epoch 并抢占自主规划）
-    const planEpoch = bumpCancelEpoch();
-    abortActivePlanners({ onlyAutonomous: true });
-    if (activeTaskSource === 'autonomous') {
-      cancelActiveTask();
-    }
+    // 门控响应可能乱序。只比较已经进入慢规划的请求，忽略的闲聊不抢占。
+    if (messageId < latestPlayerPlan) return { ok: false, stale: true, reason: 'superseded' };
+    latestPlayerPlan = messageId;
+    const planEpoch = cancelEpoch;
     const planRes = await wakeSlowPlanner(
       { type: 'chat', sender: actor, message: cleanMsg, source },
       { expectedEpoch: planEpoch }
@@ -4186,7 +4193,7 @@ function startBotSession() {
         }
         const resumable = millenaireBuilder.getResumableJob?.();
         if (
-          resumable &&
+          resumable && !currentActivity({ includeCheckpoint: false }) && !bot.isSleeping && bot.health > 0 &&
           buildPauseReason !== 'manual_stop' &&
           resumable.pausedReason !== 'manual_stop' &&
           resumable.pausedReason !== 'manual' &&

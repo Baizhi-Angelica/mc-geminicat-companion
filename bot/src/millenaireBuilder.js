@@ -2959,12 +2959,8 @@ export function createMillenaireBuilder({
     return { ok: true, status: getStatus() };
   }
 
-  async function resumeBuild({ signal } = {}) {
-    await initialCustomReady;
-    await waitForActiveJobIdle();
-    if (signal?.aborted || !bot?.entity || bot?._client?.ended) {
-      return { ok: false, reason: 'aborted' };
-    }
+  // 抢占其他动作前只读检查，等待施工锁后再次检查，避免使用过期断点。
+  function checkResumeSite() {
     const job = store.activeJob;
     if (!job) {
       return { ok: false, reason: 'no_paused_job' };
@@ -2987,6 +2983,19 @@ export function createMillenaireBuilder({
     if (!bp) {
       return { ok: false, reason: 'blueprint_not_found', blueprintId: job.id };
     }
+    return { ok: true };
+  }
+
+  async function resumeBuild({ signal } = {}) {
+    await initialCustomReady;
+    await waitForActiveJobIdle();
+    if (signal?.aborted || !bot?.entity || bot?._client?.ended) {
+      return { ok: false, reason: 'aborted' };
+    }
+    const check = checkResumeSite();
+    if (!check.ok) return check;
+    const job = store.activeJob;
+    const bp = catalogMap.get(job.id);
     paused = false;
     return await executeConstructionJob({
       bp,
@@ -3482,6 +3491,7 @@ export function createMillenaireBuilder({
     registerPreview,
     removeBuilding,
     pauseBuild,
+    checkResumeSite,
     resumeBuild,
     cancelBuild,
     cleanupBuildMaterials,
