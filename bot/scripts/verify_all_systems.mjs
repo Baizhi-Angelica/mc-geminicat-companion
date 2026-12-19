@@ -2220,6 +2220,20 @@ async function checkIssue100Combat() {
   assert.equal(scan([calmEnderman]).length, 0, 'carrying a block is not aggression');
   calmEnderman.metadata[17] = true;
   assert.equal(scan([calmEnderman]).length, 1);
+  for (const immune of [calmEnderman, mob('breeze', 8, 291)]) {
+    assert.equal(plan([immune]).action, 'melee');
+    assert.equal(plan([immune, mob('witch', 12, 292)], { elevated: true }).target.entity.name, 'witch');
+  }
+  assert.equal(plan([mob('breeze', 2), mob('witch', 12, 292)]).action, 'melee');
+  assert.equal(plan(Array.from({ length: 6 }, (_, i) => mob('phantom', 8 + i, 310 + i, 6))).action, 'bow');
+  for (const name of ['wind_charge', 'breeze_wind_charge']) {
+    const charge = mob(name, 5, 293, 1);
+    scan([charge]);
+    charge.velocity.x = -1;
+    assert.equal(combatHazard(bot).action, 'parry');
+    charge.velocity.x = 1;
+    assert.equal(combatHazard(bot), undefined);
+  }
   used.length = 0;
   const regularEnemy = mob('zombie', 11, 300);
   items = [...kit, bottle()];
@@ -2326,6 +2340,33 @@ async function checkIssue100Combat() {
   assert.ok(altarBot.aim.y < altarDragon.position.y + 1);
   assert.deepEqual(attacks, [[1401, 'iron_sword'], [1401, 'iron_sword']]);
 
+  // A one-block kite jump can transition directly to sprinting from a creeper.
+  resetArena();
+  for (let x = -3; x <= 3; x++) for (let z = -3; z <= 3; z++) {
+    if (x || z) put(x, 0, z, 'stone');
+  }
+  const kited = mob('warden', 9, 1500);
+  let jumped = false;
+  await until([kited], () => {
+    if (!jumped && controls.has('jump')) {
+      jumped = true;
+      terrain.clear();
+      delete bot.entities[kited.id];
+      bot.entities[1501] = mob('creeper', 4, 1501);
+    }
+    return jumped && controls.has('sprint') && !controls.has('jump');
+  }, offline, 2000, { ...bot, heldItem: sword });
+
+  // Relative movement packets can leave the velocity field stale.
+  for (const name of ['phantom', 'vex']) {
+    resetArena();
+    const flyer = mob(name, name === 'phantom' ? 40 : 12, 1502, 6);
+    const archer = { ...bot };
+    await until([flyer], () => {
+      if (used.length && flyer.position.y === 70) flyer.position = flyer.position.offset(0, 1, 0);
+      return used.length && archer.aim.y > bowAim(archer, { entity: flyer }).y + 0.2;
+    }, offline, 1500, archer);
+  }
   resetArena();
   const rod = { name: 'fishing_rod', slot: 11 };
   const guardSlots = [];
@@ -2480,6 +2521,16 @@ async function checkIssue100Combat() {
   assert.equal(continuousDraw, true);
   assert.deepEqual(placed.at(-1), cell(1, 3));
   assert.equal(placed.length, 5);
+
+  for (const ceiling of [true, false]) {
+    resetArena();
+    if (ceiling) put(0, 3, 0, 'blackstone');
+    const swarm = [2, 5, 5.5, 6].map((d, i) => ({ ...mob('zombified_piglin', d, 1510 + i), isAngry: true }));
+    const guard = { ...bot, game: { dimension: 'the_nether' }, heldItem: sword };
+    await until(swarm, () => ceiling ? attacks.length > 1 || placed.length : placed.length === 3, offline, 2000, guard);
+    assert.deepEqual(attacks[0], [1510, 'iron_sword']);
+    assert.equal(placed.length, ceiling ? 0 : 3);
+  }
 
   // Misses cannot reset the kill clock. A single remote ghast must not
   // pin a healthy archer above the mob pile when a safe drop is available.
@@ -2685,7 +2736,15 @@ async function checkIssue100Combat() {
     return released && !controls.has('jump') && Math.abs(bot.aim.z - origin.z) > 2.3;
   }, offline, 4500);
   assert.ok(pulsed && released);
-  for (const rise of [2, 3, 4]) {
+  // The first manual steering pulse turns 33 degrees toward (1,1).
+  // A floating roof above a pit is not a three-high wall.
+  resetArena();
+  items = [sword];
+  for (let y = -1; y >= -5; y--) put(1, y, 1, 'air');
+  put(1, 2, 1, 'stone');
+  await until([cornerMob], () => controls.has('forward'), offline);
+  assert.ok(bot.aim.x < 1.5, 'steer around the pit under the roof');
+  for (const rise of [2, 3, 4, 5]) {
     resetArena();
     items = items.filter(i => i.name !== 'bow');
     for (let dy = 0; dy < rise; dy++) put(1, dy, 0, 'end_stone');
@@ -2695,6 +2754,20 @@ async function checkIssue100Combat() {
     assert.deepEqual(placed, Array.from({ length: rise - 1 }, (_, dy) => cell(0, dy)));
     assert.equal(dugAt.length, 0);
   }
+  // The last block is acknowledged before onGround. Keep the diagonal crest through landing.
+  resetArena();
+  items = items.filter(i => i.name !== 'bow');
+  for (let y = 0; y < 3; y++) put(1, y, 1, 'stone');
+  const diagonal = { ...bot, async placeBlock(base, face) {
+    await bot.placeBlock.call(this, base, face);
+    if (placed.length === 2) {
+      this.entity.onGround = false;
+      setTimeout(() => { this.entity.onGround = true; }, 570);
+    }
+  } };
+  await until([mob('zombie', 8, 1520, 3)], () => placed.length === 2 && controls.has('forward') &&
+    controls.has('jump') && diagonal.aim.x === 1.5 && diagonal.aim.z === 1.5, offline, 3000, diagonal);
+  assert.equal(dugAt.length, 0);
   resetArena();
   bot.game.dimension = 'minecraft:the_end';
   bot.entity.position = origin.offset(47, 0, 0);
@@ -3169,10 +3242,19 @@ async function checkIssue100Combat() {
   let trunkTime = 0;
   try {
     Date.now = () => clock() + trunkTime;
+    put(0, -1, 5, 'lava');
+    const replacement = mob('skeleton', -10, 1142);
+    let turned = false;
     await until([straggler], () => {
       if (goals.some(g => g?.entity === straggler) && trunkTime < 2300) trunkTime += 100;
-      return trunkTime >= 2200 && ['forward','jump','sprint'].every(k => controls.has(k)) &&
-        Math.abs(forestBot.aim.z - origin.z) >= 4 && Math.abs(forestBot.aim.x - origin.x) < 0.1;
+      if (!turned && trunkTime >= 2200 && ['forward','jump','sprint'].every(k => controls.has(k)) &&
+          Math.abs(forestBot.aim.x - origin.x) < 0.1) {
+        assert.equal(forestBot.aim.z - origin.z, 3, 'stop before the lava margin');
+        turned = true;
+        delete forestBot.entities[straggler.id];
+        forestBot.entities[replacement.id] = replacement;
+      }
+      return turned && goals.some(g => g?.entity === replacement);
     }, offline, 3000, forestBot);
   } finally { Date.now = clock; }
   assert.equal(attacks.length, 0);
@@ -3634,7 +3716,7 @@ async function checkIssue100Combat() {
     pursuit56: true, singleSessionQuota: true, breathStep: true, blastShield: true,
     earlyRaidPillar: true, cliffStrafe: true, lowStep: stepped, postBossPursuit: retrieved, dragonRush: rushed, breathPreemption: escaped, supplyRespawn: true,
     forestPursuit: true, crystalSwitchMs: shift,
-    escapingWithApple, crystalOrbit: true, cliffSteps: [2, 3, 4],
+    escapingWithApple, crystalOrbit: true, cliffSteps: [2, 3, 4, 5],
     occupiedSweep: true, rejectedStackCooldown: true, innerCrystalApproach: true,
     dualSlits: true, protectedExit: true, slopePillar: true, sustainedDraw: true,
     cageAbortDescent: true, safeEndDrop: true, forestSweep: forest.length,
@@ -6237,13 +6319,117 @@ public class RconFramingTestStream : Stream {
     if ((Get-CompanionRecords).gatekeeper -ne $PID) { throw 'other process cleared' }
     Clear-CompanionProcessRecord 'gatekeeper' $PID 18767
     if (Test-Path -LiteralPath (Join-Path $env:DATA_DIR 'running_pids.json')) { throw 'stale records' }
+
+    # Regression test for update.ps1: short SHA display, no duplicate version line, and diff-only .env.example check
+    function Invoke-TestGit {
+        $ErrorActionPreference = 'Continue'
+        $out = & git.exe @args 2>&1
+        if ($LASTEXITCODE -ne 0) { throw "git $($args -join ' ') failed: $($out -join ' ')" }
+        return $out
+    }
+    $env:PAPER_DIR = $null
+    $env:PAPER_SERVER_DIR = $null
+    $env:DATA_DIR = $null
+    $env:COMPANION_ENV_FILE = $null
+    $updateSuite = Join-Path $PWD 'update-regression'
+    # A local bundle exercises real fetch/pull without spawning Git Bash for file transport.
+    $remoteBundle = Join-Path $updateSuite 'main.bundle'
+    $seedRepo = Join-Path $updateSuite 'seed'
+    $localRepo = Join-Path $updateSuite '本地 repo'
+    New-Item -ItemType Directory -Path $seedRepo | Out-Null
+    $null = Invoke-TestGit -C $seedRepo init -b main
+    foreach ($ps in @('start_all.ps1', 'stop_everything.ps1', 'update.ps1')) {
+        Copy-Item -LiteralPath (Join-Path $PWD $ps) -Destination (Join-Path $seedRepo $ps)
+    }
+    New-Item -ItemType Directory -Path (Join-Path $seedRepo 'assets\cpm') | Out-Null
+    [IO.File]::WriteAllText((Join-Path $seedRepo 'assets\cpm\gemini_cat_model.b64'), 'cat-v1')
+    [IO.File]::WriteAllText((Join-Path $seedRepo 'assets\cpm\gemini_cat_starry_dress.b64'), 'starry-v1')
+    $nl = [Environment]::NewLine
+    [IO.File]::WriteAllText((Join-Path $seedRepo '.env.example'), 'OLD_OPT=true', [Text.Encoding]::UTF8)
+    [IO.File]::WriteAllText((Join-Path $seedRepo 'README.md'), "v1$nl")
+    $null = Invoke-TestGit -C $seedRepo add -A
+    $null = Invoke-TestGit -C $seedRepo -c user.name=Test -c user.email=test@example.com commit -m 'c1'
+    $null = Invoke-TestGit -C $seedRepo bundle create $remoteBundle main
+    $c1 = (Invoke-TestGit -C $seedRepo rev-parse HEAD | Select-Object -Last 1).ToString().Trim()
+
+    $null = Invoke-TestGit clone -q -b main $remoteBundle $localRepo
+    $mockPaper = Join-Path $localRepo 'paper_server_1.21.11'
+    New-Item -ItemType Directory -Path (Join-Path $mockPaper 'plugins') | Out-Null
+    [IO.File]::WriteAllText((Join-Path $mockPaper 'server.properties'), "server-port=25565$nl")
+    [IO.File]::WriteAllText((Join-Path $mockPaper 'plugins\GeminiVillageWand.jar'), 'jar')
+    [IO.File]::WriteAllText((Join-Path $localRepo '.env'), "MC_PORT=25565$nl")
+
+    $outDry = (& powershell.exe -NoProfile -ExecutionPolicy Bypass -File (Join-Path $localRepo 'update.ps1') -SkipStop -DryRun | Out-String)
+    if ($LASTEXITCODE -ne 0) { throw "update.ps1 -DryRun failed: $outDry" }
+    if ($outDry -notmatch [regex]::Escape("当前版本 $($c1.Substring(0,7))") -or $outDry -match [regex]::Escape($c1)) {
+        throw "unexpected -DryRun version output: $outDry"
+    }
+    if ($outDry -match 'OLD_OPT|缺少') { throw "unexpected stale env warning in -DryRun: $outDry" }
+
+    # c2 touches README only (no .env.example change): should NOT warn about pre-existing OLD_OPT
+    [IO.File]::WriteAllText((Join-Path $seedRepo 'README.md'), "v2$nl")
+    $null = Invoke-TestGit -C $seedRepo add README.md
+    $null = Invoke-TestGit -C $seedRepo -c user.name=Test -c user.email=test@example.com commit -m 'c2'
+    $null = Invoke-TestGit -C $seedRepo bundle create $remoteBundle main
+    $c2 = (Invoke-TestGit -C $seedRepo rev-parse HEAD | Select-Object -Last 1).ToString().Trim()
+
+    $out1 = (& powershell.exe -NoProfile -ExecutionPolicy Bypass -File (Join-Path $localRepo 'update.ps1') -SkipStop | Out-String)
+    if ($LASTEXITCODE -ne 0) { throw "update.ps1 c1->c2 failed: $out1" }
+    $expectedRange1 = "$($c1.Substring(0,7)) -> $($c2.Substring(0,7))"
+    if ($out1 -notmatch [regex]::Escape("版本 $expectedRange1")) { throw "missing short version range in: $out1" }
+    if ($out1 -match [regex]::Escape($c1) -or $out1 -match [regex]::Escape($c2)) { throw "unexpected 40-char SHA in: $out1" }
+    if (([regex]::Matches($out1, [regex]::Escape($expectedRange1))).Count -ne 1) { throw "duplicate version range in: $out1" }
+    if ($out1 -match 'OLD_OPT|缺少') { throw "unexpected stale env warning in: $out1" }
+
+    # c3 adds NEW_OPT to .env.example: should report only NEW_OPT (not OLD_OPT)
+    [IO.File]::WriteAllText((Join-Path $seedRepo '.env.example'), "MC_PORT=25565$nl" + "OLD_OPT=true$nl" + "  # OFF=1$nl" + "export NEW_OPT=123$nl" + "NEW_OPT=456")
+    $null = Invoke-TestGit -C $seedRepo add .env.example
+    $null = Invoke-TestGit -C $seedRepo -c user.name=Test -c user.email=test@example.com commit -m 'c3'
+    $null = Invoke-TestGit -C $seedRepo bundle create $remoteBundle main
+
+    $out2 = (& powershell.exe -NoProfile -ExecutionPolicy Bypass -File (Join-Path $localRepo 'update.ps1') -SkipStop | Out-String)
+    if ($LASTEXITCODE -ne 0) { throw "update.ps1 c2->c3 failed: $out2" }
+    if ($out2 -notmatch '：NEW_OPT\s' -or $out2 -match 'OLD_OPT|MC_PORT|\bOFF\b') { throw "expected only NEW_OPT in: $out2" }
+
+    # No-op run when already up to date
+    $out3 = (& powershell.exe -NoProfile -ExecutionPolicy Bypass -File (Join-Path $localRepo 'update.ps1') -SkipStop | Out-String)
+    if ($LASTEXITCODE -ne 0) { throw "update.ps1 noop failed: $out3" }
+    if ($out3 -notmatch '已是最新' -or $out3 -match 'NEW_OPT|OLD_OPT') { throw "unexpected noop output: $out3" }
+
+    # Retry after a completed pull. Local template edits must not count as upstream additions.
+    $pending = Join-Path $localRepo '.git\companion-update-pending'
+    [IO.File]::WriteAllText($pending, $c2)
+    [IO.File]::AppendAllText((Join-Path $localRepo '.env.example'), "$nl" + 'LOCAL_ONLY=1')
+    $env:COMPANION_ENV_FILE = 'custom.env'
+    [IO.File]::WriteAllText((Join-Path $localRepo 'custom.env'), 'NEW_OPT=', [Text.Encoding]::UTF8)
+    $retry = (& powershell.exe -NoProfile -ExecutionPolicy Bypass -File (Join-Path $localRepo 'update.ps1') -SkipStop | Out-String)
+    if ($LASTEXITCODE -ne 0 -or $retry -notmatch '：MC_PORT\s' -or $retry -match 'LOCAL_ONLY|NEW_OPT|OLD_OPT') { throw "retry comparison: $retry" }
+
+    # Exercise empty blobs and a failed show without changing the actual repository.
+    [IO.File]::WriteAllText((Join-Path $seedRepo '.env.example'), '')
+    $null = Invoke-TestGit -C $seedRepo -c user.name=Test -c user.email=test@example.com commit -am 'empty template'
+    Push-Location -LiteralPath $seedRepo
+    try {
+        $src = [IO.File]::ReadAllText((Join-Path $seedRepo 'update.ps1'))
+        . ([scriptblock]::Create($src.Substring($src.IndexOf('function Invoke-UpdateGit'), $src.IndexOf('function Test-ServicesRunning') - $src.IndexOf('function Invoke-UpdateGit'))))
+        if (@(Get-AddedExampleSettings HEAD $c2) -cne 'OLD_OPT' -or @(Get-AddedExampleSettings $c2 HEAD).Count) { throw 'empty template' }
+    } finally { Pop-Location }
+    [IO.File]::WriteAllText($pending, $c2)
+    $failedShow = & {
+        function git.exe {
+            if ($args -contains 'show') { throw 'simulated show failure' }
+            & (Get-Command git.exe -CommandType Application).Source @args
+        }
+        & (Join-Path $localRepo 'update.ps1') -SkipStop 3>&1 6>&1
+    } | Out-String
+    if ($failedShow -notmatch '更新完成' -or $failedShow -match 'NEW_OPT|OLD_OPT|MC_PORT' -or (Test-Path -LiteralPath $pending)) { throw "failed show: $failedShow" }
   `;
   const result = runCheck('powershell.exe', ['-NoProfile', '-ExecutionPolicy', 'Bypass', '-Command', script], {
     cwd: root,
     env: { ...process.env, PAPER_DIR: '', PAPER_SERVER_DIR: '', BOT_CONTROL_PORT: '18768', GATEKEEPER_PORT: '18767' },
   });
   assert.equal(result.status, 0, result.stderr || result.error?.message);
-  return { aud06: { saveSeconds: [5,30,120], disconnect: true, pendingExit: true }, syntax: 5, layouts: 2, rejectsReusedPid: true, checksPortAndEntry: true, pidCleanup: true };
+  return { aud06: { saveSeconds: [5,30,120], disconnect: true, pendingExit: true }, syntax: 5, layouts: 2, rejectsReusedPid: true, checksPortAndEntry: true, pidCleanup: true, updateScriptEnvCheck: true };
 }
 
 
