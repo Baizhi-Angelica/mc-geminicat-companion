@@ -4527,6 +4527,147 @@ async function checkPluggableTtsProvider() {
   }
 }
 
+async function checkIssue109() {
+  const { SandwichContextManager } = await import('../src/contextManager.js');
+  const { buildWorldSnapshot, updateProactiveState } = await import('../src/snapshot.js');
+  const { ALLOWED_ACTIONS, requestSlowPlan, getPlannerTelemetry } = await import('../src/plannerBridge.js');
+  const ctx = new SandwichContextManager(path.join(tempRoot, 'planner.json'), {
+    structuredMemory: {
+      getLandmarks: () => [{ name: '北岸', x: 4, y: 64, z: 8 }],
+      getEpisodes: () => [{ summary: '刚收了麦子' }],
+    },
+    millenaireBuilder: { getStatus: () => ({ buildings: [{ name: '小屋' }] }) },
+  });
+  ctx.memories = [{ fact: '爱吃苹果' }];
+  ctx.pushChat('Alice', '看看这里');
+  ctx.pushOutcome('采集完成');
+  ctx.recentOutcomes[0].ts = new Date(Date.now() - 35000).toISOString();
+  ctx.updateSnapshot({ time: 'night', pos: [37, 65, 79], ownerActivity: { activity: 'building' } });
+  const one = ctx.buildPlannerPayload({ type: 'chat', ts: 1111 });
+  const event = { type: 'proactive_idle_tick', ts: 2222 };
+  ctx.updateSnapshot({ time: 'day', pos: [17, 24, 43], ownerActivity: { activity: 'fishing' }, proactiveState: {} });
+  const two = ctx.buildPlannerPayload(event);
+  assert.deepEqual(Buffer.from(one.systemPrompt), Buffer.from(two.systemPrompt));
+  assert.notEqual(one.userPrompt, two.userPrompt);
+  assert.equal(ctx.buildPlannerPrompt(event), two.systemPrompt + '\n\n' + two.userPrompt);
+  assert.equal(ctx.buildPlannerPrompt(event), two.fullPrompt);
+  assert.doesNotMatch(one.systemPrompt, /1111|北岸|爱吃苹果|37,65,79|刚收了麦子/);
+  assert.equal(ALLOWED_ACTIONS.size, 33);
+  for (const action of ALLOWED_ACTIONS) assert.ok(two.systemPrompt.includes(action + ' {'), action);
+  assert.doesNotMatch(two.userPrompt, /\(\d+[sm]前\)/);
+  let at = -1;
+  for (const title of ['长期记忆','地标','村庄状态','情绪','近期经历','近期计划结果','环境与触发指引','近期对话','世界快照','唤醒事件']) {
+    const next = two.userPrompt.indexOf('# ' + title);
+    assert.ok(next > at, title);
+    at = next;
+  }
+
+  const originalFetch = globalThis.fetch;
+  const env = { PLANNER_BACKEND: 'deepseek', DEEPSEEK_API_KEY: 'fixture', GEMINI_API_KEY: 'fixture' };
+  const saved = Object.fromEntries(Object.keys(env).map(key => [key, process.env[key]]));
+  try {
+    Object.assign(process.env, env);
+    for (const [backend, usage, expected] of [
+      ['deepseek', { usage: { prompt_tokens_details: { cached_tokens: 123 } } }, 123],
+      ['deepseek', { usage: { prompt_cache_hit_tokens: 45 } }, 45],
+      ['gemini', { usageMetadata: { cachedContentTokenCount: 67 } }, 67],
+      ['deepseek', { usage: { prompt_cache_hit_tokens: 0 } }, 0],
+      ['deepseek', {}, null],
+    ]) {
+      process.env.PLANNER_BACKEND = backend;
+      let body;
+      const output = '{"action":"idle"}';
+      globalThis.fetch = async (_, opts) => {
+        body = JSON.parse(opts.body);
+        return Response.json(backend === 'gemini'
+          ? { ...usage, candidates: [{ content: { parts: [{ text: output }] } }] }
+          : { ...usage, choices: [{ message: { content: output } }] });
+      };
+      const legacy = expected === null;
+      const result = await requestSlowPlan(legacy ? 'legacy' : two, event);
+      assert.equal(result.backend, 'backup:' + backend);
+      assert.equal(getPlannerTelemetry().cachedTokens, expected);
+      if (backend === 'gemini') {
+        assert.deepEqual(body.systemInstruction, { parts: [{ text: two.systemPrompt }] });
+        assert.deepEqual(body.contents, [{ role: 'user', parts: [{ text: two.userPrompt }] }]);
+      } else {
+        assert.equal(body.messages[0].role, 'system');
+        if (!legacy) assert.equal(body.messages[0].content, two.systemPrompt);
+        assert.deepEqual(body.messages[1], { role: 'user', content: legacy ? 'legacy' : two.userPrompt });
+      }
+    }
+  } finally {
+    globalThis.fetch = originalFetch;
+    for (const [key, value] of Object.entries(saved)) {
+      if (value === undefined) delete process.env[key];
+      else process.env[key] = value;
+    }
+  }
+
+  const owner = { username: 'Alice', position: new Vec3(64, 64, 0) };
+  let block = 'oak_log';
+  const bot = {
+    entity: { position: new Vec3(0, 64, 0) }, players: { Alice: { entity: owner } },
+    world: { raycast: () => ({ name: block, position: owner.position.offset(0, 1, -2) }) },
+    entities: { 1: { name: 'zombie', position: owner.position.offset(3, 0, 0) } },
+  };
+  const snap = serverActivity => buildWorldSnapshot(bot, { ownerUsername: 'Alice', serverActivity });
+  for (const [held, target, activity] of [
+    ['diamond_axe', 'oak_log', 'chopping_wood'], ['iron_pickaxe', 'deepslate_iron_ore', 'mining_ore'],
+    ['iron_pickaxe', 'stone', 'digging_stone'], ['fishing_rod', 'air', 'fishing'],
+    ['bow', 'air', 'fighting'], ['iron_sword', 'air', 'fighting'],
+  ]) {
+    block = target;
+    owner.heldItem = held === 'bow' ? null : { name: held };
+    owner.equipment = [{ name: held }];
+    const local = snap().ownerActivity;
+    assert.equal(local.held, held);
+    assert.equal(local.activity, activity);
+  }
+  owner.heldItem = { name: 'air' };
+  owner.position.x = 60;
+  assert.equal(snap().ownerActivity.activity, 'exploring');
+  owner.position.x = 65;
+  assert.equal(snap().ownerActivity, null);
+  owner.position.x = 1;
+  const remote = { online: true, name: 'Alice', activity: 'building', dimension: 'the_nether', pos: [1,64,0] };
+  assert.equal(snap(remote).ownerDist, null);
+  assert.deepEqual(snap(remote).ownerActivity, remote);
+  const tracker = { proactiveTpaHistory: [] };
+  const state = (now, opts) => updateProactiveState(tracker, {
+    ownerName: 'Alice', ownerOnline: true, ownerDist: null, proactiveEnabled: true, ...opts,
+  }, now);
+  assert.equal(state(0).ownerAwayMinutes, 0);
+  assert.equal(state(299999).proactiveTpaQuota.allowed, false);
+  assert.equal(state(306000).ownerAwayMinutes, 5.1);
+  assert.equal(state(306000, { proactiveEnabled: false }).proactiveTpaQuota.allowed, false);
+  assert.equal(state(306000, { ownerActivity: { safeGround: false } }).proactiveTpaQuota.allowed, false);
+  assert.equal(state(306000).proactiveTpaQuota.allowed, true);
+  tracker.proactiveTpaHistory.push(306000);
+  assert.deepEqual(state(306000 + 3599999).proactiveTpaQuota, {
+    allowed: false, usedLastHour: 1, maxPerHour: 1, cooldownRemainingMin: 0.1, blockedReason: 'hourly_limit',
+  });
+  assert.equal(state(306000 + 3600000).proactiveTpaQuota.allowed, true);
+  assert.equal(state(4000000, { ownerDist: 48 }).ownerAwayMinutes, 0);
+  state(4100000, { ownerDist: 49 });
+  assert.equal(state(4400000, { ownerOnline: false }).ownerAwayMinutes, 0);
+
+  const java = fs.readFileSync(path.join(PROJECT_ROOT, 'paper_plugin_wand/src/main/java/com/geminicat/wand/GeminiVillageWandPlugin.java'), 'utf8');
+  const yaml = fs.readFileSync(path.join(PROJECT_ROOT, 'paper_plugin_wand/src/main/resources/plugin.yml'), 'utf8');
+  assert.match(yaml, /  geminicat_player_state:\s+description:.*\s+usage:.*\s+permission: geminicat\.player_state/);
+  assert.match(yaml, /permissions:[\s\S]*geminicat\.player_state:\s+default: op/);
+  assert.match(java, /"geminicat_player_state"\.equals\(cmdName\)[^}]*sender\.sendMessage\("\[GC_PLAYER_STATE\]"/);
+  assert.equal(java.split('[GC_PLAYER_STATE]').length, 2);
+  for (const type of ['BlockBreak','BlockPlace','PlayerFish','EntityDamageByEntity','PlayerMove']) {
+    assert.match(java, new RegExp('@EventHandler[^\\n]*\\s+public void \\w+\\(' + type + 'Event '));
+  }
+  for (const field of ['online','name','dimension','biome','pos','hp','food','held','activity','recentBlock','activityAgeSec','safeGround']) {
+    assert.ok(java.includes('json.addProperty("' + field + '"') || java.includes('json.add("' + field + '"'), field);
+  }
+  assert.match(fs.readFileSync(path.join(PROJECT_ROOT, '.env.example'), 'utf8'), /^PROACTIVE_TASK_INTERVAL_MS=240000$/m);
+  return { staticPrefix: true, actions: ALLOWED_ACTIONS.size, cacheTelemetry: true, ownerActivity: true, slidingHour: true };
+}
+
 async function checkBackupApiProviders() {
   assert.equal(
     resolveOpenAIChatEndpoint('https://api.deepseek.com'),
@@ -5240,6 +5381,8 @@ async function continuousWorkProbe() {
           .replace('activeSessionApi = sessionApi;', `
             activeSessionApi = sessionApi;
             bot.probe = { sessionApi, dispatchPlayerCommand, executeSingleStep, dispatchPlannerDecision,
+              queryOwnerActivityFromServer, tracker, runtimeConfig, rescheduleProactiveTimers, worldSnapshot,
+              getWork: () => continuousWork, setNether: stub => netherSurvival = stub,
               structuredMemory, baseState, featureFlags, supported: SUPPORTED_QUICK_INTENTS };
             bodyLanguage = { trigger: id => bot.lastEmote = id };
             millenaireBuilder = { getStatus: () => bot.build || { buildings: [] } };
@@ -5257,7 +5400,7 @@ async function continuousWorkProbe() {
           : 'export const runFishingChore = work;';
         return { format: 'module', shortCircuit: true, source:
           'export * from "' + url + '?real";' +
-          'function work(bot, {signal}) { bot.signal = signal; return new Promise(resolve => { bot.finish = resolve; }); }' + actions };
+          'function work(bot, args) { bot.workArgs = args; bot.signal = args.signal; return new Promise(resolve => { bot.finish = resolve; }); }' + actions };
       }
       return next(url, context);
     },
@@ -5461,11 +5604,116 @@ async function continuousWorkProbe() {
   } finally {
     voice.stop();
   }
+
+  // Issue #109：以假时钟驱动真实巡检、规划、执行，模拟 Paper 私信和跨维度 tpauto。
+  const { queryOwnerActivityFromServer, tracker, runtimeConfig, rescheduleProactiveTimers,
+    worldSnapshot, getWork, setNether } = bot.probe;
+  const listeners = bot.listenerCount('messagestr');
+  bot.chat = () => bot.emit('messagestr', '[GC_PLAYER_STATE]{bad json', 'system');
+  assert.equal(await queryOwnerActivityFromServer(bot, 'Alice'), null);
+  bot.chat = () => {};
+  assert.equal(await queryOwnerActivityFromServer(bot, 'Alice'), null);
+  assert.equal(bot.listenerCount('messagestr'), listeners);
+  const stateReply = { online: true, name: 'Alice', dimension: 'overworld', activity: 'chopping_wood',
+    pos: [1, 64, 0], held: 'iron_axe', safeGround: true };
+  const actions = [];
+  bot.chat = msg => {
+    if (msg === '/geminicat_player_state Alice') {
+      bot.emit('messagestr', '[GC_PLAYER_STATE]{"name":"Bob","online":false}', 'system');
+      bot.emit('messagestr', '[GC_PLAYER_STATE]' + JSON.stringify(stateReply), 'system');
+    } else if (msg.startsWith('/tpa ')) {
+      actions.push(msg);
+      setImmediate(() => {
+        bot.game.dimension = 'the_nether';
+        bot.players.Alice.entity = { position: new Vec3(3,64,0) };
+      });
+    }
+  };
+  assert.deepEqual(await queryOwnerActivityFromServer(bot, 'Alice'), stateReply);
+  assert.equal(bot.listenerCount('messagestr'), listeners);
+  assert.equal(runtimeConfig.proactiveIntervalMs, 240000);
+  const timers = new Map();
+  const schedule = () => {
+    const original = globalThis.setInterval;
+    globalThis.setInterval = (fn, ms) => { timers.set(ms, fn); };
+    try { rescheduleProactiveTimers(); } finally { globalThis.setInterval = original; }
+  };
+  let now = Date.now();
+  Date.now = () => now;
+  process.env.PLANNER_BACKEND = 'deepseek';
+  process.env.DEEPSEEK_API_KEY = 'fixture';
+  const calls = [];
+  globalThis.fetch = async (_, opts) => {
+    calls.push(JSON.parse(opts.body));
+    const content = JSON.stringify({ steps: [{ action: 'mine', args: { target: 'log', count: 64, maxDistance: 180 } }] });
+    return Response.json({ choices: [{ message: { content } }] });
+  };
+  bot.pathfinder = { isMoving: () => true, setGoal() {} };
+  await step('follow', { player: 'Alice' });
+  bot.followed = null;
+  schedule();
+  assert.ok(timers.has(900000));
+  now += 180000;
+  await timers.get(60000)();
+  assert.equal(calls.length, 0);
+  now += 60000;
+  await timers.get(60000)();
+  assert.equal(calls.length, 1);
+  assert.match(calls[0].messages[1].content, /"activity":"chopping_wood"/);
+  assert.equal(bot.workArgs.count, 16);
+  assert.equal(bot.workArgs.maxDistance, 28);
+  bot.finish({ ok: true, mined: 16 });
+  await tick();
+  assert.equal(bot.followed, 'Alice');
+  assert.equal(getWork()?.mode, 'follow');
+  runtimeConfig.proactiveIntervalMs = 60000;
+  schedule();
+  now += 60000;
+  await timers.get(60000)();
+  assert.equal(calls.length, 2);
+  bot.players.Alice.entity.position.x = 33;
+  bot.emit('entityMoved', bot.players.Alice.entity);
+  assert.ok(bot.signal.aborted);
+  bot.finish({ ok: false });
+  await tick();
+  assert.equal(getWork()?.mode, 'follow');
+
+  setNether({
+    ensureGoldArmor: async () => { actions.push('gold'); return { ok: true }; },
+    ensureFireResistance: async () => { actions.push('fire'); return { ok: true }; },
+  });
+  delete bot.players.Alice.entity;
+  stateReply.dimension = 'the_nether';
+  stateReply.safeGround = false;
+  const visit = { steps: [{ action: 'nether_prepare' }, { action: 'tpa', args: { player: 'Bob' } }, { action: 'follow' }] };
+  const patrol = { type: 'proactive_idle_tick', ownerActivity: stateReply };
+  worldSnapshot();
+  now += 299999;
+  await dispatchPlannerDecision(visit, patrol);
+  now++;
+  await dispatchPlannerDecision(visit, patrol);
+  assert.deepEqual(actions, []);
+  stateReply.safeGround = true;
+  bot.followed = null;
+  await dispatchPlannerDecision(visit, patrol);
+  assert.deepEqual(actions, ['gold', 'fire', '/tpa Alice']);
+  assert.equal(bot.followed, 'Alice');
+  assert.deepEqual(tracker.proactiveTpaHistory, [now]);
+  delete bot.players.Alice.entity;
+  stateReply.pos = [500, 64, 0];
+  worldSnapshot();
+  now += 300000;
+  await dispatchPlannerDecision(visit, patrol);
+  assert.equal(actions.length, 3);
+  await step('tpa', { player: 'Bob' });
+  assert.equal(actions.at(-1), '/tpa Bob');
+  assert.equal(tracker.proactiveTpaHistory.length, 1);
+
 }
 
 async function checkContinuousWork() {
   const probe = runNodeProbe('(' + continuousWorkProbe.toString() + ')().then(() => process.exit(0), err => { console.error(err); process.exit(1); });',
-    { OWNER_USERNAME: 'Alice', VOICE_ENABLED: 'false' });
+    { OWNER_USERNAME: 'Alice', VOICE_ENABLED: 'false', PROACTIVE_TASK_INTERVAL_MS: '', PROACTIVE_IDLE_INTERVAL_MS: '' });
   assert.equal(probe.status, 0, probe.stderr || probe.stdout);
   const calls = [];
   let finish;
@@ -5488,7 +5736,7 @@ async function checkContinuousWork() {
   assert.equal(extractTaskPayload({}).continuousWork, null);
   return { immediateAck: true, stopAndHome: true, outcome: true, incrementalHarvest: true,
     coopOrders: true, twoSpeakers: true, busyReply: true, deferredJoin: true, dimensionRouting: true,
-    soloUuidFallback: true, noSelfBusy: true, noiseBlockedBeforeAsr: true, perSpeakerCooldown: true };
+    followPatrol: true, visitQuota: true, netherPreparation: true, soloUuidFallback: true, noSelfBusy: true, noiseBlockedBeforeAsr: true, perSpeakerCooldown: true };
 }
 
 async function checkFoodOfferInteraction() {
@@ -6906,6 +7154,7 @@ async function main() {
   const report = { ok: true, isolated: true, dataDir, checks: {} };
   try {
     report.checks.syntax = checkSyntaxAll();
+    report.checks.issue109 = await checkIssue109();
     report.checks.aud21 = await checkRuntimeIsolation();
     report.checks.aud22 = await checkBotLifecycle();
     report.checks.windowsLaunchers = checkWindowsLaunchers();

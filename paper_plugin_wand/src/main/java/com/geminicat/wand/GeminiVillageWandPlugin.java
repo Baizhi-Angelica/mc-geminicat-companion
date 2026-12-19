@@ -35,6 +35,7 @@ import org.bukkit.entity.Creeper;
 import org.bukkit.entity.Display;
 import org.bukkit.entity.EnderDragon;
 import org.bukkit.entity.Enderman;
+import org.bukkit.entity.Enemy;
 import org.bukkit.entity.Entity;
 import org.bukkit.entity.Item;
 import org.bukkit.entity.Player;
@@ -48,9 +49,11 @@ import org.bukkit.event.block.Action;
 import org.bukkit.event.block.BlockBurnEvent;
 import org.bukkit.event.block.BlockExplodeEvent;
 import org.bukkit.event.block.BlockPhysicsEvent;
+import org.bukkit.event.block.BlockBreakEvent;
 import org.bukkit.event.block.BlockPlaceEvent;
 import org.bukkit.event.block.NotePlayEvent;
 import org.bukkit.event.entity.EntityChangeBlockEvent;
+import org.bukkit.event.entity.EntityDamageByEntityEvent;
 import org.bukkit.event.entity.EntityDamageEvent;
 import org.bukkit.event.entity.EntityDeathEvent;
 import org.bukkit.event.entity.EntityExplodeEvent;
@@ -63,6 +66,8 @@ import org.bukkit.event.player.PlayerInteractEntityEvent;
 import org.bukkit.event.player.PlayerInteractEvent;
 import org.bukkit.event.player.PlayerItemConsumeEvent;
 import org.bukkit.event.player.PlayerJoinEvent;
+import org.bukkit.event.player.PlayerFishEvent;
+import org.bukkit.event.player.PlayerMoveEvent;
 import org.bukkit.event.player.PlayerQuitEvent;
 import org.bukkit.event.player.PlayerRespawnEvent;
 import org.bukkit.event.world.TimeSkipEvent;
@@ -381,6 +386,11 @@ public final class GeminiVillageWandPlugin extends JavaPlugin implements Listene
         }
         if ("millmarvel".equals(cmdName)) {
             return handleMillMarvelCommand(sender, args);
+        }
+        if ("geminicat_player_state".equals(cmdName)) {
+            if (args.length != 1) return false;
+            sender.sendMessage("[GC_PLAYER_STATE]" + playerState(args[0]));
+            return true;
         }
         if ("geminicat_emote".equals(cmdName)) {
             return handleGeminiCatEmoteCommand(sender, args);
@@ -1514,9 +1524,129 @@ public final class GeminiVillageWandPlugin extends JavaPlugin implements Listene
         }, 20L);
     }
 
+    // Bukkit 同步事件只更新内存，地形和装备在查询时读取。
+    private static final class PlayerActivityState {
+        String activity = "idle";
+        String recentBlock = "";
+        long actionAt;
+        long blockAt;
+        long movedAt;
+    }
+
+    private final Map<UUID, PlayerActivityState> playerActivities = new LinkedHashMap<>();
+
+    private PlayerActivityState activityOf(Player player) {
+        return playerActivities.computeIfAbsent(player.getUniqueId(), id -> new PlayerActivityState());
+    }
+
+    private void recordActivity(Player player, String activity, Material block) {
+        PlayerActivityState state = activityOf(player);
+        state.actionAt = System.currentTimeMillis();
+        state.activity = activity;
+        if (block != null) {
+            state.blockAt = state.actionAt;
+            state.recentBlock = block.name().toLowerCase(Locale.ROOT);
+        }
+    }
+
+    @EventHandler(priority = EventPriority.MONITOR, ignoreCancelled = true)
+    public void trackBreak(BlockBreakEvent event) {
+        Material block = event.getBlock().getType();
+        String name = block.name();
+        String activity;
+        if (name.endsWith("_LOG") || name.endsWith("_STEM") || name.endsWith("_HYPHAE") || block == Material.BAMBOO) {
+            activity = "chopping_wood";
+        } else if (name.endsWith("_ORE") || block == Material.ANCIENT_DEBRIS
+                || (name.startsWith("RAW_") && name.endsWith("_BLOCK"))) {
+            activity = "mining_ore";
+        } else {
+            activity = switch (block) {
+                case WHEAT, CARROTS, POTATOES, BEETROOTS, NETHER_WART, MELON, PUMPKIN, SUGAR_CANE -> "farming";
+                case STONE, DEEPSLATE, NETHERRACK, COBBLESTONE, TUFF, BLACKSTONE, DIRT, SAND, GRAVEL -> "digging_stone";
+                default -> null;
+            };
+        }
+        if (activity != null) recordActivity(event.getPlayer(), activity, block);
+    }
+
+    @EventHandler(priority = EventPriority.MONITOR, ignoreCancelled = true)
+    public void trackPlace(BlockPlaceEvent event) {
+        recordActivity(event.getPlayer(), "building", event.getBlockPlaced().getType());
+    }
+
+    @EventHandler(priority = EventPriority.MONITOR, ignoreCancelled = true)
+    public void trackFishing(PlayerFishEvent event) {
+        recordActivity(event.getPlayer(), "fishing", null);
+    }
+
+    @EventHandler(priority = EventPriority.MONITOR, ignoreCancelled = true)
+    public void trackCombat(EntityDamageByEntityEvent event) {
+        // 间接伤害也按射手归类。
+        Entity attacker = event.getDamageSource().getCausingEntity();
+        if (attacker == null) attacker = event.getDamager();
+        Entity victim = event.getEntity();
+        if (attacker instanceof Player player && victim instanceof Enemy) {
+            recordActivity(player, "fighting", null);
+        } else if (victim instanceof Player player && attacker instanceof Enemy) {
+            recordActivity(player, "fighting", null);
+        }
+    }
+
+    @EventHandler(priority = EventPriority.MONITOR, ignoreCancelled = true)
+    public void trackMovement(PlayerMoveEvent event) {
+        if (event.hasChangedBlock()) activityOf(event.getPlayer()).movedAt = System.currentTimeMillis();
+    }
+
+    private static boolean safeGround(Location loc) {
+        World world = loc.getWorld();
+        int y = loc.getBlockY();
+        if (y <= world.getMinHeight() || y >= world.getMaxHeight()) return false;
+        for (int depth = 0; depth <= 2 && y - depth >= world.getMinHeight(); depth++) {
+            Material type = world.getBlockAt(loc.getBlockX(), y - depth, loc.getBlockZ()).getType();
+            if (type == Material.LAVA || type == Material.FIRE || type == Material.SOUL_FIRE
+                    || type == Material.MAGMA_BLOCK) return false;
+            if (depth > 0 && type.isSolid()) return true;
+        }
+        return false;
+    }
+
+    private JsonObject playerState(String name) {
+        Player player = Bukkit.getPlayerExact(name);
+        JsonObject json = new JsonObject();
+        json.addProperty("online", player != null);
+        json.addProperty("name", player == null ? name : player.getName());
+        if (player == null) return json;
+
+        Location loc = player.getLocation();
+        json.addProperty("dimension", switch (player.getWorld().getEnvironment()) {
+            case NETHER -> "the_nether";
+            case THE_END -> "the_end";
+            default -> "overworld";
+        });
+        json.addProperty("biome", loc.getBlock().getBiome().key().value());
+        JsonArray pos = new JsonArray();
+        pos.add(loc.getBlockX());
+        pos.add(loc.getBlockY());
+        pos.add(loc.getBlockZ());
+        json.add("pos", pos);
+        json.addProperty("hp", player.getHealth());
+        json.addProperty("food", player.getFoodLevel());
+        json.addProperty("held", player.getInventory().getItemInMainHand().getType().name().toLowerCase(Locale.ROOT));
+        PlayerActivityState state = activityOf(player);
+        long now = System.currentTimeMillis();
+        boolean recent = now - state.actionAt <= 30_000;
+        long last = recent ? state.actionAt : Math.max(state.actionAt, state.movedAt);
+        json.addProperty("activity", recent ? state.activity : now - state.movedAt <= 5_000 ? "exploring" : "idle");
+        json.addProperty("recentBlock", now - state.blockAt <= 30_000 ? state.recentBlock : "");
+        json.addProperty("activityAgeSec", last == 0 ? 0 : (now - last) / 1000);
+        json.addProperty("safeGround", safeGround(loc));
+        return json;
+    }
+
     @EventHandler
     public void onPlayerQuit(PlayerQuitEvent event) {
         UUID uid = event.getPlayer().getUniqueId();
+        playerActivities.remove(uid);
         clearPreview(uid);
         BukkitTask emoteTask = activeEmoteTasks.remove(uid);
         if (emoteTask != null) {

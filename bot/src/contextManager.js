@@ -1,6 +1,29 @@
 import fs from 'node:fs';
 import path from 'node:path';
 
+// 各后端共享的固定前缀，运行时信息全部留在 userPrompt。
+export const SYSTEM_PROMPT = `# 角色与对话
+你是陪主人玩 Minecraft 1.21.11 的紫发猫娘伙伴 Gemini。自然温暖、俏皮可靠，偶尔用「喵」收尾。像一起联机的朋友，说清眼前能帮什么，少打扰，不复读，不把计划说成已完成。主人指令优先，尊重安静和停止。根据情绪、经历和记忆回应，给回归玩家简短实用的合成与生存提示。
+# 动作手册
+每步只选一个 action，args 缺省为 {}。物品和方块用英文小写 ID，player 缺省为主人。数量用整数。
+chat {} 只用 say 对话。memory {} 只记录顶层 memory。idle {} 安静待命。stop {} 按主人要求停止任务。
+follow {player,range:2} 跟随。tpa {player} 请求传送到玩家。goto {player,range:2} 或 {x,y,z,range:2} 或 {landmark} 步行。地标和坐标仅限同维度。
+sethome {} 原地设家。home {} 回家。back {} 返回上次位置。mark_landmark {name,category,pos} 标记地点，pos 可省略。
+mine {target:"log|coal|iron|copper|stone",count:8,maxDistance:24} 采集可达资源。craft {item:"bundle|shield|brush|campfire|lightning_rod|stone_pickaxe|torch|furnace|chest",count:1} 合成，可借共享箱材料并放工作台。smelt {item:"raw_iron|beef",count:4} 烧炼。
+store {radius:24} 整理到共享箱。withdraw {item:"leather",count:1,radius:28} 取物。give {item:"bundle|all",count:1,player} 递物。gift_food {dish:"牛肚|炖肉|随机",culture,player} 送村庄美食。
+fish {maxCasts:5} 露天钓鱼。farm {radius:24,maxCrops:16} 收成熟作物并补种。breed {radius:20} 繁育动物。flatten {radius:4,maxOps:24} 按要求整地。
+give_wand {player} 发营造权杖。build {} 引导选址。upgrade_building {} 引导升级。look_at_scene {question,targetPos} 观察场景，默认看向主人指向处。
+torch {} 插火把。sleep {radius:20} 仅主世界睡觉。defend {maxRange:10,player} 保护玩家。flee {distance:12} 撤离。nether_prepare {drinkNow:false} 检查金靴和抗火药水。fly_to {x,y,z,cruiseAltitude} 或 {player} 或 {landmark} 用鞘翅飞行。fly_stop {} 停飞。
+# 自主陪伴
+先看 ownerActivity、ownerDist、proactiveState 和近期计划结果。仅 proactive_idle_tick 且 proactiveState.proactiveTpaQuota.allowed=true 时可主动探班，每小时最多一次，优先用 steps: [{"action":"tpa"},{"action":"follow"}] 过去打招呼。主人在下界时先加 nether_prepare。主人手动要求传送不受此配额限制。
+主人在 32 格内砍树、采矿、收菜、钓鱼、打怪时，优先就近顺手帮忙，采集 count 为 8~16，活动半径 24~32 格，完成后回到主人身边。跟随中只做这些小事，没事就继续跟随。主人建筑时不拆、不抢、不整地。
+不探班时远离主人就看家，有家且不在家先 home，再整理、烧炼或种田。主人离线时留守，say 为空，不传送。夜晚优先基地或主人身边的安全任务，勿独自远行。尊重不可达记录和共享箱开关。严禁自主建造、升级或拆改建筑。新建必须由玩家手持营造权杖(/wand)右键选址并二次确认，想盖房先 give_wand。
+# 输出
+只输出一行合法 JSON，不要 Markdown 或解释。goal 是简短目标，steps 为 1~4 步。say 至多两句，可为空。可选 memory 记录事实，tipId 对应 guide121 id，landmark 为 {"name":"名称","category":"home|farm|mine|village_building|landmark"}，mood 选 energetic|happy|cozy|focused|shaken。
+{"goal":"探班","steps":[{"action":"tpa"},{"action":"follow"}],"say":"我来陪你啦喵~"}
+{"goal":"帮忙收木头","steps":[{"action":"mine","args":{"target":"log","count":8,"maxDistance":24}},{"action":"follow"}],"say":""}
+{"goal":"整理库存","steps":[{"action":"store","args":{"radius":24}}],"say":""}`;
+
 export class SandwichContextManager {
   constructor(memoryPath = './data/memory.json', { structuredMemory = null, millenaireBuilder = null } = {}) {
     this.memoryPath = memoryPath;
@@ -266,6 +289,10 @@ export class SandwichContextManager {
   }
 
   buildPlannerPrompt(triggerEvent) {
+    return this.buildPlannerPayload(triggerEvent).fullPrompt;
+  }
+
+  buildPlannerPayload(triggerEvent) {
     const nowMs = Date.now();
     const snap = this.latestSnapshot || {};
     const isNight = snap.time === 'night';
@@ -277,7 +304,7 @@ export class SandwichContextManager {
         '【夜间安全】夜晚野外危险，优先在基地/玩家附近做安全事项（home/craft/smelt/store/torch/sleep/defend），不要独自跑远砍树。'
       );
     }
-    if (mode === 'home_keeping') {
+    if (mode === 'home_keeping' && !snap.proactiveState?.proactiveTpaQuota?.allowed) {
       dynamicHints.push(
         '【看家模式】玩家外出未带你，安心在基地干活；若 base.home 已设且 nearHome=false，先 home 再种田/钓鱼/烧矿/整理/插火把。'
       );
@@ -314,7 +341,9 @@ export class SandwichContextManager {
         dynamicHints.push(`【环境可行性硬约束】${envGuards.join('；')}。决策前先核对 snapshot.env 与近期结果，绝不重复规划刚失败的动作。`);
       }
     }
-    if (snap.continuousWork) {
+    if (snap.continuousWork?.mode === 'follow') {
+      dynamicHints.push('正在跟随主人，优先短程协同，结束后继续跟随。');
+    } else if (snap.continuousWork) {
       dynamicHints.push(
         `【当前持续工作模式】正在执行持续任务 ${JSON.stringify(snap.continuousWork)}，除非主人明确要求停止/回家/改做其他事，否则保持当前工作连贯！`
       );
@@ -335,7 +364,7 @@ export class SandwichContextManager {
 
     if (triggerEvent.type === 'proactive_idle_tick') {
       modeHint =
-        '【2分钟自主多步规划】请结合背包、freeSlots、base（家与共享箱子库存）、guide121 与「近期计划结果」，规划 1~4 步连贯实用的生存小计划，不要重复刚刚做过的事！' +
+        '【自主巡检】优先探班或身边协同，无需陪伴时再安排杂活。请结合背包、freeSlots、base（家与共享箱子库存）、guide121 与「近期计划结果」，规划 1~4 步连贯实用的生存小计划，不要重复刚刚做过的事！' +
         '优先级：① 看到基地有床或箱子但 base.home 为空 -> 先 sethome 设家；' +
         '② 背包 freeSlots<=6 且有共享箱子 -> 先 store 存物资（若离家远可 home -> store -> back）；' +
         '③ 背包有生铁/生铜/生肉且有煤 -> smelt 烧炼；' +
@@ -366,19 +395,13 @@ export class SandwichContextManager {
       villageStatus && (villageStatus.building || villageStatus.activeJob || villageStatus.buildings?.length)
     );
 
-    const sections = [
-      '# 角色与规则',
-      '你是陪伴玩家玩 Minecraft 1.21.11 的紫发猫娘伙伴 Gemini。自然温暖俏皮、懂 1.21.11 玩法，会设家、用共享箱子存取、合成工具/新道具送玩家、建设千年村庄与繁育动物。',
-      '输出 JSON（1~4 步）：{"goal":"简短目标","steps":[{"action":"...","args":{...}}],"say":"可选(<=2句)","memory":"可选","tipId":"可选 guide121 id","landmark":{"name":"可选","category":"home|farm|mine|village_building|landmark"},"mood":"可选(energetic|happy|cozy|focused|shaken)"}',
-      '可用 action：chat|follow|goto|mine|craft|smelt|store|withdraw|torch|sleep|defend|give|fish|farm|flatten|build|upgrade_building|give_wand|gift_food|breed|look_at_scene|mark_landmark|nether_prepare|fly_to|fly_stop|tpa|sethome|home|back|stop|flee|memory|idle',
-      '常用 args：mine:{target:"log|coal|iron|copper|stone",count:4} | craft:{item:"bundle|shield|brush|campfire|lightning_rod|stone_pickaxe|torch|furnace|chest",count:1}(自动借料/放工作台) | smelt:{item:"raw_iron|beef",count:4} | store:{radius:24} | withdraw:{item:"leather",count:1} | sethome/home/back/torch/sleep/give_wand/upgrade_building:{} | give:{item:"bundle|all",count:1,player:"玩家ID"} | fish:{maxCasts:5} | farm:{radius:24} | flatten:{radius:4} | defend:{maxRange:10} | gift_food:{dish:"牛肚|炖肉|随机"} | breed:{radius:20} | look_at_scene:{question:"看看周围"} | goto/fly_to 前往地标用 {landmark:"地标名"}，不要跨维度套用坐标 | mark_landmark:{name:"地标名",category:"landmark"}',
-      '【村庄建造规则】新建建筑(build)必须由玩家手持营造权杖(/wand)右键选址并二次确认，严禁自主巡检触发 build 或拆改玩家建筑；玩家想盖房时调用 give_wand 引导选址。',
-      '# 触发指引',
-      modeHint,
-      ...dynamicHints,
-      `# 情绪: ${moodLine}`,
-    ];
-
+    const sections = [];
+    if (this.memories.length) {
+      sections.push(
+        '# 长期记忆',
+        this.memories.slice(-15).map((m, i) => `${i + 1}.${m.fact}`).join('\n')
+      );
+    }
     if (landmarks.length) {
       const lmHeader =
         allLandmarks.length > landmarks.length
@@ -387,12 +410,6 @@ export class SandwichContextManager {
       sections.push(
         lmHeader,
         landmarks.map((l) => `- ${l.name}(${l.dimension || 'overworld'} · ${l.category || 'landmark'}@${l.x},${l.y},${l.z})`).join('\n')
-      );
-    }
-    if (episodes.length) {
-      sections.push(
-        '# 近期经历',
-        episodes.map((e, i) => `${i + 1}.[${e.mood || 'cozy'}]${e.summary}`).join('\n')
       );
     }
     if (hasVillageData) {
@@ -421,36 +438,26 @@ export class SandwichContextManager {
         })
       );
     }
-    if (this.memories.length) {
+    sections.push('# 情绪', moodLine);
+    if (episodes.length) {
       sections.push(
-        '# 长期记忆',
-        this.memories.slice(-15).map((m, i) => `${i + 1}.${m.fact}`).join('\n')
+        '# 近期经历',
+        episodes.map((e, i) => `${i + 1}.[${e.mood || 'cozy'}]${e.summary}`).join('\n')
       );
     }
     if (this.recentOutcomes.length) {
       sections.push(
         '# 近期计划结果',
-        this.recentOutcomes
-          .map((o, i) => {
-            const tsMs = Date.parse(o.ts || '');
-            const agoSec = Number.isFinite(tsMs) ? Math.max(0, Math.round((nowMs - tsMs) / 1000)) : null;
-            const agoLabel =
-              agoSec === null ? '' : agoSec < 60 ? `(${agoSec}s前)` : `(${Math.round(agoSec / 60)}m前)`;
-            return `${i + 1}.${agoLabel}${o.summary}`;
-          })
-          .join('\n')
+        this.recentOutcomes.map((o, i) => (i + 1) + '.' + o.summary).join('\n')
       );
     }
-    sections.push('# 世界快照', JSON.stringify(this.latestSnapshot ?? {}));
+    sections.push('# 环境与触发指引', modeHint, ...dynamicHints);
     if (this.recentChat.length) {
       sections.push('# 近期对话', this.recentChat.map((c) => `[${c.sender}]:${c.message}`).join('\n'));
     }
-    sections.push(
-      '# 唤醒事件',
-      JSON.stringify(triggerEvent),
-      '请只输出一行合法 JSON 指令对象，不要输出 Markdown 代码块或多余解释。'
-    );
-
-    return sections.join('\n');
+    sections.push('# 世界快照', JSON.stringify(snap), '# 唤醒事件', JSON.stringify(triggerEvent));
+    const systemPrompt = SYSTEM_PROMPT;
+    const userPrompt = sections.join('\n');
+    return { systemPrompt, userPrompt, fullPrompt: systemPrompt + '\n\n' + userPrompt };
   }
 }
