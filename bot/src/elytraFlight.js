@@ -1,14 +1,17 @@
 /**
  * 鞘翅飞行控制器（FSM 状态机 + 胸甲/鞘翅热切换）：
- * - 绕过 Mineflayer/prismarine-physics#7 缺失的鞘翅物理，通过协议层 start_fall_flying (entity_action=8)
+ * - 绕过 Mineflayer/prismarine-physics#7 缺失的鞘翅物理，通过协议层 start_fall_flying (entity_action=6，旧版为 8)
  *   + 烟花火箭推进 + 航向/俯仰控制实现稳定起飞、爬升、巡航与降落
  * - 状态机：IDLE -> AUDIT -> TAKEOFF -> CLIMB -> CRUISE -> LAND -> IDLE (含 ABORTED / FAILED)
  * - 胸甲 <-> 鞘翅热切换：起飞前记录原胸甲并换上鞘翅；降落/中断/异常退出时自动恢复胸甲
  * - 配合 Paper 端 GeminiVillageWandPlugin 的 Bot 零摔落/撞墙伤害保护，彻底杜绝鞘翅坠机暴毙
  */
+import { isEntityGliding } from './gliding.js';
 import { Vec3 } from 'vec3';
 import { equipBestArmor } from './macros.js';
 import { ensureCommandFeedbackDisabled } from './opKitManager.js';
+
+export { isEntityGliding };
 
 export const ELYTRA_PHASES = Object.freeze({
   IDLE: 'IDLE',
@@ -26,9 +29,6 @@ const ELYTRA_MAX_DURABILITY = 432;
 // ServerboundPlayerCommandPacket.Action.START_FALL_FLYING 枚举序号由 8 前移为 6
 export const ENTITY_ACTION_START_FALL_FLYING_1_21_6 = 6;
 export const ENTITY_ACTION_START_FALL_FLYING_LEGACY = 8;
-const ENTITY_FLAG_FALL_FLYING = 0x80;
-const ENTITY_POSE_FALL_FLYING = 1;
-
 function sleep(ms) {
   return new Promise((resolve) => setTimeout(resolve, ms));
 }
@@ -81,34 +81,6 @@ export function resolveStartFallFlyingActionId(bot) {
 
   // 本仓库目标服务端为 Paper 1.21.11，默认采用 1.21.6+ 的 6
   return ENTITY_ACTION_START_FALL_FLYING_1_21_6;
-}
-
-/**
- * 从实体元数据（flag 0x80 / pose FALL_FLYING）与 Mineflayer elytraFlying 标志检测服务端是否已确认滑翔态
- */
-export function isEntityGliding(bot) {
-  const entity = bot?.entity;
-  if (!entity) return false;
-  if (entity.elytraFlying === true) return true;
-
-  const meta = entity.metadata;
-  if (meta && typeof meta === 'object') {
-    const flags = meta[0];
-    if (typeof flags === 'number' && Number.isFinite(flags) && (flags & ENTITY_FLAG_FALL_FLYING) !== 0) {
-      return true;
-    }
-    const metaKeys = bot?.registry?.entitiesByName?.player?.metadataKeys;
-    const poseIdx = Array.isArray(metaKeys) && metaKeys.indexOf('pose') >= 0 ? metaKeys.indexOf('pose') : 6;
-    const rawPose = meta[poseIdx];
-    if (rawPose === ENTITY_POSE_FALL_FLYING || String(rawPose ?? '').trim().toLowerCase() === 'fall_flying') {
-      return true;
-    }
-  }
-
-  if (entity.pose === ENTITY_POSE_FALL_FLYING || String(entity.pose ?? '').trim().toLowerCase() === 'fall_flying') {
-    return true;
-  }
-  return false;
 }
 
 /**
@@ -270,11 +242,13 @@ export function createElytraFlightController(bot, { say, isOpKitEnabled, onPhase
     return null;
   };
 
-  const triggerFireworkBoost = async () => {
+  const triggerFireworkBoost = async (isAborted) => {
+    if (isAborted()) return false;
     const rocket = (bot.inventory?.items?.() ?? []).find((i) => i.name === 'firework_rocket');
     if (!rocket) return false;
     try {
       await bot.equip(rocket, 'hand');
+      if (isAborted()) return false;
       bot.activateItem?.();
       await sleep(80);
       bot.deactivateItem?.();
@@ -470,7 +444,9 @@ export function createElytraFlightController(bot, { say, isOpKitEnabled, onPhase
           return { ok: false, reason: 'preflight_failed', audit };
         }
 
+        if (isAborted()) return { ok: false, reason: 'aborted', boostsUsed: 0 };
         const swapRes = await equipElytraForFlight();
+        if (isAborted()) return { ok: false, reason: 'aborted', boostsUsed: 0 };
         if (!swapRes.ok) {
           setPhase(ELYTRA_PHASES.FAILED);
           return { ok: false, reason: swapRes.reason };
@@ -480,10 +456,12 @@ export function createElytraFlightController(bot, { say, isOpKitEnabled, onPhase
         setPhase(ELYTRA_PHASES.TAKEOFF);
         const initialYaw = computeYawToTarget(bot.entity.position, targetPos);
         await bot.look?.(initialYaw, 0.55, true);
+        if (isAborted()) return { ok: false, reason: 'aborted', boostsUsed: 0 };
         bot.setControlState?.('jump', true);
         await sleep(160);
         bot.setControlState?.('jump', false);
         await sleep(120);
+        if (isAborted()) return { ok: false, reason: 'aborted', boostsUsed: 0 };
         const sentActionId = sendStartFallFlying();
 
         const confirmedGliding = await waitForGlidingConfirmation(bot, {
@@ -509,7 +487,7 @@ export function createElytraFlightController(bot, { say, isOpKitEnabled, onPhase
 
         let boostsUsed = 0;
         let lastBoostAt = Date.now();
-        if (await triggerFireworkBoost()) {
+        if (await triggerFireworkBoost(isAborted)) {
           boostsUsed += 1;
           lastBoostAt = Date.now();
         }
@@ -561,7 +539,7 @@ export function createElytraFlightController(bot, { say, isOpKitEnabled, onPhase
             glideLostSince = 0;
             await bot.look?.(yaw, 0.45, true);
             if (Date.now() - lastBoostAt >= 1800) {
-              if (await triggerFireworkBoost()) {
+              if (await triggerFireworkBoost(isAborted)) {
                 lastBoostAt = Date.now();
                 boostsUsed += 1;
               }
@@ -580,7 +558,7 @@ export function createElytraFlightController(bot, { say, isOpKitEnabled, onPhase
             const vel = bot.entity.velocity;
             const speed = vel ? Math.hypot(vel.x, vel.z) : 0;
             if ((needLift || speed < 0.45) && Date.now() - lastBoostAt >= 2000) {
-              if (await triggerFireworkBoost()) {
+              if (await triggerFireworkBoost(isAborted)) {
                 lastBoostAt = Date.now();
                 boostsUsed += 1;
               }

@@ -1871,6 +1871,9 @@ async function checkCavePartnerAndTactics() {
     say: () => {},
   });
   try {
+    // 玩家列表引用暂时为空，附近实体仍足以确认主人并继续护卫。
+    surfaceBot.players.Alice = { uuid: 'owner-id', entity: null };
+    surfaceBot.entities[990] = { ...surfaceOwner, username: 'Alice', type: 'player', uuid: 'owner-id' };
     surfacePartner.tick();
     assert.equal(surfaceLabel, 'guard', 'follow mode on surface must proactively guard against skeleton 12 blocks away');
   } finally {
@@ -2426,6 +2429,47 @@ async function checkIssue100Combat() {
     jumpsWithBlocks = cancelledDraws = digTools.length = 0;
     items = [...kit];
   };
+
+  // Combat should clear only webs that actually slow the bot. A stronger axe
+  // must not replace a sword, and switching gear can invalidate the target.
+  for (const mode of ['caught', 'edge', 'adjacent', 'clear', 'protected', 'refill', 'disabled', 'offline', 'moved', 'cancel']) {
+    resetArena();
+    const axe = { name: 'diamond_axe', slot: 21 };
+    items = ['refill', 'disabled', 'offline'].includes(mode) ? [axe] : [axe, sword];
+    put(1, 0, 0, 'cobweb');
+    if (!['edge', 'adjacent'].includes(mode)) put(0, 0, 0, 'cobweb');
+    if (mode === 'caught') put(0, 1, 0, 'cobweb');
+    const stop = new AbortController();
+    const issued = [];
+    const actor = {
+      ...bot, entities: {}, heldItem: axe, inventory: { ...bot.inventory, slots: [] },
+      entity: { ...bot.entity, isInWeb: mode !== 'clear', position: mode === 'edge' ? origin.offset(0.3, 0, 0) : origin },
+      _isProtectedBuildingBlock: () => mode === 'protected',
+      _opKitContext: { isEnabled: () => mode !== 'disabled' },
+      chat(command) {
+        if (/minecraft:give .*_sword/.test(command)) {
+          issued.push(command);
+          items.push(sword);
+        }
+      },
+      async equip(item) {
+        this.heldItem = item;
+        if (mode === 'moved') this.entity.isInWeb = false;
+        if (mode === 'cancel') stop.abort();
+      },
+    };
+    const fight = defendNearbyHostiles(actor, {
+      autoCombatSupplies: mode !== 'offline', signal: stop.signal, timeoutMs: 1500,
+    });
+    if (mode === 'cancel') await assert.rejects(fight, { name: 'AbortError' });
+    else await fight;
+    assert.equal(issued.length, mode === 'refill' ? 1 : 0, mode);
+    const targets = mode === 'caught' ? [cell(0, 0), cell(0, 1)] :
+      mode === 'edge' ? [cell(1, 0)] : mode === 'refill' ? [cell(0, 0)] : [];
+    assert.deepEqual(dugAt, targets, mode);
+    assert.deepEqual(digTools, targets.map(() => 'iron_sword'), mode);
+    assert.equal(terrain.has(cell(1, 0).toString()), mode !== 'edge', mode);
+  }
 
   resetArena();
   const altarDragon = mob('ender_dragon', 4, 1401, 3);
@@ -3215,11 +3259,12 @@ async function checkIssue100Combat() {
   const empty = { name: 'bucket', slot: 29 };
   items.push(water, { name: 'cobblestone', count: 32, slot: 30 });
   goals.length = 0;
-  let poured = false, retrieved = false, dropped = false;
+  let poured = false, retrieved = false, dropped = false, fallingAt;
   const diver = { ...bot, game: { dimension: 'overworld' },
     blockAt(p) { return { ...bot.blockAt(p), metadata: 0 }; },
     activateItem() {
     if (this.heldItem === water) {
+      assert.equal(this.entity.position.y, 66.5, 'wait until the landing is within bucket reach');
       poured = true;
       items.splice(items.indexOf(water), 1, empty);
       this.heldItem = empty;
@@ -3240,8 +3285,13 @@ async function checkIssue100Combat() {
     }
     if (diver.heldItem === water && controls.has('forward') && !controls.has('sneak') && !dropped) {
       dropped = true;
-      diver.entity.position = new Vec3(diver.aim.x, 66.5, diver.aim.z);
+      fallingAt = Date.now();
+      diver.entity.position = new Vec3(diver.aim.x, 66.89, diver.aim.z);
       diver.entity.onGround = false;
+    }
+    if (dropped && diver.entity.position.y === 66.89 && Date.now() - fallingAt >= 80) {
+      // Paper 生存模式下，脚离地 2.89 格时点桶可能没有放出水。
+      diver.entity.position = new Vec3(diver.aim.x, 66.5, diver.aim.z);
     }
     return retrieved && goals.some(g => g?.entity === lastCaster);
   }, offline, 4500, diver);
@@ -3368,6 +3418,7 @@ async function checkIssue100Combat() {
   const bowman = mob('skeleton', 9, 1320);
   const guards = Array.from({ length: 6 }, (_, i) => mob('zombie', 5, 1321 + i));
   const ranger = { ...bot };
+  let walkingSince;
   await until([bowman, ...guards], () => {
     if (placed.length >= 3 && guards[0].isValid !== false) {
       for (const e of guards) e.isValid = false;
@@ -3375,11 +3426,19 @@ async function checkIssue100Combat() {
       ranger.world.raycast = () => terrain.has(cell(2, 1).toString()) ? bot.blockAt(cell(2, 1)) : null;
     }
     if (placed.length && controls.has('forward') && !controls.has('sneak') && ranger.entity.position.y === 67) {
-      ranger.entity.position = new Vec3(ranger.aim.x, 64, ranger.aim.z);
+      // 减速时已向边缘移动，但 600ms 还没离台。应保持方向，不能回中重试。
+      walkingSince ??= Date.now();
+      const elapsed = Date.now() - walkingSince;
+      const progress = Math.min(elapsed / 1800, 0.45);
+      ranger.entity.position = elapsed < 800
+        ? origin.offset((ranger.aim.x - origin.x) * progress, 3, (ranger.aim.z - origin.z) * progress)
+        : new Vec3(ranger.aim.x, 64, ranger.aim.z);
+    } else if (walkingSince && ranger.entity.position.y === 67) {
+      assert.fail('stopped despite progress toward the landing');
     }
     if (used.length >= 2) bowman.position = origin.offset(2, 0, 0);
     return attacks.some(([id, weapon]) => id === bowman.id && weapon === 'iron_sword');
-  }, offline, 3000, ranger);
+  }, offline, 3900, ranger);
   assert.equal(placed.length, 3);
   assert.equal(ranger.entity.position.y, 64);
   assert.deepEqual(dug, ['dark_oak_leaves']);
@@ -3405,6 +3464,7 @@ async function checkIssue100Combat() {
   const ledgeRaid = Array.from({ length: 13 }, (_, i) => mob('zombie', 9, 1420 + i));
   const ledgeSentry = { ...netherBot, heldItem: sword };
   let ledgeTime = 0;
+  let drawsBeforeBlockedStep = null;
   try {
     Date.now = () => clock() + ledgeTime;
     await until(ledgeRaid, () => {
@@ -3413,8 +3473,16 @@ async function checkIssue100Combat() {
         ledgeRaid[0].position = origin.offset(5.5, -3, 0);
         for (const e of ledgeRaid.slice(1)) e.isValid = false;
         ledgeTime = 13000;
-      } else if (ledgeTime && used.length) ledgeTime += 1000;
-      return used.length >= 2 && ledgeTime > 26000;
+      } else if (ledgeTime === 13000 && used.length) {
+        // 单次推进到第二次下台判定，之后保留真实的迈步和拉弓时长。
+        ledgeTime = 27000;
+      }
+      if (ledgeTime && controls.has('forward') && !controls.has('sneak')) {
+        // 与下方可正常走下高台的用例相反，这里模拟被阻挡，坐标始终不变。
+        drawsBeforeBlockedStep ??= used.length;
+      }
+      return drawsBeforeBlockedStep !== null && used.length > drawsBeforeBlockedStep &&
+        used.length >= 2 && ledgeTime > 26000;
     }, offline, 3500, ledgeSentry);
   } finally { Date.now = clock; }
   assert.equal(ledgeSentry.entity.position.y, 67);
@@ -5203,6 +5271,86 @@ async function checkNetherAndElytraSystems() {
   assert.equal(swapBack.ok, true);
   assert.equal(elytraBot.inventory.slots[6]?.name, 'diamond_chestplate');
 
+  const { detectImmediateHazard, goHomeMacro, sethomeMacro } = await import('../src/macros.js');
+  const falling = {
+    entity: { position: new Vec3(0, 88, 0), velocity: { y: -1 }, onGround: false },
+    health: 20, blockAt: () => ({ name: 'air' }),
+  };
+  assert.equal(detectImmediateHazard(falling).kind, 'fall');
+  falling.entity.metadata = { 0: 0x80 };
+  assert.equal(detectImmediateHazard(falling), null);
+  falling.blockAt = () => ({ name: 'lava' });
+  assert.equal(detectImmediateHazard(falling).kind, 'lava');
+
+  // 真实 /home 等待循环，分别模拟传送成功、走动、同坐标不同层或维度和服务端拒绝。
+  const homePath = path.join(tempRoot, 'home-dimension.json');
+  await sethomeMacro({
+    entity: { position: new Vec3(1, 65, 1) }, game: { dimension: 'minecraft:overworld' },
+    chat: cmd => assert.equal(cmd, '/sethome'),
+  }, { baseState: new BaseStateManager(homePath) });
+  const home = new BaseStateManager(homePath).getHome();
+  assert.equal(home.dimension, 'overworld');
+  const verifyHome = async (reason, from, to, dim = 'overworld', saved = home) => {
+    const b = Object.assign(new EventEmitter(), {
+      entity: { position: from }, game: { dimension: 'minecraft:overworld' },
+      chat(cmd) {
+        assert.equal(cmd, '/home');
+        if (reason === 'home_rejected') this.emit('messagestr', 'cooldown');
+        this.game.dimension = dim;
+        if (to) this.entity.position = to;
+        if (reason === 'forced_move_near_home') this.emit('forcedMove');
+      },
+    });
+    const res = await goHomeMacro(b, { baseState: { getHome: () => saved }, timeoutMs: 1200 });
+    assert.equal(res.reason, reason);
+    assert.equal(res.ok, ['already_at_home', 'teleported', 'forced_move_near_home', 'dimension_changed'].includes(reason));
+    assert.equal(b.listenerCount('forcedMove') + b.listenerCount('respawn') + b.listenerCount('messagestr'), 0);
+  };
+  const far = new Vec3(50, 65, 0), atHome = new Vec3(1, 65, 1);
+  await Promise.all([
+    verifyHome('teleported', far, atHome),
+    verifyHome('dimension_changed', atHome, atHome, 'the_nether', { ...home, dimension: 'the_nether' }),
+    verifyHome('already_at_home', atHome, null),
+    verifyHome('forced_move_near_home', atHome, atHome.offset(1, 0, 0)),
+    verifyHome('dimension_changed', far, atHome, 'the_nether', { x: 1, y: 65, z: 1 }),
+    verifyHome('wrong_dimension', far, atHome, 'the_nether'),
+    verifyHome('off_target', far, atHome.offset(0, -40, 0)),
+    verifyHome('off_target', far, far.offset(3, 0, 0)),
+    verifyHome('no_position_change', far, null),
+    verifyHome('home_rejected', atHome, null),
+    verifyHome('no_home_set', far, null, 'overworld', null),
+  ]);
+
+  const launch = new AbortController();
+  const packets = [];
+  const interrupted = createElytraFlightController({
+    ...elytraBot, entity: { ...elytraBot.entity, id: 1 },
+    _client: { write: name => packets.push(name) },
+    setControlState(key, value) { if (key === 'jump' && value) launch.abort(); },
+  });
+  assert.equal((await interrupted.flyTo({ x: 40, z: 20, signal: launch.signal })).reason, 'aborted');
+  assert.ok(!packets.includes('entity_action'));
+
+  // 已确认滑翔后才允许推进。换到烟花的过程中取消，不能再点火。
+  for (const cancelBoost of [false, true]) {
+    const controller = new AbortController();
+    const sent = [];
+    let ignitions = 0;
+    const flyer = {
+      ...elytraBot, entity: { ...elytraBot.entity, id: 1, elytraFlying: true },
+      _client: { write: (name, data) => sent.push([name, data.actionId]) },
+      async equip(item, dest) {
+        await elytraBot.equip(item, dest);
+        if (cancelBoost && item.name === 'firework_rocket') controller.abort();
+      },
+      activateItem() { ignitions++; },
+    };
+    const result = await createElytraFlightController(flyer).flyTo({ x: 1, y: 64, z: 0, signal: controller.signal });
+    assert.deepEqual(sent, [['entity_action', 6]]);
+    assert.equal(ignitions, cancelBoost ? 0 : 1);
+    assert.equal(result.ok, !cancelBoost);
+  }
+
   // 接近目标但仍在空中时，正常飞行、取消和超时都必须保留鞘翅。
   for (const scenario of ['land', 'cancel', 'timeout']) {
     const flying = Object.assign(new EventEmitter(), elytraBot);
@@ -5481,7 +5629,7 @@ async function continuousWorkProbe() {
           .replace('activeSessionApi = sessionApi;', `
             activeSessionApi = sessionApi;
             bot.probe = { sessionApi, dispatchPlayerCommand, executeSingleStep, dispatchPlannerDecision,
-              executeLocalIntent, getEpoch: () => cancelEpoch, getRecovery: () => deathRecoveryPromise,
+              executeLocalIntent, resumeAfterRetreat, getEpoch: () => cancelEpoch, getRecovery: () => deathRecoveryPromise,
               simulateDawn: () => { buildPauseReason = 'night'; nightHomeStandby = true; return exitNightHomeStandby('dawn'); },
               queryOwnerActivityFromServer, tracker, runtimeConfig, rescheduleProactiveTimers, worldSnapshot,
               getWork: () => continuousWork, setNether: stub => netherSurvival = stub,
@@ -5496,7 +5644,7 @@ async function continuousWorkProbe() {
       }
       if (url.endsWith('/src/macros.js') || url.endsWith('/src/chores.js')) {
         const actions = url.endsWith('macros.js')
-          ? 'export const mineMacro = work, equipBestArmor = () => new Promise(() => {}), goHomeMacro = async () => ({ok:true}), goBackMacro = async bot => { bot.chat("/back"); return {ok:true}; }, ' +
+          ? 'export const fleeMacro = () => {}, mineMacro = work, equipBestArmor = (bot, opts) => opts?.signal ? Promise.resolve() : new Promise(() => {}), goHomeMacro = async () => ({ok:true}), goBackMacro = async bot => { bot.chat("/back"); return {ok:true}; }, ' +
             'followMacro = (bot, player) => Boolean(bot.followed = player), ' +
             'depositMacro = async bot => { bot.stock = []; bot.full = false; return {ok:true, deposited:5}; };'
           : 'export const runFishingChore = work;';
@@ -5796,6 +5944,35 @@ async function continuousWorkProbe() {
   await dispatchPlannerDecision(visit, patrol);
   assert.deepEqual(actions, []);
   stateReply.safeGround = true;
+  setNether({
+    ensureGoldArmor: async () => ({ ok: false, reason: 'no_gold_armor' }),
+    ensureFireResistance: async () => ({ ok: false, reason: 'no_fire_resistance_potion' }),
+  });
+  const preparationMessages = [];
+  const visitChat = bot.chat;
+  bot.chat = line => preparationMessages.push(line);
+  const prepare = () => executeSingleStep({ action: 'nether_prepare' }, 'Alice', { type: 'chat' });
+  assert.equal((await prepare()).ok, false);
+  setNether({
+    ensureGoldArmor: async () => ({ ok: true, pendingEquip: true }),
+    ensureFireResistance: async () => ({ ok: true }),
+  });
+  assert.equal((await prepare()).ok, false);
+  assert.match(preparationMessages.at(-1), /^金甲还没准备好/);
+  setNether({
+    ensureGoldArmor: async () => ({ ok: true }),
+    ensureFireResistance: async () => ({ ok: false }),
+  });
+  assert.equal((await prepare()).ok, false);
+  assert.match(preparationMessages.at(-1), /^抗火还没准备好/);
+  bot.chat = visitChat;
+  await dispatchPlannerDecision(visit, patrol);
+  assert.deepEqual(actions, [], 'failed preparation must not spend a visit or teleport');
+  assert.deepEqual(tracker.proactiveTpaHistory, []);
+  setNether({
+    ensureGoldArmor: async () => { actions.push('gold'); return { ok: true }; },
+    ensureFireResistance: async () => { actions.push('fire'); return { ok: true }; },
+  });
   bot.followed = null;
   await dispatchPlannerDecision(visit, patrol);
   assert.deepEqual(actions, ['gold', 'fire', '/tpa Alice']);
@@ -5856,8 +6033,78 @@ async function continuousWorkProbe() {
   bot.finish({ ok: false });
   await tick();
 
+  // 避险时本批已拾取的物品只计一次。短暂低血量不会导致抢跑。
+  const resume = bot.probe.resumeAfterRetreat;
+  await act('mine_ore', 'Alice');
+  bot.stock.push({ name: 'raw_iron', count: 31 });
+  await act('flee_danger', '', { reason: 'lava' });
+  bot.finish({ ok: false });
+  await tick();
+  resume();
+  assert.equal(getWork(), null);
+  now += 10001;
+  bot.health = 7;
+  resume();
+  assert.equal(getWork(), null);
+  bot.health = 20;
+  resume();
+  assert.equal(getWork().currentCount, 31);
+  bot.stock[0].count++;
+  bot.finish({ ok: true, mined: 1 });
+  await tick();
+  assert.equal(getWork().currentCount, 32);
+  await act('flee_danger', '', { reason: 'lava' });
+  now += 10001;
+  resume();
+  assert.equal(getWork(), null, 'repeated danger must not loop the same batch');
+  await act('stop_action', 'Alice');
+  bot.finish({ ok: false });
+  await tick();
+
+  await act('mine_wood', 'Alice');
+  await act('flee_danger', '', { reason: 'lava' });
+  bot.finish({ ok: false });
+  await tick();
+  await act('stop_action', 'Alice');
+  now += 10001;
+  resume();
+  assert.equal(getWork(), null, 'stop invalidates the suspended collection');
+  for (const mode of ['guard', 'follow']) {
+    await act(mode === 'guard' ? 'toggle_guard' : 'follow_player', 'Alice');
+    await act('flee_danger', '', { reason: 'lava' });
+    now += 10001;
+    delete bot.players.Alice.entity;
+    resume();
+    assert.equal(getWork(), null, 'do not claim to follow without a target');
+    bot.players.Alice.entity = { position: bot.entity.position.offset(2, 0, 0) };
+    resume();
+    assert.equal(getWork()?.mode, mode);
+    await act('stop_action', 'Alice');
+  }
+
   const commands = [];
-  bot.chat = line => commands.push(line);
+  for (const interruption of ['expired', 'dimension', 'distance', 'new_command']) {
+    await act('mine_wood', 'Alice');
+    await act('flee_danger', '', { reason: 'lava' });
+    bot.finish({ ok: false });
+    await tick();
+    now += interruption === 'expired' ? 61000 : 10001;
+    if (interruption === 'dimension') bot.game.dimension = 'the_nether';
+    if (interruption === 'distance') bot.entity.position.x += 40;
+    if (interruption === 'new_command') await act('follow_player', 'Alice');
+    resume();
+    assert.equal(getWork()?.mode, interruption === 'new_command' ? 'follow' : undefined);
+    bot.game.dimension = 'overworld';
+    bot.entity.position.x = 0;
+    resume();
+    assert.notEqual(getWork()?.mode, 'tree', 'discarded checkpoint must stay discarded');
+    await act('stop_action', 'Alice');
+  }
+  const respondToQuery = bot.chat;
+  bot.chat = line => {
+    commands.push(line);
+    if (line.startsWith('/geminicat_player_state ')) respondToQuery(line);
+  };
   bot.emit('death');
   const recovery = getRecovery();
   await act('stop_action', 'Alice');
@@ -5874,6 +6121,48 @@ async function continuousWorkProbe() {
   bot.finish({ ok: false });
   await tick();
 
+  // 门控、模型两处都可能乱序。后来的聊天不取代动作，后来的动作或 stop 可以。
+  const send = message => dispatchPlayerCommand({ username: 'Alice', source: 'panel', message });
+  const modelReply = action => Response.json({ choices: [{ message: { content: JSON.stringify({ action }) } }] });
+  for (const waitFor of ['gate', 'model', 'new_action', 'stop', 'slow_chat', 'new_chat', 'fast_action', 'gate_action']) {
+    now += 10000;
+    let release;
+    let first = true;
+    globalThis.fetch = async url => {
+      const gate = String(url).endsWith('/route_intent');
+      const reply = () => gate ? Response.json({ intent: 'escalate_to_planner' })
+        : modelReply(waitFor === 'new_action' ? 'back' : waitFor === 'slow_chat' ? 'store' : 'chat');
+      if (!first || gate !== ['gate', 'gate_action'].includes(waitFor)) return reply();
+      first = false;
+      return new Promise(resolve => {
+        release = () => resolve(waitFor === 'gate_action' ? Response.json({ intent: 'deposit_chest', confidence: 1 })
+          : gate ? reply() : modelReply(['slow_chat', 'new_chat'].includes(waitFor) ? 'chat' : 'store'));
+      });
+    };
+    bot.stock = [{ name: 'coal', count: 2 }];
+    const pending = send('前一句' + waitFor + '呢');
+    await tick();
+    if (waitFor === 'gate') {
+      await send('再聊一句');
+      globalThis.fetch = async () => modelReply('store');
+    } else if (waitFor === 'stop') await act('stop_action', 'Alice');
+    else if (['fast_action', 'gate_action'].includes(waitFor)) await send('挖矿');
+    else await send('后一句' + waitFor);
+    assert.ok(release, waitFor);
+    release();
+    const result = await pending;
+    await tick();
+    const replaced = ['new_action', 'stop', 'new_chat', 'fast_action', 'gate_action'].includes(waitFor);
+    assert.equal(result.ok, !replaced, waitFor);
+    assert.equal(bot.stock.length, replaced ? 1 : 0, waitFor);
+    if (['fast_action', 'gate_action'].includes(waitFor)) {
+      assert.equal(getWork()?.mode, 'mine');
+      await act('stop_action', 'Alice');
+      bot.finish({ ok: false });
+      await tick();
+    }
+  }
+
   // #113 PR #114 regression guard: in-flight chat planning must NOT swallow death /back recovery.
   let releaseChat;
   globalThis.fetch = async url => String(url).endsWith('/route_intent')
@@ -5889,7 +6178,8 @@ async function continuousWorkProbe() {
   await bot.timers.get(3500)();
   await recoveryDuringChat;
   assert.ok(commands.includes('/back'), 'in-flight chat planning must not block death /back recovery');
-  releaseChat?.();
+  assert.ok(releaseChat, 'chat planner reached the model before /back');
+  releaseChat();
   await chatInFlight;
 }
 
@@ -7030,7 +7320,7 @@ async function moriVoiceProbe() {
     load(url, context, next) {
       if (url.endsWith('/src/macros.js') || url.endsWith('/src/mimoSpeech.js')) {
         const stub = url.endsWith('/src/macros.js')
-          ? 'export const equipBestArmor = () => new Promise(() => {});'
+          ? 'export const equipBestArmor = (bot, opts) => opts?.signal ? Promise.resolve() : new Promise(() => {});'
           : 'export const transcribePcm48k = async pcm => { if (pcm) globalThis.asrCalls++; return "resume"; };';
         return { format: 'module', shortCircuit: true, source: 'export * from "' + url + '?real";' + stub };
       }

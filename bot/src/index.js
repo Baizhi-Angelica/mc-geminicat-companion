@@ -28,7 +28,7 @@ import {
   getIronUpgradeThreshold,
   ensureCommandFeedbackDisabled,
 } from './opKitManager.js';
-import { protectSpawners } from './companionSafety.js';
+import { outsideOwnerFence, protectSpawners } from './companionSafety.js';
 import { equipNormanArmor, inTacticalCombat } from './tacticalCombat.js';
 import { attachMiningPartner, createHazardCooldown } from './miningPartner.js';
 import { attachNetherSurvival, isNonOverworldDimension } from './netherSurvival.js';
@@ -519,7 +519,8 @@ function startBotSession() {
   let hasSpawned = false;
   let lastAutonomousPlannerWakeAt = 0;
   let messageSequence = 0;
-  let latestPlayerPlan = 0;
+  let latestPlayerAction = 0;
+  let latestChatReply = 0;
   const tracker = { proactiveTpaHistory };
   let lastProactiveTickAt = 0;
   let proactiveConsecutiveFailures = 0;
@@ -555,6 +556,8 @@ function startBotSession() {
   let deathRecoveryPromise = null;
   let interruptedBuildResumeAfter = 0;
   let dangerPausedEpoch = -1;
+  let interruptedWork = null;
+  let sampleCurrentHarvest = null;
   const intervals = [];
   let proactiveTimerId = null;
   let progressTimerId = null;
@@ -580,6 +583,7 @@ function startBotSession() {
   const recentCommands = new Map(); // fingerprint -> { ts, source, intent }
 
   function bumpCancelEpoch() {
+    interruptedWork = null;
     cancelEpoch += 1;
     return cancelEpoch;
   }
@@ -889,8 +893,10 @@ function startBotSession() {
     });
   }
 
-  function cancelActiveTask({ preserveBuild = true, preserveContinuous = false, pauseBuildReason = null } = {}) {
+  function cancelActiveTask({ preserveBuild = true, preserveContinuous = false, preserveRetreat = false, pauseBuildReason = null } = {}) {
+    if (!preserveRetreat) interruptedWork = null;
     if (!preserveContinuous) {
+      sampleCurrentHarvest = null;
       if (continuousWork?.targetStack) {
         ctx.pushOutcome('[中断] ' + describeWork(continuousWork));
       }
@@ -1067,7 +1073,7 @@ function startBotSession() {
 
   async function runExclusiveTask(label, fn, { preserveContinuous = false, source = null } = {}) {
     if (!isSessionActive()) return null;
-    cancelActiveTask({ preserveContinuous });
+    cancelActiveTask({ preserveContinuous, preserveRetreat: label === 'self_defense' });
     const controller = new AbortController();
     activeTaskController = controller;
     activeTaskLabel = label;
@@ -1168,10 +1174,20 @@ function startBotSession() {
     };
   }
 
+  function homeFailure(reason) {
+    return ({
+      no_home_set: '我还没设过家呢，在基地附近发一句「设家」我就记住位置啦~',
+      home_rejected: '服务器拒绝了回家传送喵，看看有没有冷却提示~',
+      wrong_dimension: '我还没到家所在的维度喵~',
+      off_target: '位置变了，但还没到家附近喵~',
+      no_position_change: '没等到回家传送，位置还没变喵~',
+    })[reason] || '这次没能确认到家喵~';
+  }
+
   async function storeHarvest(signal) {
-    if (!baseState.getHome() || signal.aborted) return '未回家';
-    const home = await goHomeMacro(bot, { baseState }).catch(() => null);
-    if (!home?.ok || signal.aborted) return '未回家';
+    if (signal.aborted) return '已中断';
+    const home = await goHomeMacro(bot, { baseState, signal }).catch(() => null);
+    if (!home?.ok || signal.aborted) return homeFailure(home?.reason).replace(/喵~$/, '');
     await new Promise(resolve => setTimeout(resolve, 700));
     if (signal.aborted || !isSessionActive()) return '已中断';
     const stored = await depositMacro(bot, { radius: 24, baseState, signal }).catch(() => null);
@@ -1179,14 +1195,53 @@ function startBotSession() {
     return stored?.ok && count > 0 ? `回家入箱 ${count} 件` : '已回家，没找到能存放物资的箱子';
   }
 
-  function startContinuousWorkMode(mode, actor, { silentStart = false } = {}) {
+  function dropRetreat(reason) {
+    const { work } = interruptedWork;
+    interruptedWork = null;
+    const progress = work.targetStack ? describeWork(work) : (work.mode === 'guard' ? '护卫' : '跟随') + work.actor;
+    ctx.pushOutcome('[避险后未续做] ' + progress + '，' + reason);
+    if (isOwnerOnline()) safeChat(reason + '，这轮先停在' + progress + '喵~');
+  }
+
+  // 仅在原威胁巡检确认周围安全后调用。断点不占任务槽，新指令可随时接管。
+  function resumeAfterRetreat(now = Date.now()) {
+    const pending = interruptedWork;
+    if (!pending || now < pending.after || nightHomeStandby || pausedAtHome || bot.isSleeping ||
+        bot.health < 10 || currentActivity({ includePlanning: false })) return;
+    const { work, dimension, position } = pending;
+    if (now >= pending.expires) return dropRetreat('避险后等了一分钟还没法继续');
+    if (dimension !== bot.game.dimension || position.distanceTo(bot.entity.position) > 32) {
+      return dropRetreat('离原来的位置太远了');
+    }
+    // 玩家列表与实体可能短暂同时缺失，真正下线由 playerLeft 清除断点。
+    const target = resolvePlayerTarget(bot, work.actor);
+    if (!target.online) return;
+    if (work.targetStack) {
+      interruptedWork = null;
+      startContinuousWorkMode(work.mode, work.actor, { silentStart: true, resume: work });
+      return;
+    }
+    // 区块同步期间继续等待。跟随真正启动后才能恢复护卫标志，避免假忙。
+    if (!target.entity || outsideOwnerFence(bot, work.actor, target.entity)) return;
+    const guard = work.mode === 'guard';
+    if (!followMacro(bot, work.actor, guard ? 3 : 2, {
+      smoothEnabled: featureFlags.smoothFollow,
+      isSmoothEnabled: () => featureFlags.smoothFollow,
+    })) return;
+    interruptedWork = null;
+    guardMode = guard;
+    if (guard) guardOwner = work.actor;
+    continuousWork = { ...work, modeToken: bumpModeToken(work.mode) };
+  }
+
+  function startContinuousWorkMode(mode, actor, { silentStart = false, resume = null } = {}) {
     if (!isSessionActive()) return { ok: false, reason: 'session_inactive' };
     const name = { tree: '砍树', mine: '挖矿', fish: '钓鱼' }[mode];
     if (!name) return { ok: false, reason: 'unknown_continuous_mode' };
     exitGuardMode(`continuous:${mode}`);
     const workToken = bumpModeToken('work');
     const label = `continuous:${mode}`;
-    const modeInfo = {
+    const modeInfo = resume ? { ...resume, resumed: true } : {
       mode,
       name,
       currentCount: 0,
@@ -1201,6 +1256,7 @@ function startBotSession() {
       continuousWork = modeInfo;
       try {
         const sample = trackHarvest(modeInfo);
+        sampleCurrentHarvest = sample;
         const targets = mode === 'tree' ? ['log'] : ['coal', 'iron', 'copper', 'gold', 'diamond', 'stone'];
         const radius = mode === 'tree' ? getWoodSearchRadius() : 48;
         const hasAudience = () => bot.players?.[modeInfo.actor] || isOwnerOnline();
@@ -1270,6 +1326,7 @@ function startBotSession() {
         throw err;
       } finally {
         if (continuousWork === modeInfo) {
+          sampleCurrentHarvest = null;
           if (modeInfo.error) ctx.pushOutcome('[失败] ' + name + '：' + modeInfo.error);
           else if (!modeInfo.returning) ctx.pushOutcome('[结束] ' + describeWork(modeInfo));
           continuousWork = null;
@@ -1292,7 +1349,8 @@ function startBotSession() {
     const quota = worldSnapshot(false, state).proactiveState.proactiveTpaQuota;
     if (!quota.allowed) return { ok: false, reason: quota.blockedReason };
     if (state?.dimension === 'the_nether') {
-      await executeSingleStep({ action: 'nether_prepare' }, name, triggerEvent, signal);
+      const prep = await executeSingleStep({ action: 'nether_prepare' }, name, triggerEvent, signal);
+      if (!prep?.ok) return { ok: false, reason: prep?.reason || 'nether_not_ready' };
       if (signal.aborted || !isSessionActive() || !proactiveEnabled || name !== getOnlineOwnerName()) {
         return { ok: false, reason: 'visit_cancelled' };
       }
@@ -1401,9 +1459,12 @@ function startBotSession() {
       case 'sethome':
         return await sethomeMacro(bot, { baseState });
 
-      case 'home':
+      case 'home': {
         // 计划中的 home 是普通步骤，不能取消本计划后续的 store/back。
-        return await goHomeMacro(bot, { baseState, signal });
+        const result = await goHomeMacro(bot, { baseState, signal });
+        if (!result.ok && triggerEvent?.type === 'chat') safeChat(homeFailure(result.reason));
+        return result;
+      }
 
       case 'back':
         return await goBackMacro(bot);
@@ -1530,11 +1591,16 @@ function startBotSession() {
       case 'nether_prepare': {
         if (!netherSurvival) return { ok: false, reason: 'nether_survival_not_ready' };
         const goldRes = await netherSurvival.ensureGoldArmor();
+        if (signal?.aborted || !isSessionActive()) return { ok: false, reason: 'aborted' };
         const fireRes = await netherSurvival.ensureFireResistance({ force: Boolean(args.drinkNow), reason: 'manual_prepare' });
+        if (signal?.aborted || !isSessionActive()) return { ok: false, reason: 'aborted' };
+        const missing = [];
+        if (!goldRes?.ok || goldRes.pendingEquip) missing.push('金甲');
+        if (!fireRes?.ok) missing.push('抗火');
         if (triggerEvent?.type === 'chat') {
-          safeChat('下界安全装备检查完成喵！金靴和抗火保障都就位啦~');
+          safeChat(missing.length ? missing.join('和') + '还没准备好喵~' : '金甲和抗火都准备好啦喵~');
         }
-        return { ok: Boolean(goldRes?.ok || fireRes?.ok), goldRes, fireRes };
+        return { ok: !missing.length, reason: missing.length ? 'nether_not_ready' : undefined, goldRes, fireRes };
       }
 
       case 'fly_to': {
@@ -1710,11 +1776,19 @@ function startBotSession() {
       guardMode ||
       inTacticalCombat(bot) ||
       Boolean(bot.pvp?.target || foodGifter?.isGifting?.() || elytraFlight?.getStatus?.()?.isFlying) ||
+      Boolean(interruptedWork) ||
       (!following && Boolean(continuousWork || bot.pathfinder?.isMoving?.())) ||
       Boolean(activePlan) ||
       isBusy ||
       Boolean(millenaireBuilder?.getStatus?.()?.building)
     );
+  }
+
+  const isActionStep = step => step.action && !['chat', 'memory', 'idle'].includes(step.action);
+  function plannerSteps(decision) {
+    return Array.isArray(decision.steps) && decision.steps.length
+      ? decision.steps
+      : [{ action: decision.action, args: decision.args || {} }];
   }
 
   async function dispatchPlannerDecision(decision, triggerEvent, { expectedEpoch = cancelEpoch } = {}) {
@@ -1753,11 +1827,8 @@ function startBotSession() {
       if (decision.say && isOwnerOnline()) safeChat(decision.say);
       return;
     }
-    const rawSteps = Array.isArray(decision.steps) && decision.steps.length
-      ? decision.steps
-      : [{ action: decision.action, args: decision.args || {} }];
-
-    let actionable = rawSteps.filter(s => !['chat', 'memory', 'idle'].includes(s.action));
+    const rawSteps = plannerSteps(decision);
+    let actionable = rawSteps.filter(isActionStep);
     if (isAutonomousTick) {
       actionable = actionable.filter(s => !['build', 'upgrade_building'].includes(s.action));
     }
@@ -1784,7 +1855,7 @@ function startBotSession() {
         actionable.some(step => !['gift_food', 'mark_landmark'].includes(step.action))) {
       cancelActiveTask();
     }
-    const activity = triggerEvent?.sender && actionable.length && currentActivity();
+    const activity = triggerEvent?.sender && actionable.length && currentActivity({ includePlanning: false });
     if (activity) {
       if (actionable.length === 1 && actionable[0].action === 'gift_food') {
         const args = actionable[0].args || {};
@@ -1939,7 +2010,7 @@ function startBotSession() {
     }, { preserveContinuous: Boolean(following && (helpStep || visiting)), source: isAutonomousTick ? 'autonomous' : 'player' });
   }
 
-  async function wakeSlowPlanner(triggerEvent, { expectedEpoch = cancelEpoch } = {}) {
+  async function wakeSlowPlanner(triggerEvent, { expectedEpoch = cancelEpoch, messageId = 0 } = {}) {
     if (!isSessionActive()) {
       return { ok: false, reason: restCycle.getBlockReason() || 'bot_offline' };
     }
@@ -1963,8 +2034,7 @@ function startBotSession() {
     } else if (plannerKind === 'player') {
       // 玩家显式请求绝不受自主唤醒冷却阻塞，并立即中止正在进行的自主规划
       abortActivePlanners({ kind: 'autonomous' });
-      // 仅替换未完成的回复。聊天不应使执行中的计划、避险断点或语音失效。
-      abortActivePlanners({ kind: 'player' });
+      // 上一条在途消息可能是动作。等模型分类后再比较动作序号，stop/home 仍直接取消。
     }
 
     const plannerController = new AbortController();
@@ -2051,6 +2121,15 @@ function startBotSession() {
         console.log(`[Planner] Bot 当前已忙碌/离开空闲态，丢弃过期自主规划 (${triggerEvent.type})`);
         return { ok: false, stale: true, reason: 'autonomous_blocked' };
       }
+      // 纯聊天只替代更旧的聊天，不能吞掉更早提出、此刻才返回的动作。
+      if (messageId) {
+        const action = plannerSteps(decision).some(isActionStep);
+        if (messageId < (action ? latestPlayerAction : latestChatReply)) {
+          return { ok: false, stale: true, reason: 'superseded' };
+        }
+        if (action) latestPlayerAction = messageId;
+        else latestChatReply = messageId;
+      }
       const executionEvent = triggerEvent.type === 'proactive_idle_tick' ? { ...triggerEvent, ownerActivity: serverActivity } : triggerEvent;
       dispatchPlannerDecision(decision, executionEvent, { expectedEpoch: myEpoch }).catch((err) => {
         console.error('[Plan] 计划调度异常:', err.message);
@@ -2077,7 +2156,7 @@ function startBotSession() {
 
     const cooperativeTask = ['follow_player', 'toggle_guard', 'tpa_to_player', 'mine_wood', 'mine_ore',
       'start_fishing', 'deposit_chest', 'place_torch', 'go_sleep', 'go_back'].includes(intent);
-    const activity = cooperativeTask && currentActivity();
+    const activity = cooperativeTask && currentActivity({ includePlanning: false });
     if (activity && !(intent === 'toggle_guard' && guardMode && guardOwner === actor)) {
       recentCommands.delete(normalizeCommandFingerprint({ intent, actor }));
       return explainBusy(activity, actor, intent === 'follow_player' ? actor : null);
@@ -2144,7 +2223,7 @@ function startBotSession() {
         safeChat('嗖~回到咱们的小家啦，我先帮着打理基地！');
         return { ok: true };
       } else {
-        safeChat('我还没设过家呢，在基地附近发一句「设家」我就记住位置啦~');
+        safeChat(homeFailure(res.reason));
         bodyLanguage?.trigger('shake');
         return { ok: false, reason: res?.reason || 'no_home' };
       }
@@ -2379,8 +2458,19 @@ function startBotSession() {
       const reasonText = meta?.reason ? String(meta.reason) : '';
       structuredMemory.setMood('shaken', reasonText || 'encountered danger');
       const preserveManualStop = buildPauseReason === 'manual_stop' || buildPauseReason === 'rest_break';
+      // 克隆计数，避免旧宏退出时改写断点。一轮采集只自动续做一次，防止反复撞回险地。
+      if (followWork() || (continuousWork?.targetStack && !continuousWork.returning && !continuousWork.resumed)) {
+        sampleCurrentHarvest?.();
+        interruptedWork = { work: { ...continuousWork }, dimension: bot.game.dimension,
+          position: bot.entity.position.clone(), after: now + 8000, expires: now + 60000 };
+      } else if (interruptedWork) {
+        interruptedWork.after = now + 8000;
+      } else if (continuousWork?.resumed && !continuousWork.returning) {
+        sampleCurrentHarvest?.();
+        if (isOwnerOnline()) safeChat('附近反复遇险，这轮先停在' + describeWork(continuousWork) + '喵~');
+      }
       exitGuardMode('flee_danger');
-      cancelActiveTask({ pauseBuildReason: wasBuilding && !preserveManualStop ? 'danger' : null });
+      cancelActiveTask({ preserveRetreat: true, pauseBuildReason: wasBuilding && !preserveManualStop ? 'danger' : null });
       if (wasBuilding && !preserveManualStop) {
         buildPauseReason = 'danger';
         dangerPausedEpoch = cancelEpoch;
@@ -3491,6 +3581,9 @@ function startBotSession() {
 
         if ((bot.health ?? 0) <= 0 || bot.isSleeping) return;
 
+        if (interruptedWork && Date.now() >= interruptedWork.expires) {
+          dropRetreat('避险后等了一分钟还没法继续');
+        }
         const hazard = detectImmediateHazard(bot);
         if (hazard) {
           await executeLocalIntent('flee_danger', '', { reason: hazard.reason });
@@ -3526,6 +3619,10 @@ function startBotSession() {
         const realLowHp = hp <= 6 && (recentlyHurt || reachableHostiles.length > 0);
 
         if (reachableHostiles.length === 0 && !realLowHp) {
+          if (interruptedWork) {
+            if (!recentlyHurt) resumeAfterRetreat();
+            return;
+          }
           // 危险解除后，自动恢复因避险/自卫而临时中断的施工任务
           const job = millenaireBuilder?.getStatus?.()?.activeJob;
           const canResumeDanger =
@@ -3743,6 +3840,7 @@ function startBotSession() {
   bot.on('playerLeft', (player) => {
     if (!isSessionActive()) return;
     if (!player?.username || player.username === bot.username) return;
+    if (interruptedWork?.work.actor === player.username) interruptedWork = null;
     if (continuousWork?.actor === player.username && ['follow', 'guard'].includes(continuousWork.mode)) {
       exitGuardMode('player_left');
       continuousWork = null;
@@ -3985,6 +4083,7 @@ function startBotSession() {
         return { ok: true, accepted: false, duplicate: true, reason: 'duplicate_command', intent: cleanIntent };
       }
       if (PREEMPTING_INTENTS.has(cleanIntent)) {
+        latestPlayerAction = ++messageSequence;
         abortActivePlanners({ kind: 'autonomous' });
       }
       const execRes = await executeLocalIntent(cleanIntent, actor, { ...meta, source });
@@ -4021,6 +4120,7 @@ function startBotSession() {
         `[FastCmd:${source}] 0ms 命中快捷指令: ${cleanMsg} -> ${fastMatched.intent}${dist !== null ? ` (dist=${dist.toFixed(1)})` : ''}`
       );
       if (PREEMPTING_INTENTS.has(fastMatched.intent)) {
+        latestPlayerAction = ++messageSequence;
         abortActivePlanners({ kind: 'autonomous' });
       }
       const execRes = await executeLocalIntent(fastMatched.intent, actor, {
@@ -4091,6 +4191,8 @@ function startBotSession() {
     if (route && route.intent && route.intent !== 'escalate_to_planner' && route.confidence >= 0.65) {
       console.log(`[Gatekeeper:${source}] 本地直通意图: ${route.intent} (${(route.confidence * 100).toFixed(1)}%, ${route.latency_ms}ms)`);
       if (PREEMPTING_INTENTS.has(route.intent)) {
+        if (messageId < latestPlayerAction) return { ok: false, stale: true, reason: 'superseded' };
+        latestPlayerAction = messageId;
         abortActivePlanners({ kind: 'autonomous' });
       }
       const execRes = await executeLocalIntent(route.intent, actor, { message: cleanMsg, source });
@@ -4107,13 +4209,10 @@ function startBotSession() {
       };
     }
 
-    // 门控响应可能乱序。只比较已经进入慢规划的请求，忽略的闲聊不抢占。
-    if (messageId < latestPlayerPlan) return { ok: false, stale: true, reason: 'superseded' };
-    latestPlayerPlan = messageId;
     const planEpoch = cancelEpoch;
     const planRes = await wakeSlowPlanner(
       { type: 'chat', sender: actor, message: cleanMsg, source },
-      { expectedEpoch: planEpoch }
+      { expectedEpoch: planEpoch, messageId }
     );
     return {
       ok: Boolean(planRes?.ok),

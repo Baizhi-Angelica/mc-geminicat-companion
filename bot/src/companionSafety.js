@@ -1,11 +1,14 @@
+import { resolvePlayerTarget } from './playerTarget.js';
+
 // Shared by the follow scheduler and standalone defend actions.
 const lastRequests = new WeakMap();
 
-export function outsideOwnerFence(bot, name) {
+const dimensionId = value => String(value).replace(/^minecraft:/, '');
+
+export function outsideOwnerFence(bot, name, owner = name && resolvePlayerTarget(bot, name).entity) {
   if (!name) return false;
-  const owner = bot.players?.[name]?.entity;
   return !owner?.position || owner.isValid === false ||
-    (owner.dimension != null && bot.game?.dimension != null && owner.dimension !== bot.game.dimension) ||
+    (owner.dimension != null && bot.game?.dimension != null && dimensionId(owner.dimension) !== dimensionId(bot.game.dimension)) ||
     bot.entity.position.distanceTo(owner.position) > 128;
 }
 

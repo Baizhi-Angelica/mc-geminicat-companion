@@ -333,7 +333,7 @@ function isProtectedFromEviction(chest) {
 }
 
 const DEFAULT_STATE = {
-  home: null, // { x, y, z, setAt }
+  home: null, // { x, y, z, dimension?, setAt }
   sharedChestsEnabled: true,
   warehouses: [],
   sharedChests: [], // [{ x, y, z, secondary?, pairKey?, isDouble?, facing?, discoveredAt, lastDiscoveredAt, contentSyncedAt, lastSyncedAt, lastSeenAt, category?, autoCategory?, items: { oak_log: 32, ... } }]
@@ -398,9 +398,10 @@ export class BaseStateManager {
     return this.state.home;
   }
 
-  setHome(pos) {
+  setHome(pos, dimension) {
     if (!pos) return;
     this.state.home = {
+      ...(dimension ? { dimension } : {}),
       x: Math.round(pos.x),
       y: Math.round(pos.y),
       z: Math.round(pos.z),

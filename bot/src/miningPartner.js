@@ -1,3 +1,4 @@
+import { resolvePlayerTarget } from './playerTarget.js';
 import minecraftData from 'minecraft-data';
 import { Vec3 } from 'vec3';
 import pathfinder from 'mineflayer-pathfinder';
@@ -249,14 +250,14 @@ async function mineVisibleOre(bot, p, name, signal) {
   if (!ORES.has(original?.name)) return;
   await approach(bot, original, signal);
   signal.throwIfAborted();
-  const tool = safeOreTool(bot, bot.blockAt(p), bot.players[name]?.entity);
+  const tool = safeOreTool(bot, bot.blockAt(p), resolvePlayerTarget(bot, name).entity);
   if (!tool) return;
   await bot.equip(tool, 'hand');
   signal.throwIfAborted();
   await bot.lookAt(p.offset(0.5, 0.5, 0.5), true);
   signal.throwIfAborted();
   const fresh = bot.blockAt(p);
-  if (fresh?.name !== original.name || !safeOreTool(bot, fresh, bot.players[name]?.entity) ||
+  if (fresh?.name !== original.name || !safeOreTool(bot, fresh, resolvePlayerTarget(bot, name).entity) ||
       !bot.canDigBlock(fresh) || !fresh.canHarvest(bot.heldItem?.type)) return;
   const cancel = () => bot.stopDigging();
   signal.addEventListener('abort', cancel, { once: true });
@@ -372,14 +373,14 @@ export function attachMiningPartner(bot, {
     }
     if (!current && !isAvailable()) return;
     const name = work.actor;
-    if (outsideOwnerFence(bot, name)) {
+    const owner = resolvePlayerTarget(bot, name).entity;
+    if (outsideOwnerFence(bot, name, owner)) {
       current?.controller.abort();
       if (isFollowActive(bot)) stopFollowMacro(bot);
       requestReunion(bot, name);
       return;
     }
     if (current?.combat) return;
-    const owner = bot.players[name].entity;
     const pos = bot.entity.position;
     const cave = isEnabled() && (pos.y < 58 || getLightLevels(bot, pos.floored()).skyLight < 4);
     const range = work.mode === 'guard' || cave ? 20 : 16;
