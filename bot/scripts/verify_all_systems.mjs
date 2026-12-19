@@ -17,6 +17,8 @@ import { parseArgs } from 'node:util';
 import { renderFirstPersonPng } from '../src/visionVlm.js';
 import minecraftData from 'minecraft-data';
 import { Vec3 } from 'vec3';
+import { resolvePlayerTarget, groundPlayerReply } from '../src/playerTarget.js';
+import { buildWorldSnapshot } from '../src/snapshot.js';
 
 import {
   buildTempChestCandidates,
@@ -775,7 +777,105 @@ async function checkUpgradePairs(catalog) {
   await upgrade(fixture, 1);
   assert.equal(commands.filter(c => c.props.part === 'head').length, 3);
   assert.ok(commands.every(c => c.mode === 'strict'));
-  return { plans, pairs: pairs / 2, forgeLevels: 5, whiteBedWrites: beds.length, halfResume: true };
+
+  // #111 真实升级路径：成对、屋顶、完工回补；不可达时走到 A* 的最近点继续。
+  loseHead = false;
+  cells.clear();
+  const work = { id: 'reach', width: 25, depth: 1, height: 10, levels: [
+    { level: 0, blocks: [{ x:0, y:0, z:0, name:'stone' }] },
+    { level: 1, blocks: [
+      { x:0, y:1, z:0, name:'oak_door', props:{half:'lower', facing:'north'} },
+      { x:10, y:1, z:0, name:'white_bed', props:{part:'foot', facing:'east'} },
+      { x:24, y:9, z:0, name:'note_block', props:{instrument:'banjo', note:'4', powered:'true'} },
+    ] },
+  ] };
+  for (const t of plan(work, 0).allGrid.values()) put(t);
+  const trace = [], write = bot.chat;
+  let failOnce = true;
+  const pathEvents = new EventEmitter();
+  Object.assign(bot, {
+    registry: minecraftData('1.21.11'), entity: { position: new Vec3(60,64,-108) },
+    on: pathEvents.on.bind(pathEvents), removeListener: pathEvents.removeListener.bind(pathEvents),
+    pathfinder: {
+      setGoal() {}, setMovements() {},
+      async goto(goal) {
+        trace.push(['walk', goal.x, goal.z]);
+        if (failOnce) {
+          failOnce = false;
+          pathEvents.emit('path_update', { status:'noPath', path:[new Vec3(goal.x - 6,64,goal.z)] });
+          throw new Error('no path');
+        }
+        bot.entity.position = new Vec3(goal.x + 0.5, 64, goal.z + 2.5);
+      },
+    },
+    async lookAt(pos) { trace.push(['look', pos.floored().toArray().join(',')]); },
+    swingArm() { trace.push(['swing']); },
+    chat(cmd) {
+      write(cmd);
+      if (!cmd.includes('run minecraft:setblock')) return;
+      const c = commands.at(-1);
+      trace.push(['write', c.key, bot.entity.position.x]);
+      if (c.name === 'note_block') cells.delete('80,65,-110');
+    },
+  });
+  await upgrade(work, 1);
+  assert.deepEqual(trace.slice(0,2), [['walk',90,-110],['walk',84,-110]]);
+  const writes = trace.filter(t => t[0] === 'write');
+  for (const key of ['80,65,-110','90,65,-110','104,73,-110']) {
+    const i = trace.findIndex(t => t[0] === 'write' && t[1] === key);
+    assert.deepEqual(trace.slice(i-2,i), [['look',key],['swing']], JSON.stringify(trace));
+  }
+  assert.ok(writes.slice(2).every(([,key,x]) => Math.abs(Number(key.split(',')[0]) + 0.5 - x) <= 4.5));
+  assert.deepEqual(trace.slice(-3,-1), [['look','80,65,-110'],['swing']]);
+  assert.equal(writes.filter(t => t[1] === '80,65,-110').length, 2);
+  assert.equal(pathEvents.listenerCount('path_update'), 0);
+
+  // #111 实机单格坑。复用升级流程，检查实际落块时的位置，以及埋块后的下一次走近。
+  Object.assign(anchor, { x:207, y:63, z:207 });
+  const pit = { id:'pit', width:10, depth:1, height:1, levels:[
+    { level:0, blocks:[{x:0,y:0,z:0,name:'dirt'}] },
+    { level:1, blocks:[{x:0,y:0,z:0,name:'spruce_planks'}, {x:9,y:0,z:0,name:'bricks'}] },
+  ] };
+  bot.username = 'GeminiCat';
+  bot.inventory = {items:()=>[], emptySlotCount:()=>0};
+  for (const mode of ['jump','stuck','buried','head','vertical']) {
+    cells.clear();
+    bot.entity.position = new Vec3(207.38,63,207.3);
+    for (let x=205; x<=217; x++) for (let z=205; z<=209; z++) {
+      if (x === 207 && z === 207) continue;
+      if (mode !== 'vertical') cells.set([x,63,z].join(','),{name:'stone'});
+    }
+    cells.set('207,62,207',{name:'stone'});
+    if (mode === 'buried' || mode === 'head') cells.set('207,63,207',{name:'spruce_planks'});
+    if (mode === 'head') cells.set('207,64,207',{name:'stone'});
+    const moves = [];
+    bot.pathfinder.goto = async goal => {
+      moves.push(['walk', goal.x, goal.y]);
+      if (mode === 'stuck' && goal.y != null) return;
+      bot.entity.position = new Vec3(goal.x + 0.5, goal.y ?? 64, goal.z + 0.5);
+    };
+    bot.chat = cmd => {
+      if (cmd.startsWith('/minecraft:tp GeminiCat ')) {
+        const [x,y,z] = cmd.split(' ').slice(2).map(Number);
+        moves.push(['tp',x,y]);
+        bot.entity.position = new Vec3(x,y,z);
+      }
+      if (cmd.includes('run minecraft:setblock 207 63 207')) {
+        moves.push(['floor',bot.entity.position.y]);
+      }
+      write(cmd);
+    };
+    await upgrade(pit, 1);
+    assert.equal(cells.get('207,63,207')?.name,'spruce_planks',mode);
+    assert.equal(cells.get('216,63,207')?.name,'bricks',mode);
+    if (mode === 'jump') assert.deepEqual(moves[0],['walk',208,64]);
+    if (mode === 'stuck') assert.ok(moves.some(m => m[0] === 'tp' && m[2] === 64));
+    if (mode === 'buried' || mode === 'vertical') assert.deepEqual(moves[0],['tp',207.5,64]);
+    if (mode === 'head') assert.deepEqual(moves[0],['tp',207.5,65]);
+    if (mode !== 'buried' && mode !== 'head') assert.deepEqual(moves.find(m => m[0] === 'floor'),['floor',64]);
+    assert.ok(moves.some(m => m[0] === 'walk' && m[1] === 216), JSON.stringify(moves));
+  }
+  return { plans, pairs: pairs / 2, forgeLevels: 5, whiteBedWrites: beds.length, halfResume: true, approach: true, pitEscape:true };
 }
 
 async function checkBuilderAuthorityAndPersistence() {
@@ -5804,6 +5904,67 @@ async function checkFoodOfferInteraction() {
   return { movedSlot: true, originalStackPreserved: true, claimAndTimeout: true };
 }
 
+async function checkIssue111() {
+  const owner = { username:'Alice', type:'player', name:'player', position:new Vec3(2,64.5,0) };
+  const events = [];
+  const bot = Object.assign(new EventEmitter(), {
+    username:'GeminiCat', _client:{}, game:{dimension:'overworld'}, entity:{position:new Vec3(0,64,0)},
+    players:{ Alice:{username:'Alice', entity:{isValid:false, position:new Vec3(90,64,0)}} },
+    entities:{ 2:owner, 3:{username:'Bob', type:'player', position:new Vec3(1,64,0)} },
+    inventory:{ items:()=>[], emptySlotCount:()=>0 },
+    world:{ raycast:()=>null },
+    async lookAt(pos) { events.push(['look',pos.x]); },
+    chat(msg) {
+      events.push(msg);
+      if (msg.startsWith('/millfood Alice ')) this.emit('messagestr', '[千年美食] 已发放 料理 x1 给 Alice。');
+    },
+  });
+  assert.equal(resolvePlayerTarget(bot,'ALICE').entity, owner);
+  delete bot.players.Alice;
+  const snapshot = buildWorldSnapshot(bot,{ownerUsername:'alice', ownerOnline:false});
+  assert.equal(snapshot.ownerOnline, true);
+  assert.equal(snapshot.ownerDist, 2.1);
+  assert.equal(snapshot.companionMode, 'by_player');
+  assert.ok(snapshot.nearby.some(e => e.type === 'Alice'));
+  assert.doesNotMatch(groundPlayerReply(bot,'alice','我看不到你呀'), /看不到/);
+  assert.equal(groundPlayerReply(bot,'alice','看不到你盖的屋顶'), '看不到你盖的屋顶');
+  assert.equal(resolvePlayerTarget(bot,'Carol').online, false);
+  const follow = { ...bot, registry:minecraftData('1.21.11'), pathfinder:{
+    setMovements(){}, setGoal(goal){ this.target = goal?.entity; },
+  }};
+  assert.ok(followMacro(follow,'ALICE',2,{smoothEnabled:false}));
+  assert.equal(follow.pathfinder.target,owner);
+  stopFollowMacro(follow);
+
+  // 模拟完工时另有任务占手、日常满包、点单超时。只给目标玩家一份，不能把样品掉在地上。
+  const body = attachBodyLanguage(bot,{isEnabled:()=>false});
+  const gifter = attachFoodGifter(bot,{bodyLanguage:body, isBusy:()=>true, getOwnerName:()=>'Bob'});
+  try {
+    for (const reason of ['housewarming','cozy','owner_request']) {
+      events.length = 0;
+      const gift = reason === 'housewarming' ? gifter.triggerHousewarmingGift('norman','小屋','ALICE')
+        : giftMillenaireFood(bot,{recipient:'alice',query:'ikayaki',reason,bodyLanguage:body,offerDurationMs:250});
+      await new Promise(resolve => setImmediate(resolve));
+      const pending = getActiveFoodOffer();
+      assert.equal(pending?.intendedRecipient,'Alice');
+      const show = events.findIndex(e => typeof e === 'string' && e.includes(' offer_food ') && e.endsWith(' Alice ' + pending.foodId));
+      assert.ok(show > 0 && events.slice(0, show).some(e => e[0] === 'look' && e[1] === 2));
+      assert.equal(claimActiveFoodOffer('Bob'),false);
+      if (reason !== 'owner_request') assert.ok(claimActiveFoodOffer('Alice'));
+      const result = await gift;
+      assert.equal(result.confirmed,true);
+      assert.equal(result.deliveredMode,reason === 'owner_request' ? 'offered_direct' : 'claimed_by_right_click');
+      assert.deepEqual(events.filter(e => typeof e === 'string' && e.startsWith('/millfood ')),
+        [`/millfood Alice ${pending.foodId} ${pending.count}`]);
+      assert.ok(events.includes('/geminicat_emote GeminiCat offer_food 0'));
+    }
+  } finally {
+    gifter.stop();
+    body.stop();
+  }
+  return { nearbyPlayer:true, follow:true, fullInventory:true, housewarming:true, offerTimeout:true };
+}
+
 async function checkCoopMealsAndOutfits() {
   const bot = Object.assign(new EventEmitter(), {
     username: 'GeminiCat', _client: {}, entity: { onGround: true }, game: { dimension: 'overworld' },
@@ -7155,6 +7316,7 @@ async function main() {
   try {
     report.checks.syntax = checkSyntaxAll();
     report.checks.issue109 = await checkIssue109();
+    report.checks.issue111 = await checkIssue111();
     report.checks.aud21 = await checkRuntimeIsolation();
     report.checks.aud22 = await checkBotLifecycle();
     report.checks.windowsLaunchers = checkWindowsLaunchers();

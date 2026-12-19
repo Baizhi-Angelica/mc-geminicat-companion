@@ -12,6 +12,7 @@ import { fileURLToPath } from 'node:url';
 import { promisify } from 'node:util';
 import zlib from 'node:zlib';
 import { Vec3 } from 'vec3';
+import { groundPlayerReply, resolvePlayerTarget } from './playerTarget.js';
 import { postMiMoChatCompletion } from './mimoSpeech.js';
 
 const deflateAsync = promisify(zlib.deflate);
@@ -2092,7 +2093,7 @@ export async function renderFirstPersonPng(
 /** 渲染第一人称视野并调用 Xiaomi mimo-v2.6-flash 生成猫娘场景描述（失败时回退结构化描述） */
 export async function describeSceneWithVlm(
   bot,
-  { question = '看看周围', targetPos = null, outPath = defaultOutPath(), snapshot = null } = {}
+  { question = '看看周围', targetPos = null, outPath = defaultOutPath(), snapshot = null, viewerName = snapshot?.ownerName } = {}
 ) {
   const render = await renderFirstPersonPng(bot, { width: 640, height: 360, targetPos, outPath });
   if (!render.ok) {
@@ -2115,11 +2116,15 @@ export async function describeSceneWithVlm(
     ? render.visibleEntities.slice(0, 5).map((e) => `${e.name}(${e.dist}格)`).join('、')
     : '暂时没有明显生物';
 
+  const player = viewerName && resolvePlayerTarget(bot, viewerName).entity;
+  const distance = player && bot.entity?.position?.distanceTo(player.position);
   const contextLines = [
     `玩家提问：${question}`,
     `当前坐标：${posText} | 昼夜：${timeText}`,
     `视野主要方块：${blocksText}`,
     `视野可见实体：${entText}`,
+    Number.isFinite(distance) && distance <= 8
+      ? `提问者 ${viewerName} 距离你 ${distance.toFixed(1)} 格。即使画面没拍到对方，也知道对方就在附近。` : '',
     snapshot?.playerLookingAt ? `主人准星正看着：${JSON.stringify(snapshot.playerLookingAt)}` : '',
     '请根据这张第一人称像素体素视角截图和场景线索，用活泼亲切的二次元紫发猫娘伙伴口吻，用 1~2 句简短中文描述你看到了什么、感觉怎么样！',
   ]
@@ -2156,7 +2161,7 @@ export async function describeSceneWithVlm(
     if (text) {
       return {
         ok: true,
-        description: text.slice(0, 220),
+        description: groundPlayerReply(bot, viewerName, text.slice(0, 220)),
         imagePath: render.path,
         renderMs: render.renderMs,
         width: render.width,

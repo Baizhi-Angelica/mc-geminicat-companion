@@ -1,5 +1,6 @@
 import { createRequire } from 'node:module';
 import { Vec3 } from 'vec3';
+import { resolvePlayerTarget } from './playerTarget.js';
 import { selectRelevant121Suggestions } from './guide121.js';
 import { isExposedToAir, isHostileThreatEntity } from './macros.js';
 
@@ -400,7 +401,7 @@ export function buildWorldSnapshot(
   const nearbyEntities = Object.values(bot.entities ?? {})
     .filter((e) => e !== bot.entity && e.position && pos && e.position.distanceTo(pos) <= 16)
     .map((e) => ({
-      type: e.name || e.username || e.type,
+      type: e.username || e.name || e.type,
       kind: e.type,
       dist: Number(e.position.distanceTo(pos).toFixed(1)),
       dy: Number((e.position.y - pos.y).toFixed(1)),
@@ -409,31 +410,13 @@ export function buildWorldSnapshot(
     .slice(0, 8);
 
   const dimension = String(bot.game?.dimension || 'overworld').replace(/^minecraft:/, '');
-  ownerOnline = serverActivity?.online ?? ownerOnline;
-  let ownerDist = null;
-  let ownerEntity = null;
-  if (pos && ownerOnline) {
-    let ownerPlayer = null;
-    if (ownerUsername && ownerUsername !== 'YourMainMCName') {
-      ownerPlayer =
-        bot.players?.[ownerUsername] ||
-        Object.values(bot.players ?? {}).find(
-          (p) => p?.username && p.username.toLowerCase() === ownerUsername.toLowerCase()
-        ) ||
-        null;
-    } else {
-      ownerPlayer = Object.values(bot.players ?? {}).find((p) => p.username !== bot.username) || null;
-    }
-    if (ownerPlayer?.entity?.position) {
-      ownerEntity = ownerPlayer.entity;
-      ownerDist = Number(ownerEntity.position.distanceTo(pos).toFixed(1));
-    }
-  }
-
-  if (serverActivity?.dimension && serverActivity.dimension !== dimension) {
-    ownerEntity = null;
-    ownerDist = null;
-  } else if (ownerOnline && pos && !ownerEntity && Array.isArray(serverActivity?.pos)) {
+  const owner = resolvePlayerTarget(bot, ownerUsername);
+  const sameDimension = !serverActivity?.dimension || serverActivity.dimension.replace(/^minecraft:/, '') === dimension;
+  const ownerEntity = sameDimension && pos ? owner.entity : null;
+  let ownerDist = ownerEntity ? Number(ownerEntity.position.distanceTo(pos).toFixed(1)) : null;
+  if (ownerEntity && serverActivity?.online === false) serverActivity = null;
+  ownerOnline = serverActivity?.online ?? (ownerOnline || Boolean(ownerEntity));
+  if (sameDimension && ownerOnline && pos && !ownerEntity && Array.isArray(serverActivity?.pos)) {
     ownerDist = Number(pos.distanceTo(new Vec3(...serverActivity.pos)).toFixed(1));
   }
   const playerLookingAt = ownerEntity ? computePlayerLookingAt(bot, ownerEntity, 32) : null;
@@ -460,6 +443,7 @@ export function buildWorldSnapshot(
     held: bot.heldItem?.name ?? 'empty',
     freeSlots,
     ownerOnline,
+    ownerName: owner.name,
     ownerDist,
     ownerActivity,
     proactiveState,
