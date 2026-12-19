@@ -492,11 +492,11 @@ function logUnlockMemory(structuredMemory, text) {
   }
 }
 
-const ON_DEMAND_TOOL_SUFFIXES = new Set(['_pickaxe', '_axe', '_shovel']);
+const ON_DEMAND_TOOL_SUFFIXES = new Set(['_pickaxe', '_axe', '_shovel', '_sword']);
 const toolRefillCooldowns = new WeakMap();
 
 /**
- * 施工/挖掘/平地期间（即便 isBusy=true）按需即时补发已损坏或缺失的随身采集工具（石/铁镐、斧、铲）
+ * 施工、采集和战斗解网期间按需补发随身工具（石/铁镐、斧、铲、剑）
  * - 遵守 OP_SELF_KIT 与控制面板热开关（bot._opKitContext.isEnabled）
  * - 带每个工具后缀 1.5s 防抖冷却，避免重复刷 /minecraft:give
  * - 补发后轮询等待物品落入背包（最多 480ms），确保调用方立刻能切手使用新工具

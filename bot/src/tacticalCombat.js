@@ -4,7 +4,7 @@ import { Vec3 } from 'vec3';
 import { extractMillItemTag } from './millenaireItemTag.js';
 import minecraftData from 'minecraft-data';
 import { equipBestArmor, scoreMeleeWeapon, selectBestBow, normalizeItemEnchants, stowShield } from './macros.js';
-import { activeEffect, combatPotion, hasBuildTag, isPersonalOpTagged, supplyCombatItems } from './opKitManager.js';
+import { activeEffect, combatPotion, ensurePersonalToolForSuffix, hasBuildTag, isPersonalOpTagged, supplyCombatItems } from './opKitManager.js';
 import { outsideOwnerFence, requestReunion, placeSurvivalBlock } from './companionSafety.js';
 import { getBotDimension, hasFireResistanceEffect, isInNether, needsLavaEscape } from './netherSurvival.js';
 
@@ -62,10 +62,10 @@ export function combatFood(bot, items = stock(bot)) {
   return best;
 }
 
-function selectCombatSword(bot) {
+function selectCombatSword(bot, swordOnly = false) {
   let best, score = -Infinity;
   for (const item of bot.inventory.items()) {
-    if (hasBuildTag(item)) continue;
+    if (hasBuildTag(item) || (swordOnly && !item.name?.endsWith('_sword'))) continue;
     const value = scoreMeleeWeapon(item, bot.registry);
     if (value > score || (value === score && item === bot.heldItem && best)) {
       best = item;
@@ -985,7 +985,11 @@ async function stepOffPerch(bot, state, feet, signal, cage = null) {
   if (!combatLanding(bot, next)) return false;
   await bot.lookAt(next.offset(0.5, depth + 1.62, 0.5), true);
   signal.throwIfAborted();
-  const until = Date.now() + (low ? 600 : 2200);
+  const center = next.offset(0.5, 0, 0.5);
+  const started = Date.now();
+  const until = started + 2200;
+  let checkAt = started + 600;
+  let previousDistance = horizontal(bot.entity.position, center);
   let usedWater = false;
   bot.setControlState('sneak', false);
   bot.setControlState('sprint', low);
@@ -993,14 +997,23 @@ async function stepOffPerch(bot, state, feet, signal, cage = null) {
   try {
     while (Date.now() < until) {
       const pos = bot.entity.position;
+      // 三格以内通常 600ms 就能离台。蛛网减速时若仍在靠近落点，允许继续迈步，
+      // 避免被回中逻辑拉回原处。原地不动、已离台或落点失效都不延长。
+      if (low && Date.now() >= checkAt) {
+        const distance = horizontal(pos, center);
+        if (!bot.entity.onGround || pos.y < feet.y || previousDistance - distance < 0.1) break;
+        previousDistance = distance;
+        checkAt += 600;
+      }
       if (!low && !bot.entity.onGround) {
         // Brake the initial walking momentum before it carries us past the
         // verified column. Face the landing only when it is in bucket reach.
         const speed = bot.entity.velocity?.dot?.(dir) ?? 0;
-        const remaining = next.offset(0.5, 0, 0.5).minus(pos).dot(dir);
+        const remaining = center.minus(pos).dot(dir);
         bot.setControlState('back', !usedWater && speed > 0.025 && speed * 5 > remaining);
         bot.setControlState('forward', false);
-        if (clutch && pos.y - next.y <= 3 && !usedWater && combatLanding(bot, next) &&
+        // 点水时从眼睛到地面算距离。脚底还差 3 格时可能超出交互范围，服务端会拒绝。
+        if (clutch && pos.y - next.y <= 2.5 && !usedWater && combatLanding(bot, next) &&
             Math.abs(pos.x - next.x - 0.5) <= 0.5 && Math.abs(pos.z - next.z - 0.5) <= 0.5) {
           bot.setControlState('back', false);
           await bot.lookAt(next.offset(0.5, 0, 0.5), true);
@@ -1016,7 +1029,7 @@ async function stepOffPerch(bot, state, feet, signal, cage = null) {
         }
       }
       if ((!usedWater && !combatLanding(bot, next)) || (bot.entity.onGround && combatHazard(bot))) break;
-      if (horizontal(pos, next.offset(0.5, 0, 0.5)) < 0.2) bot.setControlState('forward', false);
+      if (horizontal(pos, center) < 0.2) bot.setControlState('forward', false);
       if (bot.entity.onGround && feetCell(bot).equals(next)) break;
       await delay(20, null, { signal });
     }
@@ -1434,16 +1447,33 @@ function bestPickaxe(bot, block) {
   return picks.sort((a, b) => time(a) - time(b) || rank(a) - rank(b))[0];
 }
 
+// Mineflayer 的物理层已经判断了减速。只有实际碰网时才检查玩家碰撞箱覆盖的格子，
+// 包括脚、头和跨方块边缘的部分，不清理旁边的装饰网或受保护建筑内的网。
+function entanglingWeb(bot) {
+  const { position, width, height } = bot.entity;
+  const radius = (width || 0.6) / 2 - 0.001;
+  for (let y = Math.floor(position.y + 0.001); y <= Math.floor(position.y + (height || 1.8) - 0.001); y++) {
+    for (let x = Math.floor(position.x - radius); x <= Math.floor(position.x + radius); x++) {
+      for (let z = Math.floor(position.z - radius); z <= Math.floor(position.z + radius); z++) {
+        const block = bot.blockAt(new Vec3(x, y, z));
+        if (block?.name === 'cobweb' && !protectedAt(bot, block.position)) return block;
+      }
+    }
+  }
+}
+
 async function digCombatBlock(bot, block, signal, kind = 'own', safe) {
   if (!block || protectedAt(bot, block.position)) return false;
-  const tool = kind === 'leaf' ? selectCombatSword(bot) : bestPickaxe(bot, block);
+  const tool = kind === 'web' || kind === 'leaf' ? selectCombatSword(bot, kind === 'web') : bestPickaxe(bot, block);
+  if (kind === 'web' && !tool) return false;
   if (tool && !await hold(bot, tool, signal, true)) return false;
   if (safe && !safe()) return false;
   signal.throwIfAborted();
   const fresh = bot.blockAt(block.position);
   if (fresh?.name !== block.name || protectedAt(bot, block.position)) return false;
   if (kind === 'own' ? !ownBlock(bot, fresh) :
-      kind === 'leaf' ? !naturalLeaf(bot, fresh) : fresh.name !== 'iron_bars') return false;
+      kind === 'leaf' ? !naturalLeaf(bot, fresh) :
+      kind === 'web' ? fresh.name !== 'cobweb' : fresh.name !== 'iron_bars') return false;
   const state = perBot.get(bot);
   if (state.digging) return false;
   state.digging = true;
@@ -1919,7 +1949,7 @@ export async function runTacticalCombat(bot, { scan, chase, isHostile,
     if (bot.autoEat?.isEating) bot.autoEat.cancelEat();
     checkFence();
     active.throwIfAborted();
-    let gearCheck = 0;
+    let gearCheck = 0, webRetryAt = 0;
     let budget = timeoutMs ?? 180000;
     const rescue = {};
     let recoveringUntil = 0, escapingBreath = false, breathStall, breathGoal;
@@ -2010,6 +2040,27 @@ export async function runTacticalCombat(bot, { scan, chase, isHostile,
         breathGoal = breathStall = null;
         state.escapeStep = null;
         bot.clearControlStates();
+      }
+      if (bot.entity.isInWeb && !danger && !bot.targetDigBlock && Date.now() >= webRetryAt) {
+        const web = entanglingWeb(bot);
+        if (web) {
+          // 镐、斧或三叉戟不能代替剑快速解网。补给关闭、背包满或破坏被拒时继续战斗。
+          let blade = selectCombatSword(bot, true);
+          if (!blade && autoCombatSupplies) {
+            await ensurePersonalToolForSuffix(bot, '_sword');
+            active.throwIfAborted();
+            blade = selectCombatSword(bot, true);
+          }
+          const stillCaught = () => bot.entity.isInWeb && entanglingWeb(bot)?.position.equals(web.position) &&
+            !needsLavaEscape(bot) && !combatHazard(bot);
+          if (blade && stillCaught()) {
+            reset();
+            // 刚受击时可能只浮空一帧，等一次物理更新，避免误用 5 倍空中挖掘耗时。
+            if (!bot.entity.onGround) await delay(60, null, { signal: active });
+            if (await digCombatBlock(bot, web, active, 'web', stillCaught)) continue;
+          }
+          webRetryAt = Date.now() + 1500;
+        }
       }
       const threats = scan(previous);
       if (threats.length && !using && !bot.targetDigBlock && Date.now() >= gearCheck) {

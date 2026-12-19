@@ -2430,6 +2430,47 @@ async function checkIssue100Combat() {
     items = [...kit];
   };
 
+  // Combat should clear only webs that actually slow the bot. A stronger axe
+  // must not replace a sword, and switching gear can invalidate the target.
+  for (const mode of ['caught', 'edge', 'adjacent', 'clear', 'protected', 'refill', 'disabled', 'offline', 'moved', 'cancel']) {
+    resetArena();
+    const axe = { name: 'diamond_axe', slot: 21 };
+    items = ['refill', 'disabled', 'offline'].includes(mode) ? [axe] : [axe, sword];
+    put(1, 0, 0, 'cobweb');
+    if (!['edge', 'adjacent'].includes(mode)) put(0, 0, 0, 'cobweb');
+    if (mode === 'caught') put(0, 1, 0, 'cobweb');
+    const stop = new AbortController();
+    const issued = [];
+    const actor = {
+      ...bot, entities: {}, heldItem: axe, inventory: { ...bot.inventory, slots: [] },
+      entity: { ...bot.entity, isInWeb: mode !== 'clear', position: mode === 'edge' ? origin.offset(0.3, 0, 0) : origin },
+      _isProtectedBuildingBlock: () => mode === 'protected',
+      _opKitContext: { isEnabled: () => mode !== 'disabled' },
+      chat(command) {
+        if (/minecraft:give .*_sword/.test(command)) {
+          issued.push(command);
+          items.push(sword);
+        }
+      },
+      async equip(item) {
+        this.heldItem = item;
+        if (mode === 'moved') this.entity.isInWeb = false;
+        if (mode === 'cancel') stop.abort();
+      },
+    };
+    const fight = defendNearbyHostiles(actor, {
+      autoCombatSupplies: mode !== 'offline', signal: stop.signal, timeoutMs: 1500,
+    });
+    if (mode === 'cancel') await assert.rejects(fight, { name: 'AbortError' });
+    else await fight;
+    assert.equal(issued.length, mode === 'refill' ? 1 : 0, mode);
+    const targets = mode === 'caught' ? [cell(0, 0), cell(0, 1)] :
+      mode === 'edge' ? [cell(1, 0)] : mode === 'refill' ? [cell(0, 0)] : [];
+    assert.deepEqual(dugAt, targets, mode);
+    assert.deepEqual(digTools, targets.map(() => 'iron_sword'), mode);
+    assert.equal(terrain.has(cell(1, 0).toString()), mode !== 'edge', mode);
+  }
+
   resetArena();
   const altarDragon = mob('ender_dragon', 4, 1401, 3);
   altarDragon.metadata[16] = 6;
@@ -3218,11 +3259,12 @@ async function checkIssue100Combat() {
   const empty = { name: 'bucket', slot: 29 };
   items.push(water, { name: 'cobblestone', count: 32, slot: 30 });
   goals.length = 0;
-  let poured = false, retrieved = false, dropped = false;
+  let poured = false, retrieved = false, dropped = false, fallingAt;
   const diver = { ...bot, game: { dimension: 'overworld' },
     blockAt(p) { return { ...bot.blockAt(p), metadata: 0 }; },
     activateItem() {
     if (this.heldItem === water) {
+      assert.equal(this.entity.position.y, 66.5, 'wait until the landing is within bucket reach');
       poured = true;
       items.splice(items.indexOf(water), 1, empty);
       this.heldItem = empty;
@@ -3243,8 +3285,13 @@ async function checkIssue100Combat() {
     }
     if (diver.heldItem === water && controls.has('forward') && !controls.has('sneak') && !dropped) {
       dropped = true;
-      diver.entity.position = new Vec3(diver.aim.x, 66.5, diver.aim.z);
+      fallingAt = Date.now();
+      diver.entity.position = new Vec3(diver.aim.x, 66.89, diver.aim.z);
       diver.entity.onGround = false;
+    }
+    if (dropped && diver.entity.position.y === 66.89 && Date.now() - fallingAt >= 80) {
+      // Paper 生存模式下，脚离地 2.89 格时点桶可能没有放出水。
+      diver.entity.position = new Vec3(diver.aim.x, 66.5, diver.aim.z);
     }
     return retrieved && goals.some(g => g?.entity === lastCaster);
   }, offline, 4500, diver);
@@ -3371,6 +3418,7 @@ async function checkIssue100Combat() {
   const bowman = mob('skeleton', 9, 1320);
   const guards = Array.from({ length: 6 }, (_, i) => mob('zombie', 5, 1321 + i));
   const ranger = { ...bot };
+  let walkingSince;
   await until([bowman, ...guards], () => {
     if (placed.length >= 3 && guards[0].isValid !== false) {
       for (const e of guards) e.isValid = false;
@@ -3378,11 +3426,19 @@ async function checkIssue100Combat() {
       ranger.world.raycast = () => terrain.has(cell(2, 1).toString()) ? bot.blockAt(cell(2, 1)) : null;
     }
     if (placed.length && controls.has('forward') && !controls.has('sneak') && ranger.entity.position.y === 67) {
-      ranger.entity.position = new Vec3(ranger.aim.x, 64, ranger.aim.z);
+      // 减速时已向边缘移动，但 600ms 还没离台。应保持方向，不能回中重试。
+      walkingSince ??= Date.now();
+      const elapsed = Date.now() - walkingSince;
+      const progress = Math.min(elapsed / 1800, 0.45);
+      ranger.entity.position = elapsed < 800
+        ? origin.offset((ranger.aim.x - origin.x) * progress, 3, (ranger.aim.z - origin.z) * progress)
+        : new Vec3(ranger.aim.x, 64, ranger.aim.z);
+    } else if (walkingSince && ranger.entity.position.y === 67) {
+      assert.fail('stopped despite progress toward the landing');
     }
     if (used.length >= 2) bowman.position = origin.offset(2, 0, 0);
     return attacks.some(([id, weapon]) => id === bowman.id && weapon === 'iron_sword');
-  }, offline, 3000, ranger);
+  }, offline, 3900, ranger);
   assert.equal(placed.length, 3);
   assert.equal(ranger.entity.position.y, 64);
   assert.deepEqual(dug, ['dark_oak_leaves']);
