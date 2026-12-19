@@ -3413,7 +3413,10 @@ async function checkIssue100Combat() {
         ledgeRaid[0].position = origin.offset(5.5, -3, 0);
         for (const e of ledgeRaid.slice(1)) e.isValid = false;
         ledgeTime = 13000;
-      } else if (ledgeTime && used.length) ledgeTime += 1000;
+      } else if (ledgeTime && used.length && ledgeTime < 27000) {
+        // 只推进到越过 26 秒的场景阈值。每 10ms 继续加 1s 会在真实拉弓期间耗尽 180s 战斗预算。
+        ledgeTime += 1000;
+      }
       return used.length >= 2 && ledgeTime > 26000;
     }, offline, 3500, ledgeSentry);
   } finally { Date.now = clock; }
