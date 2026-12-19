@@ -5481,6 +5481,8 @@ async function continuousWorkProbe() {
           .replace('activeSessionApi = sessionApi;', `
             activeSessionApi = sessionApi;
             bot.probe = { sessionApi, dispatchPlayerCommand, executeSingleStep, dispatchPlannerDecision,
+              executeLocalIntent, getEpoch: () => cancelEpoch, getRecovery: () => deathRecoveryPromise,
+              simulateDawn: () => { buildPauseReason = 'night'; nightHomeStandby = true; return exitNightHomeStandby('dawn'); },
               queryOwnerActivityFromServer, tracker, runtimeConfig, rescheduleProactiveTimers, worldSnapshot,
               getWork: () => continuousWork, setNether: stub => netherSurvival = stub,
               structuredMemory, baseState, featureFlags, supported: SUPPORTED_QUICK_INTENTS };
@@ -5494,7 +5496,7 @@ async function continuousWorkProbe() {
       }
       if (url.endsWith('/src/macros.js') || url.endsWith('/src/chores.js')) {
         const actions = url.endsWith('macros.js')
-          ? 'export const mineMacro = work, equipBestArmor = () => new Promise(() => {}), goHomeMacro = async () => ({ok:true}), ' +
+          ? 'export const mineMacro = work, equipBestArmor = () => new Promise(() => {}), goHomeMacro = async () => ({ok:true}), goBackMacro = async bot => { bot.chat("/back"); return {ok:true}; }, ' +
             'followMacro = (bot, player) => Boolean(bot.followed = player), ' +
             'depositMacro = async bot => { bot.stock = []; bot.full = false; return {ok:true, deposited:5}; };'
           : 'export const runFishingChore = work;';
@@ -5809,6 +5811,86 @@ async function continuousWorkProbe() {
   assert.equal(actions.at(-1), '/tpa Bob');
   assert.equal(tracker.proactiveTpaHistory.length, 1);
 
+  // #113: exercise real scheduling with deferred macros, a chat-only model and controlled timers.
+  const { executeLocalIntent: act, getEpoch, simulateDawn, getRecovery } = bot.probe;
+  const playerEvent = { type: 'chat', sender: 'Alice' };
+  await tick(); // Drain the prior manual /tpa simulation before resetting the dimension.
+  await act('stop_action', 'Alice');
+  bot.game.dimension = stateReply.dimension = 'overworld';
+  bot.health = 20;
+  bot.time = { isDay: true, timeOfDay: 1000 };
+  bot.build = null;
+  globalThis.fetch = async url => String(url).endsWith('/route_intent')
+    ? Response.json({ intent: 'escalate_to_planner' })
+    : Response.json({ choices: [{ message: { content: '{"action":"chat","say":"你好"}' } }] });
+  const running = dispatchPlannerDecision({ steps: [
+    { action: 'mine', args: { target: 'iron' } }, { action: 'store' },
+  ] }, playerEvent);
+  await tick();
+  const priorEpoch = getEpoch();
+  assert.equal(bot.workArgs.target, 'iron');
+  const ask = await dispatchPlayerCommand({ username: 'Bob', source: 'panel', message: '今天天气怎么样？' });
+  assert.equal(ask.ok, true);
+  assert.equal(getEpoch(), priorEpoch, 'chat must not invalidate voice or work');
+  bot.stock = [{ name: 'raw_iron', count: 2 }];
+  bot.finish({ ok: true, mined: 2 });
+  await running;
+  assert.equal(bot.stock.length, 0, 'store after conversation');
+  bot.stock = [{ name: 'coal', count: 3 }];
+  await dispatchPlannerDecision({ steps: [{ action: 'home' }, { action: 'store' }] }, playerEvent);
+  assert.equal(bot.stock.length, 0, 'home must not abort its own plan');
+
+  bot.build = { paused: true, activeJob: { jobId: 'dawn', pausedReason: 'night' } };
+  await simulateDawn();
+  await act('mine_ore', 'Alice');
+  const mining = bot.signal;
+  await bot.timers.get(1200)();
+  bot.build = null;
+  assert.equal((await act('resume_build', 'Alice')).reason, 'no_paused_job');
+  bot.emit('messagestr', 'Alice has requested to teleport to you. /tpaccept', 'system');
+  await dispatchPlannerDecision({ action: 'follow' }, { type: 'rare_fishing_loot' });
+  assert.equal(mining.aborted, false);
+  assert.equal(getWork().mode, 'mine');
+  await act('stop_action', 'Alice');
+  assert.equal(mining.aborted, true);
+  bot.finish({ ok: false });
+  await tick();
+
+  const commands = [];
+  bot.chat = line => commands.push(line);
+  bot.emit('death');
+  const recovery = getRecovery();
+  await act('stop_action', 'Alice');
+  await bot.timers.get(3500)();
+  await recovery;
+  assert.ok(!commands.includes('/back'), 'stop supersedes death recovery');
+
+  // #113 #1: flee_danger must clear guardMode so subsequent commands are not fake-busy.
+  await act('toggle_guard', 'Alice');
+  await act('flee_danger', 'Alice', { reason: 'creeper' });
+  const postFleeMine = await act('mine_ore', 'Alice');
+  assert.equal(postFleeMine.ok, true, 'flee_danger must clear guardMode instead of leaving fake-busy');
+  await act('stop_action', 'Alice');
+  bot.finish({ ok: false });
+  await tick();
+
+  // #113 PR #114 regression guard: in-flight chat planning must NOT swallow death /back recovery.
+  let releaseChat;
+  globalThis.fetch = async url => String(url).endsWith('/route_intent')
+    ? Response.json({ intent: 'escalate_to_planner' })
+    : new Promise(resolve => {
+        releaseChat = () => resolve(Response.json({ choices: [{ message: { content: '{"action":"chat","say":"没事啦"}' } }] }));
+      });
+  commands.length = 0;
+  bot.emit('death');
+  const recoveryDuringChat = getRecovery();
+  const chatInFlight = dispatchPlayerCommand({ username: 'Alice', source: 'panel', message: '没事吧？' });
+  await tick();
+  await bot.timers.get(3500)();
+  await recoveryDuringChat;
+  assert.ok(commands.includes('/back'), 'in-flight chat planning must not block death /back recovery');
+  releaseChat?.();
+  await chatInFlight;
 }
 
 async function checkContinuousWork() {

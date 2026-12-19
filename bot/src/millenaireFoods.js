@@ -11,7 +11,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import pathfinderPkg from 'mineflayer-pathfinder';
-import { gotoWithAbort, teleportNearPlayerForGift, backMacro, sleepWithAbort } from './macros.js';
+import { gotoWithAbort, teleportNearPlayerForGift, backMacro, sleepWithAbort, stowShield } from './macros.js';
 import { ensureCommandFeedbackDisabled, hasCustomDataFlag } from './opKitManager.js';
 
 const { goals } = pathfinderPkg;
@@ -759,7 +759,10 @@ export async function giftMillenaireFood(
 
     if (getOwnerDist() > 6) return await directFallback('remote_fallback', received);
 
-    // 走近以后再装备，避免寻路切换工具覆盖手持物。
+    // 走近以后先收起副手盾牌再装备食物，避免双手捧食动画与副手盾牌穿模，也避免寻路切换工具覆盖手持物。
+    if (bot.inventory?.slots?.[45]?.name === 'shield') {
+      await stowShield(bot).catch(() => {});
+    }
     if (foodItem) {
       try {
         await bot.equip(foodItem, 'hand');
@@ -992,7 +995,7 @@ export async function giftMillenaireFood(
     };
   } finally {
     if (foodItem && tossedCount < received && !bot._client?.ended) clearDuplicateBotFood();
-    if (teleported && !returnedBack && bot?._client && !bot._client.ended) {
+    if (teleported && !returnedBack && !signal?.aborted && bot?._client && !bot._client.ended) {
       await backMacro(bot).catch(() => {});
     }
   }
