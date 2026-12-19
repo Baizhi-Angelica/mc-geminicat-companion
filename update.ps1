@@ -17,13 +17,43 @@ function Invoke-UpdateGit {
     return $result
 }
 
+function Format-ShortCommit([string]$Sha) {
+    if ($Sha.Length -gt 7) { return $Sha.Substring(0, 7) }
+    return $Sha
+}
+
+function Get-SettingNamesFromLines($Lines) {
+    $seen = [Collections.Generic.HashSet[string]]::new([StringComparer]::Ordinal)
+    foreach ($line in $Lines) {
+        if ($line -cmatch '^\s*(?:export\s+)?([a-zA-Z_][a-zA-Z_0-9]*)\s*=') {
+            if ($seen.Add($Matches[1])) { $Matches[1] }
+        }
+    }
+}
+
 function Get-SettingNames($File) {
     if (Test-Path -LiteralPath $File -PathType Leaf) {
-        foreach ($line in [IO.File]::ReadLines($File)) {
-            if ($line -cmatch '^\s*(?:export\s+)?([a-zA-Z_][a-zA-Z_0-9]*)\s*=') {
-                $Matches[1]
-            }
-        }
+        Get-SettingNamesFromLines ([IO.File]::ReadLines($File))
+    }
+}
+
+function Get-ExampleSettings($Commit) {
+    if (Invoke-UpdateGit ls-tree --name-only $Commit -- .env.example) {
+        $lines = @(Invoke-UpdateGit show "${Commit}:.env.example")
+        Get-SettingNamesFromLines $lines
+    }
+}
+
+function Get-AddedExampleSettings($BaseCommit, $HeadCommit) {
+    # Windows PowerShell decodes native stdout using the console code page.
+    $encoding = [Console]::OutputEncoding
+    try {
+        [Console]::OutputEncoding = [Text.Encoding]::UTF8
+        $oldNames = @(Get-ExampleSettings $BaseCommit)
+        $newNames = @(Get-ExampleSettings $HeadCommit)
+        $newNames | Where-Object { $_ -cnotin $oldNames }
+    } finally {
+        [Console]::OutputEncoding = $encoding
     }
 }
 
@@ -94,7 +124,7 @@ try {
     $jar = Join-Path $paper 'plugins\GeminiVillageWand.jar'
     $rebuild = $ForceRebuild -or !(Test-Path -LiteralPath $jar -PathType Leaf)
     if ($DryRun) {
-        Write-Host "当前版本 $before"
+        Write-Host "当前版本 $(Format-ShortCommit $before)"
         Write-Host '计划快进拉取 origin/main，刷新 4 个 3D 皮肤覆写文件，按变更更新 npm 和 Python 依赖。'
         if ($rebuild) { Write-Host '将重编插件。' } else { Write-Host '插件或 CPM 资源变化时重编。' }
     } else {
@@ -119,7 +149,11 @@ try {
         $null = Invoke-UpdateGit -c merge.autoStash=false pull --ff-only origin main
         $after = Invoke-UpdateGit rev-parse HEAD
         $changes = @(Invoke-UpdateGit diff --no-renames --name-only $base $after --)
-        Write-Host "版本 $before -> $after"
+        if ($before -eq $after) {
+            Write-Host "版本 $(Format-ShortCommit $after)（已是最新）"
+        } else {
+            Write-Host "版本 $(Format-ShortCommit $before) -> $(Format-ShortCommit $after)"
+        }
 
         $stage = '同步 CPM 皮肤，请检查资源和插件目录权限'
         $skins = Join-Path $paper 'plugins\GeminiVillageWand\cpm_skins'
@@ -159,14 +193,25 @@ try {
     }
 
     $stage = '只读检查配置项'
-    $localNames = @(Get-SettingNames (Join-Path $PSScriptRoot '.env'))
-    $missing = @(Get-SettingNames (Join-Path $PSScriptRoot '.env.example') | Where-Object { $_ -cnotin $localNames })
-    if ($missing) { Write-Host "本地缺少以下配置项，可在控制面板或 .env 按需启用：$($missing -join '、')" -ForegroundColor Yellow }
+    $envFile = if ($env:COMPANION_ENV_FILE) { Resolve-CompanionPath $env:COMPANION_ENV_FILE } else { Join-Path $PSScriptRoot '.env' }
+    if (!(Test-Path -LiteralPath $envFile -PathType Leaf)) {
+        Write-Host '未检测到 .env，将使用内置默认配置（可在控制面板或参考 .env.example 按需配置）。' -ForegroundColor Yellow
+    } elseif (!$DryRun -and $base -ne $after -and ($changes -contains '.env.example')) {
+        try {
+            $localNames = @(Get-SettingNames $envFile)
+            $missing = @(Get-AddedExampleSettings $base $after | Where-Object { $_ -cnotin $localNames })
+            if ($missing) {
+                Write-Host "本次更新新增以下可选配置项（均有默认值，可在控制面板或 .env 按需调整）：$($missing -join '、')" -ForegroundColor Yellow
+            }
+        } catch {
+            Write-Warning '无法比较配置项，已跳过新增配置提示。'
+        }
+    }
     if ($DryRun) { Write-Host '预演完成。' -ForegroundColor Green }
     else {
         $stage = '完成更新记录'
         Remove-Item -LiteralPath $pending
-        Write-Host "更新完成  $($before.Substring(0,7)) -> $($after.Substring(0,7))" -ForegroundColor Green
+        Write-Host '更新完成' -ForegroundColor Green
         Write-Host "3D 皮肤已刷新（4 个文件）  插件 $plugin  Bot $bot  Gatekeeper $python" -ForegroundColor Green
     }
 } catch {

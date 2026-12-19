@@ -309,7 +309,7 @@ export function decideTactics(threats, { health, canBuild, canShoot, canEat, ele
       (heavyRaid || advancing.length >= 3 || advancing.some(t => t.entity.name === 'zombified_piglin'))) {
     return { action: 'pillar', target: advancing[0] ?? first };
   }
-  if (close && close.entity.name === 'enderman' && close.reachable) return { action: 'melee', target: close };
+  if (close?.reachable && !canArrow(close)) return { action: 'melee', target: close };
   if (hazard && !elevated && !close?.reachable) return { action: hazard.action, target: hazard };
   if (dragon && bossPhase(dragon.entity) === 'diving' && dragon.d < 14) return { action: 'dodge', target: dragon };
   const crystals = threats.filter(t => t.entity.name === 'end_crystal');
@@ -375,7 +375,7 @@ export function decideTactics(threats, { health, canBuild, canShoot, canEat, ele
     return { action: above ? 'hold' : 'sprint', target: first };
   }
   if (spider && !elevated && !spider.blocked) return { action: 'melee', target: spider };
-  const horde = canShoot && threats.filter(t => !t.ranged && !t.creeper && t.d <= 20).length >= 6;
+  const horde = canShoot && rush.filter(t => t.d <= 20).length >= 6;
   if (canBuild && !elevated && !bomb && (horde || near.length >= 4 || (low && near.length))) {
     return { action: 'pillar', target: first };
   }
@@ -523,13 +523,13 @@ const onMainIsland = bot => getBotDimension(bot) === 'the_end' && radiusFromAlta
 
 // Check both shoulders at half-block intervals. Keep the takeoff height
 // fixed so a sequence of ledges cannot disguise a cliff or a two-high wall.
-function escapeStride(bot, dir, clouds, fleeingBreath) {
+function escapeStride(bot, dir, clouds, fleeingBreath, maxDistance = 3) {
   const pos = bot.entity.position;
   const feet = feetCell(bot);
   const headroom = free(bot, feet.offset(0, 2, 0));
   const side = new Vec3(-dir.z, 0, dir.x).scaled(0.29);
   let jump = false, best;
-  for (let step = 1; step <= 6; step++) {
+  for (let step = 1; step <= maxDistance * 2; step++) {
     const p = pos.plus(dir.scaled(step / 2));
     const cell = new Vec3(Math.floor(p.x), feet.y, Math.floor(p.z));
     if (!fleeingBreath && clouds.some(e => inBreath(p, e) && p.distanceTo(e.position) <= pos.distanceTo(e.position))) break;
@@ -605,7 +605,7 @@ async function sprintAway(bot, threats, signal, surround = false) {
     bot.setControlState('jump', false);
     return false;
   }
-  const stuck = last?.cloud === cloud && horizontal(pos, last.pos) < 0.12;
+  const stuck = last?.pos && last.cloud === cloud && horizontal(pos, last.pos) < 0.12;
   const jump = bot.entity.onGround && (lane.y > pos.y || ((surround || stuck) && free(bot, feetCell(bot).offset(0, 2, 0))));
   await bot.lookAt(new Vec3(lane.x, pos.y + 1.6, lane.z), true);
   signal.throwIfAborted();
@@ -1705,7 +1705,7 @@ export async function runTacticalCombat(bot, { scan, chase, isHostile,
   let retryUseAt = 0;
   let lastReductionAt = Date.now(), lastClearGhastAt, relocateRaid = false;
   let cell, stationarySince, lastShotAt = 0, relocateUntil = 0, exitUntil = 0, exitEnemy;
-  let manualSteerUntil = 0, manualSteerGoal = null, stuckTicks = 0;
+  let manualSteerUntil = 0, manualSteerGoal = null, stuckTicks = 0, pendingCrest;
   const auto = bot.autoEat?.enabled;
   let using = null, chasing = null, lastSeen = 0, shots = 0, hits = 0;
   const release = (fire = false) => {
@@ -1729,8 +1729,20 @@ export async function runTacticalCombat(bot, { scan, chase, isHostile,
     if (clearManual) {
       manualSteerUntil = 0;
       manualSteerGoal = null;
+      pendingCrest = null;
       stuckTicks = 0;
     }
+  };
+  const finishClimb = async () => {
+    if (!bot.entity.onGround) return;
+    const { landing, takeoff, interrupted } = pendingCrest;
+    pendingCrest = null;
+    if (!feetCell(bot).equals(takeoff) || interrupted()) return;
+    await bot.lookAt(landing.offset(0.5, 1, 0.5), true);
+    active.throwIfAborted();
+    bot.setControlState('forward', true);
+    bot.setControlState('jump', Boolean(bot.entity.onGround));
+    stuckTicks = 0;
   };
   const directSteer = async (targetPos) => {
     // Only release jump when back on the ground and not holding an active step-up jump.
@@ -1738,6 +1750,9 @@ export async function runTacticalCombat(bot, { scan, chase, isHostile,
       bot.setControlState('jump', false);
     }
     const pos = bot.entity.position;
+    // A delayed landing after the last placement leaves only a one-block
+    // jump. cliffStep no longer sees a wall, so finish before digging down.
+    if (pendingCrest) return finishClimb();
     const climbingCliff = targetPos.y > pos.y + 2 && stuckTicks >= 1;
     if ((stuckTicks >= 2 || climbingCliff) && !bot.entity.onGround && (bot.entity.velocity?.y ?? 0) <= 0.45) {
       if (cliffStep(bot, targetPos)) {
@@ -1754,18 +1769,14 @@ export async function runTacticalCombat(bot, { scan, chase, isHostile,
         const interrupted = () => needsLavaEscape(bot) || !combatLanding(bot, step.landing) ||
           scan().some(t => t.danger || (!t.ranged && t.reachable));
         const maxPlace = step.rise <= 4 && !scan().some(t => !t.ranged && t.d < 6) ? Math.min(3, step.rise - 1) : Math.min(2, step.rise - 1);
+        const base = feetCell(bot);
         const placed = await jumpStack(bot, active, interrupted, maxPlace, isInNether(bot));
         if (!placed) return;
-        if (step.rise - placed > 1) {
-          manualSteerUntil = Date.now() + 650;
-          return;
+        manualSteerUntil = Date.now() + 650;
+        if (step.rise - placed === 1) {
+          pendingCrest = { landing: step.landing, takeoff: base.offset(0, placed, 0), interrupted };
+          return finishClimb();
         }
-        if (!bot.entity.onGround || interrupted()) return;
-        await bot.lookAt(step.landing.offset(0.5, 1, 0.5), true);
-        active.throwIfAborted();
-        bot.setControlState('forward', true);
-        bot.setControlState('jump', Boolean(bot.entity.onGround));
-        stuckTicks = 0;
         return;
       }
       const support = bot.blockAt(feetCell(bot).minus(UP));
@@ -1796,6 +1807,8 @@ export async function runTacticalCombat(bot, { scan, chase, isHostile,
       dir = new Vec3(dir.x * c - dir.z * s, 0, dir.x * s + dir.z * c);
     }
     const probeGround = cell => {
+      // With room to walk under an overhang, only the floor below us counts.
+      if (walkableSpace(bot, cell)) return groundBelow(bot, cell, 3);
       let g = groundBelow(bot, cell.offset(0, 2, 0), 5);
       if (g) return g;
       // Avoid mistaking a >=3-block uphill wall for a void drop.
@@ -1829,7 +1842,10 @@ export async function runTacticalCombat(bot, { scan, chase, isHostile,
     if (cloud && !combatLanding(bot, dropGround, feetCell(bot))) {
       return sprintAway(bot, [{ entity: cloud, danger: true, d: pos.distanceTo(cloud.position) }], active);
     }
-    if (!dropGround) return;
+    if (!dropGround) {
+      bot.setControlState('forward', false);
+      return;
+    }
     await bot.lookAt(pos.plus(dir.scaled(3)).offset(0, 1.62, 0), true);
     active.throwIfAborted();
     bot.setControlState('sneak', false);
@@ -1856,6 +1872,7 @@ export async function runTacticalCombat(bot, { scan, chase, isHostile,
       await directSteer(goal.position);
       return;
     }
+    pendingCrest = null;
     const horizDist = Math.hypot(goal.position.x - pos.x, goal.position.z - pos.z);
     if (key === 'perched-altar' && chasing === key && now - chasingAt < 2500 &&
         bot.pathfinder?.isMoving?.() !== false) return;
@@ -2061,7 +2078,7 @@ export async function runTacticalCombat(bot, { scan, chase, isHostile,
           ledger.targets.add(t.entity);
           // Relative-move packets update position without necessarily
           // refreshing velocity. Sample across multiple network ticks.
-          if (t.ranged && (AIR_RANGE.has(t.entity.name) || state.sniping)) {
+          if (AIR_RANGE.has(t.entity.name) || t.entity.name === 'vex' || (t.ranged && state.sniping)) {
             const sample = motion.get(t.entity);
             const elapsed = now - sample?.time;
             if (!sample || elapsed >= 150) {
@@ -2460,7 +2477,7 @@ export async function runTacticalCombat(bot, { scan, chase, isHostile,
         }
       }
       // Keep moving after leaving cover. Rebuild immediately if swarmed by piglins on the ground.
-      if (!elevated && !urgent && !hazard && !boss && !tower && action !== 'eat' && piglinSwarm && swarmSafeBuild && canBuild) {
+      if (!elevated && !urgent && !hazard && !boss && !tower && action !== 'eat' && piglinSwarm && swarmSafeBuild && canBuild && heightLimit >= 3) {
         action = 'pillar';
         relocateRaid = false;
       } else if (!elevated && !urgent && !hazard && !boss && !tower && action !== 'eat' && (relocateRaid || archersLeft)) {
@@ -2515,6 +2532,7 @@ export async function runTacticalCombat(bot, { scan, chase, isHostile,
         if (enemy?.id !== detourTargetId) {
           detourTargetId = enemy?.id ?? null;
           detourAttempts = 0;
+          detour = blockedRun = null;
         }
         // Prune expired blacklist entries.
         for (let i = detourBlacklist.length - 1; i >= 0; i--) {
@@ -2545,10 +2563,9 @@ export async function runTacticalCombat(bot, { scan, chase, isHostile,
           ];
           const detourDirs = [...rawDirs.filter(d => d.norm() && !isBlacklisted(d)), ...rawDirs.filter(d => d.norm() && isBlacklisted(d))];
           for (const dir of detourDirs) {
-            const stride = escapeStride(bot, dir, [], false);
-            if (!stride || stride.step < 2) continue;
-            const reach = stride.step >= 6 ? 6 : Math.max(2.5, stride.step * 0.85);
-            const goal = feet.plus(dir.scaled(reach));
+            const stride = escapeStride(bot, dir, [], false, 6);
+            if (!stride) continue;
+            const goal = stride.point;
             if (!combatLanding(bot, goal.floored())) continue;
             if (!isBlacklisted(dir)) {
               detourBlacklist.push({ cellKey, dir: dir.clone(), until: now + 8000 });
