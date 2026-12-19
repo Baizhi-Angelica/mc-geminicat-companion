@@ -79,8 +79,10 @@ function loadedCrossbow(item) {
   return item?.name === 'crossbow' && (payload?.projectiles ?? payload?.items ?? payload)?.length > 0;
 }
 
-const RANGED = new Set(['skeleton', 'bogged', 'stray', 'parched', 'pillager', 'evoker', 'illusioner', 'breeze', 'blaze', 'ghast', 'wither', 'ender_dragon']);
-const AIR_RANGE = new Map([['ghast', 128], ['blaze', 64], ['wither', 64], ['ender_dragon', 128], ['end_crystal', 128]]);
+const RANGED = new Set(['skeleton', 'bogged', 'stray', 'parched', 'pillager', 'evoker', 'illusioner', 'witch', 'breeze', 'blaze', 'ghast', 'wither', 'ender_dragon']);
+const AIR_RANGE = new Map([['ghast', 128], ['blaze', 64], ['phantom', 64], ['wither', 64], ['ender_dragon', 128], ['end_crystal', 128]]);
+const ARROW_IMMUNE = new Set(['breeze', 'enderman']);
+const canArrow = t => Boolean(t?.entity && !ARROW_IMMUNE.has(t.entity.name));
 export const combatRange = (name, range) => Math.max(range, AIR_RANGE.get(name) ?? 0);
 const isRanged = entity => RANGED.has(entity.name) || (entity.name === 'piglin' &&
   Boolean(entity.metadata?.[18] || ['crossbow', 'bow'].includes(entity.heldItem?.name ?? entity.equipment?.[0]?.name)));
@@ -203,14 +205,15 @@ export function rankThreats(bot, isHostile, range, owner, previous = new Map()) 
       const thin = span <= 2.5 && (dy <= 12 || highView || state?.ledger?.targets.has(entity));
       if (pursuing ? !(nearSurface || thin || ownBlock(bot, front)) : span > 1) continue;
     }
+    const heavyMelee = entity.name === 'ravager' || entity.name === 'vindicator';
     const urgent = entity.name === 'vex' && d < 4 ? 1400 : entity.name === 'evoker' ? 1200 :
       danger || brute ? 1000 : (entity.name === 'ghast' && d < 25) ? 920 :
-      spider && d < 4.5 ? 850 : d < 3.1 ? 800 :
-      creeper && (swelling || ownerDist < 4) ? 750 : d < 5 ? 650 :
+      heavyMelee && d < 6 ? 880 : spider && d < 4.5 ? 850 : d < 3.1 ? 800 :
+      creeper && (swelling || ownerDist < 4) ? 750 : entity.name === 'witch' && d < 16 ? 720 : d < 5 ? 650 :
       creeper ? 560 : ranged ? 520 : spider ? 450 : 300;
     const score = (blocked ? 0 : urgent) + (swelling ? 25 : 0) + (ownerDist < 3 ? 20 : 0) - d;
     threats.push({ entity, d, horizontal: horizontal(pos, entity.position), dy: pos.y - entity.position.y, brute, reachable: !blocked && meleeReach(bot, entity),
-      belowPerch: pos.y - entity.position.y >= (brute ? 3 : 2),
+      belowPerch: pos.y - entity.position.y >= (brute || entity.name === 'ravager' ? 3 : 2),
       danger, swelling, creeper, spider, ranged, score, blocked, leaf, strike });
   }
   return threats.sort((a, b) => b.score - a.score);
@@ -226,7 +229,7 @@ function heavyAirRaid(threats, nether) {
 }
 
 function unsafeToStack(threats, health) {
-  return health <= 11 || threats.filter(t => !t.ranged && !t.creeper && !t.blocked &&
+  return health <= 11 || threats.filter(t => !t.ranged && !t.creeper && t.entity.name !== 'phantom' && !t.blocked &&
     !t.belowPerch && t.d <= 3.2).length >= 2;
 }
 
@@ -235,7 +238,7 @@ export function decideTactics(threats, { health, canBuild, canShoot, canEat, ele
   if (hazard && hazard.action !== 'dodge') return { action: hazard.action, target: hazard };
   const first = threats[0];
   if (!first) return { action: 'clear' };
-  const near = threats.filter(t => !t.ranged && !t.creeper && t.d < 5);
+  const near = threats.filter(t => !t.ranged && !t.creeper && t.entity.name !== 'phantom' && t.d < 5);
   const archers = threats.filter(t => t.ranged);
   const low = health <= 10;
   const crisis = low || threats.length >= 4;
@@ -245,7 +248,7 @@ export function decideTactics(threats, { health, canBuild, canShoot, canEat, ele
   const wither = threats.find(t => t.entity.name === 'wither');
   const dragon = threats.find(t => t.entity.name === 'ender_dragon');
   const airRaid = threats.some(t => t.entity.name === 'ghast');
-  const ground = threats.filter(t => t.entity.name !== 'ghast');
+  const ground = threats.filter(t => t.entity.name !== 'ghast' && t.entity.name !== 'phantom');
   const rush = ground.filter(t => !t.ranged && !t.creeper);
   const close = ground.filter(t => !t.creeper && !t.blocked && t.d <= 4.2)
     .sort((a, b) => Number(b.reachable) - Number(a.reachable) || a.d - b.d)[0];
@@ -272,9 +275,11 @@ export function decideTactics(threats, { health, canBuild, canShoot, canEat, ele
     if (!elevated && warden.dy <= 20 && warden.horizontal < (kiting ? 22 : 18) && canShoot) {
       return { action: 'kite', target: warden };
     }
+    const climber = threats.find(t => t !== warden && t.reachable && !t.creeper && !t.blocked);
+    if (climber) return { action: 'melee', target: climber };
     if (canEat && elevated && health < 16) return { action: 'eat' };
-    const shot = evoker ?? archers.find(t => !t.blocked) ??
-      threats.find(t => !t.blocked && t !== warden) ?? warden;
+    const shot = evoker ?? archers.find(t => !t.blocked && canArrow(t)) ??
+      threats.find(t => !t.blocked && t !== warden && canArrow(t)) ?? warden;
     if (shot.reachable && shot !== warden) return { action: 'melee', target: shot };
     if (!canShoot) return { action: elevated ? 'descend' : 'melee', target: shot };
     if (shot.blocked) return { action: elevated ? 'peek' : 'flank', target: shot };
@@ -291,8 +296,9 @@ export function decideTactics(threats, { health, canBuild, canShoot, canEat, ele
     if (contact) return { action: 'melee', target: contact };
     if (canShoot) {
       const ghast = threats.filter(t => t.entity.name === 'ghast' && !t.blocked).sort((a, b) => a.d - b.d)[0];
-      const shooter = archers.find(t => !t.blocked && t.entity.name !== 'ghast');
-      const priority = ghast?.d < 35 ? ghast : shooter ?? ghast;
+      const phantom = threats.filter(t => t.entity.name === 'phantom' && !t.blocked).sort((a, b) => a.d - b.d)[0];
+      const shooter = archers.find(t => !t.blocked && t.entity.name !== 'ghast' && canArrow(t));
+      const priority = ghast?.d < 35 ? ghast : shooter ?? ghast ?? phantom;
       if (priority && (priority.d <= 45 || rush.length)) return { action: 'bow', target: priority };
       if (ghast) return { action: 'approach', target: ghast };
     }
@@ -340,10 +346,10 @@ export function decideTactics(threats, { health, canBuild, canShoot, canEat, ele
     const pressure = visible.find(t => !t.ranged && t.d < 5);
     const heavyLowCover = lowCeiling && canBuild && !bomb && !elevated &&
       visible.some(t => t.brute) && (archers.length >= 2 || visible.filter(t => t.brute).length >= 2) &&
-      (!close || close.d > 2.6);
+      (!close || close.d > 3.2);
     if (heavyLowCover) return { action: 'wall', target: shooter ?? visible.find(t => t.brute) ?? first };
     if (close && (!elevated || close.reachable)) return { action: 'melee', target: close };
-    if (elevated && airRaid && shooter && canShoot) return { action: 'bow', target: shooter };
+    if (elevated && airRaid && shooter && canShoot && canArrow(shooter)) return { action: 'bow', target: shooter };
     if (elevated && airRaid && screened && !visible.length) return { action: 'peek', target: screened };
     if (retreatMs >= 1200 && rush.length && !elevated) return { action: 'melee', target: rush[0] };
     if (canEat && !pressure && !bomb) return { action: 'eat' };
@@ -356,7 +362,7 @@ export function decideTactics(threats, { health, canBuild, canShoot, canEat, ele
     const target = bomb ?? pressure ?? shooter ?? visible[0] ?? first;
     if (target.entity.name === 'ghast' && target.d > 45) return { action: 'approach', target };
     if (target.blocked) return { action: 'flank', target };
-    if (canShoot && (!pressure || target.creeper || target.ranged)) return { action: 'bow', target };
+    if (canShoot && canArrow(target) && (!pressure || target.creeper || target.ranged)) return { action: 'bow', target };
     return { action: target.creeper || target.entity.name === 'ghast' ? 'sprint' : 'melee', target };
   }
   if (first.blocked) return { action: elevated ? 'peek' : 'flank', target: first };
@@ -383,8 +389,8 @@ export function decideTactics(threats, { health, canBuild, canShoot, canEat, ele
   if (low && !elevated && near.length >= 2 && first.d > 3) return { action: 'sprint', target: first };
   // Wait for natural regeneration only while out of reach. Keep watching for climbers.
   if (safe && elevated && canRecover && health < 14) return { action: 'recover' };
-  const shot = elevated ? threats.find(t => !t.blocked && (t.ranged || t.creeper || t.spider)) ?? first : first;
-  if (canShoot && shot && (shot.entity?.name === 'ghast' || shot.creeper || shot.d >= 5 || (elevated && (shot.ranged || shot.d > 3.5)))) {
+  const shot = elevated ? threats.find(t => !t.blocked && canArrow(t) && (t.ranged || t.creeper || t.spider || t.entity.name === 'phantom')) ?? threats.find(t => !t.blocked && canArrow(t)) : (canArrow(first) ? first : threats.find(t => !t.blocked && canArrow(t) && t.d >= 6));
+  if (canShoot && shot && canArrow(shot) && (shot.entity?.name === 'ghast' || shot.entity?.name === 'phantom' || shot.creeper || shot.d >= 5 || (elevated && (shot.ranged || shot.d > 3.5)))) {
     return { action: 'bow', target: shot };
   }
   const melee = threats.find(t => !t.creeper && t.entity?.name !== 'ghast');
@@ -446,7 +452,7 @@ export function combatHazard(bot, state = perBot.get(bot)) {
       if (!cloud || d < cloud.d) cloud = { action: 'sprint', entity: e, d, danger: true };
       continue;
     }
-    if (!['fireball', 'large_fireball', 'small_fireball', 'wither_skull', 'dragon_fireball'].includes(e.name) || d > 10) continue;
+    if (!['fireball', 'large_fireball', 'small_fireball', 'wither_skull', 'dragon_fireball', 'breeze_wind_charge', 'wind_charge'].includes(e.name) || d > 10) continue;
     const offset = pos.offset(0, 1, 0).minus(e.position);
     const v = e.velocity;
     if (v && Math.hypot(v.x, v.y, v.z) > 0.001) {
@@ -454,7 +460,7 @@ export function combatHazard(bot, state = perBot.get(bot)) {
       const along = dir.dot(offset);
       if (along <= 0 || offset.minus(dir.scaled(along)).norm() > 2.4) continue;
     } else if (d > 4) continue;
-    const parry = (e.name === 'fireball' || e.name === 'large_fireball') && d <= 8 && v && Math.hypot(v.x, v.y, v.z) > 0.001;
+    const parry = ['fireball', 'large_fireball', 'breeze_wind_charge', 'wind_charge'].includes(e.name) && d <= 8 && v && Math.hypot(v.x, v.y, v.z) > 0.001;
     if (!closest || (parry && closest.action !== 'parry') ||
         (Boolean(parry) === (closest.action === 'parry') && d < closest.d)) {
       closest = { action: parry ? 'parry' : 'dodge', entity: e, d };
@@ -552,6 +558,7 @@ export function escapeLane(bot, threats) {
   const blockers = threats.filter(t => !t.ranged && !t.blocked && t.d <= 2.6 && t.entity.name !== 'area_effect_cloud')
     .map(t => t.entity.position.minus(pos));
   let best = null, bestScore = -Infinity;
+  let fallback = null, fallbackScore = -Infinity;
   for (let i = 0; i < 16; i++) {
     const angle = i * Math.PI / 8;
     const dir = new Vec3(Math.cos(angle), 0, Math.sin(angle));
@@ -559,7 +566,7 @@ export function escapeLane(bot, threats) {
         dir.dot(t.entity.position.minus(pos)) > 0.01)) continue;
     if (breath && clouds.length === 1 && dir.dot(pos.minus(clouds[0].position)) < 0) continue;
     const stride = escapeStride(bot, dir, clouds, breath);
-    if (!stride || (!breath && stride.step < 6 && (isInNether(bot) || !blockers.length))) continue;
+    if (!stride) continue;
     const { point: p, step } = stride;
     const clearance = breath ? Math.min(...clouds.map(c => horizontal(p, c.position))) :
       Math.min(...threats.map(t => p.distanceTo(t.entity.position) - (t.creeper || t.brute ? 4 : 0)));
@@ -567,8 +574,13 @@ export function escapeLane(bot, threats) {
     const inward = !breath && onMainIsland(bot) && radiusFromAltar(p) > 38 ? (radiusFromAltar(p) - 38) * 4 : 0;
     const blocked = blockers.filter(v => dir.dot(v) > 0 && Math.abs(dir.x * v.z - dir.z * v.x) < 0.8).length;
     const score = clearance + step * 0.2 + cover * 2 - inward - blocked * 3;
+    if (!breath && step < 6 && (isInNether(bot) || !blockers.length)) {
+      if (isInNether(bot) && step >= 2 && score > fallbackScore) { fallback = p; fallbackScore = score; }
+      continue;
+    }
     if (score > bestScore) { best = p; bestScore = score; }
   }
+  if (!best && fallback) best = fallback;
   if (!best && !breath) {
     const cloud = clouds.find(e => inBreath(pos, e, 2) || pos.distanceTo(e.position) <= 6.5);
     if (cloud) return escapeLane(bot, [{ entity: cloud }]);
@@ -1225,7 +1237,7 @@ export function bowAim(bot, t) {
   const eye = bot.entity.position.offset(0, bot.entity.eyeHeight ?? 1.62, 0);
   const center = aimAt(t.entity).offset(0, 0.1, 0);
   const v = t.velocity ?? t.entity.velocity;
-  const flying = AIR_RANGE.has(t.entity.name);
+  const flying = AIR_RANGE.has(t.entity.name) || t.entity.name === 'vex';
   const lead = new Vec3(v?.x || 0, flying ? v?.y || 0 : 0, v?.z || 0);
   const self = bot.entity.velocity;
   const witherClose = t.entity.name === 'wither' && eye.distanceTo(center) <= 14;
@@ -1550,17 +1562,20 @@ function crystalGround(bot, point) {
   return ground && combatLanding(bot, ground) ? ground : undefined;
 }
 
-// Find a solid step in the direction of travel. The last block is a normal
-// jump. At a four-block wall the remaining two-block step is checked again.
+// Find a solid step in the direction of travel (8 directions, up to 5 blocks
+// high). The last block is a normal jump. Multi-block walls re-check on landing.
 function cliffStep(bot, goal) {
   const feet = feetCell(bot);
   const delta = goal.minus(bot.entity.position);
   if (!combatLanding(bot, feet) || protectedAt(bot, feet) || !tacticalBlock(stock(bot))) return;
-  for (const dir of [...CARDINAL].sort((a, b) => b.dot(delta) - a.dot(delta))) {
-    if (dir.dot(delta) <= 0) continue;
+  const dirs = [...NEIGHBORS]
+    .map(dir => ({ dir, score: dir.dot(delta) / (dir.norm() || 1) }))
+    .filter(x => x.score > 0)
+    .sort((a, b) => b.score - a.score);
+  for (const { dir } of dirs) {
     const p = feet.plus(dir);
     let rise = 0;
-    while (rise < 4) {
+    while (rise < 5) {
       const b = bot.blockAt(p.offset(0, rise, 0));
       if (b?.boundingBox !== 'block' || /fire|lava|magma|cactus|powder_snow/.test(b.name)) break;
       rise++;
@@ -1571,6 +1586,12 @@ function cliffStep(bot, goal) {
     for (let y = 2; y <= rise + 1; y++) {
       const b = bot.blockAt(feet.offset(0, y, 0));
       if (!safeAir(b) && !naturalLeaf(bot, b)) clear = false;
+    }
+    if (clear && dir.x && dir.z) {
+      // Diagonal step requires at least one open shoulder at the crest so we don't snag on a corner.
+      const s1 = walkableSpace(bot, feet.offset(dir.x, rise, 0));
+      const s2 = walkableSpace(bot, feet.offset(0, rise, dir.z));
+      if (!s1 && !s2) clear = false;
     }
     if (clear) return { rise, landing };
   }
@@ -1679,7 +1700,8 @@ export async function runTacticalCombat(bot, { scan, chase, isHostile,
   let ledger, tower, chasingAt, lastMoveAt, lastMovePos, retreatSince, lastHitAt = 0;
   let kiting = false, closingGhast, leafRetryAt = 0;
   let rallyUntil, viewpoint, viewTarget, viewUntil = 0;
-  let blockedRun, detour, sideSign = 1;
+  let blockedRun, detour, sideSign = 1, detourTargetId = null, detourAttempts = 0;
+  const detourBlacklist = [];
   let retryUseAt = 0;
   let lastReductionAt = Date.now(), lastClearGhastAt, relocateRaid = false;
   let cell, stationarySince, lastShotAt = 0, relocateUntil = 0, exitUntil = 0, exitEnemy;
@@ -1716,14 +1738,23 @@ export async function runTacticalCombat(bot, { scan, chase, isHostile,
       bot.setControlState('jump', false);
     }
     const pos = bot.entity.position;
-    if (stuckTicks >= 2 && bot.entity.onGround) {
+    const climbingCliff = targetPos.y > pos.y + 2 && stuckTicks >= 1;
+    if ((stuckTicks >= 2 || climbingCliff) && !bot.entity.onGround && (bot.entity.velocity?.y ?? 0) <= 0.45) {
+      if (cliffStep(bot, targetPos)) {
+        bot.setControlState('jump', false);
+        bot.setControlState('forward', false);
+        return;
+      }
+    }
+    if ((stuckTicks >= 2 || climbingCliff) && bot.entity.onGround) {
       const step = cliffStep(bot, targetPos);
       if (step) {
         bot.clearControlStates();
         if (Date.now() < state.stackRetryAt) return;
         const interrupted = () => needsLavaEscape(bot) || !combatLanding(bot, step.landing) ||
           scan().some(t => t.danger || (!t.ranged && t.reachable));
-        const placed = await jumpStack(bot, active, interrupted, Math.min(2, step.rise - 1), isInNether(bot));
+        const maxPlace = step.rise <= 4 && !scan().some(t => !t.ranged && t.d < 6) ? Math.min(3, step.rise - 1) : Math.min(2, step.rise - 1);
+        const placed = await jumpStack(bot, active, interrupted, maxPlace, isInNether(bot));
         if (!placed) return;
         if (step.rise - placed > 1) {
           manualSteerUntil = Date.now() + 650;
@@ -1764,15 +1795,27 @@ export async function runTacticalCombat(bot, { scan, chase, isHostile,
       const c = Math.cos(ang), s = Math.sin(ang);
       dir = new Vec3(dir.x * c - dir.z * s, 0, dir.x * s + dir.z * c);
     }
+    const probeGround = cell => {
+      let g = groundBelow(bot, cell.offset(0, 2, 0), 5);
+      if (g) return g;
+      // Avoid mistaking a >=3-block uphill wall for a void drop.
+      if (!safeAir(bot.blockAt(cell.offset(0, 2, 0)))) {
+        for (const extra of [3, 4, 5]) {
+          g = groundBelow(bot, cell.offset(0, extra, 0), extra + 2);
+          if (g) return g;
+        }
+      }
+      return undefined;
+    };
     let ahead = new Vec3(pos.x, feetCell(bot).y, pos.z).plus(dir).floored();
-    let dropGround = groundBelow(bot, ahead.offset(0, 2, 0), 5);
+    let dropGround = probeGround(ahead);
     if (!dropGround) {
       for (const deg of [45, -45, 90, -90, 135, -135]) {
         const rad = deg * Math.PI / 180;
         const c = Math.cos(rad), s = Math.sin(rad);
         const altDir = new Vec3(dir.x * c - dir.z * s, 0, dir.x * s + dir.z * c);
         const altAhead = new Vec3(pos.x, feetCell(bot).y, pos.z).plus(altDir).floored();
-        const altGround = groundBelow(bot, altAhead.offset(0, 2, 0), 5);
+        const altGround = probeGround(altAhead);
         if (altGround) {
           dir = altDir;
           ahead = altAhead;
@@ -2089,8 +2132,8 @@ export async function runTacticalCombat(bot, { scan, chase, isHostile,
         if (now - lastClearGhastAt >= 10000) relocateRaid = true;
       }
       const archersLeft = !boss && !tower && sword && threats.some(isSkeletonArcher) &&
-        threats.filter(t => !t.ranged && t.horizontal <= 12).length <= 2 &&
-        threats.every(t => isSkeletonArcher(t) || (!t.creeper && !t.brute && !t.ranged));
+        threats.filter(t => !t.ranged && t.entity.name !== 'phantom' && t.horizontal <= 12).length <= 2 &&
+        threats.every(t => isSkeletonArcher(t) || (!t.creeper && !t.brute && !t.ranged && t.entity.name !== 'phantom'));
       // Sight-line churn and missed arrows are not progress. Count only
       // tracked enemies that actually died or left the loaded world.
       for (const [id, entity] of seen) {
@@ -2143,8 +2186,9 @@ export async function runTacticalCombat(bot, { scan, chase, isHostile,
         continue;
       }
       const forestShot = canShoot && !elevated && !boss && !tower && !airRaid &&
-        !threats.some(t => !t.blocked && t.d < 5) &&
-        threats.find(t => (isSkeletonArcher(t) || t.spider) && !t.blocked && t.d >= 7 && !playerInShot(bot, bowAim(bot, t)));
+        !threats.some(t => !t.blocked && t.d < 4.5) &&
+        (threats.find(t => (isSkeletonArcher(t) || t.spider) && !t.blocked && t.d >= 7 && !playerInShot(bot, bowAim(bot, t))) ||
+          (detourAttempts >= 1 && threats.find(t => !t.blocked && canArrow(t) && t.d >= 5 && t.d <= 36 && !t.creeper && !playerInShot(bot, bowAim(bot, t)))));
       if (!urgent && !forestShot && !(archersLeft && elevated) && bot.health > 13 && !tower && !boss && !airRaid && bot.entity.onGround && now >= leafRetryAt &&
           !threats.some(t => t.reachable) && !(using?.action === 'bow' && threats.some(t => !t.blocked))) {
         const leaf = threats.find(t => t.leaf)?.leaf;
@@ -2181,7 +2225,7 @@ export async function runTacticalCombat(bot, { scan, chase, isHostile,
             bot.attack(danger.entity);
             return;
           }
-          if (openingRaid) return;
+          if (openingRaid && !threats.some(t => !t.ranged && !t.creeper && !t.blocked && t.d <= 4.5)) return;
           if (elevated) {
             bot.setControlState('sneak', true);
             if (!await centerPerch(bot, state, active)) bot.setControlState('forward', false);
@@ -2212,8 +2256,13 @@ export async function runTacticalCombat(bot, { scan, chase, isHostile,
           if (readyWeapon) await hold(bot, readyWeapon, active, true);
         }
       };
-      const canBuild = !relocateRaid && !archersLeft && block && !unsafeToStack(threats, bot.health) && bot.entity.onGround &&
-        !(now < state.stackRetryAt) && (openingRaid || (now >= exitUntil &&
+      const piglinSwarm = !elevated && !boss && !tower && isInNether(bot) &&
+        threats.filter(t => t.entity.name === 'zombified_piglin' && !t.blocked && t.horizontal <= 6.5).length >= 4;
+      const swarmSafeBuild = piglinSwarm && bot.health > 12 &&
+        threats.filter(t => !t.ranged && !t.creeper && !t.blocked && t.d <= 2.4).length <= 3;
+      const canBuild = (!relocateRaid || swarmSafeBuild) && !archersLeft && block &&
+        (!unsafeToStack(threats, bot.health) || swarmSafeBuild) && bot.entity.onGround &&
+        !(now < state.stackRetryAt) && (openingRaid || swarmSafeBuild || (now >= exitUntil &&
           now >= (threats.some(t => t.danger) ? state.blastAfter : state.buildAfter)));
       const needed = warden ? Math.max(0, 22 - Math.floor(warden.dy)) : 0;
       const enough = warden && inventory.reduce((n, i) => n + (blockRank(i.name) >= 0 ? i.count ?? 1 : 0), 0) >= needed + 4;
@@ -2242,7 +2291,8 @@ export async function runTacticalCombat(bot, { scan, chase, isHostile,
         retreatMs: retreatSince ? now - retreatSince : 0, countered: now - lastHitAt < 1200,
         canRecover: bot.food >= 18 && (!recoveringUntil || now < recoveringUntil),
       });
-      if (openingRaid && !urgent && !bot.entity.onGround) action = 'hold';
+      if (openingRaid && !urgent && !bot.entity.onGround &&
+          !threats.some(t => !t.ranged && !t.creeper && !t.blocked && t.d <= 3.8)) action = 'hold';
       kiting = action === 'kite';
       if (warden && elevated && warden.dy <= 20 && enough && heightLimit >= needed && canShoot && canBuild &&
           !urgent && !threats.some(t => t.reachable)) action = 'pillar';
@@ -2348,9 +2398,9 @@ export async function runTacticalCombat(bot, { scan, chase, isHostile,
           action = 'reacquire';
         }
       }
-      if (action === 'melee' && elevated && canShoot && !target.blocked && !meleeReach(bot, target.entity)) action = 'bow';
+      if (action === 'melee' && elevated && canShoot && canArrow(target) && !target.blocked && !meleeReach(bot, target.entity)) action = 'bow';
       if (elevated && !tower && !urgent && !(warden && canShoot) &&
-          !(state.sniping && canShoot && threats.some(t => !t.blocked)) &&
+          !(state.sniping && canShoot && threats.some(t => !t.blocked && canArrow(t))) &&
           (threats.length || hidden) &&
           (relocateRaid || noCloseGhasts(state.enemies(), feet))) {
         const ground = [...seen.values()].filter(e => e.name !== 'ghast' &&
@@ -2361,9 +2411,9 @@ export async function runTacticalCombat(bot, { scan, chase, isHostile,
         const blind = threats.length ? threats.every(t => t.blocked) : now - lastSeen > 3500;
         const idle = now - Math.max(start, lastHitAt, lastShotAt) > 7000;
         const unreachable = threats.length && threats.every(t =>
-          !t.reachable && (t.blocked || (!canShoot && (t.belowPerch || t.d > 20))));
+          !t.reachable && (t.blocked || !canArrow(t) || (!canShoot && (t.belowPerch || t.d > 20))));
         const attack = threats.find(t => !t.blocked && (t.reachable ||
-          (canShoot && !playerInShot(bot, bowAim(bot, t)))));
+          (canShoot && canArrow(t) && !playerInShot(bot, bowAim(bot, t)))));
         const contact = threats.find(t => t.reachable && !t.creeper && t.entity.name !== 'ghast');
         if (contact && action !== 'eat') {
           state.descending = false;
@@ -2406,11 +2456,14 @@ export async function runTacticalCombat(bot, { scan, chase, isHostile,
           const visible = threats.filter(t => group.includes(t.entity) && !t.blocked);
           target = visible.find(t => t.reachable) ?? visible[0] ?? { entity: group[0] };
           state.descending = false;
-          action = target.reachable ? 'melee' : visible.length && canShoot ? 'bow' : 'peek';
+          action = target.reachable ? 'melee' : visible.length && canShoot && canArrow(target) ? 'bow' : 'peek';
         }
       }
-      // Keep moving after leaving cover. Rebuild only once there is a shot.
-      if (!elevated && !urgent && !hazard && !boss && !tower && action !== 'eat' && (relocateRaid || archersLeft)) {
+      // Keep moving after leaving cover. Rebuild immediately if swarmed by piglins on the ground.
+      if (!elevated && !urgent && !hazard && !boss && !tower && action !== 'eat' && piglinSwarm && swarmSafeBuild && canBuild) {
+        action = 'pillar';
+        relocateRaid = false;
+      } else if (!elevated && !urgent && !hazard && !boss && !tower && action !== 'eat' && (relocateRaid || archersLeft)) {
         const ground = threats.filter(t => t.entity.name !== 'ghast' && !t.creeper)
           .sort((a, b) => Number(b.reachable) - Number(a.reachable) || a.d - b.d)[0];
         if (forestShot && !relocateRaid) {
@@ -2456,9 +2509,18 @@ export async function runTacticalCombat(bot, { scan, chase, isHostile,
         (action === 'reacquire' || (target?.blocked && ['flank', 'approach', 'melee'].includes(action)));
       if (!screenedChase) {
         blockedRun = detour = null;
+        if (action !== 'bow') detourAttempts = 0;
       } else {
         const enemy = action === 'reacquire' ? exitEnemy ?? hidden : target.entity;
-        if (!blockedRun || horizontal(feet, blockedRun.pos) >= 0.8) blockedRun = { pos: feet.clone(), at: now };
+        if (enemy?.id !== detourTargetId) {
+          detourTargetId = enemy?.id ?? null;
+          detourAttempts = 0;
+        }
+        // Prune expired blacklist entries.
+        for (let i = detourBlacklist.length - 1; i >= 0; i--) {
+          if (now >= detourBlacklist[i].until) detourBlacklist.splice(i, 1);
+        }
+        if (!blockedRun || horizontal(feet, blockedRun.pos) >= 1.6) blockedRun = { pos: feet.clone(), at: now };
         if (detour && (now >= detour.until || horizontal(feet, detour.goal) < 0.8)) detour = null;
         if (!detour && enemy?.position && now - blockedRun.at >= 2200 && bot.entity.onGround) {
           blockedRun.at = now;
@@ -2470,22 +2532,31 @@ export async function runTacticalCombat(bot, { scan, chase, isHostile,
             if (await digCombatBlock(bot, front, active, 'leaf')) continue;
           }
           const fwd = new Vec3(delta.x, 0, delta.z).normalize();
-          const detourDirs = [
+          const cellKey = `${Math.floor(feet.x / 3)},${Math.floor(feet.y / 2)},${Math.floor(feet.z / 3)}:${enemy.id ?? ''}`;
+          const isBlacklisted = dir => detourBlacklist.some(entry =>
+            entry.cellKey === cellKey && entry.dir.dot(dir) > 0.72);
+          const rawDirs = [
             side.scaled(sideSign),
-            side.scaled(-sideSign),
             fwd.plus(side.scaled(sideSign)).normalize(),
+            side.scaled(-sideSign),
             fwd.plus(side.scaled(-sideSign)).normalize(),
             side.scaled(sideSign).minus(fwd).normalize(),
             side.scaled(-sideSign).minus(fwd).normalize(),
           ];
+          const detourDirs = [...rawDirs.filter(d => d.norm() && !isBlacklisted(d)), ...rawDirs.filter(d => d.norm() && isBlacklisted(d))];
           for (const dir of detourDirs) {
-            if (!dir.norm()) continue;
             const stride = escapeStride(bot, dir, [], false);
             if (!stride || stride.step < 2) continue;
-            const reach = stride.step >= 6 ? 5 : Math.max(2.5, stride.step * 0.85);
+            const reach = stride.step >= 6 ? 6 : Math.max(2.5, stride.step * 0.85);
             const goal = feet.plus(dir.scaled(reach));
             if (!combatLanding(bot, goal.floored())) continue;
-            sideSign = -sideSign;
+            if (!isBlacklisted(dir)) {
+              detourBlacklist.push({ cellKey, dir: dir.clone(), until: now + 8000 });
+              if (detourBlacklist.length > 24) detourBlacklist.shift();
+            } else {
+              sideSign = -sideSign;
+            }
+            detourAttempts++;
             detour = { goal, until: now + 1500 };
             break;
           }
@@ -2521,7 +2592,7 @@ export async function runTacticalCombat(bot, { scan, chase, isHostile,
         if (close) {
           target = close;
           action = 'melee';
-        } else if (canShoot && !target.blocked && target.d >= 4 && !playerInShot(bot, bowAim(bot, target))) {
+        } else if (canShoot && canArrow(target) && !target.blocked && target.d >= 4 && !playerInShot(bot, bowAim(bot, target))) {
           action = 'bow';
         } else if (sword) {
           release();
@@ -2662,7 +2733,7 @@ export async function runTacticalCombat(bot, { scan, chase, isHostile,
         else if (sword) await hold(bot, sword, active, true);
       } else if (action === 'pillar') {
         // 脚边有近战怪贴脸拥挤时，先挥一剑击退腾出空间再跳搭，避免连切方块被撞偏失败
-        const hugger = airRaid && sword && now >= state.ready && threats.find(t => !t.ranged && !t.creeper && !t.blocked && t.d <= 2.3);
+        const hugger = (airRaid || piglinSwarm) && sword && now >= state.ready && threats.find(t => !t.ranged && !t.creeper && !t.blocked && t.d <= 2.5);
         if (hugger && await hold(bot, sword, active, true)) {
           await bot.lookAt(aimAt(hugger.entity), true);
           active.throwIfAborted();
@@ -2691,7 +2762,7 @@ export async function runTacticalCombat(bot, { scan, chase, isHostile,
           }
         }
         const groundOnly = isInNether(bot) && !airRaid;
-        const pillarTarget = warden ? heightLimit : groundOnly || step?.surround ? 3 : airRaid ? site.height : high ? heightLimit : 3;
+        const pillarTarget = warden ? heightLimit : groundOnly || piglinSwarm || step?.surround ? 3 : airRaid ? site.height : high ? heightLimit : 3;
         const base = state.sniping && state.perch ? state.columnBase : here;
         if (warden) state.sniping = true;
         const placed = await jumpStack(bot, active, () => needsLavaEscape(bot) ||
