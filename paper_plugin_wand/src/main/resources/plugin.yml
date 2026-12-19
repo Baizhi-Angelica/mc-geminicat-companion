@@ -11,7 +11,7 @@ commands:
     usage: /wand
   millfood:
     description: 发放或领取千年村庄特色美食
-    usage: /millfood <player> <foodId|random> [count]
+    usage: /millfood <player> <foodId|random> [count] 或 /millfood <foodId|random> [count] [player]
     permission: geminicat.millfood.use
   millgear:
     description: 发放或领取千年村庄各文明专属武器、工具与3D盔甲
@@ -39,7 +39,7 @@ commands:
     permission: geminicat.player_state
   geminicat_emote:
     description: 触发 GeminiCat 头顶表情气泡、粒子与 CPM 3D 骨骼动作联动
-    usage: /geminicat_emote <bot> <emoteId> [durationTicks]
+    usage: /geminicat_emote <bot> <emoteId> [durationTicks] [recipient] [foodId]
     permission: geminicat.emote.use
   geminicat_skin:
     description: 实时切换 GeminiCat 的 CPM 3D 猫娘模型（kimono / starry_dress / vanilla）

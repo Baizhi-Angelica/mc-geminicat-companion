@@ -5,6 +5,8 @@
  * 并在动作结束或中断时立即复位 sneak / jump。
  */
 
+import { resolvePlayerTarget } from './playerTarget.js';
+
 function sleep(ms) {
   return new Promise((resolve) => setTimeout(resolve, ms));
 }
@@ -114,22 +116,7 @@ export function attachBodyLanguage(bot, opts = {}) {
   }
 
   function findOwnerEntity() {
-    const targetName = resolveOwnerName();
-    if (targetName && targetName !== 'YourMainMCName') {
-      const exact = bot.players?.[targetName];
-      if (exact?.entity) return exact.entity;
-      const lower = targetName.toLowerCase();
-      for (const p of Object.values(bot.players ?? {})) {
-        if (p?.username && p.username.toLowerCase() === lower && p.entity) {
-          return p.entity;
-        }
-      }
-      return null;
-    }
-    const anyPlayer = Object.values(bot.players ?? {}).find(
-      (p) => p?.username && p.username !== bot.username && p.entity
-    );
-    return anyPlayer?.entity || null;
+    return resolvePlayerTarget(bot, resolveOwnerName()).entity;
   }
 
   function isStrictlyIdle() {
@@ -241,7 +228,7 @@ export function attachBodyLanguage(bot, opts = {}) {
     });
   }
 
-  function dispatchServerEmote(emoteId, durationTicks = 55, { force = false, recipient = '' } = {}) {
+  function dispatchServerEmote(emoteId, durationTicks = 55, { force = false, recipient = '', foodId = '' } = {}) {
     if (!bot?.username || typeof bot.chat !== 'function') return;
     const now = Date.now();
     if (!force && now - lastEmoteCmdAt < 1000) return;
@@ -249,7 +236,8 @@ export function attachBodyLanguage(bot, opts = {}) {
     const closing = emoteId === 'offer_food' && durationTicks === 0;
     const safeTicks = closing ? 0 : Math.max(20, Math.round(Number(durationTicks) || 55));
     const safeRecipient = String(recipient || '').trim().replace(/[^a-zA-Z0-9_]/g, '');
-    const suffix = safeRecipient ? ` ${safeRecipient}` : '';
+    const dish = /^[a-z0-9_]+$/.test(foodId) ? ' ' + foodId : '';
+    const suffix = safeRecipient ? ` ${safeRecipient}${dish}` : '';
     try {
       bot.chat(`/geminicat_emote ${bot.username} ${emoteId} ${safeTicks}${suffix}`);
     } catch {
@@ -386,7 +374,7 @@ export function attachBodyLanguage(bot, opts = {}) {
     replayAfter = Date.now() + 3500;
   }
 
-  function trigger(eventName, { force = false, durationTicks, recipient = '' } = {}) {
+  function trigger(eventName, { force = false, durationTicks, recipient = '', foodId = '' } = {}) {
     if (stopped) return false;
     if (!SUPPORTED_EVENTS.has(eventName)) return false;
     const isOfferFood = eventName === 'offer_food';
@@ -412,7 +400,7 @@ export function attachBodyLanguage(bot, opts = {}) {
       dispatchServerEmote(
         eventName,
         customDurationTicks ?? EMOTE_PRESETS[eventName].durationTicks,
-        { force: Boolean(force || isOfferFood), recipient: isOfferFood ? recipient : '' }
+        { force: Boolean(force || isOfferFood), recipient: isOfferFood ? recipient : '', foodId }
       );
     } else if (eventName === 'celebrate') {
       dispatchServerEmote('starry', customDurationTicks ?? 55, { force: Boolean(force) });

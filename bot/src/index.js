@@ -9,6 +9,7 @@ import pathfinderPkg from 'mineflayer-pathfinder';
 import pvpPkg from 'mineflayer-pvp';
 import { loader as autoEat } from 'mineflayer-auto-eat';
 import { buildWorldSnapshot } from './snapshot.js';
+import { resolvePlayerTarget, groundPlayerReply } from './playerTarget.js';
 import { SandwichContextManager } from './contextManager.js';
 import { BaseStateManager, CHEST_CATEGORIES, normalizeChestCategory } from './baseState.js';
 import { selectRelevant121Suggestions } from './guide121.js';
@@ -878,12 +879,8 @@ function startBotSession() {
   }
 
   function getOnlineOwnerName() {
-    const names = Object.keys(bot.players ?? {}).filter((n) => n !== bot.username);
-    if (!names.length) return null;
-    if (OWNER_USERNAME && OWNER_USERNAME !== 'YourMainMCName') {
-      return names.find((n) => n.toLowerCase() === OWNER_USERNAME.toLowerCase()) || null;
-    }
-    return names[0];
+    const owner = resolvePlayerTarget(bot, OWNER_USERNAME);
+    return owner.online ? owner.name : null;
   }
 
   function isOwnerOnline() {
@@ -935,7 +932,7 @@ function startBotSession() {
     isBusy = false;
   }
 
-  function currentActivity() {
+  function currentActivity({ includePlanning = true } = {}) {
     const build = millenaireBuilder?.getStatus?.();
     const job = build?.activeJob;
     if (job && !build.paused) return `盖「${job.name}」（${job.placed}/${job.total}）`;
@@ -947,7 +944,7 @@ function startBotSession() {
     if (elytraFlight?.getStatus?.()?.isFlying) return '飞行';
     if (activePlan) return `执行「${activePlan.goal}」第 ${activePlan.currentIndex + 1} 步`;
     if (isBusy) return ({ store: '存箱子', sleep: '找床睡觉', torch: '插火把' })[activeTaskLabel] || '处理上一件差事';
-    if (activePlanningCount > 0) return '想下一步怎么做';
+    if (includePlanning && activePlanningCount > 0) return '想下一步怎么做';
     return '';
   }
 
@@ -973,7 +970,7 @@ function startBotSession() {
 
   function orderFood(recipient, query, culture) {
     const order = { recipient, query, culture, reason: 'owner_request' };
-    if (currentActivity()) return foodGifter.giftNow({ ...order, direct: true });
+    if (currentActivity({ includePlanning: false })) return foodGifter.giftNow({ ...order, direct: true });
     return runExclusiveTask('gift_food', signal => foodGifter.giftNow({ ...order, signal }));
   }
 
@@ -1289,7 +1286,7 @@ function startBotSession() {
   }
 
   function ownerDistance(name) {
-    return bot.players?.[name]?.entity?.position?.distanceTo(bot.entity.position) ?? Infinity;
+    return resolvePlayerTarget(bot, name).entity?.position.distanceTo(bot.entity.position) ?? Infinity;
   }
 
   async function visitOwner(name, triggerEvent, signal) {
@@ -1323,7 +1320,7 @@ function startBotSession() {
   async function assistNearby(step, actor, triggerEvent, signal) {
     const controller = new AbortController();
     const checkDistance = entity => {
-      if (entity?.position && entity !== bot.players?.[actor]?.entity && entity !== bot.entity) return;
+      if (entity?.position && entity !== resolvePlayerTarget(bot, actor).entity && entity !== bot.entity) return;
       if (ownerDistance(actor) > 32) controller.abort();
     };
     const args = { ...step.args };
@@ -1390,7 +1387,7 @@ function startBotSession() {
           return { ok: true };
         }
         if (triggerEvent?.type === 'chat') {
-          safeChat('看不到你在哪儿，发个 tpwo 让我传过去吧~');
+          safeChat('还没跟上，稍后再叫我跟随，或发 tpwo 让我传过去吧~');
           bodyLanguage?.trigger('shake');
         }
         return { ok: false, reason: 'player_not_visible' };
@@ -1669,16 +1666,15 @@ function startBotSession() {
         });
 
       case 'look_at_scene': {
-        const ownerPos =
-          defaultSender && bot.players?.[defaultSender]?.entity?.position
-            ? bot.players[defaultSender].entity.position.offset(0, 1.2, 0)
-            : null;
-        const targetPos = args.targetPos || ctx.latestSnapshot?.playerLookingAt?.pos || ownerPos;
+        const snapshot = worldSnapshot();
+        const ownerPos = resolvePlayerTarget(bot, defaultSender).entity?.position.offset(0, 1.2, 0);
+        const targetPos = args.targetPos || snapshot.playerLookingAt?.pos || ownerPos;
         const vis = await describeSceneWithVlm(bot, {
           question: args.question || triggerEvent?.message || '看看周围',
           targetPos,
           outPath: path.join(DATA_DIR, 'last_vision.png'),
-          snapshot: ctx.latestSnapshot,
+          snapshot,
+          viewerName: defaultSender,
         });
         if (!isSessionActive() || signal?.aborted) {
           return { ok: false, reason: 'session_inactive' };
@@ -1807,7 +1803,7 @@ function startBotSession() {
     if (decision.say && (isOwnerOnline() || triggerEvent?.sender)) {
       const isGiftOrTip = Boolean(decision.tipId) || (decision.steps || []).some((s) => s.action === 'give');
       if (!isIdleTick || isGiftOrTip || Date.now() - lastProactiveSayAt >= 240000) {
-        safeChat(decision.say);
+        safeChat(groundPlayerReply(bot, defaultSender, decision.say));
         if (isIdleTick) lastProactiveSayAt = Date.now();
       }
     }
@@ -2113,7 +2109,7 @@ function startBotSession() {
         return { ok: true, mode: 'follow', modeToken: myModeToken };
       } else {
         companionActionMode = 'idle';
-        safeChat('你离得有点远我看不到你呀，发个 tpwo 我直接传过去~');
+        safeChat('还没跟上，稍后再叫我跟随，或发 tpwo 让我传过去吧~');
         bodyLanguage?.trigger('shake');
         return { ok: false, reason: 'target_out_of_range', modeToken: myModeToken };
       }
@@ -2322,16 +2318,15 @@ function startBotSession() {
       }[id];
       if (line) safeChat(line);
     } else if (intent === 'look_scene') {
-      const ownerPos =
-        actor && bot.players?.[actor]?.entity?.position
-          ? bot.players[actor].entity.position.offset(0, 1.2, 0)
-          : null;
-      const targetPos = ctx.latestSnapshot?.playerLookingAt?.pos || ownerPos;
+      const snapshot = worldSnapshot();
+      const ownerPos = resolvePlayerTarget(bot, actor).entity?.position.offset(0, 1.2, 0);
+      const targetPos = snapshot.playerLookingAt?.pos || ownerPos;
       const vis = await describeSceneWithVlm(bot, {
         question: meta?.message || '看看周围',
         targetPos,
         outPath: path.join(DATA_DIR, 'last_vision.png'),
-        snapshot: ctx.latestSnapshot,
+        snapshot,
+        viewerName: actor,
       });
       if (vis.ok) {
           lastVisionAt = new Date().toISOString();
@@ -3068,7 +3063,7 @@ function startBotSession() {
         question,
         targetPos,
         outPath,
-        snapshot: ctx.latestSnapshot,
+        snapshot: worldSnapshot(),
       });
       if (vis.ok && isSessionActive()) {
         lastVisionAt = new Date().toISOString();
@@ -3327,17 +3322,10 @@ function startBotSession() {
       isEnabled: () => featureFlags.millenaireFoodGift,
       isBusy: () =>
         isBusy || Boolean(continuousWork) || guardMode ||
-        activePlanningCount > 0 ||
         Boolean(activePlan) ||
         nightHomeStandby ||
         Boolean(millenaireBuilder?.getStatus?.()?.building),
-      getOwnerEntity: () => {
-        const name = getOnlineOwnerName() || OWNER_USERNAME;
-        if (!name || name === 'YourMainMCName') {
-          return Object.values(bot.players ?? {}).find((p) => p?.username !== bot.username && p?.entity)?.entity || null;
-        }
-        return bot.players?.[name]?.entity || null;
-      },
+      getOwnerEntity: () => resolvePlayerTarget(bot, OWNER_USERNAME).entity,
       getOwnerName: () => getOnlineOwnerName() || OWNER_USERNAME,
       say: safeChat,
       bodyLanguage,
@@ -3701,7 +3689,7 @@ function startBotSession() {
   function tryJoinOwner(join) {
     if (pendingJoin !== join || !isSessionActive() || !featureFlags.autoTpOnJoin ||
         pausedAtHome || !bot.players?.[join.name] || cancelEpoch !== join.epoch) return false;
-    const pos = bot.players[join.name].entity?.position;
+    const pos = resolvePlayerTarget(bot, join.name).entity?.position;
     if (pos && bot.entity?.position && pos.distanceTo(bot.entity.position) <= 18) return false;
     if (currentActivity() || bot.isSleeping || bot.pathfinder?.isMoving?.()) {
       scheduleSessionTimeout(() => tryJoinOwner(join), 5000);
@@ -4400,7 +4388,7 @@ function startBotControlServer() {
         let claimed = false;
 
         if (activeSessionApi?.isSessionActive?.() && currentBot && currentBot.entity) {
-          const targetPlayer = currentBot.players?.[playerName]?.entity;
+          const targetPlayer = resolvePlayerTarget(currentBot, playerName).entity;
           if (targetPlayer?.position) {
             currentBot.lookAt(targetPlayer.position.offset(0, (targetPlayer.height || 1.8) * 0.85, 0), true).catch(() => {});
           }

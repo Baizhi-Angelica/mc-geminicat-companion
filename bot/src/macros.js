@@ -7,6 +7,7 @@
 import { isSpawner, protectSpawners } from './companionSafety.js';
 import { combatDigLocked, combatLanding, combatRange, inTacticalCombat, pursuitRange, rankThreats, runTacticalCombat } from './tacticalCombat.js';
 import { extractMillItemTag } from './millenaireItemTag.js';
+import { resolvePlayerTarget } from './playerTarget.js';
 import pathfinderPkg from 'mineflayer-pathfinder';
 import minecraftData from 'minecraft-data';
 import { Vec3 } from 'vec3';
@@ -3515,14 +3516,14 @@ export async function teleportNearPlayerForGift(
   { nearDistance = 6, tpaWaitMs = 1500, tpFallbackWaitMs = 1500, signal } = {}
 ) {
   checkAborted(signal);
-  const targetRecord = findPlayerRecord(bot, targetName);
-  if (!targetRecord) {
+  const targetRecord = resolvePlayerTarget(bot, targetName);
+  if (!targetName || !targetRecord.online) {
     return { ok: false, teleported: false, reason: 'player_offline', dist: Infinity };
   }
-  const resolvedName = targetRecord.username || targetName;
+  const resolvedName = targetRecord.name;
 
   const getDist = () => {
-    const ent = findPlayerRecord(bot, resolvedName)?.entity;
+    const ent = resolvePlayerTarget(bot, resolvedName).entity;
     if (ent?.position && bot.entity?.position) {
       return bot.entity.position.distanceTo(ent.position);
     }
@@ -3810,15 +3811,7 @@ const smoothFollowSessions = new WeakMap();
 const pausedFollow = new WeakMap();
 
 function resolveFollowTarget(bot, username) {
-  if (!username) return null;
-  if (bot.players?.[username]?.entity) return bot.players[username].entity;
-  const lower = String(username).toLowerCase();
-  for (const p of Object.values(bot.players ?? {})) {
-    if (p?.username && p.username.toLowerCase() === lower && p.entity) {
-      return p.entity;
-    }
-  }
-  return null;
+  return username ? resolvePlayerTarget(bot, username).entity : null;
 }
 
 function clearFollowControls(bot) {

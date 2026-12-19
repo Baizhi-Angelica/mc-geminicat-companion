@@ -299,6 +299,9 @@ export class SandwichContextManager {
     const mode = snap.companionMode || 'by_player';
 
     const dynamicHints = [];
+    if (snap.ownerOnline && snap.ownerDist != null && snap.ownerDist <= 8) {
+      dynamicHints.push(`主人 ${snap.ownerName} 就在身边，距离 ${snap.ownerDist} 格。准星、视野遮挡或附近实体列表缺项不代表玩家失踪，不要说找不到主人或要求传送。`);
+    }
     if (isNight) {
       dynamicHints.push(
         '【夜间安全】夜晚野外危险，优先在基地/玩家附近做安全事项（home/craft/smelt/store/torch/sleep/defend），不要独自跑远砍树。'

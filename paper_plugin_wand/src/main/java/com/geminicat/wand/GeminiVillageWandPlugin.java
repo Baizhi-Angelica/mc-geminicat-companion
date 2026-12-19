@@ -342,6 +342,10 @@ public final class GeminiVillageWandPlugin extends JavaPlugin implements Listene
             clearPreviewState(state);
         }
         activePreviews.clear();
+        activeOfferFoods.forEach((uid, offer) -> {
+            Player target = Bukkit.getPlayer(uid);
+            if (target != null) closeFoodOffer(target, offer);
+        });
         for (BukkitTask t : activeEmoteTasks.values()) {
             if (t != null) t.cancel();
         }
@@ -419,10 +423,20 @@ public final class GeminiVillageWandPlugin extends JavaPlugin implements Listene
         return true;
     }
 
+    // 背包已满或施工占手时只同步主手外观，真正的物品仍由 /millfood 发放一次。
+    private void showOfferHand(Player target, ItemStack item) {
+        for (Player viewer : target.getWorld().getPlayers()) {
+            if (!viewer.equals(target)) viewer.sendEquipmentChange(target, EquipmentSlot.HAND, item);
+        }
+    }
+
     // 领取回调、Bot 主动关闭与自然超时可能乱序到达，只结束同一次捧食。
     private void closeFoodOffer(Player target, OfferFoodState offer) {
         UUID uid = target.getUniqueId();
         if (offer == null || !activeOfferFoods.remove(uid, offer)) return;
+        if (offer.displayItem() != null && target.isOnline()) {
+            showOfferHand(target, target.getInventory().getItemInMainHand());
+        }
         if (!activeEmoteIds.remove(uid, "offer_food")) return;
         BukkitTask task = activeEmoteTasks.remove(uid);
         if (task != null) task.cancel();
@@ -457,8 +471,8 @@ public final class GeminiVillageWandPlugin extends JavaPlugin implements Listene
             }
             return true;
         }
-        if (pending != null && !"offer_food".equals(emoteId)) {
-            if (System.currentTimeMillis() <= pending.expiresAtMs()) return true;
+        if (pending != null) {
+            if (!"offer_food".equals(emoteId) && System.currentTimeMillis() <= pending.expiresAtMs()) return true;
             closeFoodOffer(target, pending);
         }
         int durationTicks = 55;
@@ -588,11 +602,14 @@ public final class GeminiVillageWandPlugin extends JavaPlugin implements Listene
             prevDisplay.remove();
         }
         activeEmoteIds.put(uid, emoteId);
+        MillFoodDef dish = args.length >= 5 ? millFoodsById.get(args[4].toLowerCase(Locale.ROOT)) : null;
         final OfferFoodState offerState = "offer_food".equals(emoteId)
-                ? new OfferFoodState(System.currentTimeMillis() + durationTicks * 50L, intendedRecipient, new AtomicBoolean(false))
+                ? new OfferFoodState(System.currentTimeMillis() + durationTicks * 50L, intendedRecipient,
+                    new AtomicBoolean(false), dish == null ? null : createMillFoodItem(dish, 1))
                 : null;
         if (offerState != null) {
             activeOfferFoods.put(uid, offerState);
+            if (offerState.displayItem() != null) showOfferHand(target, offerState.displayItem());
         } else {
             activeOfferFoods.remove(uid);
         }
@@ -648,6 +665,9 @@ public final class GeminiVillageWandPlugin extends JavaPlugin implements Listene
                     }
                     cancel();
                     return;
+                }
+                if (offerState != null && offerState.displayItem() != null && step % 4 == 0) {
+                    showOfferHand(target, offerState.displayItem());
                 }
                 if ("offer_food".equals(emoteId) && step > 0 && step % 22 == 0 && step < maxSteps - 4) {
                     // offer_food 已在 .b64 中启用原生 LOOPING 标志，此处仅补发爱心粒子，避免中途重置动画帧
@@ -1316,7 +1336,7 @@ public final class GeminiVillageWandPlugin extends JavaPlugin implements Listene
         });
     }
 
-    private record OfferFoodState(long expiresAtMs, String intendedRecipient, AtomicBoolean claimed) {
+    private record OfferFoodState(long expiresAtMs, String intendedRecipient, AtomicBoolean claimed, ItemStack displayItem) {
     }
 
     private record ClaimOfferResponse(boolean claimed, String reason, String intendedRecipient, String message) {
@@ -4921,23 +4941,32 @@ public final class GeminiVillageWandPlugin extends JavaPlugin implements Listene
             sender.sendMessage("§c你没有权限使用 /millfood。");
             return true;
         }
-        if (args.length < 2) {
-            sender.sendMessage("§e用法: /millfood <player> <foodId|random> [count]");
-            return true;
-        }
-        Player target = Bukkit.getPlayerExact(args[0]);
-        if (target == null) {
-            target = Bukkit.getPlayer(args[0]);
-        }
-        if (target == null) {
-            sender.sendMessage("§c找不到在线玩家: " + args[0]);
+        if (args.length == 0 || args.length > 3) {
+            sender.sendMessage("§e用法: /millfood <player> <foodId|random> [count] 或 /millfood <foodId|random> [count] [player]");
             return true;
         }
         if (millFoods.isEmpty()) {
             sender.sendMessage("§c千年美食目录未加载。");
             return true;
         }
-        String foodArg = args[1].trim().toLowerCase(Locale.ROOT);
+        // 第二项明确为菜名时始终优先旧格式，即使玩家恰好与菜同名。
+        String first = args[0].toLowerCase(Locale.ROOT);
+        String second = args.length > 1 ? args[1].toLowerCase(Locale.ROOT) : "";
+        boolean foodFirst = args.length == 1 || (("random".equals(first) || millFoodsById.containsKey(first))
+                && !"random".equals(second) && !millFoodsById.containsKey(second));
+        String foodArg = foodFirst ? first : second;
+        String quantity = null;
+        String recipient = sender.getName();
+        if (!foodFirst) {
+            recipient = args[0];
+            if (args.length == 3) quantity = args[2];
+        } else if (args.length == 3) {
+            quantity = args[1];
+            recipient = args[2];
+        } else if (args.length == 2) {
+            if (second.matches("[+-]?[0-9]+")) quantity = second;
+            else recipient = args[1];
+        }
         MillFoodDef def;
         if ("random".equals(foodArg)) {
             def = millFoods.get(ThreadLocalRandom.current().nextInt(millFoods.size()));
@@ -4945,24 +4974,35 @@ public final class GeminiVillageWandPlugin extends JavaPlugin implements Listene
             def = millFoodsById.get(foodArg);
         }
         if (def == null) {
-            sender.sendMessage("§c未知千年美食 ID: " + args[1]);
+            sender.sendMessage("§c未知千年美食 ID: " + foodArg);
+            return true;
+        }
+        Player target = findOnlinePlayerStrict(recipient);
+        if (target == null) {
+            sender.sendMessage("§c找不到在线玩家: " + recipient);
             return true;
         }
         int count = 1;
-        if (args.length >= 3) {
+        if (quantity != null) {
             try {
-                count = Math.max(1, Math.min(64, Integer.parseInt(args[2].trim())));
+                count = Math.max(1, Math.min(64, Integer.parseInt(quantity)));
             } catch (NumberFormatException ex) {
                 sender.sendMessage("§c数量必须是 1~64 的整数。");
                 return true;
             }
         }
-        if (def.maxUses > 1 && count > 1) {
-            for (int i = 0; i < count; i++) {
-                giveItemOrDrop(target, createMillFoodItem(def, 1));
-            }
-        } else {
-            giveItemOrDrop(target, createMillFoodItem(def, count));
+        List<ItemStack> stacks = new ArrayList<>();
+        for (int i = 0; i < (def.maxUses > 1 ? count : 1); i++) {
+            stacks.add(createMillFoodItem(def, def.maxUses > 1 ? 1 : count));
+        }
+        DeliveryOutcome result = deliverItemsWithFeedback(target, stacks);
+        if (result.delivered() != count) {
+            sender.sendMessage("§c千年美食发放失败: " + def.id + " (" + result.delivered() + "/" + count + ")");
+            return true;
+        }
+        if (!target.equals(sender)) {
+            target.sendActionBar("§6" + def.zhName + " ×" + count + " §a已送达"
+                    + (result.dropped() > 0 ? "§e（背包已满，请拾取脚边的食物）" : "§a，已放入背包"));
         }
         sender.sendMessage("§6[千年美食] §a已发放 §e" + def.zhName + " §7x" + count + " §a给 " + target.getName() + "。");
         return true;

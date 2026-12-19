@@ -17,7 +17,7 @@ import { equipBestToolForBlock, gotoWithAbort } from './macros.js';
 import { ensureCommandFeedbackDisabled, hasBuildTag } from './opKitManager.js';
 
 const { goals } = pathfinderPkg;
-const { GoalNear } = goals;
+const { GoalNear, GoalNearXZ } = goals;
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -850,78 +850,185 @@ export function buildTempChestCandidates(rotWidth, rotDepth, anchor) {
 
 function isInsideVoxel(botPos, wx, wy, wz) {
   if (!botPos) return false;
-  const feet = botPos.floored();
-  return feet.x === wx && feet.z === wz && (feet.y === wy || feet.y + 1 === wy);
+  // 站在格边时中心已退出，但身体可能仍与新墙重叠。
+  return Math.abs(botPos.x - wx - 0.5) < 0.8 && Math.abs(botPos.z - wz - 0.5) < 0.8 &&
+    botPos.y < wy + 1 && botPos.y + 1.8 > wy;
 }
 
-async function stepAsideIfInside(bot, wx, wy, wz, signal) {
-  if (!isInsideVoxel(bot.entity?.position, wx, wy, wz)) return;
-  const offsets = [
-    [1, 0, 0],
-    [-1, 0, 0],
-    [0, 0, 1],
-    [0, 0, -1],
-    [1, 0, 1],
-    [-1, 0, -1],
-  ];
+function buriedDuringBuild(bot) {
+  const p = bot.entity.position;
+  const feet = p.floored();
+  for (let dy = 0; dy <= 1; dy++) {
+    const cell = feet.offset(0, dy, 0);
+    const block = bot.blockAt(cell);
+    if (block?.boundingBox !== 'block') continue;
+    // 台阶、床、开门等仅在实际碰撞箱侵入身体时才算埋块。
+    if (!block.shapes || block.shapes.some(([x,y,z,X,Y,Z]) =>
+      p.x >= cell.x + x && p.x < cell.x + X && p.z >= cell.z + z && p.z < cell.z + Z &&
+      p.y + 0.001 < cell.y + Y && p.y + 1.8 > cell.y + y)) return true;
+  }
+  return false;
+}
+
+function clearStandingSpace(bot, pos) {
+  return AIR_NAMES.has(bot.blockAt(pos)?.name) && AIR_NAMES.has(bot.blockAt(pos.offset(0, 1, 0))?.name);
+}
+
+function* escapeSpots(bot, target, buried = false) {
   const feet = bot.entity.position.floored();
-  for (const [dx, dy, dz] of offsets) {
-    checkAborted(signal);
-    const cand = feet.offset(dx, dy, dz);
-    if (cand.x === wx && cand.z === wz) continue;
-    const space = bot.blockAt(cand);
-    const head = bot.blockAt(cand.offset(0, 1, 0));
-    const below = bot.blockAt(cand.offset(0, -1, 0));
-    if (
-      (!space || space.boundingBox !== 'block') &&
-      (!head || head.boundingBox !== 'block') &&
-      below &&
-      below.boundingBox === 'block'
-    ) {
-      try {
-        await gotoWithAbort(bot, new GoalNear(cand.x, cand.y, cand.z, 0), {
-          allowClearFoliage: true,
-          timeoutMs: 3000,
-          thinkTimeout: 800,
-          searchRadius: 12,
-          stuckTimeoutMs: 1200,
-          signal,
-        });
-        return;
-      } catch {
-        // try next offset
+  const offsets = [[1,0],[-1,0],[0,1],[0,-1],[1,1],[-1,-1],[1,-1],[-1,1]];
+  function safe(pos) {
+    if (isInsideVoxel(pos.offset(0.5, 0, 0.5), target.x, target.y, target.z)) return false;
+    const floor = bot.blockAt(pos.offset(0, -1, 0));
+    return floor?.boundingBox === 'block' && !/magma|campfire|cactus|fence|wall$/.test(floor.name) &&
+      (!floor.shapes || floor.shapes.some(([x,,z,X,Y,Z]) => x <= 0.5 && X >= 0.5 && z <= 0.5 && Z >= 0.5 && Y === 1)) &&
+      clearStandingSpace(bot, pos);
+  }
+  if (buried) {
+    for (const dy of [1, 2]) {
+      const up = feet.offset(0, dy, 0);
+      if (safe(up)) yield up;
+    }
+  }
+  for (const ring of [offsets, [[2,0],[-2,0],[0,2],[0,-2]]]) {
+    for (const dy of [0, 1, -1]) {
+      for (const [dx,dz] of ring) {
+        const pos = feet.offset(dx, dy, dz);
+        if (safe(pos)) yield pos;
       }
     }
   }
 }
 
+function escapeTeleport(bot, pos) {
+  bot.chat(`/minecraft:tp ${bot.username} ${pos.x + 0.5} ${pos.y} ${pos.z + 0.5}`);
+}
+
+async function stepAsideIfInside(bot, wx, wy, wz, signal) {
+  const p = bot.entity?.position;
+  if (!p) return;
+  const buried = buriedDuringBuild(bot);
+  if (!buried && !isInsideVoxel(p, wx, wy, wz)) return;
+  const target = new Vec3(wx, wy, wz);
+  const deadline = Date.now() + 1400;
+  // 已经卡在实心块里时寻路无法起步，直接找最近落脚点。
+  if (!buried) {
+    for (const cand of escapeSpots(bot, target)) {
+      checkAborted(signal);
+      if (Date.now() >= deadline) break;
+      try {
+        await gotoWithAbort(bot, new GoalNear(cand.x, cand.y, cand.z, 0), {
+          timeoutMs: deadline - Date.now(), thinkTimeout: 500, searchRadius: 6, stuckTimeoutMs: 800, signal,
+        });
+      } catch (err) {
+        if (err?.name === 'AbortError' || signal?.aborted) throw err;
+      }
+      if (buriedDuringBuild(bot)) break;
+      if (!isInsideVoxel(bot.entity.position, wx, wy, wz)) return;
+    }
+  }
+  checkAborted(signal);
+  const spot = escapeSpots(bot, target, buriedDuringBuild(bot)).next().value;
+  if (spot && bot.username) {
+    escapeTeleport(bot, spot);
+    // 短暂等位置同步，超时仍继续施工。
+    for (let i = 0; i < 5 && !bot.entity.position.floored().equals(spot); i++) await sleep(40);
+    checkAborted(signal);
+  }
+}
+
+function isSafeStandingFloor(floor) {
+  return floor?.boundingBox === 'block' &&
+    !/magma|campfire|cactus|fence|wall$|door|bed$/.test(floor.name) &&
+    (!floor.shapes || floor.shapes.some(([x,,z,X,Y,Z]) => x <= 0.5 && X >= 0.5 && z <= 0.5 && Z >= 0.5 && Y === 1));
+}
+
+function findNearbyWorkSpot(bot, worldPos) {
+  if (typeof bot.blockAt !== 'function' || !bot.entity?.position) return null;
+  const botY = Math.floor(bot.entity.position.y);
+  const yCandidates = [...new Set([
+    botY, worldPos.y, worldPos.y - 1, worldPos.y + 1,
+    botY + 1, botY - 1, worldPos.y - 2, worldPos.y - 3,
+  ])];
+  let best = null;
+  let bestScore = Infinity;
+  for (const r of [2, 3, 4]) {
+    for (let dx = -r; dx <= r; dx++) {
+      for (let dz = -r; dz <= r; dz++) {
+        if (Math.max(Math.abs(dx), Math.abs(dz)) !== r) continue;
+        for (const y of yCandidates) {
+          const pos = new Vec3(worldPos.x + dx, y, worldPos.z + dz);
+          if (isInsideVoxel(pos.offset(0.5, 0, 0.5), worldPos.x, worldPos.y, worldPos.z)) continue;
+          if (!isSafeStandingFloor(bot.blockAt(pos.offset(0, -1, 0)))) continue;
+          if (!clearStandingSpace(bot, pos)) continue;
+          const horiz = Math.hypot(dx, dz);
+          const score = horiz + Math.abs(y - botY) * 0.6 + Math.abs(y - worldPos.y) * 0.25;
+          if (score < bestScore) {
+            bestScore = score;
+            best = pos;
+          }
+        }
+      }
+    }
+    if (best) return best;
+  }
+  return null;
+}
+
 async function walkToReachable(bot, worldPos, signal) {
-  const pos = bot.entity?.position;
-  if (!pos) return false;
-  const dist = pos.distanceTo(worldPos.offset(0.5, 0.5, 0.5));
-  if (dist <= 4.5 && !isInsideVoxel(pos, worldPos.x, worldPos.y, worldPos.z)) {
-    return true;
-  }
-
+  checkAborted(signal);
+  if (!bot.entity?.position) return false;
   await stepAsideIfInside(bot, worldPos.x, worldPos.y, worldPos.z, signal);
-  const afterStepDist = bot.entity.position.distanceTo(worldPos.offset(0.5, 0.5, 0.5));
-  if (afterStepDist <= 4.5) return true;
+  const center = worldPos.offset(0.5, 0.5, 0.5);
+  const horizontal = p => Math.hypot(p.x - center.x, p.z - center.z);
+  if (horizontal(bot.entity.position) <= 4.5) return true;
 
+  // 高墙、屋顶和地下层都允许从脚下这一层靠近。无路时 A* 仍会返回最接近目标的可达路径。
+  let closest;
+  const rememberPath = result => {
+    const end = result?.path?.at(-1);
+    if (end && (!closest || horizontal(end) < horizontal(closest))) closest = end;
+  };
+  const approach = (goal, timeoutMs) => gotoWithAbort(bot, goal, {
+    allowClearFoliage: true, timeoutMs, thinkTimeout: 1500, searchRadius: 48, stuckTimeoutMs: 1800, signal,
+  });
+  bot.on?.('path_update', rememberPath);
   try {
-    await gotoWithAbort(bot, new GoalNear(worldPos.x, worldPos.y, worldPos.z, 3), {
-      allowClearFoliage: true,
-      timeoutMs: 9000,
-      thinkTimeout: 1400,
-      searchRadius: 48,
-      stuckTimeoutMs: 2400,
-      signal,
-    });
+    await approach(new GoalNearXZ(worldPos.x, worldPos.z, 3), 4500);
   } catch (err) {
-    if (err.name === 'AbortError' || signal?.aborted) throw err;
+    if (err?.name === 'AbortError' || signal?.aborted) throw err;
+    if (closest && horizontal(closest) + 0.5 < horizontal(bot.entity.position)) {
+      try {
+        await approach(new GoalNearXZ(closest.x, closest.z, 1), 1800);
+      } catch (fallbackError) {
+        if (fallbackError?.name === 'AbortError' || signal?.aborted) throw fallbackError;
+      }
+    }
+  } finally {
+    bot.removeListener?.('path_update', rememberPath);
   }
-
+  // 升级阶段可能被既有外墙/门框/床阻隔导致寻路超时；若仍远于 5.5 格则短距移步到目标近旁空位，避免隔空落块。
+  if (horizontal(bot.entity.position) > 5.5 && bot.username && typeof bot.chat === 'function') {
+    const workSpot = findNearbyWorkSpot(bot, worldPos);
+    if (workSpot) {
+      escapeTeleport(bot, workSpot);
+      for (let i = 0; i < 6 && horizontal(bot.entity.position) > 5.0; i++) await sleep(40);
+      checkAborted(signal);
+    }
+  }
   await stepAsideIfInside(bot, worldPos.x, worldPos.y, worldPos.z, signal);
-  return bot.entity.position.distanceTo(worldPos.offset(0.5, 0.5, 0.5)) <= 5.2;
+  return horizontal(bot.entity.position) <= 4.5;
+}
+
+async function faceAndSwing(bot, pos, signal) {
+  checkAborted(signal);
+  try {
+    await bot.lookAt(pos.offset(0.5, 0.5, 0.5), true);
+    // force 只更新本地朝向，给下一次物理帧留出发送转头包的时间。
+    if (bot._client) await sleep(50);
+  } catch { /* 转头失败仍挥手 */ }
+  checkAborted(signal);
+  try { bot.swingArm('right'); } catch { /* 动画不阻塞施工 */ }
 }
 
 function writeFileAtomicSync(filePath, content) {
@@ -1842,7 +1949,8 @@ export function createMillenaireBuilder({
         if (isTempChestPos({ x: sp.x, y: anchor.y, z: sp.z })) return false;
         if (isTempChestPos({ x: sp.x + sp.ladderDx, y: anchor.y, z: sp.z + sp.ladderDz })) return false;
         if (isInsideExistingBuilding(sp.x, anchor.y, sp.z, 0)) return false;
-        return Math.hypot(sp.x - worldPos.x, sp.z - worldPos.z) <= 5.5;
+        return Math.hypot(sp.x - worldPos.x, sp.z - worldPos.z) <= 4.5 &&
+          Math.hypot(sp.x + 0.5 - botPos.x, sp.z + 0.5 - botPos.z) <= 4.5;
       };
       // 优先复用/加高外围已有脚手架柱，避免在建筑周围重复立柱
       const chosen =
@@ -1887,7 +1995,7 @@ export function createMillenaireBuilder({
         try {
           await gotoWithAbort(bot, new GoalNear(chosen.x, targetTopY + 1, chosen.z, 1), {
             allowClearFoliage: true,
-            timeoutMs: 7000,
+            timeoutMs: 2200,
             thinkTimeout: 1200,
             stuckTimeoutMs: 2200,
             signal,
@@ -1897,23 +2005,6 @@ export function createMillenaireBuilder({
         }
       }
     }
-
-    // 兜底：若依然有高度差但水平距离较远，先走到水平可达投影处，避免卡半空死等
-    const horizDist = Math.hypot(bot.entity.position.x - (worldPos.x + 0.5), bot.entity.position.z - (worldPos.z + 0.5));
-    if (horizDist > 5.2) {
-      try {
-        await gotoWithAbort(bot, new GoalNear(worldPos.x, anchor.y, worldPos.z, 4), {
-          allowClearFoliage: true,
-          timeoutMs: 5000,
-          thinkTimeout: 1000,
-          stuckTimeoutMs: 1800,
-          signal,
-        });
-      } catch (err) {
-        if (err?.name === 'AbortError' || signal?.aborted) throw err;
-      }
-    }
-    return true;
   }
 
   // Beds and workbenches are ordinary replaceable parts of the building.
@@ -1941,6 +2032,15 @@ export function createMillenaireBuilder({
   function replaceChecked(pos, target, signal, mode = 'replace') {
     checkAborted(signal);
     const block = checkedBlock(pos);
+    // 补块和脚手架也经过这里。若坑沿无法落脚，可随地板一起抬高一格。
+    if (target !== 'minecraft:air' && isInsideVoxel(bot.entity?.position, pos.x, pos.y, pos.z)) {
+      const above = pos.offset(0, 1, 0);
+      const solid = bot.registry?.blocksByName?.[stripNamespace(target.split('[')[0])]?.boundingBox === 'block';
+      const spot = escapeSpots(bot, pos).next().value ??
+        (solid && clearStandingSpace(bot, above) ? above : null);
+      if (!spot || !bot.username) return;
+      escapeTeleport(bot, spot);
+    }
     // Compare again on the server, after the network round trip.
     const xyz = `${pos.x} ${pos.y} ${pos.z}`;
     bot.chat(`/minecraft:execute if block ${xyz} minecraft:${block.name} run minecraft:setblock ${xyz} ${target} ${mode}`);
@@ -1962,7 +2062,7 @@ export function createMillenaireBuilder({
 
   // Share the two retries between placement and the final sweep for late updates.
   const retries = new WeakMap();
-  async function verifyPlacement(task, signal) {
+  async function verifyPlacement(task, signal, finalSweep = false) {
     checkAborted(signal);
     const pos = new Vec3(task.wx, task.wy, task.wz);
     if (taskMatches(task)) return;
@@ -1980,13 +2080,24 @@ export function createMillenaireBuilder({
       }
       retries.set(task, n + 1);
       const target = task.isAirCarve ? 'minecraft:air' : placementTarget(task);
+      if (finalSweep) {
+        await walkToReachable(bot, pos, signal);
+        if (taskMatches(task)) return;
+        await faceAndSwing(bot, pos, signal);
+        finalSweep = false;
+      }
       replaceChecked(pos, target, signal, 'strict');
     }
   }
 
-  async function placePair(first, second, signal, stats, consumedMap) {
+  async function placePair(first, second, signal, stats, consumedMap, tempChest) {
     const missing = [first, second].filter(t => !taskMatches(t));
     if (!missing.length) return;
+    const pos = new Vec3(missing[0].wx, missing[0].wy, missing[0].wz);
+    await walkToReachable(bot, pos, signal);
+    await stepAsideIfInside(bot, second.wx, second.wy, second.wz, signal);
+    await equipBuildItem(first.name, { tempChest, signal, consumedMap });
+    await faceAndSwing(bot, pos, signal);
     for (const t of missing) checkedBlock(new Vec3(t.wx, t.wy, t.wz));
     for (const t of missing) {
       replaceChecked(new Vec3(t.wx, t.wy, t.wz), formatSetblockTarget(t.name, t.props), signal, 'strict');
@@ -2052,12 +2163,7 @@ export function createMillenaireBuilder({
       task.props &&
       (task.props.instrument !== undefined || task.props.note !== undefined || task.props.powered !== undefined);
 
-    try {
-      await bot.lookAt(worldPos.offset(0.5, 0.5, 0.5), true);
-      bot.swingArm('right');
-    } catch {
-      // ignore look/swing edge
-    }
+    await faceAndSwing(bot, worldPos, signal);
 
     const currentJobIsNotreDame = isProtectedNotreDame(null, store.activeJob?.id, store.activeJob?.id);
     if (
@@ -2556,7 +2662,7 @@ export function createMillenaireBuilder({
               throw new Error(`双格蓝图配对冲突 (${task.wx},${task.wy},${task.wz})`);
             }
             const [first, second] = secondHalf(task) ? [other, task] : [task, other];
-            await placePair(first, second, signal, stats, consumedMap);
+            await placePair(first, second, signal, stats, consumedMap, tempChest);
             completedSet.add(key);
             completedSet.add('p2:' + gridKey(other));
           } else {
@@ -2585,7 +2691,7 @@ export function createMillenaireBuilder({
         await cleanupTempChestAndMaterials();
         checkAborted(signal);
         for (const t of plan.allGrid.values()) {
-          if (!taskMatches(t)) await verifyPlacement(t, signal);
+          if (!taskMatches(t)) await verifyPlacement(t, signal, true);
         }
         checkAborted(signal);
         checkBuildingConnection();
