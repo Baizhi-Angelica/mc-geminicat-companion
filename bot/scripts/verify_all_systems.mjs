@@ -5496,7 +5496,7 @@ async function continuousWorkProbe() {
       }
       if (url.endsWith('/src/macros.js') || url.endsWith('/src/chores.js')) {
         const actions = url.endsWith('macros.js')
-          ? 'export const mineMacro = work, equipBestArmor = () => new Promise(() => {}), goHomeMacro = async () => ({ok:true}), ' +
+          ? 'export const mineMacro = work, equipBestArmor = () => new Promise(() => {}), goHomeMacro = async () => ({ok:true}), goBackMacro = async bot => { bot.chat("/back"); return {ok:true}; }, ' +
             'followMacro = (bot, player) => Boolean(bot.followed = player), ' +
             'depositMacro = async bot => { bot.stock = []; bot.full = false; return {ok:true, deposited:5}; };'
           : 'export const runFishingChore = work;';
@@ -5864,6 +5864,33 @@ async function continuousWorkProbe() {
   await bot.timers.get(3500)();
   await recovery;
   assert.ok(!commands.includes('/back'), 'stop supersedes death recovery');
+
+  // #113 #1: flee_danger must clear guardMode so subsequent commands are not fake-busy.
+  await act('toggle_guard', 'Alice');
+  await act('flee_danger', 'Alice', { reason: 'creeper' });
+  const postFleeMine = await act('mine_ore', 'Alice');
+  assert.equal(postFleeMine.ok, true, 'flee_danger must clear guardMode instead of leaving fake-busy');
+  await act('stop_action', 'Alice');
+  bot.finish({ ok: false });
+  await tick();
+
+  // #113 PR #114 regression guard: in-flight chat planning must NOT swallow death /back recovery.
+  let releaseChat;
+  globalThis.fetch = async url => String(url).endsWith('/route_intent')
+    ? Response.json({ intent: 'escalate_to_planner' })
+    : new Promise(resolve => {
+        releaseChat = () => resolve(Response.json({ choices: [{ message: { content: '{"action":"chat","say":"没事啦"}' } }] }));
+      });
+  commands.length = 0;
+  bot.emit('death');
+  const recoveryDuringChat = getRecovery();
+  const chatInFlight = dispatchPlayerCommand({ username: 'Alice', source: 'panel', message: '没事吧？' });
+  await tick();
+  await bot.timers.get(3500)();
+  await recoveryDuringChat;
+  assert.ok(commands.includes('/back'), 'in-flight chat planning must not block death /back recovery');
+  releaseChat?.();
+  await chatInFlight;
 }
 
 async function checkContinuousWork() {

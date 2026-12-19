@@ -2981,7 +2981,12 @@ export function createMillenaireBuilder({
     }
     const bp = catalogMap.get(job.id);
     if (!bp) {
-      return { ok: false, reason: 'blueprint_not_found', blueprintId: job.id };
+      return {
+        ok: false,
+        reason: 'blueprint_not_found',
+        blueprintId: job.id,
+        message: `找不到蓝图「${job.id}」，没法续建喵~`,
+      };
     }
     return { ok: true };
   }

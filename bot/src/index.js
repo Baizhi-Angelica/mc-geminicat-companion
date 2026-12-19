@@ -2063,7 +2063,7 @@ function startBotSession() {
   function checkManualResume() {
     const status = millenaireBuilder.getStatus();
     if (!status.activeJob) return { ok: false, reason: 'no_paused_job', message: '目前没有已暂停的建造任务呀~' };
-    const activity = currentActivity();
+    const activity = currentActivity({ includePlanning: false });
     if (activity) return { ok: false, reason: 'busy', message: '我正在' + activity + '，先叫我停下再继续施工喵~' };
     return millenaireBuilder.checkResumeSite();
   }
@@ -2379,6 +2379,7 @@ function startBotSession() {
       const reasonText = meta?.reason ? String(meta.reason) : '';
       structuredMemory.setMood('shaken', reasonText || 'encountered danger');
       const preserveManualStop = buildPauseReason === 'manual_stop' || buildPauseReason === 'rest_break';
+      exitGuardMode('flee_danger');
       cancelActiveTask({ pauseBuildReason: wasBuilding && !preserveManualStop ? 'danger' : null });
       if (wasBuilding && !preserveManualStop) {
         buildPauseReason = 'danger';
@@ -2432,8 +2433,8 @@ function startBotSession() {
         const job = millenaireBuilder?.getStatus?.()?.activeJob;
         if (
           !isSessionActive() ||
-          !job || job.jobId !== pausedJob.jobId || job.pausedReason !== 'night' ||
-          cancelEpoch !== wakeEpoch || currentActivity() || bot.isSleeping || bot.health <= 0 ||
+          !job || job.jobId !== pausedJob.jobId || (job.pausedReason !== 'night' && buildPauseReason !== 'night') ||
+          cancelEpoch !== wakeEpoch || currentActivity({ includePlanning: false }) || bot.isSleeping || bot.health <= 0 ||
           pausedAtHome ||
           isSleepableNight(bot) ||
           !isOverworld(bot) ||
@@ -3435,7 +3436,7 @@ function startBotSession() {
       }
       const resumable = millenaireBuilder.getResumableJob?.();
       if (
-        resumable && !currentActivity({ includeCheckpoint: false }) && !bot.isSleeping && bot.health > 0 &&
+        resumable && !currentActivity({ includeCheckpoint: false, includePlanning: false }) && !bot.isSleeping && bot.health > 0 &&
         buildPauseReason !== 'manual_stop' &&
         resumable.pausedReason !== 'manual_stop' &&
         resumable.pausedReason !== 'manual' &&
@@ -3833,7 +3834,7 @@ function startBotSession() {
         deathRecoveryTimerId = null;
         try {
           // 必须在 try 内退出，确保 finally 唤醒等待回捡结束的续建检查。
-          if (cancelEpoch !== recoveryEpoch || !isSessionActive() || currentActivity() || bot.health <= 0) return;
+          if (cancelEpoch !== recoveryEpoch || !isSessionActive() || currentActivity({ includePlanning: false }) || bot.health <= 0) return;
           if (isDay && !lastDeathCauseWasLava && featureFlags.autoBackOnDayDeath) {
             if (isOwnerOnline()) {
               safeChat(`呜呜刚才在 ${posText} 大意倒下了，趁白天我先自己 /back 回去捡装备喵~`);
@@ -3931,7 +3932,7 @@ function startBotSession() {
     lastTpAcceptAt = Date.now();
     console.log(`[TPA] 检测到玩家传送请求，自动执行 /tpaccept: ${text}`);
     // 对方传来无需抢占本地任务。只有明确要求 Bot 移动时才停止旧路径。
-    if (/that you teleport to them|请求你传送到/i.test(text)) {
+    if (/teleport to them|请求你传送到|邀请你传送到/i.test(text)) {
       exitGuardMode('teleport_away');
       cancelActiveTask();
     }
@@ -4193,7 +4194,7 @@ function startBotSession() {
         }
         const resumable = millenaireBuilder.getResumableJob?.();
         if (
-          resumable && !currentActivity({ includeCheckpoint: false }) && !bot.isSleeping && bot.health > 0 &&
+          resumable && !currentActivity({ includeCheckpoint: false, includePlanning: false }) && !bot.isSleeping && bot.health > 0 &&
           buildPauseReason !== 'manual_stop' &&
           resumable.pausedReason !== 'manual_stop' &&
           resumable.pausedReason !== 'manual' &&
