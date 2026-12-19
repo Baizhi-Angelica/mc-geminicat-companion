@@ -5,7 +5,11 @@ export function resolvePlayerTarget(bot, requestedName) {
   const self = bot.username?.toLowerCase();
   const matches = name => name && name.toLowerCase() !== self && (!wanted || name.toLowerCase() === wanted);
   const live = e => e && e !== bot.entity && e.isValid !== false && e.position;
-  const entry = Object.entries(bot.players ?? {}).find(([key, p]) => p && matches(p.username || key));
+  // 跟随与战斗会高频查询同一玩家。正常同步时直接命中，缺失时再查别名和附近实体。
+  const direct = wanted && bot.players?.[requested];
+  const entry = direct && matches(direct.username || requested)
+    ? [requested, direct]
+    : Object.entries(bot.players ?? {}).find(([key, p]) => p && matches(p.username || key));
   const player = entry?.[1];
   const name = player?.username || entry?.[0] || (wanted ? requested : '');
   const linked = player?.entity;

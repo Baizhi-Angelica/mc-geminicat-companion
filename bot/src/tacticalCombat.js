@@ -1,3 +1,4 @@
+import { resolvePlayerTarget } from './playerTarget.js';
 import { setTimeout as delay } from 'node:timers/promises';
 import { Vec3 } from 'vec3';
 import { extractMillItemTag } from './millenaireItemTag.js';
@@ -2408,10 +2409,11 @@ export async function runTacticalCombat(bot, { scan, chase, isHostile,
       // A pillar can occlude the whole group at its foot. Crouch to peek
       // over the edge, then let the next scan confirm line of sight.
       if (action === 'clear' && hidden && now - lastSeen > 200) {
+        const ownerPos = protectPlayer && resolvePlayerTarget(bot, protectPlayer).entity?.position;
         if (elevated) action = 'hold';
         else if (hidden.name !== 'creeper' && bot.health > (elevated ? 14 : 10) &&
-                 (!protectPlayer || (bot.players?.[protectPlayer]?.entity?.position &&
-                   hidden.position.distanceTo(bot.players[protectPlayer].entity.position) <= combatRange(hidden.name, pursuitRange(bot, maxRange))))) {
+                 (!protectPlayer || (ownerPos &&
+                   hidden.position.distanceTo(ownerPos) <= combatRange(hidden.name, pursuitRange(bot, maxRange))))) {
           action = 'reacquire';
         }
       }

@@ -7,6 +7,7 @@
 import { isSpawner, protectSpawners } from './companionSafety.js';
 import { combatDigLocked, combatLanding, combatRange, inTacticalCombat, pursuitRange, rankThreats, runTacticalCombat } from './tacticalCombat.js';
 import { extractMillItemTag } from './millenaireItemTag.js';
+import { isEntityGliding } from './gliding.js';
 import { resolvePlayerTarget } from './playerTarget.js';
 import pathfinderPkg from 'mineflayer-pathfinder';
 import minecraftData from 'minecraft-data';
@@ -330,7 +331,7 @@ export function detectImmediateHazard(bot) {
     }
   }
 
-  if (!bot.entity.onGround && (bot.entity.velocity?.y ?? 0) < -0.55) {
+  if (!bot.entity.onGround && (bot.entity.velocity?.y ?? 0) < -0.55 && !isEntityGliding(bot)) {
     let airDrop = 0;
     for (let dy = 1; dy <= 7; dy++) {
       const below = bot.blockAt(feet.offset(0, -dy, 0));
@@ -3287,7 +3288,7 @@ export async function depositMacro(bot, { radius = 24, baseState, say, signal, c
 export async function sethomeMacro(bot, { baseState } = {}) {
   if (!bot.entity?.position) return { ok: false, reason: 'no_pos' };
   bot.chat('/sethome');
-  baseState?.setHome(bot.entity.position);
+  baseState?.setHome(bot.entity.position, bot.game?.dimension && getBotDimensionNormalized(bot));
   const p = bot.entity.position.floored();
   console.log(`[Macro:sethome] 已在 (${p.x},${p.y},${p.z}) 设置 /sethome`);
   return { ok: true, pos: [p.x, p.y, p.z] };
@@ -3303,7 +3304,12 @@ export async function goHomeMacro(bot, { baseState, signal, timeoutMs = 4500 } =
   }
 
   const beforePos = bot.entity?.position?.clone?.() || null;
-  const beforeDim = bot.game?.dimension || null;
+  const dimension = () => bot.game?.dimension ? getBotDimensionNormalized(bot) : null;
+  const beforeDim = dimension();
+  // 旧存档可能没有维度。新设家时才记录，避免用当前维度补写旧家的位置。
+  const nearHome = (pos, dim) => Boolean(pos && (!home.dimension || home.dimension === dim) &&
+    Math.hypot(pos.x - home.x, pos.z - home.z) <= 8 && Math.abs(pos.y - home.y) <= 6);
+  const startedNearHome = nearHome(beforePos, beforeDim);
   const waitLimitMs = Math.max(1200, Math.min(10000, Number(timeoutMs) || 4500));
 
   let rejectedReason = null;
@@ -3326,54 +3332,28 @@ export async function goHomeMacro(bot, { baseState, signal, timeoutMs = 4500 } =
   try {
     bot.chat('/home');
     const deadline = Date.now() + waitLimitMs;
-    const isNearHomePos = (p) =>
-      Boolean(p && home && Number.isFinite(home.x) && Number.isFinite(home.z) && Math.hypot(p.x - home.x, p.z - home.z) <= 8);
-    const startedNearHome = isNearHomePos(beforePos);
-
-    let dimChanged = false;
-    let movedDist = 0;
-
-    while (Date.now() < deadline) {
+    // 受击、走动和换维度都可能造成位移。等目标维度与实体坐标同步后才确认到家。
+    while (true) {
       checkAborted(signal);
-      if (rejectedReason) break;
-
-      const curPos = bot.entity?.position || null;
-      const curDim = bot.game?.dimension || null;
-      dimChanged = Boolean(beforeDim && curDim && curDim !== beforeDim);
-      movedDist = beforePos && curPos ? beforePos.distanceTo(curPos) : 0;
-
-      if (dimChanged || movedDist >= 2.0) {
-        console.log(`[Macro:home] 已通过 /home 返回基地 (moved=${movedDist.toFixed(1)}m, dimChanged=${dimChanged})`);
-        return { ok: true, moved: true, reason: dimChanged ? 'dimension_changed' : 'teleported', home };
+      if (rejectedReason) return { ok: false, moved: false, reason: 'home_rejected', detail: rejectedReason, home };
+      const pos = bot.entity?.position;
+      const dim = dimension();
+      const dimChanged = Boolean(beforeDim && dim && beforeDim !== dim);
+      const moved = dimChanged || Boolean(beforePos && pos && beforePos.distanceTo(pos) >= 2);
+      if (nearHome(pos, dim)) {
+        if (moved || movedByEvent || !startedNearHome) {
+          const reason = dimChanged ? 'dimension_changed' : movedByEvent ? 'forced_move_near_home' : 'teleported';
+          return { ok: true, moved: true, reason, home };
+        }
+        if (Date.now() >= deadline) return { ok: true, moved: false, reason: 'already_at_home', home };
       }
-      if (movedByEvent && isNearHomePos(curPos)) {
-        console.log('[Macro:home] 已确认到达基地附近');
-        return { ok: true, moved: true, reason: 'forced_move_near_home', home };
+      if (Date.now() >= deadline) {
+        const reason = home.dimension && dim && dim !== home.dimension ? 'wrong_dimension'
+          : moved || movedByEvent ? 'off_target' : 'no_position_change';
+        return { ok: false, moved, reason, home };
       }
-
       await sleepWithAbort(150, signal);
     }
-
-    const finalPos = bot.entity?.position || null;
-    const finalDim = bot.game?.dimension || null;
-    dimChanged = Boolean(beforeDim && finalDim && finalDim !== beforeDim);
-    movedDist = beforePos && finalPos ? beforePos.distanceTo(finalPos) : 0;
-
-    if (rejectedReason) {
-      console.log('[Macro:home] /home 被服务器拒绝:', rejectedReason);
-      return { ok: false, moved: false, reason: 'home_rejected', detail: rejectedReason, home };
-    }
-    if (dimChanged || movedDist >= 2.0) {
-      console.log(`[Macro:home] 已通过 /home 返回基地 (moved=${movedDist.toFixed(1)}m)`);
-      return { ok: true, moved: true, reason: dimChanged ? 'dimension_changed' : 'teleported', home };
-    }
-    if (startedNearHome && isNearHomePos(finalPos)) {
-      console.log('[Macro:home] 已在基地附近，无需大幅位移');
-      return { ok: true, moved: false, reason: 'already_at_home', home };
-    }
-
-    console.log('[Macro:home] /home 后未检测到位置或维度变化');
-    return { ok: false, moved: false, reason: 'no_position_change', home };
   } finally {
     bot.removeListener?.('messagestr', onMessage);
     bot.removeListener?.('forcedMove', onMovedEvent);
@@ -3466,7 +3446,7 @@ export async function defendNearbyHostiles(bot, { maxRange = 20, protectPlayer, 
     return await runTacticalCombat(bot, {
     maxRange, protectPlayer, signal, autoCombatSupplies, timeoutMs,
     isHostile: combatTarget,
-    scan: previous => nearbyThreats(bot, maxRange, bot.players?.[protectPlayer]?.entity?.position, previous),
+    scan: previous => nearbyThreats(bot, maxRange, protectPlayer ? resolvePlayerTarget(bot, protectPlayer).entity?.position : undefined, previous),
     chase(entity, tolerance = 1) {
       // Filter each landing, including diagonal steps and drops (which bypass
       // exclusionAreasStep). Keep the cached follow movements untouched.
