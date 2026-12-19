@@ -33,6 +33,10 @@ commands:
     description: 查看末影龙里程碑与诺曼巴黎圣母院奇观权杖状态（只读）
     usage: /millmarvel [status]
     permission: geminicat.millmarvel.use
+  geminicat_player_state:
+    description: 私下查询在线玩家的位置与近期活动
+    usage: /geminicat_player_state <playerName>
+    permission: geminicat.player_state
   geminicat_emote:
     description: 触发 GeminiCat 头顶表情气泡、粒子与 CPM 3D 骨骼动作联动
     usage: /geminicat_emote <bot> <emoteId> [durationTicks]
@@ -46,6 +50,8 @@ commands:
     usage: /geminicat_hidearmor <on|off>
     permission: geminicat.emote.use
 permissions:
+  geminicat.player_state:
+    default: op
   geminicat.wand.use:
     description: Allow using the GeminiCat village wand
     default: true

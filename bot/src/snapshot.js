@@ -1,7 +1,7 @@
 import { createRequire } from 'node:module';
 import { Vec3 } from 'vec3';
 import { selectRelevant121Suggestions } from './guide121.js';
-import { isExposedToAir } from './macros.js';
+import { isExposedToAir, isHostileThreatEntity } from './macros.js';
 
 const require = createRequire(import.meta.url);
 let RaycastIterator = null;
@@ -324,9 +324,67 @@ export function formatUnreachableTarget(item) {
   return '';
 }
 
+const lastOwnerPositions = new WeakMap();
+
+function localOwnerActivity(bot, owner, look, dimension) {
+  const held = owner.heldItem?.name || owner.equipment?.[0]?.name || 'air';
+  const block = look?.block || '';
+  const previous = lastOwnerPositions.get(owner);
+  const moved = previous?.pos.distanceTo(owner.position) > 0.2 || owner.velocity?.norm?.() > 0.1;
+  const movedAt = moved ? Date.now() : previous?.movedAt;
+  lastOwnerPositions.set(owner, { pos: owner.position.clone(), movedAt });
+  let activity = 'idle';
+  if (held.endsWith('_axe') && /(_log|_stem|_hyphae|^bamboo)$/.test(block)) {
+    activity = 'chopping_wood';
+  } else if (held.endsWith('_pickaxe') && /(_ore|^ancient_debris|^raw_.+_block)$/.test(block)) {
+    activity = 'mining_ore';
+  } else if (held.endsWith('_pickaxe') && /^(stone|deepslate|netherrack|cobblestone|tuff|blackstone)$/.test(block)) {
+    activity = 'digging_stone';
+  } else if (held === 'fishing_rod') {
+    activity = 'fishing';
+  } else if (/(?:_sword|^bow|^crossbow)$/.test(held) && Object.values(bot.entities ?? {}).some(
+    e => isHostileThreatEntity(e) && e.position.distanceTo(owner.position) <= 16
+  )) {
+    activity = 'fighting';
+  } else if (Date.now() - movedAt < 3000) {
+    activity = 'exploring';
+  }
+  return {
+    online: true, name: owner.username, dimension, pos: owner.position.floored().toArray(),
+    held, activity, recentBlock: block, activityAgeSec: 0,
+  };
+}
+
+// 同一在线主人连续远离才累计时间。额度跨 Bot 重连保留，按实际探班时间滑动。
+export function updateProactiveState(tracker, { ownerOnline, ownerDist, ownerActivity, ownerName, proactiveEnabled }, now = Date.now()) {
+  const history = tracker.proactiveTpaHistory;
+  while (history.length && now - history[0] >= 3600000) history.shift();
+  if (tracker.ownerName !== ownerName) {
+    tracker.ownerName = ownerName;
+    tracker.awaySince = null;
+  }
+  if (!ownerOnline || (ownerDist !== null && ownerDist <= 48)) tracker.awaySince = null;
+  else tracker.awaySince ??= now;
+  const awayMs = now - (tracker.awaySince ?? now);
+  const blockedReason = !proactiveEnabled ? 'quiet' : !ownerOnline ? 'offline'
+    : history.length ? 'hourly_limit' : awayMs < 300000 ? 'not_away_5m'
+    : ownerActivity?.safeGround === false ? 'unsafe_ground' : '';
+  return {
+    ownerAwayMinutes: Math.floor(awayMs / 6000) / 10,
+    proactiveTpaQuota: {
+      allowed: !blockedReason, usedLastHour: history.length, maxPerHour: 1,
+      cooldownRemainingMin: history.length ? Math.ceil((history[0] + 3600000 - now) / 6000) / 10 : 0,
+      blockedReason,
+    },
+  };
+}
+
 export function buildWorldSnapshot(
   bot,
-  { includeEnv = false, ownerUsername = '', baseState = null, ownerOnline = true, millenaireBuilder = null } = {}
+  {
+    includeEnv = false, ownerUsername = '', baseState = null, ownerOnline = true, millenaireBuilder = null,
+    serverActivity = null, tracker = { proactiveTpaHistory: [] }, proactiveEnabled = true,
+  } = {}
 ) {
   const pos = bot.entity?.position;
   const invItems = bot.inventory?.items() ?? [];
@@ -350,6 +408,8 @@ export function buildWorldSnapshot(
     .sort((a, b) => a.dist - b.dist)
     .slice(0, 8);
 
+  const dimension = String(bot.game?.dimension || 'overworld').replace(/^minecraft:/, '');
+  ownerOnline = serverActivity?.online ?? ownerOnline;
   let ownerDist = null;
   let ownerEntity = null;
   if (pos && ownerOnline) {
@@ -370,7 +430,18 @@ export function buildWorldSnapshot(
     }
   }
 
+  if (serverActivity?.dimension && serverActivity.dimension !== dimension) {
+    ownerEntity = null;
+    ownerDist = null;
+  } else if (ownerOnline && pos && !ownerEntity && Array.isArray(serverActivity?.pos)) {
+    ownerDist = Number(pos.distanceTo(new Vec3(...serverActivity.pos)).toFixed(1));
+  }
   const playerLookingAt = ownerEntity ? computePlayerLookingAt(bot, ownerEntity, 32) : null;
+  const ownerActivity = serverActivity ?? (ownerEntity && ownerDist <= 64
+    ? localOwnerActivity(bot, ownerEntity, playerLookingAt, dimension) : null);
+  const proactiveState = updateProactiveState(tracker, {
+    ownerOnline, ownerDist, ownerActivity, ownerName: ownerUsername, proactiveEnabled,
+  });
 
   // 判定陪伴状态：在玩家身边 / 玩家去远方挖矿探险我在家看家干活 / 玩家离线我在家留守
   let companionMode = 'by_player';
@@ -390,6 +461,8 @@ export function buildWorldSnapshot(
     freeSlots,
     ownerOnline,
     ownerDist,
+    ownerActivity,
+    proactiveState,
     playerLookingAt,
     companionMode,
     inv: invSummary,

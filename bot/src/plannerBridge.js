@@ -4,6 +4,7 @@
  * 自动回退链（5 小时额度耗尽 / 429 / 超时无缝切换）：DeepSeek API -> 智谱 GLM API -> Gemini 官方 API -> 自定义 OpenAI 兼容端点 -> 本地规则兜底
  */
 import fs from 'node:fs';
+import { SYSTEM_PROMPT } from './contextManager.js';
 import path from 'node:path';
 import { spawn } from 'node:child_process';
 import { resolveMiMoApiKey, getMiMoBaseUrl, postMiMoChatCompletion } from './mimoSpeech.js';
@@ -57,6 +58,7 @@ let tipCursor = 0;
 // 供控制面板实时展示最近一次规划使用的引擎与状态
 const plannerTelemetry = {
   lastBackend: null,
+  cachedTokens: null,
   lastModel: null,
   lastLatencyMs: null,
   lastAt: null,
@@ -579,6 +581,30 @@ function extractOpenAIMessageText(data) {
   return String(content || '').trim();
 }
 
+function plannerPayload(prompt) {
+  if (typeof prompt === 'string') {
+    return {
+      systemPrompt: SYSTEM_PROMPT,
+      userPrompt: prompt.startsWith(SYSTEM_PROMPT + '\n\n') ? prompt.slice(SYSTEM_PROMPT.length + 2) : prompt,
+      fullPrompt: prompt,
+    };
+  }
+  const { systemPrompt, userPrompt } = prompt;
+  return { systemPrompt, userPrompt, fullPrompt: systemPrompt + '\n\n' + userPrompt };
+}
+
+function plannerMessages(prompt) {
+  const { systemPrompt, userPrompt } = prompt;
+  return [{ role: 'system', content: systemPrompt }, { role: 'user', content: userPrompt }];
+}
+
+function cachedTokens(data) {
+  return data.usage?.prompt_tokens_details?.cached_tokens
+    ?? data.usage?.prompt_cache_hit_tokens
+    ?? data.usageMetadata?.cachedContentTokenCount
+    ?? null;
+}
+
 /** 通用 OpenAI 兼容备用 API 调用（支持 DeepSeek、智谱 GLM 5.3/5.4、硅基流动、Ollama 等） */
 async function callOpenAICompatApi(prompt, { apiKey, baseUrl, model, timeoutMs, providerId = '', signal = null }) {
   if (signal?.aborted) throw createPlannerAbortError();
@@ -602,10 +628,7 @@ async function callOpenAICompatApi(prompt, { apiKey, baseUrl, model, timeoutMs, 
       model,
       temperature: 0.4,
       max_tokens: 600,
-      messages: [
-        { role: 'system', content: 'You are GeminiCat in Minecraft 1.21.11. Output ONLY one valid single-line JSON object.' },
-        { role: 'user', content: prompt },
-      ],
+      messages: plannerMessages(prompt),
     };
     if (disableThinking) {
       body.thinking = { type: 'disabled' };
@@ -637,7 +660,7 @@ async function callOpenAICompatApi(prompt, { apiKey, baseUrl, model, timeoutMs, 
     const content = extractOpenAIMessageText(data);
     const parsed = parsePlannerOutput(content);
     if (!parsed) throw new Error('Invalid or empty JSON output from OpenAI-compat API');
-    return { parsed, model };
+    return { parsed, model, cachedTokens: cachedTokens(data) };
   } catch (err) {
     if (signal?.aborted) throw createPlannerAbortError();
     if (timedOut) {
@@ -667,6 +690,7 @@ async function callGeminiRestApi(prompt, { apiKey, baseUrl, model, timeoutMs, si
     timedOut = true;
     controller.abort(new Error(`Gemini API timed out after ${timeoutMs}ms`));
   }, timeoutMs);
+  const { systemPrompt, userPrompt } = prompt;
   const useThinkingLevel = /^gemini-4/i.test(m);
 
   const sendOnce = async (withThinkingLevel) => {
@@ -686,7 +710,8 @@ async function callGeminiRestApi(prompt, { apiKey, baseUrl, model, timeoutMs, si
       },
       signal: controller.signal,
       body: JSON.stringify({
-        contents: [{ role: 'user', parts: [{ text: prompt }] }],
+        systemInstruction: { parts: [{ text: systemPrompt }] },
+        contents: [{ role: 'user', parts: [{ text: userPrompt }] }],
         generationConfig,
       }),
     });
@@ -712,7 +737,7 @@ async function callGeminiRestApi(prompt, { apiKey, baseUrl, model, timeoutMs, si
     const content = answerParts.map((p) => p?.text || '').join('').trim();
     const parsed = parsePlannerOutput(content);
     if (!parsed) throw new Error('Invalid or empty JSON output from Gemini API');
-    return { parsed, model: m };
+    return { parsed, model: m, cachedTokens: cachedTokens(data) };
   } catch (err) {
     if (signal?.aborted) throw createPlannerAbortError();
     if (timedOut) {
@@ -736,10 +761,7 @@ async function callMiMoPlannerApi(prompt, { model, apiKey, baseUrl, timeoutMs, s
       model: m,
       temperature: 0.4,
       max_tokens: 400,
-      messages: [
-        { role: 'system', content: 'You are GeminiCat in Minecraft 1.21.11. Output ONLY one valid single-line JSON object.' },
-        { role: 'user', content: prompt },
-      ],
+      messages: plannerMessages(prompt),
     },
     { apiKey, baseUrl, timeoutMs, signal }
   );
@@ -747,7 +769,7 @@ async function callMiMoPlannerApi(prompt, { model, apiKey, baseUrl, timeoutMs, s
   const content = extractOpenAIMessageText(data);
   const parsed = parsePlannerOutput(content);
   if (!parsed) throw new Error('Invalid or empty JSON output from MiMo API');
-  return { parsed, model: m };
+  return { parsed, model: m, cachedTokens: cachedTokens(data) };
 }
 
 function getBackupProviderDefs(env = process.env) {
@@ -827,6 +849,7 @@ export function getConfiguredBackupProviders(env = process.env) {
 /** 供控制面板「测试连通性」按钮单独探测任意主/备用后端（支持直接传入未保存的表单覆盖值） */
 export async function testProviderConnection(providerId, overrides = {}) {
   const testPrompt = 'Return ONLY one valid JSON line: {"action":"chat","args":{},"say":"ok","memory":""}';
+  const apiPrompt = plannerPayload(testPrompt);
   const timeoutMs = 20000;
   const t0 = Date.now();
   const ov = overrides && typeof overrides === 'object' ? overrides : {};
@@ -887,20 +910,20 @@ export async function testProviderConnection(providerId, overrides = {}) {
 
     const r =
       backup.kind === 'gemini'
-        ? await callGeminiRestApi(testPrompt, {
+        ? await callGeminiRestApi(apiPrompt, {
             apiKey: effectiveApiKey,
             baseUrl: effectiveBaseUrl,
             model: effectiveModel,
             timeoutMs,
           })
         : backup.kind === 'mimo'
-          ? await callMiMoPlannerApi(testPrompt, {
+          ? await callMiMoPlannerApi(apiPrompt, {
               model: effectiveModel,
               apiKey: effectiveApiKey,
               baseUrl: effectiveBaseUrl,
               timeoutMs,
             })
-          : await callOpenAICompatApi(testPrompt, {
+          : await callOpenAICompatApi(apiPrompt, {
               apiKey: effectiveApiKey,
               baseUrl: effectiveBaseUrl,
               model: effectiveModel,
@@ -923,11 +946,12 @@ export async function testProviderConnection(providerId, overrides = {}) {
  * 调用慢规划层（主引擎 -> 已配置的备用 API 回退链 -> 本地规则兜底）
  */
 export async function requestSlowPlan(
-  prompt,
+  promptOrPayload,
   triggerEvent,
   snapshot = {},
   { signal = null, requestEpoch = null, getCurrentEpoch = null } = {}
 ) {
+  const prompt = plannerPayload(promptOrPayload);
   const throwIfStale = () => {
     if (signal?.aborted) {
       throw createPlannerAbortError('Planner request aborted', { stale: false, code: 'PLANNER_ABORTED' });
@@ -980,12 +1004,13 @@ export async function requestSlowPlan(
     try {
       const res =
         step === 'agy'
-          ? await callAgyCli(prompt, { model, effort, timeoutMs, signal })
-          : await callPiCli(prompt, { provider, model, timeoutMs, signal });
+          ? await callAgyCli(prompt.fullPrompt, { model, effort, timeoutMs, signal })
+          : await callPiCli(prompt.fullPrompt, { provider, model, timeoutMs, signal });
       throwIfStale();
       if (res?.parsed) {
         if (curAttempt > 0 || sawPrimaryFailure) plannerTelemetry.fallbackCalls += 1;
         plannerTelemetry.lastBackend = step;
+        plannerTelemetry.cachedTokens = null;
         plannerTelemetry.lastModel = res.model;
         plannerTelemetry.lastLatencyMs = Date.now() - t0;
         plannerTelemetry.lastAt = new Date().toISOString();
@@ -1068,6 +1093,7 @@ export async function requestSlowPlan(
           const isFallbackAttempt = curAttempt > 0 || sawPrimaryFailure;
           if (isFallbackAttempt) plannerTelemetry.fallbackCalls += 1;
           plannerTelemetry.lastBackend = `backup:${b.id}`;
+          plannerTelemetry.cachedTokens = res.cachedTokens;
           plannerTelemetry.lastModel = res.model;
           plannerTelemetry.lastLatencyMs = Date.now() - t0;
           plannerTelemetry.lastAt = new Date().toISOString();
@@ -1103,6 +1129,7 @@ export async function requestSlowPlan(
 
   // 3. 最终本地规则兜底
   plannerTelemetry.fallbackCalls += 1;
+  plannerTelemetry.cachedTokens = null;
   plannerTelemetry.lastBackend = 'fallback';
   plannerTelemetry.lastModel = 'local-rules';
   plannerTelemetry.lastLatencyMs = Date.now() - t0;
