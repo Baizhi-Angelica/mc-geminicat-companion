@@ -1,4 +1,5 @@
 import fs from 'node:fs';
+import { MAX_PLAN_STEPS, reviewWeight, canReplace, switchNotice } from './planReview.js';
 import http from 'node:http';
 import { createRequire } from 'node:module';
 import path from 'node:path';
@@ -523,6 +524,8 @@ function startBotSession() {
   let latestChatReply = 0;
   const tracker = { proactiveTpaHistory };
   let lastProactiveTickAt = 0;
+  let taskRevision = 0;
+  let skipReview = null; // 只属于当前会话与当前任务，不在每分钟轮询时反复续期。
   let proactiveConsecutiveFailures = 0;
   let lastPlayerChatAt = 0;
   let lastFleeAt = 0;
@@ -894,6 +897,8 @@ function startBotSession() {
   }
 
   function cancelActiveTask({ preserveBuild = true, preserveContinuous = false, preserveRetreat = false, pauseBuildReason = null } = {}) {
+    taskRevision++;
+    skipReview = null;
     if (!preserveRetreat) interruptedWork = null;
     if (!preserveContinuous) {
       sampleCurrentHarvest = null;
@@ -1254,6 +1259,7 @@ function startBotSession() {
     // 同步占用任务槽并注册中断信号，语音和面板只等启动回执。
     void runExclusiveTask(label, async (signal) => {
       continuousWork = modeInfo;
+      const revision = taskRevision;
       try {
         const sample = trackHarvest(modeInfo);
         sampleCurrentHarvest = sample;
@@ -1276,7 +1282,7 @@ function startBotSession() {
             const summary = describeWork(modeInfo) + '，' + stored;
             ctx.pushOutcome('[完成] ' + summary);
             if (hasAudience()) safeChat('这轮完成啦！' + summary + '喵~');
-            return;
+            return { revision, next: modeInfo.next };
           }
           if (bot.inventory.emptySlotCount?.() === 0) {
             if (hasAudience()) safeChat(`背包满啦，这轮${describeWork(modeInfo)}，先去存箱喵~`);
@@ -1333,7 +1339,12 @@ function startBotSession() {
         }
         if (modeToken === workToken) companionActionMode = 'idle';
       }
-    }, { source: 'player' });
+    }, { source: 'player' }).then(result => {
+      // 只有真实完成 64 件并结束收尾后才交接，失败、停止、换任务都不补跑。
+      if (result?.next && result.revision === taskRevision && !continuousWork && !isBusy) {
+        return dispatchPlannerDecision(result.next, { type: 'proactive_idle_tick' });
+      }
+    }).catch(err => console.warn('[Plan] 追加任务失败', err.message));
     return { ok: true, started: true, mode, message: '已开始' + name };
   }
 
@@ -1403,6 +1414,10 @@ function startBotSession() {
     }
     const action = step.action;
     const args = { ...step.args };
+    const plan = activePlan;
+    const onProgress = (completed, target) => {
+      if (plan && plan === activePlan && !signal?.aborted) plan.progress = { completed, target };
+    };
     if (['goto', 'fly_to'].includes(action) && args.landmark) {
       const lm = structuredMemory.findLandmark(args.landmark, bot.game?.dimension);
       if (!lm) {
@@ -1505,7 +1520,7 @@ function startBotSession() {
         const res = await mineMacro(bot, {
           target: rawTarget,
           count: clampIntArg(args.count, 4, 1, 64),
-          maxDistance: mineMaxDist,
+          maxDistance: mineMaxDist, onProgress,
           onRareMine: () => bodyLanguage?.trigger('celebrate'),
           signal,
         });
@@ -1662,7 +1677,7 @@ function startBotSession() {
 
       case 'fish':
         return await runFishingChore(bot, {
-          maxCasts: clampIntArg(args.maxCasts, 5, 1, 32),
+          maxCasts: clampIntArg(args.maxCasts, 5, 1, 32), onProgress,
           signal,
           onRareLoot: async (loot) => {
             if (!isSessionActive() || signal?.aborted) return;
@@ -1674,7 +1689,7 @@ function startBotSession() {
       case 'farm':
         return await runFarmingChore(bot, {
           radius: clampIntArg(args.radius, 24, 4, 48),
-          maxCrops: clampIntArg(args.maxCrops, 16, 1, 64),
+          maxCrops: clampIntArg(args.maxCrops, 16, 1, 64), onProgress,
           signal,
         });
 
@@ -1765,22 +1780,41 @@ function startBotSession() {
     }
   }
 
+  // 复盘只读当前任务。身份和步骤留在本地，只有可序列化进度交给模型。
+  function reviewTask() {
+    const work = continuousWork;
+    const step = activePlan?.steps[activePlan.currentIndex];
+    const action = work?.mode || step?.action || activeTaskLabel;
+    const task = work || activePlan || (activeTaskSource !== 'system' ? activeTaskController : null);
+    if (!task) return null;
+    const source = work ? 'player' : step?.autonomous ? 'autonomous' : activeTaskSource;
+    const startedAt = task.startedAt;
+    return {
+      task, index: activePlan?.currentIndex,
+      info: {
+        action, source, weight: reviewWeight(action, source),
+        elapsedSeconds: startedAt ? Math.floor((Date.now() - startedAt) / 1000) : undefined,
+        progress: work?.targetStack ? { completed: work.currentCount, target: work.targetStack } : activePlan?.progress,
+        remaining: activePlan?.steps.slice(activePlan.currentIndex + 1) ?? work?.next?.steps ?? [],
+      },
+    };
+  }
+
+  function rememberSkip(decision) {
+    if (decision.skipNextPlanning === true && !decision.fallback) {
+      skipReview = { task: reviewTask()?.task, revision: taskRevision };
+    }
+  }
+
   function isAutonomousExecutionBlocked(triggerEvent) {
-    const following = triggerEvent?.type === 'proactive_idle_tick' && continuousWork?.mode === 'follow';
+    const reviewing = triggerEvent?.type === 'proactive_idle_tick' && reviewTask();
     return (
-      !isSessionActive() ||
-      !proactiveEnabled ||
-      nightHomeStandby ||
-      pausedAtHome ||
-      Boolean(bot.isSleeping) ||
-      guardMode ||
-      inTacticalCombat(bot) ||
-      Boolean(bot.pvp?.target || foodGifter?.isGifting?.() || elytraFlight?.getStatus?.()?.isFlying) ||
-      Boolean(interruptedWork) ||
-      (!following && Boolean(continuousWork || bot.pathfinder?.isMoving?.())) ||
-      Boolean(activePlan) ||
-      isBusy ||
-      Boolean(millenaireBuilder?.getStatus?.()?.building)
+      !isSessionActive() || !proactiveEnabled || nightHomeStandby || pausedAtHome ||
+      Boolean(bot.isSleeping) || inTacticalCombat(bot) || Boolean(bot.pvp?.target) ||
+      Boolean(foodGifter?.isGifting?.() || elytraFlight?.getStatus?.()?.isFlying) ||
+      Boolean(interruptedWork || deathRecoveryPromise || millenaireBuilder?.getStatus?.()?.building) ||
+      (isBusy && activeTaskSource === 'system') || activeTaskLabel === 'guard_equip' ||
+      (!reviewing && Boolean(guardMode || continuousWork || activePlan || isBusy || bot.pathfinder?.isMoving?.()))
     );
   }
 
@@ -1796,6 +1830,16 @@ function startBotSession() {
     const isIdleTick = triggerEvent?.type === 'proactive_idle_tick';
     const isAutonomousTick = isIdleTick || triggerEvent?.type === 'progress_checkin_15m';
     if (isAutonomousTick && isAutonomousExecutionBlocked(triggerEvent)) return;
+
+    const review = isIdleTick && reviewTask();
+    const following = isIdleTick && continuousWork?.mode === 'follow' ? continuousWork : null;
+    // 旧格式和本地兜底没有替换授权。跟随只沿用原来的轻协助/探班并自动归队。
+    if (isIdleTick && (decision.planMode === 'continue' || decision.planMode === 'idle')) {
+      rememberSkip(decision);
+      return;
+    }
+    if (review && (decision.fallback || (following && (decision.planMode || activePlan || isBusy)))) return;
+    if (review && !following && decision.planMode !== 'append' && !canReplace(decision, review.info.weight)) return;
 
     if (decision.mood) {
       structuredMemory.setMood(decision.mood, decision.goal || decision.say || '');
@@ -1830,10 +1874,9 @@ function startBotSession() {
     const rawSteps = plannerSteps(decision);
     let actionable = rawSteps.filter(isActionStep);
     if (isAutonomousTick) {
-      actionable = actionable.filter(s => !['build', 'upgrade_building'].includes(s.action));
+      actionable = actionable.filter(s => !['build', 'upgrade_building', 'stop'].includes(s.action));
     }
     const visiting = isAutonomousTick && actionable.some(s => s.action === 'tpa');
-    const following = isIdleTick && continuousWork?.mode === 'follow' ? continuousWork : null;
     const actor = following?.actor || defaultSender;
     const nearby = isIdleTick && ownerDistance(actor) <= 32;
     const helpStep = nearby && !visiting && actionable.find(s => LIGHT_ACTIONS.has(s.action));
@@ -1850,6 +1893,45 @@ function startBotSession() {
     } else if (following) {
       actionable = []; // 跟随途中不接远行或回家杂活。
     }
+    const switching = review && !following && decision.planMode === 'replace';
+    if (review && !following) {
+      // 先经过探班配额、就近协助与冷却判断，避免为了一个不能下发的计划中断旧工作。
+      const first = actionable[0];
+      if (!first || isTargetUnreachable(getStepCooldownKey(first))) return;
+      if (first.action === 'goto' || first.action === 'fly_to') {
+        const args = first.args ?? {};
+        const landmark = args.landmark && structuredMemory.findLandmark(args.landmark, bot.game?.dimension);
+        if (args.landmark && (!landmark || landmark.crossDimension)) return;
+        if (!landmark && !bot.players?.[args.player]?.entity &&
+            !(Number.isFinite(clampCoordArg(args.x)) && Number.isFinite(clampCoordArg(args.z)))) return;
+        if (first.action === 'fly_to' && (!featureFlags.elytraFlight || !elytraFlight)) return;
+      }
+      if (first.action === 'follow' && !resolvePlayerTarget(bot, first.args?.player || defaultSender).entity) return;
+      if (['craft', 'withdraw', 'give'].includes(first.action) && !(first.args?.item || first.args?.name)) return;
+      if (decision.planMode === 'append') {
+        // 追加不能绕过探班/跟随约束，整组放不下就保留原队列，不截掉收尾步骤。
+        if (visiting || actionable.some(s => s.action === 'follow')) return;
+        if (activePlan && !activePlan.steps.some(s => s.action === 'follow')) {
+          if (activePlan.steps.length + actionable.length > MAX_PLAN_STEPS) return;
+          activePlan.steps.push(...actionable.map(step => ({ ...step, autonomous: true })));
+        } else if (continuousWork?.targetStack && !continuousWork.returning) {
+          const steps = [...(continuousWork.next?.steps ?? []), ...actionable];
+          if (steps.length > MAX_PLAN_STEPS) return;
+          continuousWork.next = { steps };
+        } else return;
+        rememberSkip(decision);
+        return;
+      }
+      if (guardMode) exitGuardMode('planner_replace');
+      cancelActiveTask();
+      bumpModeToken('idle');
+      const notice = switchNotice(review.info.action, decision, first);
+      ctx.pushOutcome('[自主换任务] ' + notice);
+      if (isOwnerOnline()) {
+        safeChat(notice);
+        lastProactiveSayAt = Date.now();
+      }
+    } else if (isIdleTick && !following && decision.planMode === 'append') return;
     // 收到实际工作指令后才抢占自主杂活，聊天和点餐不需要移动控制权。
     if (triggerEvent?.sender && activeTaskSource === 'autonomous' &&
         actionable.some(step => !['gift_food', 'mark_landmark'].includes(step.action))) {
@@ -1870,7 +1952,7 @@ function startBotSession() {
       }
     }
     // 玩家离线时不往空公屏刷话；在线时日常巡检做 4 分钟防刷屏节流
-    if (decision.say && (isOwnerOnline() || triggerEvent?.sender)) {
+    if (!switching && decision.say && (isOwnerOnline() || triggerEvent?.sender)) {
       const isGiftOrTip = Boolean(decision.tipId) || (decision.steps || []).some((s) => s.action === 'give');
       if (!isIdleTick || isGiftOrTip || Date.now() - lastProactiveSayAt >= 240000) {
         safeChat(groundPlayerReply(bot, defaultSender, decision.say));
@@ -1889,6 +1971,7 @@ function startBotSession() {
       const res = await executeSingleStep(actionable[0], defaultSender, triggerEvent, null);
       if (actionable[0].action === 'follow' && res?.ok && isSessionActive() && cancelEpoch === expectedEpoch) {
         continuousWork = { mode: 'follow', actor: actionable[0].args?.player || defaultSender, startedAt: Date.now() };
+        rememberSkip(decision);
       }
       return;
     }
@@ -1902,11 +1985,13 @@ function startBotSession() {
     ) {
       if (!isSessionActive() || cancelEpoch !== expectedEpoch) return;
       startContinuousWorkMode('tree', defaultSender, { silentStart: Boolean(decision.say) });
+      rememberSkip(decision);
       return;
     }
 
     const planGoal = decision.goal || actionable.map((s) => s.action).join(' -> ');
 
+    let retryRevision;
     await runExclusiveTask(`plan:${planGoal}`, async (signal) => {
       if (!isSessionActive() || signal.aborted || cancelEpoch !== expectedEpoch) return;
       const myPlan = {
@@ -1916,6 +2001,7 @@ function startBotSession() {
         startedAt: Date.now(),
       };
       activePlan = myPlan;
+      if (isIdleTick || triggerEvent?.type === 'chat') rememberSkip(decision);
       console.log(`[Plan] 开始执行计划「${planGoal}」共 ${actionable.length} 步: ${JSON.stringify(actionable)}`);
 
       const stepLogs = [];
@@ -1929,18 +2015,27 @@ function startBotSession() {
             break;
           }
           myPlan.currentIndex = i;
+          myPlan.progress = undefined;
           const step = actionable[i];
           const cooldownKey = getStepCooldownKey(step);
-          if (isAutonomousTick && cooldownKey && isTargetUnreachable(cooldownKey)) {
+          if ((isAutonomousTick || step.autonomous) && cooldownKey && isTargetUnreachable(cooldownKey)) {
+            skipReview = null;
             stepLogs.push(`${step.action}:冷却跳过(${cooldownKey})`);
             console.log(`[Plan] 步骤 ${i + 1} (${step.action}) 目标 ${cooldownKey} 仍在不可达冷却期内，跳过`);
             if (i === actionable.length - 1) allOk = false;
             continue;
           }
           console.log(`[Plan] 执行步骤 ${i + 1}/${actionable.length}: ${step.action} ${JSON.stringify(step.args || {})}`);
-          const res = step === helpStep
-            ? await assistNearby(step, actor, triggerEvent, signal)
-            : await executeSingleStep(step, defaultSender, triggerEvent, signal);
+          let res;
+          try {
+            res = step === helpStep
+              ? await assistNearby(step, actor, triggerEvent, signal)
+              : await executeSingleStep(step, defaultSender, step.autonomous ? { type: 'proactive_idle_tick' } : triggerEvent, signal);
+          } catch (err) {
+            // 寻路等宏可能抛出异常而非返回失败。真正的中断始终优先，不能触发补跑。
+            if (signal.aborted || err?.name === 'AbortError' || !step.onFailure) throw err;
+            res = { ok: false, reason: err?.message || 'step_error' };
+          }
           if (!isSessionActive() || signal.aborted || cancelEpoch !== expectedEpoch) {
             allOk = false;
             stepLogs.push('中断');
@@ -1961,11 +2056,14 @@ function startBotSession() {
             ) {
               markTargetUnreachable(cooldownKey, res.reason || 'failed');
             }
-            if (SOFT_SKIPPABLE_STEP_REASONS.has(res.reason) && i < actionable.length - 1) {
+            skipReview = null;
+            const skipFailure = step.onFailure ? step.onFailure === 'continue' : SOFT_SKIPPABLE_STEP_REASONS.has(res.reason);
+            if (skipFailure && i < actionable.length - 1) {
               stepLogs.push(`${step.action}:跳过(${res.reason})`);
               console.log(`[Plan] 步骤 ${i + 1} (${step.action}) 无可执行目标 (${res.reason})，跳过并继续下一步`);
               continue;
             }
+            if (step.onFailure === 'replan' && !triggerEvent?.retry && !following) retryRevision = taskRevision;
             allOk = false;
             stepLogs.push(`${step.action}:失败(${res.reason || 'err'})`);
             console.log(`[Plan] 步骤 ${i + 1} (${step.action}) 未完成 (${res.reason || 'failed'})，结束当前计划`);
@@ -2008,6 +2106,10 @@ function startBotSession() {
         bodyLanguage?.trigger('nod');
       }
     }, { preserveContinuous: Boolean(following && (helpStep || visiting)), source: isAutonomousTick ? 'autonomous' : 'player' });
+    if (retryRevision === taskRevision && cancelEpoch === expectedEpoch && !reviewTask()) {
+      const retry = { type: 'proactive_idle_tick', retry: true, note: '刚才的计划失败，请结合近期结果换个做法。' };
+      if (!isAutonomousExecutionBlocked(retry)) await wakeSlowPlanner(retry, { expectedEpoch });
+    }
   }
 
   async function wakeSlowPlanner(triggerEvent, { expectedEpoch = cancelEpoch, messageId = 0 } = {}) {
@@ -2015,6 +2117,12 @@ function startBotSession() {
       return { ok: false, reason: restCycle.getBlockReason() || 'bot_offline' };
     }
     const myEpoch = expectedEpoch;
+    // 采集批次可能很长，复盘前用已有的增量计数器采样一次，不额外轮询。
+    if (triggerEvent.type === 'proactive_idle_tick' && continuousWork?.targetStack && !continuousWork.returning) {
+      sampleCurrentHarvest?.();
+    }
+    const review = triggerEvent.type === 'proactive_idle_tick' ? reviewTask() : null;
+    const revision = taskRevision;
     const isAutonomousTick =
       triggerEvent?.type === 'proactive_idle_tick' || triggerEvent?.type === 'progress_checkin_15m';
     const isUrgent = triggerEvent?.type === 'rare_fishing_loot';
@@ -2026,7 +2134,7 @@ function startBotSession() {
         console.log(`[Planner] 已有规划任务运行中，跳过自主唤醒 (${triggerEvent.type})`);
         return { ok: false, reason: 'planner_busy' };
       }
-      if (now - lastAutonomousPlannerWakeAt < runtimeConfig.plannerCooldownMs) {
+      if (!triggerEvent.retry && now - lastAutonomousPlannerWakeAt < runtimeConfig.plannerCooldownMs) {
         console.log('[Planner] 自主规划冷却中，跳过本次唤醒');
         return { ok: false, reason: 'autonomous_cooldown' };
       }
@@ -2053,6 +2161,7 @@ function startBotSession() {
         return { ok: false, stale: true, reason: 'stale_epoch' };
       }
       const snap = worldSnapshot(true, serverActivity);
+      if (review) snap.taskReview = review.info;
       if (activePlan) {
         snap.activePlan = {
           goal: activePlan.goal,
@@ -2116,6 +2225,13 @@ function startBotSession() {
       if (!isSessionActive() || plannerController.signal.aborted || cancelEpoch !== myEpoch) {
         console.log('[Planner] 会话已下线、进入休息或收到中断指令，丢弃过期规划结果');
         return { ok: false, stale: true, reason: 'stale_epoch' };
+      }
+      // 旧步骤刚完成也会改变决策依据，即使 cancelEpoch 和任务名都没变。
+      if (triggerEvent.type === 'proactive_idle_tick') {
+        const current = reviewTask();
+        if (revision !== taskRevision || current?.task !== review?.task || current?.index !== review?.index) {
+          return { ok: false, stale: true, reason: 'work_changed' };
+        }
       }
       if (isAutonomousTick && isAutonomousExecutionBlocked(triggerEvent)) {
         console.log(`[Planner] Bot 当前已忙碌/离开空闲态，丢弃过期自主规划 (${triggerEvent.type})`);
@@ -2261,7 +2377,8 @@ function startBotSession() {
     } else if (intent === 'report_status') {
       safeChat(formatStatusReport());
     } else if (intent === 'deposit_chest') {
-      const res = await runExclusiveTask('store', (signal) => depositMacro(bot, { radius: 24, baseState, signal }));
+      const res = await runExclusiveTask('store', (signal) => depositMacro(bot, { radius: 24, baseState, signal }), { source: 'player' });
+      if (!res) return { ok: false, reason: 'interrupted' };
       if (res?.ok) {
         safeChat(`已把 ${res.deposited} 件多余物资存进共享箱子啦（工具和食物留着呢）~`);
         bodyLanguage?.trigger('nod');
@@ -2270,7 +2387,8 @@ function startBotSession() {
         bodyLanguage?.trigger('shake');
       }
     } else if (intent === 'place_torch') {
-      const res = await runExclusiveTask('torch', (signal) => placeTorchMacro(bot, { baseState, signal }));
+      const res = await runExclusiveTask('torch', (signal) => placeTorchMacro(bot, { baseState, signal }), { source: 'player' });
+      if (!res) return { ok: false, reason: 'interrupted' };
       if (res?.ok) {
         safeChat('插好火把啦，亮堂多了~');
         bodyLanguage?.trigger('nod');
@@ -2318,7 +2436,8 @@ function startBotSession() {
         return { ok: true, mode: 'idle', guardMode: false, modeToken: myModeToken };
       }
     } else if (intent === 'go_sleep') {
-      const res = await runExclusiveTask('sleep', (signal) => sleepMacro(bot, { radius: 20, signal }));
+      const res = await runExclusiveTask('sleep', (signal) => sleepMacro(bot, { radius: 20, signal }), { source: 'player' });
+      if (!res) return { ok: false, reason: 'interrupted' };
       if (res?.ok) {
         safeChat('晚安喵~');
       } else {
@@ -2807,32 +2926,34 @@ function startBotSession() {
           }
         }
 
-        if (activePlanningCount > 0 || isAutonomousExecutionBlocked({ type: 'proactive_idle_tick' })) {
-          if (activePlan) {
-            console.log(
-              `[Proactive] 当前正在执行计划「${activePlan.goal}」(步骤 ${activePlan.currentIndex + 1}/${activePlan.steps.length})，继续实施，跳过重规划`
-            );
-          }
-          return;
-        }
-        if (ownerNowOnline && Date.now() - lastPlayerChatAt < 30000) return;
-
         const tickAt = Date.now();
         // 慢规划 LLM 冷却与失败退避：在线默认 4 分钟（面板最低 1 分钟），离线留守至少 10 分钟，每次连续空/失败计划 +4 分钟（上限 20 分钟）
         const baseLlmCooldownMs = ownerNowOnline
           ? Math.max(60000, taskMs)
           : Math.max(600000, taskMs);
-        const backoffMs = Math.min(1200000, baseLlmCooldownMs + proactiveConsecutiveFailures * 240000);
+        // 之前空闲寻活的失败退避不应延长新工作里的四分钟复盘周期。
+        const backoffMs = reviewTask() ? baseLlmCooldownMs :
+          Math.min(1200000, baseLlmCooldownMs + proactiveConsecutiveFailures * 240000);
         if (tickAt - (lastProactiveTickAt || scheduledAt) < backoffMs) {
           return;
         }
 
+        // 每分钟只是检查到期；只有真正到期才消费一次。即便同轮恰遇聊天或战斗也不顺延。
+        const ticket = skipReview;
+        skipReview = null;
+        if (ticket && ticket.revision === taskRevision && ticket.task === reviewTask()?.task) {
+          lastProactiveTickAt = tickAt;
+          console.log('[Proactive] 按主脑决定跳过本轮，下一轮恢复');
+          return;
+        }
+        if (activePlanningCount > 0 || isAutonomousExecutionBlocked({ type: 'proactive_idle_tick' })) return;
+        if (ownerNowOnline && Date.now() - lastPlayerChatAt < 30000) return;
         lastProactiveTickAt = tickAt;
         // 0ms 本地快捷巡检：在 home_keeping / owner_offline_chore 场景下，若有成熟农田或背包>=60%满，直接本地执行，不消耗慢规划 LLM 额度
         const quickSnap = worldSnapshot(true);
         const isRoutineChoreMode =
           quickSnap.companionMode === 'home_keeping' || quickSnap.companionMode === 'owner_offline_chore';
-        if (isRoutineChoreMode && !followWork() && !quickSnap.proactiveState.proactiveTpaQuota.allowed) {
+        if (isRoutineChoreMode && !reviewTask() && !quickSnap.proactiveState.proactiveTpaQuota.allowed) {
           const matureCrops = Number(quickSnap.env?.matureCropCount ?? 0);
           const freeSlots = Number(quickSnap.freeSlots ?? 36);
           const invFillRatio = (36 - freeSlots) / 36;
@@ -3779,7 +3900,7 @@ function startBotSession() {
     }, 30000));
 
     if (sessionEnded || !isBotConnected()) return;
-    // 3 & 4) 启动可热重置的 2 分钟自主多步规划 + 15 分钟新版本小向导
+    // 3 & 4) 启动可热重置的 4 分钟自主多步规划 + 15 分钟新版本小向导
     rescheduleProactiveTimers();
   });
 
@@ -3847,6 +3968,8 @@ function startBotSession() {
       stopFollowMacro(bot);
     }
     if (!isOwner(player.username) || !hasOwnerJoinedThisSession) return;
+    taskRevision++;
+    skipReview = null;
     pendingJoin = null;
     tracker.awaySince = null;
     ownerLeftAt = Date.now();

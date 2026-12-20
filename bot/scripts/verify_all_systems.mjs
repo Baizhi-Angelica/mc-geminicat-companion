@@ -5628,7 +5628,7 @@ async function continuousWorkProbe() {
         const source = String(original.source)
           .replace('activeSessionApi = sessionApi;', `
             activeSessionApi = sessionApi;
-            bot.probe = { sessionApi, dispatchPlayerCommand, executeSingleStep, dispatchPlannerDecision,
+            bot.probe = { sessionApi, reviewTask, dispatchPlayerCommand, executeSingleStep, dispatchPlannerDecision,
               executeLocalIntent, resumeAfterRetreat, getEpoch: () => cancelEpoch, getRecovery: () => deathRecoveryPromise,
               simulateDawn: () => { buildPauseReason = 'night'; nightHomeStandby = true; return exitNightHomeStandby('dawn'); },
               queryOwnerActivityFromServer, tracker, runtimeConfig, rescheduleProactiveTimers, worldSnapshot,
@@ -5997,6 +5997,153 @@ async function continuousWorkProbe() {
   bot.health = 20;
   bot.time = { isDay: true, timeOfDay: 1000 };
   bot.build = null;
+  // #117 真实巡检与解析器，控制模型输出和时间，不靠等待四分钟碰运气。
+  {
+    const { parsePlannerOutput } = await import('./src/plannerBridge.js');
+    const parse = obj => parsePlannerOutput(JSON.stringify(obj));
+    const five = parse({ steps: Array.from({ length: 6 }, () => ({ action: 'store' })), skipNextPlanning: 'true' });
+    assert.equal(five.steps.length, 5);
+    assert.equal(five.skipNextPlanning, false);
+    const saved = bot.chat, moving = bot.pathfinder.isMoving;
+    const messages = [], requests = [];
+    bot.pathfinder.isMoving = () => false;
+    bot.chat = line => { if (!line.startsWith('/')) messages.push(line); saved(line); };
+    let output, release;
+    globalThis.fetch = async (_, opts) => {
+      requests.push(JSON.parse(opts.body).messages);
+      if (output === 'delay') await new Promise(resolve => { release = resolve; });
+      return Response.json({ choices: [{ message: { content: JSON.stringify(output) } }] });
+    };
+    runtimeConfig.proactiveIntervalMs = 240000;
+    schedule();
+    async function advance(minutes, decision) {
+      now += minutes * 60000;
+      output = decision;
+      await timers.get(60000)();
+      await tick();
+    }
+    const swap = { planMode: 'replace', priority: 0.8, action: 'store', say: '不应重复发送',
+      switchSay: '护卫先歇一会儿，我想去理理箱子喵～' };
+    await act('toggle_guard', 'Alice');
+    await advance(4, { planMode: 'continue', skipNextPlanning: true });
+    assert.match(requests[0][1].content, /"weight":0.8/);
+    await advance(1, swap);
+    await advance(3, swap);
+    assert.equal(requests.length, 1, 'skip only the due patrol');
+    await advance(4, swap);
+    assert.equal(requests.length, 2);
+    assert.equal(getWork().mode, 'guard', 'equal priority keeps the guard');
+    for (const priority of [undefined, '0.9', 1.1]) await advance(4, { ...swap, priority });
+    await advance(4, { ...swap, action: 'build', priority: 1 });
+    await advance(4, { ...swap, action: 'goto', priority: 1 });
+    await advance(4, { ...swap, action: 'craft', priority: 1 });
+    await advance(4, { ...swap, action: 'stop', priority: 1 });
+    assert.equal(getWork().mode, 'guard');
+    assert.ok(!messages.includes(swap.switchSay));
+    await advance(4, { ...swap, priority: 0.81 });
+    assert.equal(getWork(), null);
+    assert.equal(messages.filter(x => x === swap.switchSay).length, 1);
+    assert.ok(!messages.includes(swap.say));
+    await act('follow_player', 'Alice');
+    await advance(4, { ...swap, priority: 1 });
+    assert.equal(getWork().mode, 'follow');
+    await act('stop_action', 'Alice');
+
+    const mine = { action: 'mine', args: { target: 'iron', count: 16 } };
+    const run = dispatchPlannerDecision({ steps: [mine] }, playerEvent);
+    const finish = bot.finish, signal = bot.signal;
+    bot.workArgs.onProgress(3, 16);
+    await advance(4, { ...swap, priority: 0.6 });
+    assert.match(requests.at(-1)[1].content, /"completed":3,"target":16/);
+    assert.equal(signal.aborted, false);
+    await advance(4, { ...swap, priority: 0.61, switchSay: '' });
+    assert.equal(signal.aborted, true);
+    assert.match(messages.at(-1), /镐子.*箱子.*喵/);
+    finish({ ok: false });
+    await run;
+
+    // 追加步骤、单轮跳过都不能让旧步骤的迟到回复抢占新工作。
+    const plan = dispatchPlannerDecision({ steps: [mine, mine], skipNextPlanning: true }, playerEvent);
+    const before = requests.length;
+    await advance(4, swap);
+    assert.equal(requests.length, before);
+    await advance(4, { planMode: 'append', steps: Array(4).fill({ action: 'store' }) });
+    assert.equal(bot.probe.reviewTask().info.remaining.length, 1);
+    await advance(4, { planMode: 'append', action: 'store' });
+    assert.equal(bot.probe.reviewTask().info.remaining.length, 2);
+    const stale = advance(4, 'delay');
+    await tick();
+    bot.finish({ ok: true, mined: 16 });
+    await tick();
+    output = swap;
+    release();
+    await stale;
+    assert.equal(bot.signal.aborted, false);
+    assert.equal(messages.filter(x => x === swap.switchSay).length, 1);
+    bot.stock = [{ name: 'raw_iron', count: 3 }];
+    bot.finish({ ok: true, mined: 16 });
+    await plan;
+    assert.equal(bot.stock.length, 0, 'appended deposit completed');
+
+    // 完成、聊天、停止、失败和迟到响应都不能把本轮跳过转嫁给后续任务。
+    const completed = dispatchPlannerDecision({ steps: [mine], skipNextPlanning: true }, playerEvent);
+    bot.finish({ ok: true, mined: 16 });
+    await completed;
+    const completedAt = requests.length;
+    await advance(4, { planMode: 'idle' });
+    assert.equal(requests.length, completedAt + 1);
+
+    await act('start_fishing', 'Alice');
+    bot.stock.push({ name: 'cod', count: 2 });
+    await advance(4, { planMode: 'append', action: 'store', skipNextPlanning: true });
+    assert.match(requests.at(-1)[1].content, /"completed":2,"target":64/);
+    assert.equal(getWork().next.steps.length, 1);
+    const fishing = bot.finish;
+    await dispatchPlannerDecision({ action: 'chat', say: '还在钓呢' }, playerEvent);
+    const beforeSkip = requests.length;
+    await advance(4, swap);
+    assert.equal(requests.length, beforeSkip);
+    await advance(4, { planMode: 'continue', skipNextPlanning: true });
+    await act('stop_action', 'Alice');
+    fishing({ ok: true });
+    await tick();
+    assert.ok(bot.stock.length > 0, 'cancelled fish must not run its deferred store');
+    await advance(4, { planMode: 'idle' });
+    assert.equal(requests.length, beforeSkip + 2, 'stop discards the unused skip');
+
+    await act('mine_ore', 'Alice');
+    const pending = advance(4, 'delay');
+    await tick();
+    await act('stop_action', 'Alice');
+    bot.finish({ ok: false });
+    await act('follow_player', 'Alice');
+    output = swap;
+    release();
+    await pending;
+    assert.equal(getWork()?.mode, 'follow', 'late reply after stop cannot replace new follow');
+    await act('stop_action', 'Alice');
+
+    for (const policy of ['stop', 'continue', 'replan']) {
+      bot.stock = [{ name: 'raw_iron', count: 3 }];
+      const retryCount = requests.length;
+      const work = dispatchPlannerDecision(parse({ skipNextPlanning: true,
+        steps: [{ ...mine, onFailure: policy }, { action: 'store' }] }), playerEvent);
+      output = { action: 'mine', args: { target: 'iron' }, onFailure: 'replan' };
+      bot.finish({ ok: false, reason: 'test_failure' });
+      await work;
+      if (policy === 'replan') {
+        bot.finish({ ok: false, reason: 'test_failure' });
+        await tick();
+      }
+      assert.equal(requests.length - retryCount, policy === 'replan' ? 1 : 0);
+      assert.equal(bot.stock.length, policy === 'continue' ? 0 : 1);
+    }
+    await act('stop_action', 'Alice');
+    bot.chat = saved;
+    bot.pathfinder.isMoving = moving;
+    runtimeConfig.proactiveIntervalMs = 60000;
+    schedule();
+  }
   globalThis.fetch = async url => String(url).endsWith('/route_intent')
     ? Response.json({ intent: 'escalate_to_planner' })
     : Response.json({ choices: [{ message: { content: '{"action":"chat","say":"你好"}' } }] });

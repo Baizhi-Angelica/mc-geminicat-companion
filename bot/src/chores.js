@@ -369,7 +369,7 @@ async function fishOnce(bot, signal) {
   }
 }
 
-export async function runFishingChore(bot, { maxCasts = 5, onRareLoot, signal, baseState } = {}) {
+export async function runFishingChore(bot, { maxCasts = 5, onRareLoot, onProgress, signal, baseState } = {}) {
   checkAborted(signal, bot);
   const limit = clampInt(maxCasts, 5, 1, 50);
   const result = { ok: false, casts: 0, rares: [], caught: 0 };
@@ -416,6 +416,7 @@ export async function runFishingChore(bot, { maxCasts = 5, onRareLoot, signal, b
       const before = snapshotItemCounts(bot);
       await fishOnce(bot, signal);
       result.casts++;
+      onProgress?.(result.casts, limit);
       failures = 0;
       await collectNearbyDrops(bot, shorePos, signal, { careful: true, radius: 3, maxDrops: 3, waitMs: 550 });
       for (let i = 0; i < 4; i++) {
@@ -460,7 +461,7 @@ function getCropAge(block) {
 /**
  * 种田杂活：收割附近成熟小麦/胡萝卜/土豆/甜菜，并自动用对应种子在原耕地补种
  */
-export async function runFarmingChore(bot, { radius = 24, maxCrops = 16, signal, baseState } = {}) {
+export async function runFarmingChore(bot, { radius = 24, maxCrops = 16, onProgress, signal, baseState } = {}) {
   checkAborted(signal, bot);
   const mature = b => Boolean(b?.name && CROP_CONFIG[b.name] && getCropAge(b) >= CROP_CONFIG[b.name].maxAge);
   const remaining = bot.findBlocks({ matching: mature, maxDistance: clampInt(radius, 24, 4, 64),
@@ -508,6 +509,7 @@ export async function runFarmingChore(bot, { radius = 24, maxCrops = 16, signal,
       checkAborted(signal, bot);
       await bot.dig(crop);
       harvested++;
+      onProgress?.(harvested, maxCrops);
       const task = { pos, name };
       pending.push(task);
       // Plant from stock first. Without stock, walk to this drop and wait

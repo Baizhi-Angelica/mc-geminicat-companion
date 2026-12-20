@@ -4,6 +4,7 @@
  * 自动回退链（5 小时额度耗尽 / 429 / 超时无缝切换）：DeepSeek API -> 智谱 GLM API -> Gemini 官方 API -> 自定义 OpenAI 兼容端点 -> 本地规则兜底
  */
 import fs from 'node:fs';
+import { MAX_PLAN_STEPS } from './planReview.js';
 import { SYSTEM_PROMPT } from './contextManager.js';
 import path from 'node:path';
 import { spawn } from 'node:child_process';
@@ -330,7 +331,9 @@ function normalizeStep(stepObj) {
     stepObj.args && typeof stepObj.args === 'object' && !Array.isArray(stepObj.args)
       ? stepObj.args
       : {};
-  return { action: rawAction, args: sanitizeActionArgs(rawAction, rawArgs) };
+  const step = { action: rawAction, args: sanitizeActionArgs(rawAction, rawArgs) };
+  if (['continue', 'stop', 'replan'].includes(stepObj.onFailure)) step.onFailure = stepObj.onFailure;
+  return step;
 }
 
 /** 解析模型输出（兼容 agy json 信封、裸单步 JSON 与多步 steps 计划；拒绝截断 JSON、空对象 {} 或无有效字段回复） */
@@ -348,12 +351,14 @@ export function parsePlannerOutput(rawText) {
   const rawSay = typeof obj.say === 'string' ? obj.say.replace(/[\r\n]+/g, ' ').trim().slice(0, 220) : '';
   let steps = [];
   if (Array.isArray(obj.steps) && obj.steps.length > 0) {
-    steps = obj.steps.map(normalizeStep).filter(Boolean).slice(0, 5);
+    steps = obj.steps.map(normalizeStep).filter(Boolean).slice(0, MAX_PLAN_STEPS);
   }
   if (!steps.length && obj.action) {
-    const single = normalizeStep({ action: obj.action, args: obj.args });
+    const single = normalizeStep(obj);
     if (single) steps = [single];
   }
+  const planMode = ['continue', 'append', 'replace', 'idle'].includes(obj.planMode) ? obj.planMode : null;
+  if (!steps.length && (planMode === 'continue' || planMode === 'idle')) steps = [{ action: 'idle', args: {} }];
   if (!steps.length) {
     if (!rawSay) {
       return null;
@@ -381,6 +386,10 @@ export function parsePlannerOutput(rawText) {
 
   return {
     goal,
+    planMode,
+    skipNextPlanning: obj.skipNextPlanning === true,
+    priority: Number.isFinite(obj.priority) && obj.priority >= 0 && obj.priority <= 1 ? obj.priority : null,
+    switchSay: typeof obj.switchSay === 'string' ? obj.switchSay.replace(/[\r\n]+/g, ' ').trim().slice(0, 80) : '',
     action: primary.action,
     args: primary.args,
     steps,
