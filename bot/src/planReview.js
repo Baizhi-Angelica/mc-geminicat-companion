@@ -1,0 +1,34 @@
+// 分数是继续执行的权重，不是随机取消概率。跟随使用独立的不变量，不能靠满分覆盖。
+export const MAX_PLAN_STEPS = 5;
+
+export function reviewWeight(action, source) {
+  if (action === 'follow') return null;
+  if (action === 'guard' || action === 'defend') return 0.8;
+  return source === 'player' ? 0.6 : 0;
+}
+
+export function canReplace(decision, weight) {
+  const score = decision.priority;
+  return weight !== null && decision.planMode === 'replace' && !decision.fallback &&
+    Number.isFinite(score) && score > weight && score <= 1;
+}
+
+const activities = {
+  fish: '钓几条鱼', farm: '收一收熟透的庄稼', mine: '采点材料', craft: '做点东西',
+  store: '收拾一下箱子', smelt: '看看炉子', breed: '喂喂小动物', torch: '补几盏火把',
+  withdraw: '去箱子里拿点材料', flatten: '去整整地', sleep: '先去睡一觉', flee: '先去安全的地方',
+  nether_prepare: '准备下界装备', fly_to: '飞过去看看', fly_stop: '先降落', look_at_scene: '仔细看看周围',
+  sethome: '记住咱们的家', mark_landmark: '记个路标', give_wand: '给你拿根权杖',
+  home: '回家看看', back: '回刚才的地方', follow: '跟着你一起走', defend: '帮忙打怪',
+  give: '送点东西给你', tpa: '去找你', goto: '去那边看看', gift_food: '去送点好吃的',
+};
+
+// 主脑可以按现场情况写一句话。只在交接确认后使用，避免和普通巡检的 say 重复播报。
+export function switchNotice(previous, decision, first) {
+  const line = decision.switchSay?.trim();
+  if (line && !line.startsWith('/')) return line;
+  const before = { guard: '护卫先歇一小会儿', defend: '护卫先歇一小会儿',
+    fish: '鱼竿先收一收', mine: '镐子先放一放', tree: '斧头先放一放', farm: '田里先忙到这儿' };
+  const next = activities[first.action] || decision.goal || '去忙点别的';
+  return (before[previous] || '手头的事先放一放') + '，我想' + next + '喵～';
+}

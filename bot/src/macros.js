@@ -1851,7 +1851,7 @@ const RARE_ORE_BLOCKS = new Set([
 ]);
 
 /** 采集/砍树/挖矿宏（砍树支持 24->64->128 异步分级扫描与分段长途导航；挖矿保持<=48格露天过滤；防岩浆/防卡死/自动捡物/补种树苗） */
-export async function mineMacro(bot, { target = 'log', count = 4, maxDistance, onRareMine, signal, baseState } = {}) {
+export async function mineMacro(bot, { target = 'log', count = 4, maxDistance, onRareMine, onProgress, signal, baseState } = {}) {
   checkAborted(signal);
   patchBotDigTimeFor121(bot);
   protectSpawners(bot);
@@ -2072,7 +2072,7 @@ export async function mineMacro(bot, { target = 'log', count = 4, maxDistance, o
         const columns = treeColumns(bot, pos, fresh.name);
         failedColumns.add(colKey);
         for (const [root] of columns) failedColumns.add(root.x + ',' + root.z);
-        if (columns.length) await fellTree(bot, columns, fresh.name, signal, () => mined++);
+        if (columns.length) await fellTree(bot, columns, fresh.name, signal, () => { mined++; onProgress?.(mined, desired); });
         continue;
       }
       if (bot.entity.position.distanceTo(pos) > 4.6 || !bot.canDigBlock(fresh)) {
@@ -2092,6 +2092,7 @@ export async function mineMacro(bot, { target = 'log', count = 4, maxDistance, o
       const minedLogName = fresh.name;
       await bot.dig(fresh, true);
       mined += 1;
+      onProgress?.(mined, desired);
       console.log(`[Macro:mine] 已挖掘 ${minedLogName} (${mined}/${desired})`);
       if (RARE_ORE_BLOCKS.has(minedLogName) && typeof onRareMine === 'function') {
         Promise.resolve(onRareMine({ block: minedLogName, pos })).catch(() => {});
@@ -2133,6 +2134,7 @@ export async function mineMacro(bot, { target = 'log', count = 4, maxDistance, o
                 checkAborted(signal);
                 await bot.dig(nb, true);
                 mined += 1;
+                onProgress?.(mined, desired);
                 veinQueue.push(np);
                 console.log(`[Macro:mine] 矿脉连锁挖掘 ${nb.name} (${mined}/${desired})`);
                 if (RARE_ORE_BLOCKS.has(nb.name) && typeof onRareMine === 'function') {
