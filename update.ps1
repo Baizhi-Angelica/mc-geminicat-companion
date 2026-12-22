@@ -158,7 +158,7 @@ try {
         $stage = '同步 CPM 皮肤，请检查资源和插件目录权限'
         $skins = Join-Path $paper 'plugins\GeminiVillageWand\cpm_skins'
         $null = [IO.Directory]::CreateDirectory($skins)
-        $aliases = @{ 'gemini_cat_model.b64' = 'kimono.b64'; 'gemini_cat_starry_dress.b64' = 'starry_dress.b64' }
+        $aliases = @{ 'gemini_cat_model.b64' = 'kimono.b64'; 'gemini_cat_starry_dress.b64' = 'starry_dress.b64'; 'gemini_cat_winter_cloak.b64' = 'winter_cloak.b64' }
         foreach ($source in $aliases.Keys) {
             foreach ($target in @($source, $aliases[$source])) {
                 Copy-Item -LiteralPath "assets\cpm\$source" -Destination (Join-Path $skins $target) -Force
