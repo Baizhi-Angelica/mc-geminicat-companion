@@ -1318,7 +1318,7 @@ def render_uv_view(geo: dict, tex_arr: np.ndarray, W: int, H: int, yaw_deg: floa
                 if c.get("glow", is_glow):
                     shade = 1.12
                 elif "uv_size" in c:
-                    shade = 0.80 + 0.17 * max(0.0, float(np.dot(-n, light)))
+                    shade = 0.765 + 0.105 * max(0.0, float(np.dot(-n, light)))
                 else:
                     shade = 0.78 + 0.25 * max(0.0, float(np.dot(n, light)))
                 sp0, sp1, sp2, sp3 = scr[idxs[0]], scr[idxs[1]], scr[idxs[2]], scr[idxs[3]]
