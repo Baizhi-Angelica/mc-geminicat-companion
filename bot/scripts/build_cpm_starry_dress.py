@@ -10,15 +10,14 @@
 - 裙装：裁短长裙底摆，打造【纯白百褶短裙 + 前侧不对称深靛蓝金边星饰罩裙 + 后侧双飘逸星空燕尾飘带（末端挂发光四芒星坠）】
 - 腿足：光洁大腿 + 右腿深靛蓝星扣腿环 + 白色堆堆袜（带侧边星饰）+ 深靛蓝厚底玛丽珍鞋（幻彩蓝紫鞋底）
 """
-import copy
-import json
-import math
-import zipfile
+import argparse
 from pathlib import Path
+
 import numpy as np
 from PIL import Image, ImageDraw
 
 import build_cpm_catgirl_assets as base_builder
+from cpm_outfit import Atlas, S, braid, export, face_and_hands, leg, load_project, pixels, tree, vec
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
 CPM_DIR = REPO_ROOT / "assets" / "cpm"
@@ -487,43 +486,189 @@ def render_starry_dress_preview(geo: dict, tex_img: Image.Image):
         base_builder.EXCLUDED_BONES = old_excl
 
 
+GOLD = "#FFDB86"
+IVORY = "#FFF5D9"
+SKIN = "F2A4A0 FBC1B6 FCDCC8 FEEDDE"
+NIGHT = "161437 22204C 35306C 514195 7857C1 9A7BE2"
+
+
+def star(draw, x, y):
+    draw.line((x, y - 1, x, y + 1), GOLD)
+    draw.line((x - 1, y, x + 1, y), GOLD)
+    draw.point((x, y), IVORY)
+
+
+def dress_fabric(kind, w, h, face):
+    front = face == "front"
+    edge = face in ("left", "right")
+    flat = face in ("top", "bottom")
+    if kind == "braid":
+        return braid(w, h)
+    if kind in ("thigh", "knee"):
+        return leg(kind, w, h, face)
+    if kind in ("waist", "hip"):
+        rows = ["11111111", "22222222", "23333332", "23333332",
+                "22333322", "12233221", "11111111", "00000000"]
+        im = pixels(rows, SKIN, w, h)
+        if front and kind == "waist":
+            ImageDraw.Draw(im).point((w // 2, 2), "#FBC1B6")
+        return im
+    if kind == "shoulder":
+        if flat:
+            return Image.new("RGBA", (w, h), "#FEEDDE" if face == "top" else "#242050")
+        # Bare shoulder ends inside the ruffle. The sleeve continues to the elbow.
+        return pixels(["12222", "23333", "23333", "22333", "11222", "00000",
+                       "45554", "45554", "45654", "45654", "44544"],
+                      SKIN + " 1B193F 292459 423780", w, h)
+
+    if kind in ("sock", "ruffle", "pleat"):
+        # Stagger the dips of the knit folds so the back and side do not read as stripes.
+        rows = ["23333332", "33222223", "22111222", "12223332", "23333321",
+                "33332112", "22211223", "11223333", "23333222", "33322211",
+                "22211122", "11222332", "23333332", "33222221", "22211112"]
+        if kind == "pleat":
+            rows = ["12233221", "12333321", "12333321", "23333221", "23333221", "12222211"]
+        im = pixels(rows, "A294CC C8C6E7 E9EAFF FFFBFF", w, h)
+        if not flat:
+            d = ImageDraw.Draw(im)
+            if kind == "sock" and h >= 12 and face in ("right", "front"):
+                x = w - 3 if front else w // 2
+                y = 5 if front else 10
+                d.polygon([(x, y - 2), (x + 2, y), (x, y + 2), (x - 2, y)], "#8963C6")
+                star(d, x, y)
+            elif kind == "ruffle":
+                d.line((0, h - 1, w, h - 1), "#AA80DE")
+        return im
+
+    if kind == "glass":
+        return pixels(["112333221", "234443322", "333221112", "211100011"],
+                      "5145A4 7461D6 9C99FA 82D4F4 D3FFFF", w, h)
+    if kind in ("shoe", "strap", "buckle"):
+        rows = ["011223221", "122344321", "122221111", "011111100", "000000000"]
+        im = pixels(rows, NIGHT if kind == "shoe" else "352369 5C3B98 845BCF AD87F5 DDC7FF", w, h)
+        if kind == "strap" and h <= 3:
+            return pixels(["2233322", "3344433", "1122211"], "352369 5C3B98 845BCF AD87F5 DDC7FF", w, h)
+        if kind == "buckle":
+            d = ImageDraw.Draw(im)
+            d.rectangle((0, 0, w - 1, h - 1), outline=GOLD)
+            d.point((w // 2, h // 2), IVORY)
+        return im
+    if kind == "sash":
+        return pixels(["1233321", "2344432", "2233321", "1122221"], NIGHT, w, h)
+
+    rows = ["011111110", "112222211", "122222221", "122223321",
+            "223333322", "233334432", "334444433", "344555443"]
+    im = pixels(rows, NIGHT, w, h)
+    if flat:
+        return im
+    d = ImageDraw.Draw(im)
+    if kind == "bodice" and front:
+        # Cut the sweetheart neckline into the front face, leaving the gold piping below.
+        for x in range(w):
+            distance = abs(2 * x + 1 - w)
+            depth = max(0, 6 - distance // 2)
+            for y in range(depth):
+                tone = 2 if y <= 1 or y == depth - 1 else 3
+                if y == 2 and distance == 5:
+                    tone = 1
+                d.point((x, y), "#" + SKIN.split()[tone])
+            d.point((x, depth), GOLD)
+        for x in (2, w - 3):
+            d.point((x, h - 4), IVORY)
+    if kind in ("overskirt", "train", "ribbon", "sleeve") and w >= 5 and h >= 7:
+        x, y = w // 2, h // 2
+        if not edge or kind == "sleeve":
+            star(d, x, y)
+            d.point((x - 2, y - 3), IVORY)
+            d.point((x + 2, y + 2), "#ABDFFF")
+    if kind in ("overskirt", "ribbon", "garter", "bodice", "sleeve", "train"):
+        d.line((0, h - 1, w - 1, h - 1), GOLD)
+    if kind == "overskirt" and not edge:
+        d.line((w - 1, 0, w - 1, h - 1), GOLD)
+    return im
+
+
+def refine_dress(config, image):
+    face_and_hands(config, image)
+    atlas = Atlas(image, dress_fabric)
+    for n, _, _, pivot in tree(config):
+        name = n["name"]
+        # Bring the pendants forward of the angled panels. Absolute positions
+        # keep this operation stable when reloading a previously refined project.
+        if name in ("SkirtStarCharm", "WaistStar"):
+            target = -4.76 if name == "SkirtStarCharm" else -3.76
+            n["pos"]["z"] = round(n["pos"]["z"] + (target - pivot[2]) * S, 4)
+        if not n["texture"] or n["glow"]:
+            continue
+        bone, index = name.rsplit("_c", 1)
+        i = int(index)
+        part = bone.removeprefix("Left").removeprefix("Right")
+        if part == "HairBun":
+            n["size"] = vec((1.94, 1.98, 1.98) if not i else (1.69, 1.86, 1.86))
+            sign = 1 if bone.startswith("Left") else -1
+            n["offset"] = vec((0.51 * sign - 0.97, -0.99, -1.04) if not i else
+                              (0.86 * sign - 0.845, -0.93, -0.98))
+            n["rotation"]["x"] = 45 if i else 0
+            atlas.paint(n, "braid", 4)
+        elif part == "Arm":
+            atlas.paint(n, "shoulder")
+        elif part == "ArmRuffle":
+            atlas.paint(n, "ruffle", 4)
+        elif part == "ForeArm" and i in (0, 8, 12):
+            atlas.paint(n, "ruffle" if i == 12 else "sleeve", 3)
+        elif part == "Leg":
+            atlas.paint(n, "knee" if i else "thigh")
+        elif part == "LowerLeg":
+            atlas.paint(n, "sock", 3)
+        elif part == "Foot":
+            # Repurpose the small kimono sandal tabs as a raised instep band
+            # and an enamel buckle. Keep the toe, heel and sole silhouettes.
+            if i in (7, 12):
+                sign = 1 if bone.startswith("Left") else -1
+                buckle = i == 12
+                size = np.array((0.96, 0.96, 0.28) if buckle else (3.65, 0.81, 0.53))
+                center = np.array(((3.04 if buckle else 2.09) * sign, 2.84, -4.67 if buckle else -4.40))
+                n["pos"] = vec((center - (2.09 * sign, 2.55, -0.86)) * (S, -S, S))
+                n["rotation"] = vec((0, 0, 45 if buckle else 0))
+                n["size"] = vec(size * S)
+                n["offset"] = vec(-size * S / 2)
+            kind = {2: "glass", 4: "glass", 5: "glass", 6: "strap", 7: "strap",
+                    12: "buckle", 13: "strap"}.get(i, "shoe")
+            atlas.paint(n, kind, 6 if kind == "buckle" else 4)
+        elif part == "ThighStrap":
+            atlas.paint(n, "garter", 4)
+        elif bone == "UpBody":
+            atlas.paint(n, "waist" if i == 5 else "hip")
+        elif bone == "UpperBody":
+            atlas.paint(n, "bodice" if i == 0 else "panel", 3)
+        elif bone == "WaistSash":
+            if i == 2:
+                n["offset"]["z"] = -0.178
+            atlas.paint(n, "sash", 3)
+        elif bone in OVERSKIRT_BONES:
+            atlas.paint(n, "overskirt", 4)
+        elif bone in SWALLOWTAIL_BONES:
+            atlas.paint(n, "train", 3)
+        elif bone.startswith("SwallowTail"):
+            atlas.paint(n, "ribbon", 4)
+        elif bone in MINI_SKIRT_TRIM_BONES or bone in ("LF", "RF", "LM", "RM", "FL", "FR", "FM", "BM"):
+            atlas.paint(n, "pleat", 3)
+    atlas.pack(config)
+
+
 def main():
-    CPM_DIR.mkdir(parents=True, exist_ok=True)
-    geo, tex_img = build_starry_dress_geo_and_tex()
-    tex_img.save(TEXTURE_OUT)
-    config, anims, n_nodes = build_cpm_project_starry_dress(geo)
-
-    # 校验所有动画 storeID 均存在于骨骼树中
-    valid_ids = set()
-    def collect_ids(node):
-        if "storeID" in node:
-            valid_ids.add(node["storeID"])
-        for ch in node.get("children", []):
-            collect_ids(ch)
-    for el in config["elements"]:
-        collect_ids(el)
-
-    missing_refs = 0
-    for adef in anims.values():
-        for fr in adef["frames"]:
-            for c in fr["components"]:
-                if c["storeID"] >= 0 and c["storeID"] not in valid_ids:
-                    missing_refs += 1
-
-    with zipfile.ZipFile(PROJECT_OUT, "w", compression=zipfile.ZIP_DEFLATED) as zf:
-        zf.writestr("config.json", json.dumps(config, ensure_ascii=False, indent=2))
-        zf.write(TEXTURE_OUT, "skin.png")
-        for fname, adef in anims.items():
-            zf.writestr(f"animations/{fname}", json.dumps(adef, ensure_ascii=False, indent=2))
-
-    b64_updated = base_builder.update_cpm_b64_animations(B64_OUT, config, anims)
-    render_starry_dress_preview(geo, tex_img)
-    print(f"Generated GeminiCat Starry Dress CPM model ({n_nodes} CPM nodes, {len(anims)} animations, {missing_refs} missing refs, b64_updated={b64_updated}):")
-    print(f"  - {TEXTURE_OUT}")
-    print(f"  - {PROJECT_OUT}")
-    if b64_updated:
-        print(f"  - {B64_OUT}")
-    print(f"  - {PREVIEW_OUT}")
+    parser = argparse.ArgumentParser(description="Build the Starry Dress CPM assets offline.")
+    parser.add_argument("--from-foxdream", action="store_true",
+                        help="Recreate the rig from unpacked FoxDream sources instead of the packaged project.")
+    if parser.parse_args().from_foxdream:
+        geo, image = build_starry_dress_geo_and_tex()
+        config, _, _ = build_cpm_project_starry_dress(geo)
+    else:
+        config, image = load_project(PROJECT_OUT)
+    reference = base_builder.build_cpm_animations_from_config(config)
+    refine_dress(config, image)
+    export(config, image, reference, PROJECT_OUT.with_suffix(""),
+           "STARRY DRESS     +     Midnight constellations", "02")
 
 
 if __name__ == "__main__":

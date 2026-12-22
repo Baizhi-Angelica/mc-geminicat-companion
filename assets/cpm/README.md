@@ -13,13 +13,14 @@
 - `gemini_cat_starry_dress.cpmproject`：官方 CPM v1 工程文件（502 个自定义节点 + 19 组动画）。
 - `gemini_cat_starry_dress_texture.png`：`256×256` 高清定制贴图（完整保留原案蓝紫→粉紫渐变长发、异色瞳、双侧小团子发髻、发光四芒星发卡与纤细 5 节渐变猫尾；服饰严格还原原案：**露脐星空深靛蓝挂脖短上衣 + 紫色交叉腰带 + 露肩分体宽袖 + 纯白百褶短裙 + 不对称深靛蓝金边星空罩裙 + 后侧双星空燕尾飘带与发光四芒星坠 + 右腿腿环 + 白色堆堆袜 + 幻彩厚底玛丽珍鞋**）。
 - `gemini_cat_starry_dress_preview.png`：逐像素 UV 光栅化四视角影棚预览图。
+- 在仓库根目录运行 `python bot/scripts/build_cpm_starry_dress.py`，可从现有星空裙工程离线重建工程、贴图、四视图和服务端模型。请保留工程作为构建输入。只有使用 `--from-foxdream` 从原始骨架重建时才需要解包的 FoxDream 资源。
 
 ### 3. 方案 C：3D 冬日雪绒红斗篷汉服裙 (`winter_cloak`)
 
 ![冬日红斗篷四视角预览](gemini_cat_winter_cloak_preview.png)
 
 - [CPM 工程](gemini_cat_winter_cloak.cpmproject)沿用和服的头部、异色瞳、表情骨骼、发光星形发卡和五节猫尾。双侧编发配粉白垂带，雪绒围领下有两道金色盘扣。短肩披与前臂分离，后摆为猫尾留出开叉。
-- [256×256 贴图](gemini_cat_winter_cloak_texture.png)含朱红织锦、金白梅花与海浪纹、青白玉珠、毛绒滚边和冬靴。工程共 583 个自定义节点，其中 454 个带网格。
+- [256×256 贴图](gemini_cat_winter_cloak_texture.png)含朱红织锦、金白梅花与海浪纹、青白玉珠、毛绒滚边和冬靴。工程共 585 个自定义节点，其中 456 个带网格。
 - [服务端模型](gemini_cat_winter_cloak.b64)包含几何、贴图和 19 组动画。安装与更新时同步为 `winter_cloak.b64`，服内可用 `/geminicat_skin GeminiCat winter_cloak` 切换。
 - 在仓库根目录运行 `python bot/scripts/build_cpm_winter_cloak.py` 可离线重建四份资产。需要 NumPy、Pillow 和仓库内的 `gemini_cat_model.cpmproject`。仅刷新三套动画可用 `python bot/scripts/build_cpm_catgirl_assets.py --refresh-animations`。
 - 聊天说“换上冬日红斗篷”或“换回原版皮肤”即可在本次 Bot 进程中切换。下次启动的默认款式由控制面板保存。
