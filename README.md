@@ -9,17 +9,38 @@
 [![MediaPipe](https://img.shields.io/badge/MediaPipe-1.3.0%20CPU-4285F4)](https://ai.google.dev/edge/mediapipe/solutions/guide)
 [![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](LICENSE)
 
+<table>
+  <tr>
+    <td align="center">
+      <a href="assets/cpm/gemini_cat_winter_cloak_preview.png">
+        <img src="assets/cpm/gemini_cat_winter_cloak_preview.png" width="380" alt="GeminiCat 3D 冬日雪绒红斗篷四视角预览" />
+      </a><br />
+      <sub>❄️ <b>3D 冬日雪绒红斗篷</b>（点击查看大图）</sub>
+    </td>
+    <td align="center">
+      <a href="assets/cpm/gemini_cat_starry_dress_preview.png">
+        <img src="assets/cpm/gemini_cat_starry_dress_preview.png" width="380" alt="GeminiCat 3D 设定星空裙猫娘四视角预览" />
+      </a><br />
+      <sub>✨ <b>3D 设定星空裙</b>（点击查看大图）</sub>
+    </td>
+  </tr>
+  <tr>
+    <td align="center">
+      <a href="assets/cpm/gemini_cat_cpm_preview.png">
+        <img src="assets/cpm/gemini_cat_cpm_preview.png" width="380" alt="GeminiCat 3D 星空和服猫娘四视角预览" />
+      </a><br />
+      <sub>🌸 <b>3D 星空和服</b>（点击查看大图）</sub>
+    </td>
+    <td align="center">
+      <a href="assets/skins/gemini_mc_skin_preview.png">
+        <img src="assets/skins/gemini_mc_skin_preview.png" width="380" alt="GeminiCat 原版 2D Slim 紫发猫娘皮肤预览" />
+      </a><br />
+      <sub>🐱 <b>原版 2D Slim 皮肤</b>（点击查看大图）</sub>
+    </td>
+  </tr>
+</table>
 <p>
-  <img src="assets/cpm/gemini_cat_starry_dress_preview.png" width="760" alt="GeminiCat 3D 设定星空裙猫娘四视角预览" />
-</p>
-<p>
-  <img src="assets/cpm/gemini_cat_cpm_preview.png" width="760" alt="GeminiCat 3D 星空和服猫娘四视角预览" />
-</p>
-<p>
-  <img src="assets/skins/gemini_mc_skin_preview.png" width="760" alt="GeminiCat 原版 2D Slim 紫发猫娘皮肤预览" />
-</p>
-<p>
-  <sub>控制面板支持 <b>3D 设定星空裙</b> / <b>3D 星空和服</b> / <b>原版 2D Slim 皮肤</b> 一键三态切换 · 3D 骨骼拓扑与手绘质感参考自开源资源包 <a href="https://www.bilibili.com/video/BV1ax1XzNEHV">车万女仆·狐梦伴岁 (BV1ax1XzNEHV)</a></sub>
+  <sub>点击任意预览图可查看高清大图 · 控制面板支持 <b>3D 冬日雪绒红斗篷</b> / <b>3D 设定星空裙</b> / <b>3D 星空和服</b> / <b>原版 2D Slim 皮肤</b> 一键四态切换 · 3D 骨骼拓扑与手绘质感参考自开源资源包 <a href="https://www.bilibili.com/video/BV1ax1XzNEHV">车万女仆·狐梦伴岁 (BV1ax1XzNEHV)</a></sub>
 </p>
 
 </div>
@@ -32,7 +53,7 @@
 
 - **三层架构，零 API 成本起步**：0ms 快捷指令直通 + ~46ms 纯 CPU 本地门控（MediaPipe + EmbeddingGemma 2，不占显存）+ 官方 `agy` / `pi` 慢规划引擎（内置 DeepSeek / 智谱 GLM / Gemini / 小米 MiMo / 自定义 OpenAI 备用回退链）。
 - **像真伙伴一样的陪伴体验**：智能在/离线生命周期、持续工作模式（满一整组自动回家整理）、双向分类共享箱、1.21.11 玩法向导与现场合成送礼、拟人化 1 小时工作/10 分钟休息节律、车万女仆灵感喂食/摸头互动。
-- **零依赖桌面控制面板**：SSE 实时状态推送（`GET /api/events`）、实时 3D 皮肤预览与三态切换、18 套互动表情一键触发、背包/共享箱/计划时间轴、村庄营造与 Mori 动森语音/记忆专页、模型测速与热调参数、GitHub 自动版本检测，以及一键安全存档关服。
+- **零依赖桌面控制面板**：SSE 实时状态推送（`GET /api/events`）、实时 3D 皮肤预览与四态切换、18 套互动表情一键触发、背包/共享箱/计划时间轴、村庄营造与 Mori 动森语音/记忆专页、模型测速与热调参数、GitHub 自动版本检测，以及一键安全存档关服。
 
 ---
 
@@ -60,7 +81,7 @@
 
 双击 **`开玩点这里/4_一键更新.bat`**，或在仓库目录运行 `.\update.ps1`。旧安装没有快捷方式时，也可以双击仓库根目录的同名文件。
 
-脚本会先让运行中的私服安全存档并停服，关闭 Bot、Gatekeeper 和面板，再快进拉取 `main`，刷新两套 3D 皮肤的 `.b64` 覆写文件，按需重编插件和更新依赖。停服未确认就会中止。更新脚本不会改动游戏存档、`data/` 或 `.env`，只提示缺少的配置项名。看到绿色汇总后，按平时的方式重新开玩。
+脚本会先让运行中的私服安全存档并停服，关闭 Bot、Gatekeeper 和面板，再快进拉取 `main`，刷新三套 3D 皮肤的 `.b64` 覆写文件，按需重编插件和更新依赖。停服未确认就会中止。更新脚本不会改动游戏存档、`data/` 或 `.env`，只提示缺少的配置项名。看到绿色汇总后，按平时的方式重新开玩。
 
 想先预览可运行 `.\update.ps1 -DryRun`。需要强制重编插件时用 `.\update.ps1 -ForceRebuild`。
 
@@ -242,8 +263,10 @@ mc-geminicat-companion/
 │   ├── visionVlm.js          # 按需纯 JS 3D DDA 第一人称渲染 + VLM 视觉点评
 │   └── voiceChatClient.js    # Simple Voice Chat 2.6.27 UDP AES-128-GCM 音频收发、3D 门限、回声防护与打断
 ├── bot/scripts/
+│   ├── cpm_outfit.py                    # 共享离线 CPM 3D 皮肤编码器、UV 去重图集与四视角光栅化渲染器
 │   ├── build_cpm_catgirl_assets.py      # 生成 3D 星空和服 CPM 模型与四视角光栅化预览图
-│   ├── build_cpm_starry_dress.py        # 生成 3D 设定星空裙 CPM 模型与四视角光栅化预览图
+│   ├── build_cpm_starry_dress.py        # 离线生成 3D 设定星空裙 CPM 模型、.b64 与四视角光栅化预览图
+│   ├── build_cpm_winter_cloak.py        # 离线生成 3D 冬日雪绒红斗篷 CPM 模型、.b64 与四视角光栅化预览图
 │   ├── setup_cpm.py                     # 自动拉取/校验客户端与服务端 CPM 模组
 │   ├── build_millenaire_resourcepack.py # 自动从 millenaire.org 生成 1.21.11 千年方块与美食资源包
 │   ├── setup_shaders.py                 # 一键从 Modrinth 拉取 Iris/Sodium + Complementary Unbound/BSL 预设
@@ -280,4 +303,4 @@ mc-geminicat-companion/
 ## 开源协议与致谢
 
 - 本项目基于 [MIT License](LICENSE) 开源，欢迎自由定制属于你的 Minecraft AI 伙伴！
-- **3D 猫娘模型开源致谢**：项目内置的两套 3D CPM 猫娘模型（星空和服 & 设定星空裙）的骨骼拓扑与手绘像素质感参考改编自车万女仆开源资源包《狐梦伴岁》——[B站原视频 BV1ax1XzNEHV](https://www.bilibili.com/video/BV1ax1XzNEHV)，特此感谢原作者的开源分享。
+- **3D 猫娘模型开源致谢**：项目内置的三套 3D CPM 猫娘模型（冬日雪绒红斗篷 & 设定星空裙 & 星空和服）的骨骼拓扑与手绘像素质感参考改编自车万女仆开源资源包《狐梦伴岁》——[B站原视频 BV1ax1XzNEHV](https://www.bilibili.com/video/BV1ax1XzNEHV)，特此感谢原作者的开源分享。
