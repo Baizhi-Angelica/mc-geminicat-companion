@@ -133,7 +133,9 @@ PALETTES = {
     "silk": "5E0B16 8E1222 BE1E30 DF3C4C",
     "fur": "D1BAC4 E5D3DA F7EEF0 FFFDFB",
     "cream": "DBC9BE EFE3D9 FBF5EE FFFDFB",
-    "skin": "F1C4B2 FDE1D3 FDE1D3 FFF0E8",
+    "skin": "E8B9A5 F5CEBC FCE2D2 FFF2EA",
+    "leg_skin": "E5B5A0 F3C9B6 FCE2D2 FFF2EA",
+    "hand_skin": "E6B7A2 F4CBB8 FCE2D2 FFF2EA",
     "sole": "794539 8B5D48 B8846B DDA88A",
     "gold": "A8622A D9A640 F6D67A FFF8DA",
     "jade": "5D998E 85C4B8 BCE8DE F0FFF9",
@@ -170,12 +172,40 @@ def fabric(kind, w, h):
             elif material == "silk":
                 value = 1.87 + 0.54 * ridge - 0.55 * math.cos(4 * math.pi * u + 0.8 * v) + 0.43 * v
             elif material == "skin":
-                value = 1 if 0.1 < u < 0.9 else 0
+                value = 1.6 + 0.55 * ridge - 0.35 * (1 - v)
+            elif material == "leg_skin":
+                # Subtle skirt/boot cast shadows + soft cylindrical leg volume + gentle knee highlight
+                top_shadow = max(0.0, 1.0 - v / 0.24) * 1.15
+                bot_shadow = max(0.0, (v - 0.84) / 0.16) * 0.55
+                edge_shadow = (1.0 - ridge) ** 1.6 * 0.88
+                shin_hi = max(0.0, 1.0 - abs(u - 0.48) / 0.28) * 0.45 * (1.0 - top_shadow * 0.7)
+                value = 1.95 + shin_hi - top_shadow - bot_shadow - edge_shadow
+            elif material == "hand_skin":
+                # Gentle fur-cuff shadow at wrist + soft contour + bright back-of-hand + rosy fingertips
+                cuff_shadow = max(0.0, 1.0 - v / 0.30) * 1.1
+                edge_shadow = (1.0 - ridge) ** 1.5 * 0.75
+                knuckle_hi = max(0.0, 1.0 - abs(u - 0.5) / 0.30) * max(0.0, 1.0 - abs(v - 0.52) / 0.30) * 0.55
+                value = 1.92 + knuckle_hi - cuff_shadow - edge_shadow
             elif material in ("cord", "pink"):
                 value += 0.62 * math.sin(3 * x)
             i = max(0, min(2, int(value)))
             t = max(0, min(1, value - i))
-            im.putpixel((x, y), tuple(round(a + (b - a) * t) for a, b in zip(colors[i], colors[i + 1])))
+            rgb = [round(a + (b - a) * t) for a, b in zip(colors[i], colors[i + 1])]
+            if material == "leg_skin":
+                # Delicate warm-rosy tint around knee region
+                knee = max(0.0, 1.0 - ((u - 0.5) / 0.38) ** 2 - ((v - 0.64) / 0.22) ** 2)
+                if knee > 0:
+                    blush = (247, 194, 184)
+                    w_b = 0.28 * knee
+                    rgb = [round(rgb[k] * (1 - w_b) + blush[k] * w_b) for k in range(3)]
+            elif material == "hand_skin":
+                # Soft peach-pink fingertip warmth at the bottom edge of the hand
+                tip = max(0.0, (v - 0.66) / 0.34) * (0.45 + 0.55 * ridge)
+                if tip > 0:
+                    blush = (246, 188, 178)
+                    w_b = 0.34 * tip
+                    rgb = [round(rgb[k] * (1 - w_b) + blush[k] * w_b) for k in range(3)]
+            im.putpixel((x, y), tuple(rgb))
     d = ImageDraw.Draw(im)
 
     def plum(x, y, color):
@@ -246,8 +276,15 @@ class Atlas:
         self.tiles.append((2 * (w + d), h + d, n, kind))
 
     def pack(self):
+        cache = {}
         for width, height, n, kind in sorted(self.tiles, key=lambda t: -t[0] * t[1] * t[2]["textureSize"]):
             k = n["textureSize"]
+            w, h, d = dimensions(n)
+            key = (w, h, d, k, kind)
+            if key in cache:
+                u, v = cache[key]
+                n.update(u=u, v=v)
+                continue
             # Summed-area table gives the number of occupied pixels per candidate.
             s = np.pad(self.used, ((1, 0), (1, 0))).cumsum(0).cumsum(1)
             free = s[height:, width:] + s[:-height, :-width] == s[:-height, width:] + s[height:, :-width]
@@ -255,10 +292,10 @@ class Atlas:
             if not len(choices):
                 raise ValueError(f"Atlas full at {n['name']} ({self.used.sum()} pixels)")
             v, u = map(int, choices[0])
+            cache[key] = (u, v)
             n.update(u=u, v=v)
             x, y = u * k, v * k
             self.used[y : y + height, x : x + width] = True
-            w, h, d = dimensions(n)
             for dx, dy, a, b in [
                 (d, 0, w, d),
                 (d + w, 0, w, d),
@@ -377,7 +414,7 @@ class Outfit:
                 if not n["texture"]:
                     continue
                 i = int(n["name"].split("_c")[-1])
-                material = "skin"
+                material = "hand_skin" if name in (fore, side + "Hand") else "leg_skin"
                 if name == fore and i == 7:
                     n["size"]["y"] = 1.78
                 if name == arm or (name == fore and i != 7):
@@ -388,7 +425,11 @@ class Outfit:
                     material = "boot"
                     n["size"]["y"] = 3.1
                     n["offset"]["y"] = 2.91
-                self.atlas.paint(n, material, {"boot": 4, "sleeve": 3}.get(material, 1))
+                self.atlas.paint(
+                    n,
+                    material,
+                    {"boot": 4, "sleeve": 3, "leg_skin": 4, "hand_skin": 4}.get(material, 1),
+                )
         for parent, name, x, y in [
             (fore, side + "WinterFurCuff", 3.44, 17.65),
             (lower, side + "BootFur", 2.08, 7.13),
@@ -516,7 +557,21 @@ class Outfit:
                     (10, 0, (-24 + j % 3 * 10) * s),
                 )
 
+    def unify_face_skin(self):
+        # Smooth out the abrupt salmon-red forehead band (#FEA5A4 / #FBC1B6) on Head_c0
+        # into one clean, uniform natural face tone matching the warm cheeks (#FCE2D2),
+        # leaving all hair, eyes, eyebrows, eyelashes, and 3D mouths untouched.
+        arr = np.array(self.atlas.image)
+        face_rgb = (252, 226, 210)
+        for y in range(0, 14):
+            for x in range(0, 28):
+                r, g, b, a = map(int, arr[y, x])
+                if a > 0 and r >= 240 and (r - b) >= 18 and g >= 150:
+                    arr[y, x, :3] = face_rgb
+        self.atlas.image.paste(Image.fromarray(arr, "RGBA"))
+
     def build(self):
+        self.unify_face_skin()
         self.dress()
         self.cape()
         for side, s in (("Left", 1), ("Right", -1)):
