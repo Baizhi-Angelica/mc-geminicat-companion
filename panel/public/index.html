@@ -482,12 +482,13 @@
 
     <div class="stat-box" style="margin-top:10px;display:flex;flex-direction:column;gap:8px;">
       <div>
-        <b style="font-size:13px;">✨ 双 3D 立体猫娘皮肤 (CPM) + 原版回退</b>
+        <b style="font-size:13px;">✨ 三套 3D 立体猫娘皮肤 (CPM) + 原版回退</b>
         <div id="skin-mode-desc" style="font-size:11px;opacity:.8;margin-top:2px;">当前：原先 2D Slim 皮肤</div>
       </div>
-      <div style="display:grid;grid-template-columns:repeat(3,1fr);gap:6px;">
+      <div style="display:grid;grid-template-columns:repeat(2,1fr);gap:6px;">
         <button class="btn sm" id="btn-skin-kimono" onclick="setSkinVariant('kimono')">🌸 3D 星空和服</button>
         <button class="btn sm" id="btn-skin-starry" onclick="setSkinVariant('starry_dress')">✨ 3D 设定星空裙</button>
+        <button class="btn sm" id="btn-skin-winter" onclick="setSkinVariant('winter_cloak')">❄️ 3D 冬日红斗篷</button>
         <button class="btn sm" id="btn-skin-vanilla" onclick="setSkinVariant('vanilla')">🐱 原版 2D 皮肤</button>
       </div>
       <div id="skin-apply-status" class="skin-apply-status"></div>
@@ -496,6 +497,7 @@
         <span style="display:flex;gap:8px;flex-wrap:wrap;">
           <a href="/api/cpm_model.cpmproject?variant=kimono" download="gemini_cat_model.cpmproject" style="color:#7dd3fc;text-decoration:underline;">下载和服版</a>
           <a href="/api/cpm_model.cpmproject?variant=starry_dress" download="gemini_cat_starry_dress.cpmproject" style="color:#f0abfc;text-decoration:underline;">下载设定裙版</a>
+          <a href="/api/cpm_model.cpmproject?variant=winter_cloak" download="gemini_cat_winter_cloak.cpmproject" style="color:#fda4af;text-decoration:underline;">下载冬日红斗篷版</a>
         </span>
       </div>
     </div>
@@ -1187,14 +1189,16 @@ function setInvTab(which) {
 let cpmSkinVariant = 'vanilla';
 
 function syncSkinModeUi(variant, autoSwitchPreview = false) {
-  const v = ['kimono', 'starry_dress', 'vanilla'].includes(variant) ? variant : (variant ? 'kimono' : 'vanilla');
+  const v = ['kimono', 'starry_dress', 'winter_cloak', 'vanilla'].includes(variant) ? variant : (variant ? 'kimono' : 'vanilla');
   cpmSkinVariant = v;
   const is3d = v !== 'vanilla';
   const bKimono = document.getElementById('btn-skin-kimono');
   const bStarry = document.getElementById('btn-skin-starry');
+  const bWinter = document.getElementById('btn-skin-winter');
   const bVanilla = document.getElementById('btn-skin-vanilla');
   if (bKimono) bKimono.classList.toggle('primary', v === 'kimono');
   if (bStarry) bStarry.classList.toggle('primary', v === 'starry_dress');
+  if (bWinter) bWinter.classList.toggle('primary', v === 'winter_cloak');
   if (bVanilla) bVanilla.classList.toggle('primary', v === 'vanilla');
 
   const desc = document.getElementById('skin-mode-desc');
@@ -1202,6 +1206,7 @@ function syncSkinModeUi(variant, autoSwitchPreview = false) {
     const descMap = {
       kimono: '当前：3D 星空和服猫娘（和风百褶宽袖 + 异色瞳 + 细猫尾）',
       starry_dress: '当前：3D 设定星空裙猫娘（原案露脐星空裙 + 燕尾飘带 + 堆堆袜 + 细猫尾）',
+      winter_cloak: '当前：3D 冬日红斗篷猫娘（雪绒围领、金梅绣花百褶裙、玉珠流苏与冬靴）',
       vanilla: '当前：原版 2D Slim 皮肤（已关闭 3D 模型）',
     };
     desc.textContent = descMap[v];
@@ -1231,7 +1236,7 @@ function renderSkinApplyStatus(level, text) {
 }
 
 async function setSkinVariant(variant) {
-  const btns = ['btn-skin-kimono', 'btn-skin-starry', 'btn-skin-vanilla']
+  const btns = ['btn-skin-kimono', 'btn-skin-starry', 'btn-skin-winter', 'btn-skin-vanilla']
     .map((id) => document.getElementById(id))
     .filter(Boolean);
   btns.forEach((b) => { b.disabled = true; });

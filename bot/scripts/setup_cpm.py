@@ -181,7 +181,7 @@ def merge_json_file(path: Path, updates: dict, dry_run: bool, label: str, remove
 
 def configure_cpm_safety_and_skins(client_mods_dirs: list[Path], server_plugins_dir: Path, dry_run: bool):
     # 1. 客户端 config/cpm.json：CPM 实际读取 globalSettings.safetyProfile（默认 medium 限制 maxCubeCount=256），
-    #    设为 low (maxCubeCount=1024, maxTex=512) 即可正常渲染两套 485~577 方块 3D 猫娘模型与全部 13 组动画
+    #    设为 low (maxCubeCount=1024, maxTex=512) 即可正常渲染三套 3D 猫娘模型与全部 19 组动画
     for mods_dir in client_mods_dirs:
         if mods_dir.name.lower() == "mods":
             cfg_path = mods_dir.parent / "config" / "cpm.json"
@@ -203,12 +203,13 @@ def configure_cpm_safety_and_skins(client_mods_dirs: list[Path], server_plugins_
             "服务端推荐安全档位",
             remove_keys=("recommendSafetySettings",),
         )
-        # 同时同步两套导出好的 .b64 皮肤到 plugins/GeminiVillageWand/cpm_skins/（作为内置资源的外部覆盖备份）
+        # 同时同步三套导出好的 .b64 皮肤到 plugins/GeminiVillageWand/cpm_skins/（作为内置资源的外部覆盖备份）
         assets_cpm = REPO_ROOT / "assets" / "cpm"
         skin_out = server_plugins_dir / "GeminiVillageWand" / "cpm_skins"
         for src_name, dst_name in (
             ("gemini_cat_model.b64", "kimono.b64"),
             ("gemini_cat_starry_dress.b64", "starry_dress.b64"),
+            ("gemini_cat_winter_cloak.b64", "winter_cloak.b64"),
         ):
             src = assets_cpm / src_name
             dst = skin_out / dst_name
@@ -244,7 +245,7 @@ def main():
     configure_cpm_safety_and_skins(client_dirs, server_dir, args.dry_run)
 
     print(
-        "\n下一步：重启 Paper 私服与 Fabric 1.21.11 客户端，在控制面板点击【3D 星空和服 / 3D 设定星空裙 / 原版 2D 皮肤】"
+        "\n下一步：重启 Paper 私服与 Fabric 1.21.11 客户端，在控制面板点击【3D 星空和服 / 3D 设定星空裙 / 3D 冬日红斗篷 / 原版 2D 皮肤】"
         "即可通过 /geminicat_skin 实时切换游戏内 3D 模型（无需手动导入 CPM 编辑器）！"
     )
 

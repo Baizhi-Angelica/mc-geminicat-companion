@@ -685,7 +685,7 @@ LOOPING_GESTURES = {"offer_food"}
 
 
 def build_cpm_animations_from_config(config: dict) -> dict:
-    """基于 config.json 骨骼树生成全部 CPM v1 动画字典（可离线复用于双套模型动画更新）。"""
+    """基于 config.json 骨骼树生成全部 CPM v1 动画字典（可离线复用于多套模型动画更新）。"""
     name_to_id = {}
 
     def collect_name_ids(node):
@@ -1292,6 +1292,7 @@ def render_uv_view(geo: dict, tex_arr: np.ndarray, W: int, H: int, yaw_deg: floa
             uw = max(1, int(math.floor(s[0])))
             uh = max(1, int(math.floor(s[1])))
             ud = max(1, int(math.floor(s[2])))
+            uw, uh, ud = c.get("uv_size", (uw, uh, ud))
             mirror = bool(c.get("mirror", False))
 
             def uv_rect(ux, uy, fw, fh, flip_x=False):
@@ -1313,7 +1314,13 @@ def render_uv_view(geo: dict, tex_arr: np.ndarray, W: int, H: int, yaw_deg: floa
                 nl = np.linalg.norm(n)
                 if nl < 1e-6: continue
                 n /= nl
-                shade = 1.12 if is_glow else (0.78 + 0.25 * max(0.0, float(np.dot(n, light))))
+                # CPM studio views use outward normals and a softer fill.
+                if c.get("glow", is_glow):
+                    shade = 1.12
+                elif "uv_size" in c:
+                    shade = 0.80 + 0.17 * max(0.0, float(np.dot(-n, light)))
+                else:
+                    shade = 0.78 + 0.25 * max(0.0, float(np.dot(n, light)))
                 sp0, sp1, sp2, sp3 = scr[idxs[0]], scr[idxs[1]], scr[idxs[2]], scr[idxs[3]]
                 draw_tri(sp0, sp1, sp2, uvs[0], uvs[1], uvs[2], shade)
                 draw_tri(sp0, sp2, sp3, uvs[0], uvs[2], uvs[3], shade)
@@ -1409,6 +1416,7 @@ def main():
         pairs = [
             (PROJECT_OUT, B64_OUT),
             (CPM_DIR / "gemini_cat_starry_dress.cpmproject", CPM_DIR / "gemini_cat_starry_dress.b64"),
+            (CPM_DIR / "gemini_cat_winter_cloak.cpmproject", CPM_DIR / "gemini_cat_winter_cloak.b64"),
         ]
         for proj, b64 in pairs:
             ok = refresh_packaged_cpm_animations(proj, b64)

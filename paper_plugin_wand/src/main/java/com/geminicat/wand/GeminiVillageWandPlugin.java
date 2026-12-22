@@ -713,14 +713,30 @@ public final class GeminiVillageWandPlugin extends JavaPlugin implements Listene
     }
 
     private String loadBundledCpmSkinBase64(String variant) {
-        String fileName = "starry_dress".equals(variant) ? "starry_dress.b64" : "kimono.b64";
-        File overrideFile = new File(new File(getDataFolder(), "cpm_skins"), fileName);
-        if (overrideFile.isFile()) {
+        String source = switch (variant) {
+            case "winter_cloak" -> "gemini_cat_winter_cloak.b64";
+            case "starry_dress" -> "gemini_cat_starry_dress.b64";
+            default -> "gemini_cat_model.b64";
+        };
+        String alias = variant + ".b64";
+        for (String fileName : List.of(alias, source)) {
+            String data = readCpmSkin(fileName, true);
+            if (data != null) return data;
+        }
+        String bundled = readCpmSkin(alias, false);
+        return bundled != null ? bundled : readCpmSkin(source, false);
+    }
+
+    private String readCpmSkin(String fileName, boolean external) {
+        if (external) {
+            File overrideFile = new File(new File(getDataFolder(), "cpm_skins"), fileName);
+            if (!overrideFile.isFile()) return null;
             try {
                 String txt = Files.readString(overrideFile.toPath(), StandardCharsets.UTF_8).trim();
                 if (!txt.isEmpty()) return txt;
             } catch (java.io.IOException ignored) {
             }
+            return null;
         }
         try (InputStream in = getResource("cpm_skins/" + fileName)) {
             if (in == null) return null;
@@ -932,7 +948,7 @@ public final class GeminiVillageWandPlugin extends JavaPlugin implements Listene
 
     private boolean handleGeminiCatSkinCommand(CommandSender sender, String[] args) {
         if (args.length < 2) {
-            sender.sendMessage("Usage: /geminicat_skin <player> <kimono|starry_dress|vanilla>");
+            sender.sendMessage("Usage: /geminicat_skin <player> <kimono|starry_dress|winter_cloak|vanilla>");
             return true;
         }
         Player target = Bukkit.getPlayerExact(args[0]);
@@ -941,7 +957,7 @@ public final class GeminiVillageWandPlugin extends JavaPlugin implements Listene
             return true;
         }
         String variant = args[1].toLowerCase(Locale.ROOT).trim();
-        if (!"kimono".equals(variant) && !"starry_dress".equals(variant) && !"vanilla".equals(variant)) {
+        if (!"kimono".equals(variant) && !"starry_dress".equals(variant) && !"winter_cloak".equals(variant) && !"vanilla".equals(variant)) {
             sender.sendMessage("Unknown skin variant: " + variant);
             return true;
         }

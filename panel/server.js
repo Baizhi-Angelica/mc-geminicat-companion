@@ -2,6 +2,7 @@
  * GeminiCat 控制面板本地后端（仅监听 127.0.0.1:8780）
  * 汇总 Paper 私服、Gatekeeper 门控、GeminiCat Bot 实时状态、皮肤资源、.env 配置热修改、备用 API 连通性探测与 SSE 实时事件流
  */
+import { SKIN_VARIANTS } from '../bot/src/cpmSkins.js';
 import fs from 'node:fs';
 import http from 'node:http';
 import net from 'node:net';
@@ -160,7 +161,7 @@ function isEnvFlagEnabled(val, defaultVal = true) {
 
 function resolveSkinVariant(env) {
   const raw = String(env?.CPM_SKIN_VARIANT || '').trim().toLowerCase();
-  if (['kimono', 'starry_dress', 'vanilla'].includes(raw)) return raw;
+  if (SKIN_VARIANTS.includes(raw)) return raw;
   return isEnvFlagEnabled(env?.CPM_3D_SKIN_ENABLED, false) ? 'kimono' : 'vanilla';
 }
 
@@ -1110,7 +1111,7 @@ async function handlePanelRequest(req, res, serverRef) {
 
     if (req.method === 'GET' && urlPath === '/api/cpm_preview.png') {
       const variant = String(urlObj.searchParams.get('variant') || resolveSkinVariant(loadFreshEnv())).toLowerCase();
-      const fileName = variant === 'starry_dress' ? 'gemini_cat_starry_dress_preview.png' : 'gemini_cat_cpm_preview.png';
+      const fileName = ['winter_cloak', 'starry_dress'].includes(variant) ? `gemini_cat_${variant}_preview.png` : 'gemini_cat_cpm_preview.png';
       const cpmPrev = path.join(PROJECT_ROOT, 'assets', 'cpm', fileName);
       if (fs.existsSync(cpmPrev)) {
         streamFileSafe(res, cpmPrev, { 'Content-Type': 'image/png', 'Cache-Control': 'no-cache' });
@@ -1123,7 +1124,7 @@ async function handlePanelRequest(req, res, serverRef) {
 
     if (req.method === 'GET' && urlPath === '/api/cpm_model.cpmproject') {
       const variant = String(urlObj.searchParams.get('variant') || resolveSkinVariant(loadFreshEnv())).toLowerCase();
-      const fileName = variant === 'starry_dress' ? 'gemini_cat_starry_dress.cpmproject' : 'gemini_cat_model.cpmproject';
+      const fileName = ['winter_cloak', 'starry_dress'].includes(variant) ? `gemini_cat_${variant}.cpmproject` : 'gemini_cat_model.cpmproject';
       const cpmProj = path.join(PROJECT_ROOT, 'assets', 'cpm', fileName);
       if (fs.existsSync(cpmProj)) {
         streamFileSafe(res, cpmProj, {
@@ -1466,13 +1467,14 @@ async function handlePanelRequest(req, res, serverRef) {
     if (req.method === 'POST' && urlPath === '/api/skin_mode') {
       const body = await readBody(req);
       let variant = String(body?.variant || '').trim().toLowerCase();
-      if (!['kimono', 'starry_dress', 'vanilla'].includes(variant)) {
+      if (!SKIN_VARIANTS.includes(variant)) {
         variant = body?.enabled ? 'kimono' : 'vanilla';
       }
       const enabled = variant !== 'vanilla';
       const labelMap = {
         kimono: '【3D 星空和服】猫娘皮肤',
         starry_dress: '【3D 设定星空裙】猫娘皮肤',
+        winter_cloak: '【3D 冬日红斗篷】猫娘皮肤',
         vanilla: '【原版 2D Slim】猫娘皮肤',
       };
       const skinLabel = labelMap[variant];

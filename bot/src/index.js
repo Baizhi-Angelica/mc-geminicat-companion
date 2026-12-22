@@ -1,3 +1,4 @@
+import { SKIN_VARIANTS, matchSkinChange } from './cpmSkins.js';
 import fs from 'node:fs';
 import { MAX_PLAN_STEPS, reviewWeight, canReplace, switchNotice } from './planReview.js';
 import http from 'node:http';
@@ -3616,12 +3617,12 @@ function startBotSession() {
     scheduleSessionTimeout(() => {
       if (shuttingDown || !bot.entity) return;
       const rawVar = String(process.env.CPM_SKIN_VARIANT || '').trim().toLowerCase();
-      const variant = ['kimono', 'starry_dress', 'vanilla'].includes(rawVar)
+      const variant = SKIN_VARIANTS.includes(rawVar)
         ? rawVar
         : isEnvFlagEnabled('CPM_3D_SKIN_ENABLED', false)
           ? 'kimono'
           : 'vanilla';
-      if (variant === 'kimono' || variant === 'starry_dress') {
+      if (variant !== 'vanilla') {
         try {
           bot.chat(`/geminicat_skin ${bot.username} ${variant}`);
           console.log(`[CPM] 上线自动下发 3D 猫娘皮肤: ${variant}`);
@@ -4230,6 +4231,15 @@ function startBotSession() {
     const formattedChatMsg =
       source === 'voice' ? `[语音] ${cleanMsg}` : source === 'panel' ? `[面板] ${cleanMsg}` : cleanMsg;
 
+    // 聊天换装只影响当前会话，面板负责保存下次启动的默认皮肤。
+    const skin = matchSkinChange(cleanMsg);
+    if (skin) {
+      bot.chat(`/geminicat_skin ${bot.username} ${skin}`);
+      process.env.CPM_SKIN_VARIANT = skin;
+      process.env.CPM_3D_SKIN_ENABLED = String(skin !== 'vanilla');
+      return { ok: true, accepted: true, route: 'skin_change', variant: skin };
+    }
+
     // 0. 0ms 快捷指令直通（最高优先级）
     const fastMatched = matchFastCommand(cleanMsg) || (source === 'voice' && matchFastCommand(normalizeEchoText(cleanMsg)));
     if (fastMatched) {
@@ -4374,12 +4384,12 @@ function startBotSession() {
     scheduleSessionTimeout(() => {
       if (shuttingDown || !bot.entity) return;
       const rawVar = String(process.env.CPM_SKIN_VARIANT || '').trim().toLowerCase();
-      const variant = ['kimono', 'starry_dress', 'vanilla'].includes(rawVar)
+      const variant = SKIN_VARIANTS.includes(rawVar)
         ? rawVar
         : isEnvFlagEnabled('CPM_3D_SKIN_ENABLED', false)
           ? 'kimono'
           : 'vanilla';
-      if (variant === 'kimono' || variant === 'starry_dress') {
+      if (variant !== 'vanilla') {
         try {
           bot.chat(`/geminicat_skin ${bot.username} ${variant}`);
           console.log(`[CPM] 上线自动下发 3D 猫娘皮肤: ${variant}`);
@@ -4674,7 +4684,7 @@ function startBotControlServer() {
       try {
         const payload = await readJsonBody(req);
         let variant = String(payload?.variant || '').trim().toLowerCase();
-        if (!['kimono', 'starry_dress', 'vanilla'].includes(variant)) {
+        if (!SKIN_VARIANTS.includes(variant)) {
           variant = payload?.enabled ? 'kimono' : 'vanilla';
         }
         const enabled = variant !== 'vanilla';

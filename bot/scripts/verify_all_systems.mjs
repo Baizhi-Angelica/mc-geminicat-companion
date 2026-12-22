@@ -4,6 +4,7 @@
  * 用法：
  *   node bot/scripts/verify_all_systems.mjs [--skip-live-mimo | --live-mimo] [--temp-dir DIR] [--assets-root DIR]
  */
+import { matchSkinChange } from '../src/cpmSkins.js';
 import assert from 'node:assert/strict';
 import { spawn, spawnSync } from 'node:child_process';
 import fs from 'node:fs';
@@ -173,7 +174,7 @@ function collectJsFiles(dir) {
 }
 
 // File-backed output also works on Windows hosts that restrict child-process pipes.
-function runCheck(command, argv, options = {}) {
+function runCheck(command, argv, { stdin = 'ignore', ...options } = {}) {
   const out = path.join(tempRoot, 'child.out');
   const err = path.join(tempRoot, 'child.err');
   const stdout = fs.openSync(out, 'w');
@@ -181,7 +182,7 @@ function runCheck(command, argv, options = {}) {
   let result;
   try {
     result = spawnSync(command, argv, {
-      windowsHide: true, timeout: 15000, ...options, stdio: ['ignore', stdout, stderr],
+      windowsHide: true, timeout: 15000, ...options, stdio: [stdin, stdout, stderr],
     });
   } finally {
     fs.closeSync(stdout);
@@ -5441,6 +5442,11 @@ function checkRestCycleAndStability() {
 }
 
 function checkEmoteAndCpmAssets() {
+  assert.equal(matchSkinChange('猫猫，换上冬日红斗篷吧'), 'winter_cloak');
+  assert.equal(matchSkinChange('换装 winter_cloak'), 'winter_cloak');
+  assert.equal(matchSkinChange('换回原版皮肤'), 'vanilla');
+  assert.equal(matchSkinChange('换上红斗篷好看吗'), undefined);
+  assert.equal(matchSkinChange('换成钻石镐'), undefined);
   const requiredEmotes = [
     'happy', 'starry', 'shy', 'sing', 'question', 'beg',
     'offer', 'offer_food', 'clean_ears', 'cry', 'angry', 'illness', 'sleepy',
@@ -5458,6 +5464,10 @@ function checkEmoteAndCpmAssets() {
     'gemini_cat_starry_dress.cpmproject',
     'gemini_cat_starry_dress_preview.png',
     'gemini_cat_starry_dress.b64',
+    'gemini_cat_winter_cloak.b64',
+    'gemini_cat_winter_cloak_texture.png',
+    'gemini_cat_winter_cloak.cpmproject',
+    'gemini_cat_winter_cloak_preview.png',
     'README.md',
   ]) {
     const full = path.join(cpmDir, fname);
@@ -5474,7 +5484,8 @@ function checkEmoteAndCpmAssets() {
       shift += 7;
     }
   };
-  for (const b64File of ['gemini_cat_model.b64', 'gemini_cat_starry_dress.b64']) {
+  const skins = ['gemini_cat_model.b64', 'gemini_cat_starry_dress.b64', 'gemini_cat_winter_cloak.b64'];
+  for (const b64File of skins) {
     const raw = Buffer.from(fs.readFileSync(path.join(cpmDir, b64File), 'utf-8').trim(), 'base64');
     assert.equal(raw[0], 0x53, `${b64File} must start with CPM magic byte 0x53 ('S')`);
     assert.ok(raw.length > 5000 && raw.length < 200000, `${b64File} unexpected decoded size: ${raw.length}`);
@@ -5561,13 +5572,13 @@ function checkEmoteAndCpmAssets() {
     for (const id of requiredEmotes) {
       // CPM 将这些 ASCII ID 编码为长度前缀字符串，避免 offer 误匹配 offer_food。
       const encoded = Buffer.concat([Buffer.from([id.length]), Buffer.from(id)]);
-      assert.ok(raw.includes(encoded), b64File + ' missing CPM gesture ' + id);
+      assert.ok(b23.includes(encoded), b64File + ' missing CPM gesture ' + id);
     }
   }
   // Regression guard: ensure /maid/interaction triggerEmote is wired on sessionApi
   const indexSrc = fs.readFileSync(path.join(BOT_ROOT, 'src', 'index.js'), 'utf-8');
   assert.ok(indexSrc.includes('triggerEmote:'), 'sessionApi must expose triggerEmote for /maid/interaction');
-  return { ok: true, emotesCount: requiredEmotes.length, b64SkinsVerified: 2 };
+  return { ok: true, emotesCount: requiredEmotes.length, b64SkinsVerified: skins.length };
 }
 
 // 在隔离进程中启动真实 /control，替换游戏连接和耗时的采集动作。
@@ -6801,10 +6812,17 @@ async function checkCategorizedChestsAndGear() {
 }
 
 function runNodeProbe(source, env = {}) {
-  return runCheck(process.execPath, ['--input-type=module', '-e', source], {
-    cwd: BOT_ROOT,
-    env: { ...process.env, ...env },
-  });
+  // The continuous-work probe exceeds the Windows command line length limit.
+  const file = path.join(tempRoot, 'probe.mjs');
+  fs.writeFileSync(file, source);
+  const stdin = fs.openSync(file, 'r');
+  try {
+    return runCheck(process.execPath, ['--input-type=module', '-'], {
+      stdin, cwd: BOT_ROOT, env: { ...process.env, ...env },
+    });
+  } finally {
+    fs.closeSync(stdin);
+  }
 }
 
 async function checkRuntimeIsolation() {
@@ -7272,6 +7290,7 @@ public class RconFramingTestStream : Stream {
     New-Item -ItemType Directory -Path (Join-Path $seedRepo 'assets\cpm') | Out-Null
     [IO.File]::WriteAllText((Join-Path $seedRepo 'assets\cpm\gemini_cat_model.b64'), 'cat-v1')
     [IO.File]::WriteAllText((Join-Path $seedRepo 'assets\cpm\gemini_cat_starry_dress.b64'), 'starry-v1')
+    [IO.File]::WriteAllText((Join-Path $seedRepo 'assets\cpm\gemini_cat_winter_cloak.b64'), 'winter-v1')
     $nl = [Environment]::NewLine
     [IO.File]::WriteAllText((Join-Path $seedRepo '.env.example'), 'OLD_OPT=true', [Text.Encoding]::UTF8)
     [IO.File]::WriteAllText((Join-Path $seedRepo 'README.md'), "v1$nl")
@@ -7303,6 +7322,10 @@ public class RconFramingTestStream : Stream {
 
     $out1 = (& powershell.exe -NoProfile -ExecutionPolicy Bypass -File (Join-Path $localRepo 'update.ps1') -SkipStop | Out-String)
     if ($LASTEXITCODE -ne 0) { throw "update.ps1 c1->c2 failed: $out1" }
+    foreach ($name in @('winter_cloak.b64', 'gemini_cat_winter_cloak.b64')) {
+        $skin = Join-Path $mockPaper "plugins\GeminiVillageWand\cpm_skins\$name"
+        if ([IO.File]::ReadAllText($skin) -cne 'winter-v1') { throw "CPM sync failed: $name" }
+    }
     $expectedRange1 = "$($c1.Substring(0,7)) -> $($c2.Substring(0,7))"
     if ($out1 -notmatch [regex]::Escape("版本 $expectedRange1")) { throw "missing short version range in: $out1" }
     if ($out1 -match [regex]::Escape($c1) -or $out1 -match [regex]::Escape($c2)) { throw "unexpected 40-char SHA in: $out1" }
@@ -7770,6 +7793,19 @@ async function checkPanelSmoke() {
     }
     assert.equal(home?.status, 200);
     const html = await home.text();
+    assert.ok(html.includes("setSkinVariant('winter_cloak')"));
+    for (const [route, suffix] of [['cpm_preview.png', '_preview.png'], ['cpm_model.cpmproject', '.cpmproject']]) {
+      const response = await fetch(base + '/api/' + route + '?variant=winter_cloak', { signal });
+      assert.equal(response.status, 200);
+      assert.deepEqual(Buffer.from(await response.arrayBuffer()),
+        fs.readFileSync(path.join(PROJECT_ROOT, 'assets', 'cpm', 'gemini_cat_winter_cloak' + suffix)));
+    }
+    const saved = await fetch(base + '/api/skin_mode', {
+      method: 'POST', signal, headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ variant: 'winter_cloak' }),
+    });
+    assert.equal((await saved.json()).cpmSkinVariant, 'winter_cloak');
+    assert.match(fs.readFileSync(path.join(dir, 'isolated.env'), 'utf8'), /^CPM_SKIN_VARIANT=winter_cloak$/m);
     const buttons = [...html.matchAll(/data-emote="(\w+)" onclick="quickCmd\('([\w]+)'\)"/g)];
     assert.equal(buttons.length, 18);
     assert.deepEqual(new Set(buttons.map(b => b[1])), new Set(Object.keys(EMOTE_PRESETS)));
