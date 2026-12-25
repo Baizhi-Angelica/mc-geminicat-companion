@@ -8,6 +8,7 @@ import { isSpawner, protectSpawners } from './companionSafety.js';
 import { combatDigLocked, combatLanding, combatRange, inTacticalCombat, pursuitRange, rankThreats, runTacticalCombat } from './tacticalCombat.js';
 import { extractMillItemTag } from './millenaireItemTag.js';
 import { isEntityGliding } from './gliding.js';
+import { hasFireResistanceEffect } from './netherSurvival.js';
 import { resolvePlayerTarget } from './playerTarget.js';
 import pathfinderPkg from 'mineflayer-pathfinder';
 import minecraftData from 'minecraft-data';
@@ -318,20 +319,24 @@ export function detectImmediateHazard(bot) {
   const pos = bot.entity?.position;
   if (!pos || (bot.health ?? 0) <= 0) return null;
   const feet = pos.floored();
+  const fireResistant = hasFireResistanceEffect(bot);
+  const fighting = inTacticalCombat(bot);
 
-  const lavaOffsets = [
-    [0, 0, 0], [0, 1, 0], [0, -1, 0],
-    [1, 0, 0], [-1, 0, 0], [0, 0, 1], [0, 0, -1],
-    [1, -1, 0], [-1, -1, 0], [0, -1, 1], [0, -1, -1],
-  ];
-  for (const [dx, dy, dz] of lavaOffsets) {
-    const blk = bot.blockAt(feet.offset(dx, dy, dz));
-    if (blk && (blk.name === 'lava' || blk.name === 'flowing_lava')) {
-      return { kind: 'lava', reason: '脚下/附近有岩浆' };
+  if (!fireResistant && (!fighting || bot.entity.isInLava)) {
+    const lavaOffsets = [
+      [0, 0, 0], [0, 1, 0], [0, -1, 0],
+      [1, 0, 0], [-1, 0, 0], [0, 0, 1], [0, 0, -1],
+      [1, -1, 0], [-1, -1, 0], [0, -1, 1], [0, -1, -1],
+    ];
+    for (const [dx, dy, dz] of lavaOffsets) {
+      const blk = bot.blockAt(feet.offset(dx, dy, dz));
+      if (blk && (blk.name === 'lava' || blk.name === 'flowing_lava')) {
+        return { kind: 'lava', reason: '脚下/附近有岩浆' };
+      }
     }
   }
 
-  if (!bot.entity.onGround && (bot.entity.velocity?.y ?? 0) < -0.55 && !isEntityGliding(bot)) {
+  if (!fighting && !bot.entity.onGround && (bot.entity.velocity?.y ?? 0) < -0.55 && !isEntityGliding(bot)) {
     let airDrop = 0;
     for (let dy = 1; dy <= 7; dy++) {
       const below = bot.blockAt(feet.offset(0, -dy, 0));
@@ -619,7 +624,15 @@ export function isEssentialBotItem(itemName) {
     itemName === 'bow' ||
     itemName === 'crossbow' ||
     itemName === 'trident' ||
+    itemName === 'mace' ||
     itemName === 'arrow' ||
+    itemName === 'spectral_arrow' ||
+    itemName === 'tipped_arrow' ||
+    itemName === 'elytra' ||
+    itemName === 'totem_of_undying' ||
+    itemName === 'enchanted_golden_apple' ||
+    itemName === 'potion' ||
+    itemName === 'splash_potion' ||
     itemName === 'torch' ||
     itemName === 'shears' ||
     itemName === 'bucket' ||
