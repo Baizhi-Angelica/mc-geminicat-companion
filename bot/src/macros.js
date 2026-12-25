@@ -19,7 +19,7 @@ import {
   ensurePersonalToolForSuffix,
 } from './opKitManager.js';
 import { recursiveCraft } from './recursiveCraft.js';
-import { classifyItemCategory } from './baseState.js';
+import { classifyItemCategory, extractChestBlockOpts, normalizeChestPair } from './baseState.js';
 
 const { Movements, goals } = pathfinderPkg;
 const { GoalBlock, GoalCompositeAny, GoalFollow, GoalGetToBlock, GoalNear, GoalXZ } = goals;
@@ -704,10 +704,11 @@ function createSafeMovements(
     }
   }
 
-  if (netherMode && blocksByName) {
+  const itemsByName = bot?.registry?.itemsByName;
+  if (netherMode && itemsByName) {
     const fireproofIds = [];
     for (const name of NETHER_FIREPROOF_SCAFFOLD_BLOCKS) {
-      const def = blocksByName[name];
+      const def = itemsByName[name];
       if (def && typeof def.id === 'number') fireproofIds.push(def.id);
     }
     movements.scafoldingBlocks = fireproofIds;
@@ -1145,6 +1146,7 @@ const TOOL_TIER_SCORE = {
   netherite: 600,
   diamond: 500,
   iron: 400,
+  copper: 350,
   stone: 300,
   golden: 200,
   wooden: 100,
@@ -2198,8 +2200,11 @@ async function ensurePlanks(bot, mcData, minCount) {
     if (neededBatches > 0) {
       await bot.craft(recipes[0], neededBatches, null);
       console.log(`[Macro:craft] 自动将 ${logName} 合成 ${planksName} x${neededBatches * 4}`);
-      current = countInventoryItems(bot, (i) => i.name.endsWith('_planks'));
-      if (current >= minCount) return true;
+      for (let w = 0; w < 6; w++) {
+        current = countInventoryItems(bot, (i) => i.name.endsWith('_planks'));
+        if (current >= minCount) return true;
+        await sleep(40);
+      }
     }
   }
   return current >= minCount;
@@ -2210,15 +2215,29 @@ async function ensureSticks(bot, mcData, minCount) {
   let current = countInventoryItems(bot, (i) => i.name === 'stick');
   if (current >= minCount) return true;
 
-  await ensurePlanks(bot, mcData, 2);
+  const batches = Math.ceil((minCount - current) / 4);
+  await ensurePlanks(bot, mcData, Math.max(2, batches * 2));
   const stickDef = mcData.itemsByName.stick;
   if (!stickDef) return false;
-  const recipes = bot.recipesFor(stickDef.id, null, 1, null);
-  if (!recipes.length) return false;
+  const recipes = bot.recipesFor(stickDef.id, null, batches * 4, null);
+  if (!recipes.length) {
+    const oneBatch = bot.recipesFor(stickDef.id, null, 1, null);
+    if (!oneBatch.length) return false;
+    await bot.craft(oneBatch[0], 1, null);
+    console.log('[Macro:craft] 自动合成木棍 x4');
+    for (let w = 0; w < 6; w++) {
+      if (countInventoryItems(bot, (i) => i.name === 'stick') >= minCount) return true;
+      await sleep(40);
+    }
+    return countInventoryItems(bot, (i) => i.name === 'stick') >= minCount;
+  }
 
-  const batches = Math.ceil((minCount - current) / 4);
   await bot.craft(recipes[0], batches, null);
   console.log(`[Macro:craft] 自动合成木棍 x${batches * 4}`);
+  for (let w = 0; w < 6; w++) {
+    if (countInventoryItems(bot, (i) => i.name === 'stick') >= minCount) return true;
+    await sleep(40);
+  }
   return countInventoryItems(bot, (i) => i.name === 'stick') >= minCount;
 }
 
@@ -2510,7 +2529,11 @@ function sharedChestGroups(bot, baseState, radius) {
     if (known && !inside && (!warehouses.length || baseState.isWarehouseChest(p))) return;
     const block = bot.blockAt(p);
     if (block ? !sharedContainers.has(block.name) : !known) return;
+    const pair = block ? normalizeChestPair(p, extractChestBlockOpts(block)) : null;
+    const pairId = pair?.pairKey ? `pair:${pair.pairKey}` : null;
+    if (pairId && seen.has(pairId)) return;
     seen.add(key);
+    if (pairId) seen.add(pairId);
     (inside ? primary : fallback).push(block || { position: p });
   };
   const find = options => chestIds.length ? bot.findBlocks?.({ matching: chestIds, ...options }) || [] : [];
@@ -2526,7 +2549,7 @@ function sharedChestGroups(bot, baseState, radius) {
   for (const p of find({ maxDistance: radius, count: 10 })) add(p);
   if (warehouses.length) {
     for (const c of baseState.getSharedChests()) add(new Vec3(c.x, c.y, c.z), true);
-    for (const { position } of primary) baseState.registerSharedChest(position);
+    for (const blk of primary) baseState.registerSharedChest(blk.position, extractChestBlockOpts(blk));
   }
   const nearest = (a, b) => a.position.distanceTo(origin) - b.position.distanceTo(origin);
   return [primary.sort(nearest), fallback.sort(nearest)].filter(group => group.length);
@@ -2810,7 +2833,7 @@ export async function withdrawMacro(bot, { item, count = 1, maxCap = 512, radius
         }
       }
       if (isSharedChestsEnabled(baseState)) {
-        baseState?.upsertSharedChest(chestBlock.position, summarizeContainer(container));
+        baseState?.upsertSharedChest(chestBlock.position, summarizeContainer(container), extractChestBlockOpts(targetChest));
       }
     } catch (err) {
       if (err?.name === 'AbortError' || signal?.aborted) throw err;
@@ -2961,13 +2984,13 @@ export async function craftMacro(bot, { item, count = 1, baseState, signal } = {
     console.log(`[Macro:craft] 自动准备前置材料跳过 (${itemName}):`, prepErr.message);
   }
 
-  let recipes = bot.recipesFor(itemDef.id, null, 1, null);
+  let recipes = bot.recipesFor(itemDef.id, null, qty, null);
   let craftingTable = null;
 
   if (!recipes.length) {
     craftingTable = await ensureCraftingTable(bot, mcData, signal);
     if (craftingTable) {
-      recipes = bot.recipesFor(itemDef.id, null, 1, craftingTable);
+      recipes = bot.recipesFor(itemDef.id, null, qty, craftingTable);
     }
   }
 
@@ -3241,7 +3264,7 @@ export async function depositMacro(bot, { radius = 24, baseState, say, signal, c
         }
       }
       if (isSharedChestsEnabled(baseState)) {
-        baseState?.upsertSharedChest?.(chestBlock.position, summarizeContainer(container));
+        baseState?.upsertSharedChest?.(chestBlock.position, summarizeContainer(container), extractChestBlockOpts(targetChest));
       }
     } finally {
       try {
@@ -3589,6 +3612,7 @@ export async function giveMacro(bot, { item, count = 1, player, baseState, waitA
   // 传送前先校验并锁定要赠送的物品，避免空手白跑一趟
   let itemsToGiveAll = [];
   let invItem = null;
+  let invMatchingItems = [];
   let giveCount = 0;
 
   if (isGiveAll) {
@@ -3604,14 +3628,16 @@ export async function giveMacro(bot, { item, count = 1, player, baseState, waitA
     }
   } else {
     const itemName = resolveItemName(item);
-    let matching = (bot.inventory?.items?.() ?? []).filter(
-      (i) => i.name === itemName || i.name.includes(itemName)
-    );
+    const findMatchingItems = () => {
+      const all = bot.inventory?.items?.() ?? [];
+      const exact = all.filter((i) => i.name === itemName);
+      if (exact.length) return exact;
+      return all.filter((i) => i.name.includes(itemName));
+    };
+    let matching = findMatchingItems();
     if (!matching.length) {
       await sleepWithAbort(350, signal);
-      matching = (bot.inventory?.items?.() ?? []).filter(
-        (i) => i.name === itemName || i.name.includes(itemName)
-      );
+      matching = findMatchingItems();
     }
     if (!matching.length) {
       console.log(`[Macro:give] 背包里没有 ${itemName}`);
@@ -3619,18 +3645,21 @@ export async function giveMacro(bot, { item, count = 1, player, baseState, waitA
     }
 
     // 优先递交非随身 OP / 非建造材料的普通物品；若只有随身个人装备则拒绝交出
-    invItem = matching.find(
+    let eligible = matching.filter(
       (i) => !isProtectedPersonalGear(i, { ironKitUnlocked }) && !hasBuildTag(i)
     );
-    if (!invItem && matching.length > 1) {
-      invItem = matching.find((i) => !isPersonalOpTagged(i) && !hasBuildTag(i));
+    if (!eligible.length && matching.length > 1) {
+      eligible = matching.filter((i) => !isPersonalOpTagged(i) && !hasBuildTag(i));
     }
-    if (!invItem) {
+    if (!eligible.length) {
       const blockedItem = matching.find((i) => isProtectedPersonalGear(i, { ironKitUnlocked })) || matching[0];
       console.log(`[Macro:give] 拒绝交出随身自用装备: ${blockedItem.name}`);
       return { ok: false, reason: 'personal_op_gear', item: blockedItem.name };
     }
-    giveCount = Math.min(invItem.count, Math.max(1, Number(count) || 1));
+    invItem = eligible[0];
+    invMatchingItems = eligible.filter((i) => i.name === invItem.name);
+    const totalAvail = invMatchingItems.reduce((sum, i) => sum + Number(i.count || 0), 0);
+    giveCount = Math.min(totalAvail, Math.max(1, Number(count) || 1));
   }
 
   const getTargetEntity = () =>
@@ -3730,7 +3759,16 @@ export async function giveMacro(bot, { item, count = 1, player, baseState, waitA
       }
       console.log(`[Macro:give] 已批量递交多余资源共 ${tossedTotal} 个`);
     } else {
-      tossedTotal = await safeTossItem(invItem, giveCount);
+      let remaining = giveCount;
+      for (const stack of invMatchingItems) {
+        if (remaining <= 0) break;
+        checkAborted(signal);
+        const take = Math.min(stack.count, remaining);
+        const dropped = await safeTossItem(stack, take);
+        tossedTotal += dropped;
+        remaining -= dropped;
+        if (remaining > 0) await sleepWithAbort(100, signal);
+      }
       console.log(`[Macro:give] 已递交 ${invItem.name} x${tossedTotal}`);
     }
 
@@ -3761,7 +3799,7 @@ export async function giveMacro(bot, { item, count = 1, player, baseState, waitA
       returnedBack: teleported,
     };
   } finally {
-    if (teleported && !returnedBack) {
+    if (teleported && !returnedBack && !signal?.aborted) {
       await backMacro(bot).catch(() => {});
     }
   }

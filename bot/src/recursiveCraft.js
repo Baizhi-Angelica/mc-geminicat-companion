@@ -393,7 +393,7 @@ export async function recursiveCraft(
     }
   }
 
-  // 2. 自底向上执行合成步骤，遇到需要工作台的步骤自动查找或放置工作台
+  // 2. 自底向上执行合成步骤，遇到需要工作台的步骤自动查找/走近或放置工作台
   let tableBlock = nearbyTableBlock;
   const executed = [];
 
@@ -401,7 +401,11 @@ export async function recursiveCraft(
     checkAborted(signal);
     let activeTable = null;
     if (step.requiresTable) {
-      if (!tableBlock) {
+      const tableTooFar =
+        !tableBlock ||
+        !tableBlock.position ||
+        (bot.entity?.position && bot.entity.position.distanceTo(tableBlock.position) > 4.2);
+      if (tableTooFar) {
         tableBlock = await ensureCraftingTable(bot, mcData, signal);
       }
       if (!tableBlock) {
@@ -414,7 +418,7 @@ export async function recursiveCraft(
     const itemId = step.itemId;
     let liveRecipe = step.recipe;
     if (typeof bot.recipesFor === 'function') {
-      const valid = bot.recipesFor(itemId, null, step.batches, activeTable);
+      const valid = bot.recipesFor(itemId, null, step.count, activeTable);
       if (valid.length > 0) {
         const matched = valid.find(
           (r) =>

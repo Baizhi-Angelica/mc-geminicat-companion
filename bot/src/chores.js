@@ -86,15 +86,15 @@ function checkAborted(signal, bot = null) {
 }
 
 /** 兼容 1.21.11 Data Components 与旧版 NBT，提取物品附魔列表 */
-export function extractItemEnchants(item) {
-  return normalizeItemEnchants(item);
+export function extractItemEnchants(item, registry = null) {
+  return normalizeItemEnchants(item, registry);
 }
 
 /** 判断一件物品是否属于值得向玩家报喜的“好货”（附魔书 / 带附魔的弓或钓竿 / 稀有宝藏） */
-export function isRareFishingCatch(item) {
+export function isRareFishingCatch(item, registry = null) {
   if (!item) return false;
   if (RARE_FISHING_ITEMS.has(item.name)) return true;
-  const enchants = extractItemEnchants(item);
+  const enchants = extractItemEnchants(item, registry);
   if (
     enchants.length > 0 &&
     (item.name === 'bow' || item.name === 'fishing_rod' || item.name.includes('book'))
@@ -107,7 +107,7 @@ export function isRareFishingCatch(item) {
 function snapshotItemCounts(bot) {
   const map = new Map();
   for (const item of bot.inventory.items()) {
-    const enchants = extractItemEnchants(item);
+    const enchants = extractItemEnchants(item, bot.registry);
     const key = `${item.name}|${JSON.stringify(enchants)}`;
     map.set(key, (map.get(key) || 0) + item.count);
   }
@@ -117,7 +117,7 @@ function snapshotItemCounts(bot) {
 function findNewRareCatches(bot, beforeMap) {
   const afterMap = new Map();
   for (const item of bot.inventory.items()) {
-    const enchants = extractItemEnchants(item);
+    const enchants = extractItemEnchants(item, bot.registry);
     const key = `${item.name}|${JSON.stringify(enchants)}`;
     const entry = afterMap.get(key);
     if (entry) {
@@ -129,7 +129,7 @@ function findNewRareCatches(bot, beforeMap) {
   const rares = [];
   for (const [key, entry] of afterMap.entries()) {
     const prev = beforeMap.get(key) || 0;
-    if (entry.count > prev && isRareFishingCatch(entry.item)) {
+    if (entry.count > prev && isRareFishingCatch(entry.item, bot.registry)) {
       rares.push({
         name: entry.item.name,
         enchants: entry.enchants,
@@ -345,7 +345,9 @@ async function fishOnce(bot, signal) {
     }, 250);
   });
   try {
-    await Promise.race([bot.fish(), watch]);
+    const fishPromise = Promise.resolve(bot.fish());
+    fishPromise.catch(() => {});
+    await Promise.race([fishPromise, watch]);
   } catch (err) {
     // Right-clicking without a hook casts a second line. Switch away from
     // the rod to cancel an unacknowledged cast without using a combat item.
