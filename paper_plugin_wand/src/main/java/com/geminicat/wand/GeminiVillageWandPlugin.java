@@ -3303,6 +3303,14 @@ public final class GeminiVillageWandPlugin extends JavaPlugin implements Listene
     }
 
     private void syncBotSleepingIgnored() {
+        // EssentialsX 会为本地 auto-OP 人类玩家自动开启 sleepingIgnored=true，
+        // 导致玩家清醒时只要 Bot 躺床就触发 "Sleeping through this night" 广播与跳夜闪烁。
+        // 统一将所有在线非 Bot 人类玩家的 sleepingIgnored 保持为 false。
+        for (Player p : Bukkit.getOnlinePlayers()) {
+            if (!isGeminiCatBot(p) && p.isSleepingIgnored()) {
+                p.setSleepingIgnored(false);
+            }
+        }
         Player botPlayer = findOnlineBotPlayer();
         if (botPlayer == null || !botPlayer.isOnline()) {
             return;

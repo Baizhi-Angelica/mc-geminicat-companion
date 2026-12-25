@@ -3389,7 +3389,34 @@ export async function placeTorchMacro(bot, { baseState, signal } = {}) {
   return { ok: true };
 }
 
-/** 找附近空床睡觉宏（严格禁止在下界/末地躺床，防止炸床暴毙） */
+/** 兼容 Paper 1.21.11 的安全起床：Mineflayer 4.39.0 bot.wake() 发送 actionId=2 (stop_sprinting)，1.21.6+ 正确 leave_bed 为 actionId=0 */
+export async function wakeBotSafe(bot) {
+  if (!bot || !bot.isSleeping) return false;
+  let wokeViaPacket = false;
+  try {
+    if (typeof bot._client?.write === 'function' && bot.entity?.id !== undefined) {
+      bot._client.write('entity_action', {
+        entityId: bot.entity.id,
+        actionId: 0,
+        jumpBoost: 0,
+      });
+      wokeViaPacket = true;
+      await sleep(180);
+    }
+  } catch {
+    // ignore and try native wake
+  }
+  if (bot.isSleeping && typeof bot.wake === 'function') {
+    try {
+      await bot.wake();
+    } catch {
+      // server may already have woken the bot
+    }
+  }
+  return wokeViaPacket || !bot.isSleeping;
+}
+
+/** 找附近空床睡觉宏（严格禁止在下界/末地躺床，防止炸床暴毙；自动跳过已占用床） */
 export async function sleepMacro(bot, { radius = 20, signal } = {}) {
   checkAborted(signal);
   const dim = getBotDimensionNormalized(bot);
@@ -3403,30 +3430,75 @@ export async function sleepMacro(bot, { radius = 20, signal } = {}) {
         .filter((b) => b && typeof b.name === 'string' && b.name.endsWith('_bed') && Number.isInteger(b.id))
         .map((b) => b.id)
     : [];
-  const bedBlock = bot.findBlock({
-    matching: bedIds.length ? bedIds : (b) => b.name.endsWith('_bed'),
-    maxDistance: radius,
-  });
-  if (!bedBlock) {
-    console.log(`[Macro:sleep] 附近 ${radius} 格没有找到床`);
+  const matcher = bedIds.length ? bedIds : (b) => b?.name?.endsWith?.('_bed');
+  const isBedOccupied = (blk) => {
+    const props = typeof blk?.getProperties === 'function' ? blk.getProperties() : blk?._properties;
+    return props?.occupied === true || String(props?.occupied) === 'true';
+  };
+
+  let candidates = [];
+  if (typeof bot.findBlocks === 'function') {
+    const positions = bot.findBlocks({ matching: matcher, maxDistance: radius, count: 16 }) || [];
+    const seen = new Set();
+    for (const p of positions) {
+      const blk = bot.blockAt?.(p);
+      if (!blk || !blk.name?.endsWith?.('_bed')) continue;
+      const key = `${blk.position.x},${blk.position.y},${blk.position.z}`;
+      if (seen.has(key)) continue;
+      seen.add(key);
+      if (isBedOccupied(blk)) continue;
+      candidates.push(blk);
+    }
+  }
+  if (!candidates.length && typeof bot.findBlock === 'function') {
+    const fallbackBed = bot.findBlock({ matching: matcher, maxDistance: radius });
+    if (fallbackBed && !isBedOccupied(fallbackBed)) candidates.push(fallbackBed);
+  }
+  if (!candidates.length) {
+    console.log(`[Macro:sleep] 附近 ${radius} 格没有找到空床`);
     return { ok: false, reason: 'no_bed' };
   }
 
-  if (bot.entity.position.distanceTo(bedBlock.position) > 3.0) {
-    await gotoWithAbort(
-      bot,
-      new GoalNear(bedBlock.position.x, bedBlock.position.y, bedBlock.position.z, 2),
-      { allowClearFoliage: true, signal }
-    );
+  let lastReason = 'cannot_sleep';
+  for (const bedBlock of candidates) {
+    checkAborted(signal);
+    if (bot.entity?.position && bot.entity.position.distanceTo(bedBlock.position) > 3.0) {
+      try {
+        if (typeof navigateToInteractableBlock === 'function') {
+          const nav = await navigateToInteractableBlock(bot, bedBlock, { signal, timeoutMs: 8000 });
+          if (!nav?.ok) {
+            await gotoWithAbort(
+              bot,
+              new GoalNear(bedBlock.position.x, bedBlock.position.y, bedBlock.position.z, 2),
+              { allowClearFoliage: true, signal }
+            );
+          }
+        } else {
+          await gotoWithAbort(
+            bot,
+            new GoalNear(bedBlock.position.x, bedBlock.position.y, bedBlock.position.z, 2),
+            { allowClearFoliage: true, signal }
+          );
+        }
+      } catch (err) {
+        if (err?.name === 'AbortError' || signal?.aborted) throw err;
+        lastReason = err?.message || 'bed_unreachable';
+        continue;
+      }
+    }
+    try {
+      await bot.sleep(bedBlock);
+      console.log('[Macro:sleep] 已躺上床准备睡觉');
+      return { ok: true };
+    } catch (err) {
+      lastReason = err?.message || 'cannot_sleep';
+      if (/occupied/i.test(lastReason)) continue;
+      console.log('[Macro:sleep] 当前无法睡觉:', lastReason);
+      return { ok: false, reason: lastReason };
+    }
   }
-  try {
-    await bot.sleep(bedBlock);
-    console.log('[Macro:sleep] 已躺上床准备睡觉');
-    return { ok: true };
-  } catch (err) {
-    console.log('[Macro:sleep] 当前无法睡觉:', err.message);
-    return { ok: false, reason: err.message };
-  }
+  console.log('[Macro:sleep] 当前无法睡觉:', lastReason);
+  return { ok: false, reason: lastReason };
 }
 
 function combatTarget(entity) {
