@@ -33,6 +33,10 @@ commands:
     description: 查看末影龙里程碑与诺曼巴黎圣母院奇观权杖状态（只读）
     usage: /millmarvel [status]
     permission: geminicat.millmarvel.use
+  millpantheon:
+    description: 查看或管理千年村庄野外随机刷新的万神殿（Panthéon）隐藏奇观
+    usage: /millpantheon <status|locate|spawn [force]|reset|toggle <on|off>>
+    permission: geminicat.pantheon.use
   geminicat_player_state:
     description: 私下查询在线玩家的位置与近期活动
     usage: /geminicat_player_state <playerName>
@@ -73,6 +77,12 @@ permissions:
   geminicat.millmarvel.use:
     description: Allow viewing Ender Dragon Notre Dame marvel milestone status
     default: true
+  geminicat.pantheon.use:
+    description: Allow checking Millenaire Pantheon hidden monument status
+    default: true
+  geminicat.pantheon.admin:
+    description: Allow locating, spawning, toggling, or resetting the Millenaire Pantheon
+    default: op
   geminicat.emote.use:
     description: Allow triggering GeminiCat emote bubbles and CPM animations
     default: op

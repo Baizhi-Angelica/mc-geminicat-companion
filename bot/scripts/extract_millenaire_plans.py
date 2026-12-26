@@ -29,6 +29,12 @@ BLOCKS_JSON_PATH = (
 )
 OUTPUT_CATALOG_PATH = BOT_DIR / "blueprints" / "millenaire_catalog.json"
 OUTPUT_NOTRE_DAME_PATH = BOT_DIR / "blueprints" / "norman_notre_dame.json"
+OUTPUT_PANTHEON_GZ_PATH = (
+    MC_COMPANION_DIR / "paper_plugin_wand" / "src" / "main" / "resources" / "norman_pantheon.json.gz"
+)
+UPSTREAM_HOF_TXT_PATH = (
+    WORKSPACE_DIR / ".temp" / "Millenaire" / "src" / "main" / "resources" / "millenaire" / "hof.txt"
+)
 BLOCKS_REGISTRY_PATH = BOT_DIR / "blueprints" / "millenaire_blocks_registry.json"
 DATA_BLUEPRINTS_DIR = MC_COMPANION_DIR / "data" / "blueprints"
 
@@ -87,7 +93,9 @@ EXACT_BLOCK_MAP: dict[str, str] = {
     "timber_frame_stairs": "minecraft:oak_stairs",
     "timber_frame_slab": "minecraft:oak_slab",
     "stained_glass_yellow_red": "minecraft:orange_stained_glass",
+    "stained_glass_green_blue": "minecraft:cyan_stained_glass",
     "rosette": "minecraft:magenta_stained_glass",
+    "inuit_carving": "minecraft:bone_block",
     "cooked_brick": "minecraft:bricks",
     "cooked_brick_slab": "minecraft:brick_slab",
     "cooked_brick_stairs": "minecraft:brick_stairs",
@@ -1162,6 +1170,205 @@ def extract_notre_dame_marvel(
     }
 
 
+def _format_block_data_string(name: str, props: dict[str, str]) -> str:
+    if not props:
+        return name
+    prop_str = ",".join(f"{k}={props[k]}" for k in sorted(props))
+    return f"{name}[{prop_str}]"
+
+
+def _is_attached_pantheon_block(name: str) -> bool:
+    short = name.split(":", 1)[-1]
+    return (
+        short.endswith("_door")
+        or short.endswith("_trapdoor")
+        or short.endswith("_button")
+        or short.endswith("_pressure_plate")
+        or short.endswith("_torch")
+        or short.endswith("_banner")
+        or short.endswith("_sign")
+        or short in ("ladder", "torch", "lantern", "soul_lantern", "end_rod", "chest", "trapped_chest")
+    )
+
+
+def _load_hof_lines(jar_zip: zipfile.ZipFile) -> list[list[str]]:
+    raw_hof = ""
+    if UPSTREAM_HOF_TXT_PATH.is_file():
+        raw_hof = UPSTREAM_HOF_TXT_PATH.read_text(encoding="utf-8", errors="replace")
+    elif "millenaire/hof.txt" in jar_zip.namelist():
+        raw_hof = jar_zip.read("millenaire/hof.txt").decode("utf-8", errors="replace")
+
+    zh_map: dict[str, str] = {}
+    en_map: dict[str, str] = {}
+    if "assets/millenaire/lang/zh_cn.json" in jar_zip.namelist():
+        zh_map = json.loads(jar_zip.read("assets/millenaire/lang/zh_cn.json").decode("utf-8"))
+    if "assets/millenaire/lang/en_us.json" in jar_zip.namelist():
+        en_map = json.loads(jar_zip.read("assets/millenaire/lang/en_us.json").decode("utf-8"))
+
+    entries: list[list[str]] = []
+    for raw_line in raw_hof.splitlines():
+        line = raw_line.strip()
+        if not line or line.startswith("//"):
+            continue
+        parts = line.split(";")[:4]
+        resolved: list[str] = []
+        for part in parts:
+            key = part.strip()
+            if not key:
+                resolved.append("")
+            elif key in zh_map:
+                resolved.append(str(zh_map[key]))
+            elif key in en_map:
+                resolved.append(str(en_map[key]))
+            else:
+                resolved.append(key)
+        while len(resolved) < 4:
+            resolved.append("")
+        entries.append(resolved)
+    return entries
+
+
+def extract_pantheon_lone_building(
+    jar_zip: zipfile.ZipFile,
+    mc_blocks: dict[str, set[str]],
+    mill_registry: dict[str, dict[str, str]],
+) -> dict[str, Any]:
+    """Extract Millénaire Norman Lone Building 'Panthéon' (93x89x128) with 104 Hall of Fame signs."""
+    nbt_path = "millenaire/cultures/norman/buildings/lone/pantheon_a_0.nbt"
+    building_meta_path = "millenaire/cultures/norman/buildings/lone/pantheon.json"
+    village_meta_path = "millenaire/cultures/norman/villages/pantheon.json"
+    if nbt_path not in jar_zip.namelist():
+        raise FileNotFoundError(f"{nbt_path} not found in Millenaire JAR")
+
+    building_meta = (
+        json.loads(jar_zip.read(building_meta_path).decode("utf-8"))
+        if building_meta_path in jar_zip.namelist()
+        else {}
+    )
+    village_meta = (
+        json.loads(jar_zip.read(village_meta_path).decode("utf-8"))
+        if village_meta_path in jar_zip.namelist()
+        else {}
+    )
+    variant = (building_meta.get("variants") or [{}])[0]
+    nbt = parse_nbt(jar_zip.read(nbt_path))
+    size = nbt["size"]
+    width, height, depth = int(size[0]), int(size[1]), int(size[2])
+
+    palette_raw = nbt.get("palette", [])
+    block_data_palette: list[str] = []
+    block_data_to_idx: dict[str, int] = {}
+
+    def intern_block_data(name: str, props: dict[str, str]) -> int:
+        assert name.startswith("minecraft:"), f"Non-minecraft block in Pantheon: {name}"
+        short = name.split(":", 1)[1]
+        assert short in mc_blocks, f"Block {name} missing from 1.21.11 blocks.json"
+        valid_props = mc_blocks[short]
+        for pk in props:
+            assert pk in valid_props, f"Property {pk} invalid for {name}"
+        key = _format_block_data_string(name, props)
+        idx = block_data_to_idx.get(key)
+        if idx is None:
+            idx = len(block_data_palette)
+            block_data_to_idx[key] = idx
+            block_data_palette.append(key)
+        return idx
+
+    solid_blocks: list[list[int]] = []
+    attached_blocks: list[list[int]] = []
+    raw_signs: list[dict[str, Any]] = []
+    chest_pos: dict[str, Any] | None = None
+    custom_note_count = 0
+
+    for blk in nbt.get("blocks", []):
+        entry = palette_raw[blk["state"]]
+        raw_name = entry["Name"]
+        raw_props = entry.get("Properties") or {}
+        x, y, z = (int(c) for c in blk["pos"])
+        if raw_name == "minecraft:air":
+            continue
+        if raw_name == "millenaire:mock_facing_marker" and raw_props.get("type") == "sign_pos":
+            facing = str(raw_props.get("facing", "north")).lower()
+            if facing not in ("north", "south", "east", "west"):
+                facing = "north"
+            raw_signs.append({"x": x, "y": y, "z": z, "facing": facing})
+            continue
+
+        mapped = map_block_entry(raw_name, raw_props, mc_blocks, mill_registry)
+        if mapped is None:
+            continue
+        name, props, mill_id = mapped
+        if mill_id is not None:
+            custom_note_count += 1
+        if raw_name == "millenaire:mock_chest" and chest_pos is None:
+            chest_pos = {"x": x, "y": y, "z": z, "facing": props.get("facing", "north")}
+        p_idx = intern_block_data(name, props)
+        if _is_attached_pantheon_block(name):
+            attached_blocks.append([x, y, z, p_idx])
+        else:
+            solid_blocks.append([x, y, z, p_idx])
+
+    solid_blocks.sort(key=lambda b: (b[1], b[2], b[0]))
+    attached_blocks.sort(key=lambda b: (b[1], b[2], b[0]))
+
+    # Exact Millénaire PanelPlacer.fillHoFSigns sort order: z DESC, x ASC, y DESC
+    raw_signs.sort(key=lambda s: (-s["z"], s["x"], -s["y"]))
+    hof_entries = _load_hof_lines(jar_zip)
+    signs_out: list[dict[str, Any]] = []
+    for idx, sp in enumerate(raw_signs):
+        lines = hof_entries[idx] if idx < len(hof_entries) else ["", "Millénaire", "先贤祠·万神殿", ""]
+        signs_out.append(
+            {
+                "x": sp["x"],
+                "y": sp["y"],
+                "z": sp["z"],
+                "facing": sp["facing"],
+                "lines": lines,
+            }
+        )
+
+    return {
+        "id": "norman_pantheon",
+        "name": "万神殿",
+        "nativeName": building_meta.get("native_name", "Panthéon"),
+        "culture": "norman",
+        "loneBuilding": True,
+        "protected": False,
+        "width": width,
+        "height": height,
+        "depth": depth,
+        "groundLevel": int(variant.get("ground_level", -1)),
+        "areaToClear": int(building_meta.get("area_to_clear", 6)),
+        "buildingOrientation": int(variant.get("building_orientation", 2)),
+        "radius": int(village_meta.get("radius", 120)),
+        "max": int(village_meta.get("max", 1)),
+        "minDistanceFromSpawn": int(village_meta.get("min_distance_from_spawn", 2000)),
+        "minimumBiomeValidity": float(village_meta.get("minimum_biome_validity", 0.6)),
+        "biomes": [
+            "plains",
+            "sunflower_plains",
+            "savanna",
+            "savanna_plateau",
+            "snowy_plains",
+            "ice_spikes",
+            "desert",
+        ],
+        "stats": {
+            "solidBlocks": len(solid_blocks),
+            "attachedBlocks": len(attached_blocks),
+            "totalBlocks": len(solid_blocks) + len(attached_blocks),
+            "customNoteBlocks": custom_note_count,
+            "signs": len(signs_out),
+            "paletteSize": len(block_data_palette),
+        },
+        "palette": block_data_palette,
+        "blocks": solid_blocks,
+        "attachedBlocks": attached_blocks,
+        "signs": signs_out,
+        "chest": chest_pos,
+    }
+
+
 def validate_blueprint_blocks(
     bp: dict[str, Any],
     mc_blocks: dict[str, set[str]],
@@ -1247,6 +1454,7 @@ def main() -> None:
             bp = extract_millenaire_building(jar_zip, spec, mc_blocks, mill_registry)
             catalog.append(bp)
         notre_dame_bp = extract_notre_dame_marvel(jar_zip, mc_blocks, mill_registry)
+        pantheon_bp = extract_pantheon_lone_building(jar_zip, mc_blocks, mill_registry)
 
     catalog.append(build_geminicat_warehouse(mc_blocks, mill_registry))
 
@@ -1263,7 +1471,14 @@ def main() -> None:
     catalog_text = json.dumps(catalog, ensure_ascii=False, indent=2)
     if not OUTPUT_CATALOG_PATH.exists() or OUTPUT_CATALOG_PATH.read_text(encoding="utf-8") != catalog_text:
         OUTPUT_CATALOG_PATH.write_text(catalog_text, encoding="utf-8")
-    OUTPUT_NOTRE_DAME_PATH.write_text(json.dumps(notre_dame_bp, ensure_ascii=False, indent=2), encoding="utf-8")
+    notre_dame_text = json.dumps(notre_dame_bp, ensure_ascii=False, indent=2)
+    if not OUTPUT_NOTRE_DAME_PATH.exists() or OUTPUT_NOTRE_DAME_PATH.read_text(encoding="utf-8") != notre_dame_text:
+        OUTPUT_NOTRE_DAME_PATH.write_text(notre_dame_text, encoding="utf-8")
+    OUTPUT_PANTHEON_GZ_PATH.parent.mkdir(parents=True, exist_ok=True)
+    pantheon_json_bytes = json.dumps(pantheon_bp, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+    with open(OUTPUT_PANTHEON_GZ_PATH, "wb") as raw_out:
+        with gzip.GzipFile(filename="norman_pantheon.json", mode="wb", fileobj=raw_out, mtime=0) as gz_out:
+            gz_out.write(pantheon_json_bytes)
     print(
         f"EXTRACTED_BLUEPRINTS={len(catalog)} TOTAL_BLOCKS={total_blocks} "
         f"CUSTOM_NOTE_BLOCKS={custom_blocks} -> {OUTPUT_CATALOG_PATH}"
@@ -1271,6 +1486,13 @@ def main() -> None:
     print(
         f"EXTRACTED_MARVEL={notre_dame_bp['id']} ({notre_dame_bp['width']}x{notre_dame_bp['height']}x{notre_dame_bp['depth']}) "
         f"BLOCKS={nd_total} CUSTOM_NOTE_BLOCKS={nd_custom} -> {OUTPUT_NOTRE_DAME_PATH}"
+    )
+    p_stats = pantheon_bp["stats"]
+    print(
+        f"EXTRACTED_PANTHEON={pantheon_bp['id']} ({pantheon_bp['width']}x{pantheon_bp['height']}x{pantheon_bp['depth']}) "
+        f"BLOCKS={p_stats['totalBlocks']} (SOLID={p_stats['solidBlocks']}, ATTACHED={p_stats['attachedBlocks']}) "
+        f"CUSTOM_NOTE_BLOCKS={p_stats['customNoteBlocks']} SIGNS={p_stats['signs']} "
+        f"GZ_BYTES={OUTPUT_PANTHEON_GZ_PATH.stat().st_size} -> {OUTPUT_PANTHEON_GZ_PATH}"
     )
 
 

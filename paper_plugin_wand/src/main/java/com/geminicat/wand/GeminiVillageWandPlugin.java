@@ -265,6 +265,7 @@ public final class GeminiVillageWandPlugin extends JavaPlugin implements Listene
     private volatile boolean notreDameConfirmPending = false;
     private BukkitTask creeperRepelTask;
     private BukkitTask shopRestockTask;
+    private PantheonManager pantheonManager;
     private final Object fileIoLock = new Object();
     private int sleepSyncTickCounter = 0;
     private int armorHideTickCounter = 0;
@@ -310,6 +311,8 @@ public final class GeminiVillageWandPlugin extends JavaPlugin implements Listene
         loadProtectedRegions();
         loadShopBuildings();
         loadMilestones();
+        this.pantheonManager = new PantheonManager(this, gson);
+        this.pantheonManager.enable();
         Bukkit.getPluginManager().registerEvents(this, this);
         this.creeperRepelTask = Bukkit.getScheduler().runTaskTimer(this, this::tickCreeperRepel, 4L, 4L);
         this.shopRestockTask = Bukkit.getScheduler().runTaskTimer(this, this::tickShopRestocks, 200L, 1200L);
@@ -350,6 +353,10 @@ public final class GeminiVillageWandPlugin extends JavaPlugin implements Listene
         if (shopRestockTask != null) {
             shopRestockTask.cancel();
             shopRestockTask = null;
+        }
+        if (pantheonManager != null) {
+            pantheonManager.disable();
+            pantheonManager = null;
         }
         for (PreviewState state : new ArrayList<>(activePreviews.values())) {
             clearPreviewState(state);
@@ -403,6 +410,9 @@ public final class GeminiVillageWandPlugin extends JavaPlugin implements Listene
         }
         if ("millmarvel".equals(cmdName)) {
             return handleMillMarvelCommand(sender, args);
+        }
+        if ("millpantheon".equals(cmdName)) {
+            return pantheonManager != null && pantheonManager.handleCommand(sender, args);
         }
         if ("geminicat_player_state".equals(cmdName)) {
             if (args.length != 1) return false;
@@ -3300,6 +3310,10 @@ public final class GeminiVillageWandPlugin extends JavaPlugin implements Listene
         }
     }
 
+    boolean isGeminiCatBotEntity(Entity entity) {
+        return isGeminiCatBot(entity);
+    }
+
     private boolean isGeminiCatBot(Entity entity) {
         if (!(entity instanceof Player player)) {
             return false;
@@ -3469,7 +3483,33 @@ public final class GeminiVillageWandPlugin extends JavaPlugin implements Listene
         return obj != null && obj.has(key) && !obj.get(key).isJsonNull();
     }
 
-    private void writeJsonFileAtomically(File targetFile, String jsonContent, String label, boolean forceSync) {
+    boolean intersectsAnyProtectedRegion(
+            String worldName,
+            int minX,
+            int minY,
+            int minZ,
+            int maxX,
+            int maxY,
+            int maxZ
+    ) {
+        if (worldName == null || worldName.isBlank()) {
+            return false;
+        }
+        for (ProtectedRegion region : protectedRegions.values()) {
+            if (!worldName.equalsIgnoreCase(region.world())) {
+                continue;
+            }
+            int buf = Math.max(0, region.buffer());
+            if (maxX >= region.minX() - buf && minX <= region.maxX() + buf
+                    && maxY >= region.minY() - buf && minY <= region.maxY() + buf
+                    && maxZ >= region.minZ() - buf && minZ <= region.maxZ() + buf) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    void writeJsonFileAtomically(File targetFile, String jsonContent, String label, boolean forceSync) {
         if (targetFile == null || jsonContent == null) {
             return;
         }
