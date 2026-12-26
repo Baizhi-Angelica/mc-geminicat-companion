@@ -13,7 +13,7 @@ import { loader as autoEat } from 'mineflayer-auto-eat';
 import { buildWorldSnapshot } from './snapshot.js';
 import { resolvePlayerTarget, groundPlayerReply } from './playerTarget.js';
 import { SandwichContextManager } from './contextManager.js';
-import { BaseStateManager, CHEST_CATEGORIES, normalizeChestCategory } from './baseState.js';
+import { BaseStateManager, CHEST_CATEGORIES, normalizeChestCategory, extractChestBlockOpts } from './baseState.js';
 import { selectRelevant121Suggestions } from './guide121.js';
 import { runFishingChore, runFarmingChore, runFlattenChore, breedAnimalsMacro, extractItemEnchants } from './chores.js';
 import { attachBodyLanguage } from './bodyLanguage.js';
@@ -1370,7 +1370,9 @@ function startBotSession() {
           sample();
           if (modeInfo.currentCount >= CONTINUOUS_STACK_TARGET) continue;
           const missing = { no_fishing_rod: '背包里没有钓竿', no_water: '附近没看到露天水域' }[result?.reason];
-          const productive = mode === 'fish' ? result?.ok : result?.mined > 0;
+          const productive = mode === 'fish'
+            ? result?.ok
+            : (result?.mined > 0 || (mode === 'tree' && (result?.deposited ?? 0) > 0));
           emptyBatches = productive ? 0 : emptyBatches + 1;
           if (missing || emptyBatches >= (mode === 'mine' ? 1 : 2)) {
             const reason = missing || (mode === 'fish' ? '暂时钓不到鱼' : `附近 ${radius} 格暂时没找到更多资源`);
@@ -2992,7 +2994,7 @@ function startBotSession() {
       const needAutoSethome = Boolean(featureFlags.autoSethome && !baseState.getHome());
       const sharedChestsActive = isSharedChestsEnabled();
       const chestIds = (sharedChestsActive || needAutoSethome)
-        ? ['chest', 'barrel'].map((n) => reg[n]?.id).filter((id) => id !== undefined)
+        ? ['chest', 'trapped_chest', 'barrel'].map((n) => reg[n]?.id).filter((id) => id !== undefined)
         : [];
       const chests = chestIds.length
         ? bot.findBlocks({ matching: chestIds, maxDistance: 18, count: 6 })
@@ -3002,10 +3004,11 @@ function startBotSession() {
         let foundBrandNewChest = false;
         for (const cp of chests) {
           if (millenaireBuilder?.isTempChestPos?.(cp)) continue;
+          const chestOpts = extractChestBlockOpts(bot.blockAt?.(cp));
           const isNew =
             typeof baseState.touchSharedChestDiscovery === 'function'
-              ? baseState.touchSharedChestDiscovery(cp)
-              : baseState.upsertSharedChest(cp, null, { preserveSyncAt: true });
+              ? baseState.touchSharedChestDiscovery(cp, chestOpts)
+              : baseState.upsertSharedChest(cp, null, { ...chestOpts, preserveSyncAt: true });
           if (isNew) {
             foundBrandNewChest = true;
           }

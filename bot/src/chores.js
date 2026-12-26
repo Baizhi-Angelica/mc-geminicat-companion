@@ -4,7 +4,7 @@
 import pathfinderPkg from 'mineflayer-pathfinder';
 import { Vec3 } from 'vec3';
 import { gotoWithAbort, collectNearbyDrops, equipBestToolForBlock, normalizeItemEnchants,
-  choreStorage, guardChore, choreThreat, sleepWithAbort } from './macros.js';
+  choreStorage, guardChore, choreThreat, sleepWithAbort, canDirectlySeeBlock } from './macros.js';
 
 const { goals } = pathfinderPkg;
 const { GoalNear, GoalBlock } = goals;
@@ -314,9 +314,16 @@ function clearCast(bot, feet, target) {
 const isBobber = e => e?.position && e.isValid !== false &&
   (e.name === 'fishing_bobber' || e.name === 'fishing_hook' || e.displayName === 'Fishing Bobber');
 
-async function fishOnce(bot, signal) {
+async function fishOnce(bot, signal, { castTimeoutMs = 45000 } = {}) {
   const existing = new Set(Object.values(bot.entities ?? {}).filter(isBobber));
-  let hook, timer, abort;
+  let hook, timer, abort, myBobberId = null;
+  const onSpawnEntity = (packet) => {
+    if (!packet || myBobberId != null) return;
+    if (Number(packet.objectData) > 0 && Number(packet.objectData) === bot.entity?.id && packet.entityId != null) {
+      myBobberId = packet.entityId;
+    }
+  };
+  bot._client?.on?.('spawn_entity', onSpawnEntity);
   const started = Date.now();
   const watch = new Promise((_, reject) => {
     abort = () => reject(Object.assign(new Error('Chore aborted'), { name: 'AbortError' }));
@@ -325,6 +332,10 @@ async function fishOnce(bot, signal) {
       try {
         const elapsed = Date.now() - started;
         const hooks = Object.values(bot.entities ?? {}).filter(isBobber);
+        if (!hook && myBobberId != null) {
+          const owned = bot.entities?.[myBobberId];
+          if (isBobber(owned)) hook = owned;
+        }
         hook ??= hooks.find(e => {
           const owner = e.ownerId ?? e.owner?.id ?? e.objectData?.intField ?? e.objectData;
           return !existing.has(e) && e.position.distanceTo(bot.entity.position) < 16 &&
@@ -332,7 +343,7 @@ async function fishOnce(bot, signal) {
         });
         if (bot._client?.ended || bot.health <= 0 || bot.heldItem?.name !== 'fishing_rod' ||
             isBotStandingInWater(bot) || choreThreat(bot)) throw new Error('cast_interrupted');
-        if (elapsed > 38000) throw new Error('cast_timeout');
+        if (elapsed > castTimeoutMs) throw new Error('cast_timeout');
         if (elapsed < 2800) return;
         if (!hook || !hooks.includes(hook)) throw new Error('missing_bobber');
         const p = hook.position.floored();
@@ -352,8 +363,12 @@ async function fishOnce(bot, signal) {
     // Right-clicking without a hook casts a second line. Switch away from
     // the rod to cancel an unacknowledged cast without using a combat item.
     if (!bot._client?.ended && bot.heldItem?.name === 'fishing_rod') {
-      if (hook && Object.values(bot.entities ?? {}).includes(hook)) bot.activateItem();
-      else if (bot.setQuickBarSlot && Number.isInteger(bot.quickBarSlot)) {
+      if (hook && Object.values(bot.entities ?? {}).includes(hook)) {
+        bot.activateItem();
+        for (let i = 0; i < 6 && Object.values(bot.entities ?? {}).includes(hook); i++) {
+          await sleep(100);
+        }
+      } else if (bot.setQuickBarSlot && Number.isInteger(bot.quickBarSlot)) {
         const slot = bot.quickBarSlot;
         const other = Array.from({ length: 9 }, (_, i) => i).find(i =>
           i !== slot && bot.inventory.slots?.[36 + i]?.name !== 'fishing_rod');
@@ -368,6 +383,7 @@ async function fishOnce(bot, signal) {
   } finally {
     clearInterval(timer);
     signal?.removeEventListener('abort', abort);
+    bot._client?.removeListener?.('spawn_entity', onSpawnEntity);
   }
 }
 
@@ -378,15 +394,27 @@ export async function runFishingChore(bot, { maxCasts = 5, onRareLoot, onProgres
   const rod = () => selectBestFishingRod(bot.inventory.items(), bot.registry);
   if (!rod()) return { ...result, reason: 'no_fishing_rod' };
   const waterId = bot.registry?.blocksByName?.water?.id;
-  const positions = bot.findBlocks({
+  let positions = bot.findBlocks({
     matching: typeof waterId === 'number' ? waterId : b => b?.name === 'water',
-    maxDistance: 28, count: 192,
+    maxDistance: 28, count: 512,
   }) ?? [];
   const scores = new Map();
   const origin = bot.entity.position.clone();
   for (const p of positions) {
     const score = scoreOpenWaterSpot(bot, p);
     if (score) scores.set(p, score);
+  }
+  if (scores.size === 0 && positions.length >= 512) {
+    const surface = bot.findBlocks({
+      matching: b => b?.name === 'water' && ['air', 'cave_air'].includes(bot.blockAt(b.position.offset(0, 1, 0))?.name),
+      useExtraInfo: true,
+      maxDistance: 28,
+      count: 192,
+    }) ?? [];
+    for (const p of surface) {
+      const score = scoreOpenWaterSpot(bot, p);
+      if (score) scores.set(p, score);
+    }
   }
   const rank = p => scores.get(p) - p.distanceTo(origin) * 1.8;
   const candidates = [...scores.keys()].sort((a, b) => rank(b) - rank(a));
@@ -416,7 +444,12 @@ export async function runFishingChore(bot, { maxCasts = 5, onRareLoot, onProgres
       checkAborted(signal, bot);
       if (bot.heldItem?.name !== 'fishing_rod' || choreThreat(bot)) throw new Error('cast_interrupted');
       const before = snapshotItemCounts(bot);
-      await fishOnce(bot, signal);
+      let skyOpen = true;
+      for (let dy = 1; dy <= 16; dy++) {
+        const up = bot.blockAt(waterPos.offset(0, dy, 0));
+        if (up && up.boundingBox === 'block') { skyOpen = false; break; }
+      }
+      await fishOnce(bot, signal, { castTimeoutMs: skyOpen ? 45000 : 72000 });
       result.casts++;
       onProgress?.(result.casts, limit);
       failures = 0;
@@ -508,6 +541,8 @@ export async function runFarmingChore(bot, { radius = 24, maxCrops = 16, onProgr
       if (!mature(crop)) continue;
       const name = crop.name;
       if (bot.blockAt(pos.offset(0, -1, 0))?.name !== (CROP_CONFIG[name].soil ?? 'farmland')) continue;
+      if (typeof bot.canDigBlock === 'function' && !bot.canDigBlock(crop)) continue;
+      if (bot.world?.raycast && !canDirectlySeeBlock(bot, crop)) continue;
       checkAborted(signal, bot);
       await bot.dig(crop);
       harvested++;

@@ -4,6 +4,7 @@
  * deposit（自动存箱子留工具食物）、placeTorch（自动插火把）、sleep（找床睡觉）、
  * give（定向或批量递交资源）、goto、follow、flee、equipBestArmor、defendNearbyHostiles
  */
+import { isDeepStrictEqual } from 'node:util';
 import { isSpawner, protectSpawners } from './companionSafety.js';
 import { combatDigLocked, combatLanding, combatRange, inTacticalCombat, pursuitRange, rankThreats, runTacticalCombat } from './tacticalCombat.js';
 import { extractMillItemTag } from './millenaireItemTag.js';
@@ -514,7 +515,12 @@ const SMELTABLE_PRIORITY = [
   'cobblestone',
 ];
 
-const FUEL_PRIORITY = ['coal', 'charcoal', 'oak_planks', 'birch_planks', 'spruce_planks', 'stick'];
+const FUEL_PRIORITY = [
+  'coal', 'charcoal', 'coal_block', 'blaze_rod',
+  'oak_planks', 'spruce_planks', 'birch_planks', 'jungle_planks',
+  'acacia_planks', 'dark_oak_planks', 'mangrove_planks', 'cherry_planks',
+  'pale_oak_planks', 'bamboo_planks', 'stick',
+];
 
 const FOOD_ITEMS = new Set([
   'bread', 'cooked_beef', 'cooked_porkchop', 'cooked_chicken', 'cooked_mutton',
@@ -838,8 +844,14 @@ export async function gotoWithAbort(
     movements.getNeighbors = node => neighbors(node).filter(next => {
       const floor = bot.blockAt(next.offset(0, -1, 0));
       if (!isSafeInteractFloor(floor) || floor.getProperties?.()?.waterlogged === true) return false;
-      if (next.y !== node.y && (Math.abs(next.y - node.y) > 1 ||
-          floor.name === 'farmland' || bot.blockAt(node.offset(0, -1, 0))?.name === 'farmland')) return false;
+      if (next.y !== node.y) {
+        if (Math.abs(next.y - node.y) > 1) return false;
+        if (next.y < node.y && floor.name === 'farmland') return false;
+        if (next.y > node.y && bot.blockAt(node.offset(0, -1, 0))?.name === 'farmland') {
+          const headAbove = bot.blockAt(node.offset(0, 2, 0));
+          if (headAbove && headAbove.boundingBox === 'block') return false;
+        }
+      }
       return !/water|lava|fire|powder_snow/.test(bot.blockAt(next)?.name);
     });
   }
@@ -1692,9 +1704,14 @@ export function choreStorage(bot, chore, signal, baseState, sampled = false) {
     checkAborted(signal);
     if (bot.entity.position.distanceTo(back) > 2) {
       const distance = bot.entity.position.distanceTo(back);
-      await gotoWithAbort(bot, new GoalNear(back.x, back.y, back.z, 1), {
-        careful: true, signal, searchRadius: Math.ceil(distance) + 24, timeoutMs: Math.max(9000, distance * 600),
-      });
+      try {
+        await gotoWithAbort(bot, new GoalNear(back.x, back.y, back.z, 1), {
+          careful: true, signal, searchRadius: Math.ceil(distance) + 24, timeoutMs: Math.max(9000, distance * 600),
+        });
+      } catch (err) {
+        if (err?.name === 'AbortError' || signal?.aborted) throw err;
+        console.log('[Chore:storage] 存箱后返回原位失败，就地继续:', err?.message || err);
+      }
     }
     await stowShield(bot);
     const after = bot.inventory.emptySlotCount();
@@ -1750,7 +1767,7 @@ function treeColumns(bot, pos, name) {
   const columns = [];
   for (const base of candidates) {
     const soil = bot.blockAt(base.offset(0, -1, 0));
-    if (!SAPLING_SOIL_BLOCKS.has(soil?.name) && !['mud', 'mangrove_roots', 'mycelium', 'snow_block'].includes(soil?.name)) return [];
+    if (!SAPLING_SOIL_BLOCKS.has(soil?.name) && !['mud', 'muddy_mangrove_roots', 'mangrove_roots', 'mycelium', 'snow_block'].includes(soil?.name)) return [];
     const logs = [];
     for (let y = 0; y <= 32; y++) {
       const p = base.offset(0, y, 0);
@@ -1764,7 +1781,7 @@ function treeColumns(bot, pos, name) {
 }
 
 async function fellTree(bot, columns, name, signal, onLog) {
-  let leaves = 4;
+  let leaves = columns.length === 4 ? 16 : 8;
   const cut = async p => {
     await guardChore(bot, signal);
     const center = p.offset(0.5, 0.5, 0.5);
@@ -1838,7 +1855,9 @@ async function fellTree(bot, columns, name, signal, onLog) {
     const support = steps.pop();
     const lower = steps.at(-1)?.offset(0, 1, 0);
     const goal = lower ? new GoalBlock(lower.x, lower.y, lower.z) : new GoalCompositeAny(
-      [[1, 0], [-1, 0], [0, 1], [0, -1]].map(([x, z]) => new GoalBlock(support.x + x, support.y, support.z + z)));
+      [0, -1, 1].flatMap((dy) =>
+        [[1, 0], [-1, 0], [0, 1], [0, -1]].map(([x, z]) => new GoalBlock(support.x + x, support.y + dy, support.z + z))
+      ));
     try {
       await gotoWithAbort(bot, goal, { signal, allowParkour: false, timeoutMs: 2500 });
     } catch { checkAborted(signal); break; }
@@ -1973,10 +1992,14 @@ export async function mineMacro(bot, { target = 'log', count = 4, maxDistance, o
     return [];
   };
 
+  let insufficientToolHits = 0;
+
   for (let attempt = 0; attempt < desired * 3 && mined < desired; attempt++) {
     checkAborted(signal);
+    await guardChore(bot, signal);
     if (isTreeTarget) {
-      await guardChore(bot, signal);
+      if (!await storage.ready(mined)) break;
+    } else if ((bot.inventory.emptySlotCount?.() ?? 36) === 0) {
       if (!await storage.ready(mined)) break;
     }
     const botPos = bot.entity.position;
@@ -2090,16 +2113,26 @@ export async function mineMacro(bot, { target = 'log', count = 4, maxDistance, o
         if (columns.length) await fellTree(bot, columns, fresh.name, signal, () => { mined++; onProgress?.(mined, desired); });
         continue;
       }
-      if (bot.entity.position.distanceTo(pos) > 4.6 || !bot.canDigBlock(fresh)) {
+      if (
+        bot.entity.position.distanceTo(pos) > 4.6 ||
+        !bot.canDigBlock(fresh) ||
+        (bot.world?.raycast && !canDirectlySeeBlock(bot, fresh))
+      ) {
         failedKeys.add(key);
-        if (isTreeTarget) failedColumns.add(colKey);
-        else failedOreClusters.push(pos);
+        failedOreClusters.push(pos);
         continue;
       }
 
       inDigPhase = true;
       await equipBestToolForBlock(bot, fresh);
       checkAborted(signal);
+      if (fresh.harvestTools && typeof fresh.canHarvest === 'function' && !fresh.canHarvest(bot.heldItem?.type ?? null)) {
+        insufficientToolHits += 1;
+        failedKeys.add(key);
+        failedOreClusters.push(pos);
+        console.log(`[Macro:mine] 跳过 ${fresh.name}：当前工具 (${bot.heldItem?.name || '空手'}) 等级不足，避免白挖销毁矿石`);
+        continue;
+      }
       await bot.lookAt(pos.offset(0.5, 0.5, 0.5), true);
       checkAborted(signal);
       await sleepWithAbort(80, signal);
@@ -2119,6 +2152,8 @@ export async function mineMacro(bot, { target = 'log', count = 4, maxDistance, o
         const veinQueue = [pos];
         while (veinQueue.length > 0 && mined < desired) {
           checkAborted(signal);
+          await guardChore(bot, signal);
+          if ((bot.inventory.emptySlotCount?.() ?? 36) === 0) break;
           const curNode = veinQueue.shift();
           for (let ox = -1; ox <= 1 && mined < desired; ox++) {
             for (let oy = -1; oy <= 1 && mined < desired; oy++) {
@@ -2138,13 +2173,19 @@ export async function mineMacro(bot, { target = 'log', count = 4, maxDistance, o
                 if (!nb || !targetNames.has(nb.name)) continue;
                 if (
                   bot.entity.position.offset(0, 1.6, 0).distanceTo(np.offset(0.5, 0.5, 0.5)) > 4.5 ||
-                  !bot.canDigBlock(nb)
+                  !bot.canDigBlock(nb) ||
+                  (bot.world?.raycast && !canDirectlySeeBlock(bot, nb))
                 ) {
                   continue;
                 }
 
                 await equipBestToolForBlock(bot, nb);
                 checkAborted(signal);
+                if (nb.harvestTools && typeof nb.canHarvest === 'function' && !nb.canHarvest(bot.heldItem?.type ?? null)) {
+                  insufficientToolHits += 1;
+                  failedKeys.add(nk);
+                  continue;
+                }
                 await bot.lookAt(np.offset(0.5, 0.5, 0.5), true);
                 checkAborted(signal);
                 await bot.dig(nb, true);
@@ -2193,7 +2234,13 @@ export async function mineMacro(bot, { target = 'log', count = 4, maxDistance, o
   }
 
   console.log(`[Macro:mine] 完成挖掘 ${target}: ${mined}/${desired}`);
-  return { ok: mined > 0, target, mined, deposited: storage.deposited, reason: mined > 0 ? 'ok' : 'none_reachable' };
+  return {
+    ok: mined > 0,
+    target,
+    mined,
+    deposited: storage.deposited,
+    reason: mined > 0 ? 'ok' : (insufficientToolHits > 0 ? 'insufficient_tool_tier' : 'none_reachable'),
+  };
 }
 
 /** 自动将背包里的任意种类原木手搓成木板 */
@@ -2254,8 +2301,21 @@ async function ensureSticks(bot, mcData, minCount) {
   return countInventoryItems(bot, (i) => i.name === 'stick') >= minCount;
 }
 
+const INTERACTABLE_PLACE_BASE_RE = /(?:^|_)(?:chest|barrel|furnace|smoker|crafting_table|bed|door|trapdoor|gate|anvil|hopper|shulker_box|button|lever|lectern|enchanting_table|grindstone|loom|smithing_table|stonecutter|cartography_table|crafter|composter|cauldron|bell|dropper|dispenser|brewing_stand|jukebox|note_block|beacon)$/;
+
+function isValidUtilitySupportBlock(below, itemName) {
+  if (!below || below.boundingBox !== 'block') return false;
+  const name = String(below.name || '');
+  if (INTERACTABLE_PLACE_BASE_RE.test(name)) return false;
+  if (itemName === 'torch' || itemName === 'soul_torch') {
+    if (/(?:_leaves|_fence|_wall|_stairs)$/.test(name) || name === 'farmland' || name === 'dirt_path') return false;
+    if (name.endsWith('_slab') && below.getProperties?.()?.type === 'bottom') return false;
+  }
+  return true;
+}
+
 /** 安全放置一个方块（工作台/熔炉/火把等）在 Bot 脚边 1~2 格的平坦地面上 */
-async function placeUtilityBlockNearBot(bot, itemName, signal) {
+export async function placeUtilityBlockNearBot(bot, itemName, signal) {
   const item = bot.inventory.items().find((i) => i.name === itemName);
   if (!item) return null;
 
@@ -2265,6 +2325,7 @@ async function placeUtilityBlockNearBot(bot, itemName, signal) {
     [1, 0, 1], [1, 0, -1], [-1, 0, 1], [-1, 0, -1],
     [2, 0, 0], [-2, 0, 0], [0, 0, 2], [0, 0, -2],
     [1, 1, 0], [-1, 1, 0], [0, 1, 1], [0, 1, -1],
+    ...(itemName === 'torch' || itemName === 'soul_torch' ? [[0, 0, 0]] : []),
   ];
 
   for (const [dx, dy, dz] of offsets) {
@@ -2273,7 +2334,7 @@ async function placeUtilityBlockNearBot(bot, itemName, signal) {
     const space = bot.blockAt(placePos);
     const below = bot.blockAt(placePos.offset(0, -1, 0));
     if (!space || (space.name !== 'air' && space.name !== 'cave_air' && space.name !== 'short_grass')) continue;
-    if (!below || below.boundingBox !== 'block') continue;
+    if (!isValidUtilitySupportBlock(below, itemName)) continue;
 
     try {
       await bot.equip(item, 'hand');
@@ -2286,7 +2347,9 @@ async function placeUtilityBlockNearBot(bot, itemName, signal) {
         return placed;
       }
     } catch {
-      // try next offset
+      if (bot.currentWindow && typeof bot.currentWindow.close === 'function') {
+        try { bot.currentWindow.close(); } catch { /* ignore */ }
+      }
     }
   }
   return null;
@@ -2312,7 +2375,7 @@ function isSafeInteractFloor(block) {
   );
 }
 
-function canDirectlySeeBlock(bot, targetBlock) {
+export function canDirectlySeeBlock(bot, targetBlock) {
   if (!bot || !targetBlock?.position) return false;
   if (typeof bot.canSeeBlock === 'function') {
     try {
@@ -2700,8 +2763,57 @@ async function approachSharedChest(bot, chest, signal, baseState, careful = fals
     ? { ok: true, block } : { ok: false, reason: 'missing_chest' };
 }
 
+const openContainerSeq = new WeakMap();
+
+const NON_BLOCKING_LID_RE = /(?:chest|glass|slab|stairs|fence|wall|pane|bars|leaves|bed|carpet|banner|sign|lantern|hopper|anvil|cauldron|enchanting_table|lectern|bell|piston|shulker_box|ice|glowstone|sea_lantern|beacon|composter|grindstone|stonecutter|daylight_detector|trapdoor|door|gate)/;
+
+function isSingleChestLidBlocked(bot, pos) {
+  if (!pos || typeof bot?.blockAt !== 'function') return false;
+  const above = bot.blockAt(pos.offset(0, 1, 0));
+  if (!above || above.boundingBox !== 'block' || above.transparent === true) return false;
+  return !NON_BLOCKING_LID_RE.test(String(above.name || ''));
+}
+
+function isChestLidBlocked(bot, block) {
+  if (!block?.position) return false;
+  if (block.name !== 'chest' && block.name !== 'trapped_chest') return false;
+  const pair = normalizeChestPair(block.position, extractChestBlockOpts(block));
+  return [pair?.primary, pair?.secondary].some(p => p && isSingleChestLidBlocked(bot, new Vec3(p.x, p.y, p.z)));
+}
+
+function slotCapacity(slot, item) {
+  if (!slot) return item.stackSize || 64;
+  if (slot.type !== item.type || slot.metadata !== item.metadata ||
+      !isDeepStrictEqual(slot.nbt, item.nbt) || !isDeepStrictEqual(slot.components, item.components)) return 0;
+  return Math.max(0, (slot.stackSize || 64) - slot.count);
+}
+
+function rangeCapacity(container, item, start, end) {
+  let room = 0;
+  for (let i = start; i < end && room < item.count; i++) {
+    room += slotCapacity(container.slots[i], item);
+  }
+  return room;
+}
+
+async function cleanupContainerCursor(bot, container) {
+  if (!container?.selectedItem) return;
+  try {
+    // putSelectedItemRange 在空间不足时会把余量丢到 -999。只点可接收的槽，熔炉不作通用储物箱。
+    const ranges = [[container.inventoryStart, container.inventoryEnd]];
+    if (!container.outputItem) ranges.push([0, container.inventoryStart]);
+    for (const [start, end] of ranges) {
+      for (let i = start; i < end && container.selectedItem; i++) {
+        if (slotCapacity(container.slots[i], container.selectedItem) > 0) await bot.clickWindow(i, 0, 0);
+      }
+    }
+  } catch {
+    // best-effort cursor return
+  }
+}
+
 /** 带超时保护的容器打开封装，防止 mineflayer 默认 20s windowOpen 卡死并抛出未捕获异常 */
-async function openContainerWithTimeout(
+export async function openContainerWithTimeout(
   bot,
   block,
   { timeoutMs = 7000, opener = 'openContainer', signal } = {}
@@ -2719,10 +2831,26 @@ async function openContainerWithTimeout(
     return { container: null, timedOut: false, error: new Error(`Missing bot.${opener}`) };
   }
 
+  const mySeq = (openContainerSeq.get(bot) || 0) + 1;
+  openContainerSeq.set(bot, mySeq);
+  if (bot.currentWindow && typeof bot.currentWindow.close === 'function') {
+    try {
+      bot.currentWindow.close();
+    } catch {
+      // ignore stale window close error
+    }
+  }
+
   const rawPromise = Promise.resolve().then(() => openFn(block));
   rawPromise.then(
     (win) => {
-      if (settled && win && typeof win.close === 'function') {
+      if (
+        settled &&
+        win &&
+        typeof win.close === 'function' &&
+        openContainerSeq.get(bot) === mySeq &&
+        (!bot.currentWindow || bot.currentWindow === win)
+      ) {
         try {
           win.close();
         } catch {
@@ -2812,6 +2940,10 @@ export async function withdrawMacro(bot, { item, count = 1, maxCap = 512, radius
   for (const chestBlock of chests) {
     checkAborted(signal);
     if (withdrawn >= desired) break;
+    if (isChestLidBlocked(bot, chestBlock)) {
+      console.log('[Macro:withdraw] 箱子上方被实心方块压住无法打开，跳过该箱子');
+      continue;
+    }
 
     const nav = await approachSharedChest(bot, chestBlock, signal, baseState);
     if (!nav.ok) {
@@ -2819,8 +2951,8 @@ export async function withdrawMacro(bot, { item, count = 1, maxCap = 512, radius
       continue;
     }
     const targetChest = nav.block || chestBlock;
-    if (!canDirectlySeeBlock(bot, targetChest)) {
-      console.log('[Macro:withdraw] 箱子被墙体阻挡不可见，跳过该箱子');
+    if (isChestLidBlocked(bot, targetChest) || !canDirectlySeeBlock(bot, targetChest)) {
+      console.log('[Macro:withdraw] 箱子不可见或顶部受阻，跳过该箱子');
       continue;
     }
 
@@ -2853,6 +2985,7 @@ export async function withdrawMacro(bot, { item, count = 1, maxCap = 512, radius
       console.log('[Macro:withdraw] 取物跳过:', err.message);
     } finally {
       try {
+        await cleanupContainerCursor(bot, container);
         await sleep(180);
         container.close();
         await sleep(180);
@@ -3040,15 +3173,78 @@ export async function craftMacro(bot, { item, count = 1, baseState, signal } = {
   }
 }
 
+const SMELT_OUTPUT_TO_INPUT = {
+  iron_ingot: 'raw_iron',
+  copper_ingot: 'raw_copper',
+  gold_ingot: 'raw_gold',
+  netherite_scrap: 'ancient_debris',
+  cooked_beef: 'beef',
+  cooked_porkchop: 'porkchop',
+  cooked_mutton: 'mutton',
+  cooked_chicken: 'chicken',
+  cooked_rabbit: 'rabbit',
+  cooked_cod: 'cod',
+  cooked_salmon: 'salmon',
+  baked_potato: 'potato',
+  dried_kelp: 'kelp',
+  glass: 'sand',
+  stone: 'cobblestone',
+  smooth_stone: 'stone',
+  brick: 'clay_ball',
+  terracotta: 'clay',
+  green_dye: 'cactus',
+};
+
+const SMELTABLE_INPUTS = new Set([
+  ...SMELTABLE_PRIORITY,
+  ...Object.values(SMELT_OUTPUT_TO_INPUT),
+  'rabbit',
+  'kelp',
+  'ancient_debris',
+  'clay_ball',
+  'clay',
+  'cactus',
+  'wet_sponge',
+  'netherrack',
+  'red_sand',
+  'cobbled_deepslate',
+  'stone',
+]);
+
+function isSmeltableName(name) {
+  if (!name) return false;
+  return SMELTABLE_INPUTS.has(name) || name.startsWith('raw_') || name.endsWith('_ore') || name.endsWith('_log');
+}
+
+export function getFuelItemsPerUnit(fuelName) {
+  if (!fuelName) return 1;
+  if (fuelName === 'coal_block') return 80;
+  if (fuelName === 'blaze_rod') return 12;
+  if (fuelName === 'coal' || fuelName === 'charcoal') return 8;
+  if (fuelName.endsWith('_planks') || fuelName.endsWith('_log')) return 1.5;
+  if (fuelName === 'stick') return 0.5;
+  return 1;
+}
+
 /** 熔炼/烤肉宏：自动寻找或合成并放置熔炉，放入燃料与矿石/生肉并取回成品 */
 export async function smeltMacro(bot, { item, count = 4, baseState, signal } = {}) {
   checkAborted(signal);
   let targetName = item ? resolveItemName(item) : null;
+  if (targetName && SMELT_OUTPUT_TO_INPUT[targetName]) {
+    const mapped = SMELT_OUTPUT_TO_INPUT[targetName];
+    if (!bot.inventory.items().some((i) => i.name === targetName) || !isSmeltableName(targetName)) {
+      targetName = mapped;
+    }
+  }
+  if (targetName && !isSmeltableName(targetName)) {
+    console.log(`[Macro:smelt] ${targetName} 不可熔炼`);
+    return { ok: false, reason: 'not_smeltable', item: targetName };
+  }
   let inputItem = targetName
     ? bot.inventory.items().find((i) => i.name === targetName)
     : null;
 
-  if (!inputItem) {
+  if (!inputItem && !targetName) {
     for (const candidate of SMELTABLE_PRIORITY) {
       const found = bot.inventory.items().find((i) => i.name === candidate);
       if (found) {
@@ -3066,10 +3262,6 @@ export async function smeltMacro(bot, { item, count = 4, baseState, signal } = {
   const fuelItem = FUEL_PRIORITY
     .map((name) => bot.inventory.items().find((i) => i.name === name))
     .find(Boolean);
-  if (!fuelItem) {
-    console.log('[Macro:smelt] 背包里缺少煤炭/木炭/木板等燃料');
-    return { ok: false, reason: 'no_fuel' };
-  }
 
   const SMOKER_FOODS = new Set([
     'beef',
@@ -3093,29 +3285,43 @@ export async function smeltMacro(bot, { item, count = 4, baseState, signal } = {
   const furnaceIds = [...furnaceNames]
     .map((n) => bot.registry?.blocksByName?.[n]?.id)
     .filter((id) => id !== undefined);
-  let furnaceBlock = furnaceIds.length
-    ? bot.findBlock({ matching: furnaceIds, maxDistance: 24 })
-    : null;
-
-  if (!furnaceBlock) {
-    if (!bot.inventory.items().some((i) => i.name === 'furnace')) {
-      const crafted = await craftMacro(bot, { item: 'furnace', count: 1, baseState, signal });
-      if (!crafted.ok) return { ok: false, reason: 'no_furnace' };
-    }
-    furnaceBlock = await placeUtilityBlockNearBot(bot, 'furnace', signal);
-    if (!furnaceBlock) return { ok: false, reason: 'cannot_place_furnace' };
-  } else {
-    const nav = await navigateToInteractableBlock(bot, furnaceBlock, { allowClearFoliage: true, signal });
-    if (!nav.ok) {
-      console.log(`[Macro:smelt] 无法到达熔炉可视开阔侧 (${nav.reason})`);
-      return { ok: false, reason: nav.reason || 'furnace_obstructed' };
-    }
-    furnaceBlock = nav.block || furnaceBlock;
-  }
+  const candidatePositions = furnaceIds.length
+    ? (bot.findBlocks?.({ matching: furnaceIds, maxDistance: 24, count: 8 }) ??
+        (bot.findBlock?.({ matching: furnaceIds, maxDistance: 24 }) ? [bot.findBlock({ matching: furnaceIds, maxDistance: 24 }).position] : []))
+    : [];
+  const origin = bot.entity?.position;
+  const furnaceCandidates = candidatePositions
+    .map((p) => bot.blockAt?.(p))
+    .filter(Boolean)
+    .sort((a, b) => {
+      const prefA = (isBlastable && a.name === 'blast_furnace') || (isSmokable && a.name === 'smoker') ? 0 : 1;
+      const prefB = (isBlastable && b.name === 'blast_furnace') || (isSmokable && b.name === 'smoker') ? 0 : 1;
+      if (prefA !== prefB) return prefA - prefB;
+      return origin ? a.position.distanceTo(origin) - b.position.distanceTo(origin) : 0;
+    });
 
   const qty = Math.min(inputItem.count, Math.max(1, Math.min(8, Number(count) || 4)));
-  const fuelNeeded = Math.min(fuelItem.count, Math.max(1, Math.ceil(qty / 4)));
+  let skipped = null;
+  for (const cand of furnaceCandidates) {
+    const nav = await navigateToInteractableBlock(bot, cand, { allowClearFoliage: true, signal });
+    if (!nav.ok) continue;
+    const result = await smeltAtFurnace(bot, nav.block || cand, inputItem, fuelItem, qty, signal);
+    if (!['furnace_busy', 'furnace_open_failed', 'chest_open_timeout', 'no_fuel'].includes(result.reason)) return result;
+    if (!skipped || skipped.reason === 'furnace_busy') skipped = result;
+  }
+  if (skipped) return skipped;
+  if (!fuelItem) return { ok: false, reason: 'no_fuel' };
 
+  if (!bot.inventory.items().some((i) => i.name === 'furnace')) {
+    const crafted = await craftMacro(bot, { item: 'furnace', count: 1, baseState, signal });
+    if (!crafted.ok) return { ok: false, reason: furnaceCandidates.length > 0 ? 'furnace_obstructed' : 'no_furnace' };
+  }
+  const furnaceBlock = await placeUtilityBlockNearBot(bot, 'furnace', signal);
+  if (!furnaceBlock) return { ok: false, reason: 'cannot_place_furnace' };
+  return smeltAtFurnace(bot, furnaceBlock, inputItem, fuelItem, qty, signal);
+}
+
+async function smeltAtFurnace(bot, furnaceBlock, inputItem, fuelItem, qty, signal) {
   const { container: furnace, timedOut: furnaceTimedOut, error: furnaceOpenErr } = await openContainerWithTimeout(
     bot,
     furnaceBlock,
@@ -3126,30 +3332,76 @@ export async function smeltMacro(bot, { item, count = 4, baseState, signal } = {
     return { ok: false, reason: furnaceTimedOut ? 'chest_open_timeout' : 'furnace_open_failed' };
   }
   try {
-    await furnace.putFuel(fuelItem.type, null, fuelNeeded);
-    await furnace.putInput(inputItem.type, null, qty);
-    console.log(`[Macro:smelt] 已放入熔炉: ${inputItem.name} x${qty}，燃料 ${fuelItem.name} x${fuelNeeded}`);
+    const isWindowOpen = () => bot.currentWindow === furnace || bot.currentWindow === undefined;
+    const existingInput = furnace.inputItem?.();
+    if (slotCapacity(existingInput, inputItem) < qty) {
+      return { ok: false, reason: 'furnace_busy', input: inputItem.name };
+    }
+    const canCollect = item => rangeCapacity(furnace, item, furnace.inventoryStart, furnace.inventoryEnd) >= item.count;
+    const preOut = furnace.outputItem?.();
+    if (preOut && !canCollect(preOut)) return { ok: false, reason: 'inventory_full', count: 0 };
 
-    const maxWaitMs = Math.min(45000, qty * 11000);
+    const fastFurnace = furnaceBlock.name === 'blast_furnace' || furnaceBlock.name === 'smoker';
+    const existingFuel = furnace.fuelItem?.();
+    const stored = existingFuel ? existingFuel.count * getFuelItemsPerUnit(existingFuel.name) : 0;
+    const burning = (furnace.fuelSeconds || 0) / (fastFurnace ? 5 : 10);
+    const deficit = qty - stored - burning;
+    if (!fuelItem && deficit > 0) return { ok: false, reason: 'no_fuel', count: 0 };
+    if (preOut) await furnace.takeOutput();
+
+    // 异种残余燃料先烧，最后一份点燃腾出槽位后再补足差额。
+    let pending = deficit > 0 ? Math.min(fuelItem.count, Math.ceil(deficit / getFuelItemsPerUnit(fuelItem.name))) : 0;
+    const refill = async () => {
+      if (!pending) return;
+      const fuel = furnace.fuelItem?.();
+      if (fuel && fuel.type !== fuelItem.type) return;
+      await furnace.putFuel(fuelItem.type, null, pending);
+      pending = 0;
+    };
+    await refill();
+    await furnace.putInput(inputItem.type, null, qty);
+
+    const maxWaitMs = Math.min(95000, qty * (fastFurnace ? 6000 : 11000) + 5000);
     const start = Date.now();
+    let lastOutCount = furnace.outputItem?.()?.count || 0;
+    let lastInCount = furnace.inputItem?.()?.count ?? qty;
+    let noFuelSince = null;
     while (Date.now() - start < maxWaitMs) {
       checkAborted(signal);
-      await sleep(1500);
-      const out = furnace.outputItem();
-      if (out && out.count >= qty) break;
-      if (!furnace.inputItem()) break;
+      if (!isWindowOpen()) break;
+      await sleepWithAbort(1000, signal);
+      if (!isWindowOpen()) break;
+      const out = furnace.outputItem?.();
+      const inNow = furnace.inputItem?.();
+      const outCount = out?.count || 0;
+      const inCount = inNow?.count || 0;
+      if (outCount >= qty) break;
+      if (!inNow) break;
+      await refill();
+      if (outCount > lastOutCount || inCount < lastInCount) {
+        lastOutCount = outCount;
+        lastInCount = inCount;
+        noFuelSince = null;
+      } else if (!furnace.fuelItem?.() && furnace.fuel === 0) {
+        if (noFuelSince == null) noFuelSince = Date.now();
+        else if (Date.now() - noFuelSince > 2500) break;
+      } else {
+        noFuelSince = null;
+      }
     }
 
-    const outItem = furnace.outputItem();
-    let taken = 0;
-    if (outItem) {
-      taken = outItem.count;
-      await furnace.takeOutput();
-      console.log(`[Macro:smelt] 取出成品: ${outItem.name} x${taken}`);
-    }
-    return { ok: true, input: inputItem.name, output: outItem?.name || 'smelting', count: taken || qty };
+    const outItem = furnace.outputItem?.();
+    if (!outItem || !isWindowOpen()) return { ok: false, reason: 'smelt_incomplete', count: 0 };
+    if (!canCollect(outItem)) return { ok: false, reason: 'inventory_full', count: 0 };
+    const taken = outItem.count;
+    await furnace.takeOutput();
+    return {
+      ok: taken >= qty, input: inputItem.name, output: outItem.name, count: taken,
+      ...(taken < qty ? { reason: 'smelt_incomplete' } : {}),
+    };
   } finally {
     try {
+      await cleanupContainerCursor(bot, furnace);
       await sleep(180);
       furnace.close();
       await sleep(180);
@@ -3212,17 +3464,21 @@ export async function depositMacro(bot, { radius = 24, baseState, say, signal, c
       }
       return true;
     });
-    if (!candidates.length) return { visited: false, chestFull: false };
+    if (!candidates.length) return {};
+    if (isChestLidBlocked(bot, chestBlock)) {
+      console.log('[Macro:store] 箱子上方被实心方块压住无法打开，跳过该箱子');
+      return { obstructed: true };
+    }
 
     const nav = await approachSharedChest(bot, chestBlock, signal, baseState, Boolean(chore));
     if (!nav.ok) {
       console.log(`[Macro:store] 无法到达箱子可视开阔侧 (${nav.reason})，跳过该箱子`);
-      return { visited: false, chestFull: true, obstructed: true };
+      return { obstructed: true };
     }
     const targetChest = nav.block || chestBlock;
-    if (!canDirectlySeeBlock(bot, targetChest)) {
-      console.log('[Macro:store] 箱子被墙体阻挡不可见，跳过该箱子');
-      return { visited: false, chestFull: true, obstructed: true };
+    if (isChestLidBlocked(bot, targetChest) || !canDirectlySeeBlock(bot, targetChest)) {
+      console.log('[Macro:store] 箱子不可见或顶部受阻，跳过该箱子');
+      return { obstructed: true };
     }
 
     const { container, timedOut, error: openErr } = await openContainerWithTimeout(bot, targetChest, {
@@ -3233,9 +3489,8 @@ export async function depositMacro(bot, { radius = 24, baseState, say, signal, c
     if (!container) {
       if (timedOut) openTimeouts += 1;
       console.log('[Macro:store] 打开箱子超时/失败，跳过该箱子:', openErr?.message || 'chest_open_timeout');
-      return { visited: false, chestFull: true, timedOut };
+      return { timedOut };
     }
-    let chestFull = false;
     try {
       const allInv = bot.inventory.items();
       for (const item of allInv) {
@@ -3244,6 +3499,8 @@ export async function depositMacro(bot, { radius = 24, baseState, say, signal, c
         if (!(qty > 0)) continue;
         const itemCat = classifyItemCategory(item.name, normalizeItemEnchants(item, bot.registry));
         if (filterCat && itemCat !== filterCat) continue;
+        const movable = Math.min(qty, rangeCapacity(container, item, 0, container.inventoryStart));
+        if (!movable) continue;
         const hasEarlierProtected = (bot.inventory?.items?.() ?? []).some(
           (other) =>
             other.type === item.type &&
@@ -3261,26 +3518,28 @@ export async function depositMacro(bot, { radius = 24, baseState, say, signal, c
               await bot.clickWindow(winSlot, 0, 1);
               const afterCount = container.slots?.[winSlot]?.count ?? 0;
               const moved = Math.max(0, beforeCount - afterCount);
-              if (moved <= 0) {
-                chestFull = true;
-                break;
-              }
+              if (moved <= 0) continue;
               record(item, itemCat, moved);
             }
             continue;
           }
-          await container.deposit(item.type, null, qty);
-          record(item, itemCat, qty);
+          await container.deposit(item.type, null, movable);
+          record(item, itemCat, movable);
         } catch {
-          chestFull = true;
-          break;
+          await cleanupContainerCursor(bot, container);
+          if (container.selectedItem) break;
         }
       }
       if (isSharedChestsEnabled(baseState)) {
         baseState?.upsertSharedChest?.(chestBlock.position, summarizeContainer(container), extractChestBlockOpts(targetChest));
       }
+      // 某类物品塞不下时，其他种类仍可能在第二轮合并到未满的堆叠。
+      const chestFull = container.slots.slice(0, container.inventoryStart)
+        .every(slot => slot && slot.count >= (slot.stackSize || 64));
+      return { chestFull };
     } finally {
       try {
+        await cleanupContainerCursor(bot, container);
         await sleep(180);
         container.close();
         await sleep(180);
@@ -3288,7 +3547,6 @@ export async function depositMacro(bot, { radius = 24, baseState, say, signal, c
         // ignore
       }
     }
-    return { visited: true, chestFull };
   };
 
   // 大仓库内先分类、再溢出，最后才轮到仓外箱子（包括带分类标签的旧箱）。
@@ -3296,10 +3554,14 @@ export async function depositMacro(bot, { radius = 24, baseState, say, signal, c
     const chestEntries = group.map(block => ({
       block, category: baseState?.getChestEffectiveCategory?.(block.position) || 'misc',
     }));
+    const skipPass2 = new Set();
     // Pass 1：先将匹配分类的物品分别送入对应分类箱
     for (const entry of chestEntries) {
       if (!entry.category || entry.category === 'misc') continue;
-      await depositIntoChest(entry.block, entry.category);
+      const res = await depositIntoChest(entry.block, entry.category);
+      if (res.obstructed || res.timedOut || res.chestFull) {
+        skipPass2.add(entry.block);
+      }
     }
     // Pass 2：剩余未匹配或溢出的物品存入通用箱（misc 优先，其次其他未满箱）
     const fallbackChests = [
@@ -3307,8 +3569,8 @@ export async function depositMacro(bot, { radius = 24, baseState, say, signal, c
       ...chestEntries.filter((e) => e.category && e.category !== 'misc'),
     ];
     for (const entry of fallbackChests) {
-      const res = await depositIntoChest(entry.block, null);
-      if (res.visited && !res.chestFull) break;
+      if (skipPass2.has(entry.block)) continue;
+      await depositIntoChest(entry.block, null);
     }
   }
 

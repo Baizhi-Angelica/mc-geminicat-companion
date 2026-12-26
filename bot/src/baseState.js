@@ -15,6 +15,7 @@ export const CHEST_CATEGORIES = Object.freeze({
 });
 
 export const CHEST_CATEGORY_IDS = Object.freeze(Object.keys(CHEST_CATEGORIES));
+export const CHEST_CONTENT_STALE_MS = 90_000;
 
 const CATEGORY_ZH_ALIASES = new Map([
   ['矿', 'ores'], ['矿石', 'ores'], ['金属', 'ores'], ['矿物', 'ores'], ['ores', 'ores'],
@@ -272,8 +273,8 @@ function computePartnerFromFacingType(pos, facing, chestType) {
   const f = String(facing || '').trim().toLowerCase();
   const t = String(chestType || '').trim().toLowerCase();
   if (t !== 'left' && t !== 'right') return null;
-  if (f === 'north') return { x: pos.x + (t === 'right' ? 1 : -1), y: pos.y, z: pos.z };
-  if (f === 'south') return { x: pos.x + (t === 'right' ? -1 : 1), y: pos.y, z: pos.z };
+  if (f === 'north') return { x: pos.x + (t === 'left' ? 1 : -1), y: pos.y, z: pos.z };
+  if (f === 'south') return { x: pos.x + (t === 'left' ? -1 : 1), y: pos.y, z: pos.z };
   if (f === 'west') return { x: pos.x, y: pos.y, z: pos.z + (t === 'right' ? 1 : -1) };
   if (f === 'east') return { x: pos.x, y: pos.y, z: pos.z + (t === 'right' ? -1 : 1) };
   return null;
@@ -659,7 +660,7 @@ export class BaseStateManager {
   /**
    * 公平挑选一个最久未同步内容的共享箱子（按 contentSyncedAt / lastSyncedAt 排序，空箱同步后也会正常轮转等待 90s）
    */
-  pickStaleSharedChest({ botPos = null, maxDistance = 5.0, staleThresholdMs = 90000, now = Date.now() } = {}) {
+  pickStaleSharedChest({ botPos = null, maxDistance = 5.0, staleThresholdMs = CHEST_CONTENT_STALE_MS, now = Date.now() } = {}) {
     if (!this.isSharedChestsEnabled()) return null;
     let best = null;
     let bestSyncMs = Infinity;

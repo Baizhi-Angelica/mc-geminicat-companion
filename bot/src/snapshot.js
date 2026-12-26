@@ -101,7 +101,7 @@ function scanEnvironment(bot, force = false, baseState = null, millenaireBuilder
     if (!reg) return cachedEnv;
 
     const logIds = LOG_NAMES.map((n) => reg[n]?.id).filter((id) => id !== undefined);
-    const chestIds = ['chest', 'barrel'].map((n) => reg[n]?.id).filter((id) => id !== undefined);
+    const chestIds = ['chest', 'trapped_chest', 'barrel'].map((n) => reg[n]?.id).filter((id) => id !== undefined);
     const furnaceIds = ['furnace', 'blast_furnace', 'smoker'].map((n) => reg[n]?.id).filter((id) => id !== undefined);
 
     const woodRadius = Math.max(24, Math.min(256, Number(process.env.WOOD_SEARCH_RADIUS || 128) || 128));
@@ -134,14 +134,24 @@ function scanEnvironment(bot, force = false, baseState = null, millenaireBuilder
       }
     }
 
-    // 仅检测顶部为空气的露天水域，避免地下/室内积水误导规划器去钓鱼导致 no_water
+    // 仅检测顶部为空气的露天水域，避免地下/室内积水或深水底层截断误导规划器
     let hasOpenWater = false;
     if (reg.water) {
-      const waterPositions = bot.findBlocks({ matching: reg.water.id, maxDistance: 28, count: 48 });
+      const waterPositions = bot.findBlocks({ matching: reg.water.id, maxDistance: 28, count: 256 });
       hasOpenWater = waterPositions.some((wp) => {
         const above = bot.blockAt(wp.offset(0, 1, 0));
         return Boolean(above && (above.name === 'air' || above.name === 'cave_air'));
       });
+      if (!hasOpenWater && waterPositions.length >= 256) {
+        const surfaceWater = bot.findBlocks({
+          matching: (b) => b?.type === reg.water.id &&
+            ['air', 'cave_air'].includes(bot.blockAt(b.position.offset(0, 1, 0))?.name),
+          useExtraInfo: true,
+          maxDistance: 28,
+          count: 8,
+        });
+        hasOpenWater = surfaceWater.length > 0;
+      }
     }
 
     // 统计 24 格内成熟农作物数量（与 runFarmingChore 判定一致），避免无成熟作物时反复规划 farm
