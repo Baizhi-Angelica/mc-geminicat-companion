@@ -68,7 +68,7 @@ const LEGACY_ID_ALIASES = Object.freeze({
 });
 
 const ARMOR_SLOT_WORDS_RE = /(头盔|铁盔|风帽|兜帽|阵笠|兜|胸甲|胸铠|胸胴|腹卷|大衣|胴|护腿|皮裤|佩楯|战靴|皮靴|雪地靴|足袋|靴|helmet|chestplate|plate|leggings|legs|boots)/i;
-const EXPLICIT_FULL_SET_RE = /(全套|整套|系列|文明|套装|套|all|full\s*set|culture)/i;
+const EXPLICIT_FULL_SET_RE = /(全套|整套|系列|文明|套装|装备|套|all|full\s*set|culture)/i;
 
 // 7 套 3D 盔甲套装规则（仅在未指定具体单件部位时命中）
 const ARMOR_SET_RULES = [
@@ -81,14 +81,14 @@ const ARMOR_SET_RULES = [
   { pattern: /(塞尔柱|突厥|土耳其).*(盔甲|鳞甲|锁甲|甲|套)|seljuk[\s_-]*(armor|set)/i, arg: 'seljuk' },
 ];
 
-// 明确指定文明全套的规则（如 "拜占庭全套"、"和风文明"、"玛雅全套"）
+// 明确指定文明全套的规则（如 "拜占庭全套"、"诺曼文明全套"、"一套玛雅全套"）
 const CULTURE_SET_RULES = [
-  { pattern: /^(诺曼|norman)(文明|全套|整套|系列|装备|全系列)?$/i, culture: 'norman', requireSetWord: true },
-  { pattern: /^(拜占庭|东罗马|byzantines?)(文明|全套|整套|系列|装备|全系列)$/i, culture: 'byzantines', requireSetWord: true },
-  { pattern: /^(和风|日本|武士|japanese)(文明|全套|整套|系列|装备|全系列)$/i, culture: 'japanese', requireSetWord: true },
-  { pattern: /^(玛雅|mayan)(文明|全套|整套|系列|装备|全系列)$/i, culture: 'mayan', requireSetWord: true },
-  { pattern: /^(因纽特|极地|inuit)(文明|全套|整套|系列|装备|全系列)$/i, culture: 'inuit', requireSetWord: true },
-  { pattern: /^(塞尔柱|突厥|土耳其|seljuk)(文明|全套|整套|系列|装备|全系列)$/i, culture: 'seljuk', requireSetWord: true },
+  { pattern: /^(?:一套|整套|全套)?\s*(诺曼|norman)(?:[\s_-]*(?:文明|全套|整套|系列|全系列|套装|装备))+$/i, culture: 'norman', requireSetWord: true },
+  { pattern: /^(?:一套|整套|全套)?\s*(拜占庭|东罗马|byzantines?)(?:[\s_-]*(?:文明|全套|整套|系列|全系列|套装|装备))+$/i, culture: 'byzantines', requireSetWord: true },
+  { pattern: /^(?:一套|整套|全套)?\s*(和风|日本|武士|japanese)(?:[\s_-]*(?:文明|全套|整套|系列|全系列|套装|装备))+$/i, culture: 'japanese', requireSetWord: true },
+  { pattern: /^(?:一套|整套|全套)?\s*(玛雅|mayan)(?:[\s_-]*(?:文明|全套|整套|系列|全系列|套装|装备))+$/i, culture: 'mayan', requireSetWord: true },
+  { pattern: /^(?:一套|整套|全套)?\s*(因纽特|极地|inuit)(?:[\s_-]*(?:文明|全套|整套|系列|全系列|套装|装备))+$/i, culture: 'inuit', requireSetWord: true },
+  { pattern: /^(?:一套|整套|全套)?\s*(塞尔柱|突厥|土耳其|seljuk)(?:[\s_-]*(?:文明|全套|整套|系列|全系列|套装|装备))+$/i, culture: 'seljuk', requireSetWord: true },
 ];
 
 // 明确无歧义的单件招牌武器/工具关键词规则（全部使用插件注册表精确 ID）
