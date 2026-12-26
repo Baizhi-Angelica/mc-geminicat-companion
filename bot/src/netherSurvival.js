@@ -6,7 +6,7 @@
  *   再检查背包或 OP 补发延长版抗火药水并自动切手饮用
  * - 下界巡检：自动去重记录下界传送门、下界要塞、猪灵堡垒地标（带 dimension='the_nether'），并对附近恶魂预警
  */
-import { ensureCommandFeedbackDisabled } from './opKitManager.js';
+import { ensureCommandFeedbackDisabled, combatPotion } from './opKitManager.js';
 
 // Entity effect ids are registry-dependent (zero-based in 1.21.11).
 const FIRE_RESISTANCE_EFFECT_ID = 11;
@@ -83,26 +83,35 @@ function inspectObjectForString(val, needle, depth = 0) {
   return false;
 }
 
-/** 判断背包中的物品是否为抗火药水 */
+/** 判断背包中的物品是否为抗火药水（兼容 1.21.11 数字 potionId 11/12 与字符串/NBT 格式） */
 export function isFireResistancePotionItem(item) {
   if (!item) return false;
   const name = String(item.name || '').toLowerCase();
   if (name !== 'potion' && name !== 'splash_potion' && name !== 'lingering_potion') {
     return false;
   }
+  const potionName = combatPotion(item);
+  if (potionName === 'fire_resistance' || potionName === 'long_fire_resistance') {
+    return true;
+  }
   if (item.componentMap instanceof Map) {
     const contents = item.componentMap.get('potion_contents');
+    const data = contents?.data ?? contents;
+    if (data?.potionId === 11 || data?.potionId === 12) return true;
     if (contents && inspectObjectForString(contents, 'fire_resistance')) return true;
   }
   if (Array.isArray(item.components)) {
     for (const comp of item.components) {
-      if (comp?.type === 'potion_contents' && inspectObjectForString(comp, 'fire_resistance')) {
-        return true;
+      if (comp?.type === 'potion_contents') {
+        const data = comp?.data ?? comp;
+        if (data?.potionId === 11 || data?.potionId === 12) return true;
+        if (inspectObjectForString(comp, 'fire_resistance')) return true;
       }
     }
   }
-  if (item.potionContents && inspectObjectForString(item.potionContents, 'fire_resistance')) {
-    return true;
+  if (item.potionContents) {
+    if (item.potionContents.potionId === 11 || item.potionContents.potionId === 12) return true;
+    if (inspectObjectForString(item.potionContents, 'fire_resistance')) return true;
   }
   if (item.nbt && inspectObjectForString(item.nbt, 'fire_resistance')) {
     return true;
@@ -110,12 +119,28 @@ export function isFireResistancePotionItem(item) {
   return false;
 }
 
+export function isEntityBurning(entity) {
+  if (!entity) return false;
+  if (entity.onFire) return true;
+  const flags = entity.metadata?.[0];
+  return typeof flags === 'number' && (flags & 0x01) !== 0;
+}
+
 export function needsLavaEscape(bot) {
   const entity = bot.entity;
   if (!entity?.position || hasFireResistanceEffect(bot)) return false;
   if (entity.isInLava) return true;
   const feet = entity.position.floored();
-  return [0, -1, 1].some(y => ['lava', 'flowing_lava'].includes(bot.blockAt(feet.offset(0, y, 0))?.name));
+  // 站在实心桥边/台阶边缘时脚底格中心可能悬在岩浆正上方 (y=-1 为岩浆但 onGround=true)，
+  // 此时绝不解除潜行起跳，以免自己跳进岩浆；仅在脚/身浸入岩浆或已离地落向岩浆时触发游出。
+  if (['lava', 'flowing_lava'].includes(bot.blockAt(feet)?.name) ||
+      ['lava', 'flowing_lava'].includes(bot.blockAt(feet.offset(0, 1, 0))?.name)) {
+    return true;
+  }
+  if (!entity.onGround && ['lava', 'flowing_lava'].includes(bot.blockAt(feet.offset(0, -1, 0))?.name)) {
+    return true;
+  }
+  return false;
 }
 
 /** 检测 Bot 是否身处岩浆、着火或正踩在火焰方块上 */
@@ -126,7 +151,7 @@ export function isInLavaOrFireHazard(bot) {
   if (entity.isInLava) {
     return { inHazard: true, reason: 'in_lava' };
   }
-  if (entity.onFire) {
+  if (isEntityBurning(entity)) {
     return { inHazard: true, reason: 'on_fire' };
   }
 

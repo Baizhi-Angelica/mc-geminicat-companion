@@ -3,6 +3,7 @@ import { Vec3 } from 'vec3';
 import { resolvePlayerTarget } from './playerTarget.js';
 import { selectRelevant121Suggestions } from './guide121.js';
 import { isExposedToAir, isHostileThreatEntity } from './macros.js';
+import { extractChestBlockOpts } from './baseState.js';
 
 const require = createRequire(import.meta.url);
 let RaycastIterator = null;
@@ -176,7 +177,7 @@ function scanEnvironment(bot, force = false, baseState = null, millenaireBuilder
     if (baseState && chestPositions.length && sharedChestsEnabled) {
       for (const cp of chestPositions) {
         if (millenaireBuilder?.isTempChestPos?.(cp)) continue;
-        baseState.upsertSharedChest(cp);
+        baseState.upsertSharedChest(cp, null, extractChestBlockOpts(bot.blockAt?.(cp)));
       }
     }
 

@@ -244,10 +244,23 @@ export function createElytraFlightController(bot, { say, isOpKitEnabled, onPhase
 
   const triggerFireworkBoost = async (isAborted) => {
     if (isAborted()) return false;
+    const offhand = bot.inventory?.slots?.[45];
+    if (offhand?.name === 'firework_rocket') {
+      try {
+        bot.activateItem?.(true);
+        await sleep(80);
+        bot.deactivateItem?.();
+        return true;
+      } catch {
+        return false;
+      }
+    }
     const rocket = (bot.inventory?.items?.() ?? []).find((i) => i.name === 'firework_rocket');
     if (!rocket) return false;
     try {
-      await bot.equip(rocket, 'hand');
+      if (bot.heldItem?.name !== 'firework_rocket') {
+        await bot.equip(rocket, 'hand');
+      }
       if (isAborted()) return false;
       bot.activateItem?.();
       await sleep(80);
@@ -303,25 +316,30 @@ export function createElytraFlightController(bot, { say, isOpKitEnabled, onPhase
     }
   };
 
-  // 取消或超时应立即释放控制权，胸甲恢复独立等到落地。
+  // 取消或超时应立即释放控制权，胸甲恢复独立等到落地或落水/安全超时。
   let waitingForGround = false;
+  let waitingSince = 0;
   function stopWaitingForGround() {
     waitingForGround = false;
+    waitingSince = 0;
     bot.removeListener?.('physicsTick', onLanding);
     bot.removeListener?.('end', stopWaitingForGround);
     bot.removeListener?.('death', stopWaitingForGround);
   }
   function onLanding() {
-    if (bot.entity?.onGround !== true) return;
+    const settledInWater = Boolean(bot.entity?.isInWater);
+    const timedOut = waitingSince > 0 && Date.now() - waitingSince > 15000;
+    if (bot.entity?.onGround !== true && !settledInWater && !timedOut) return;
     stopWaitingForGround();
-    void restoreChestplateAfterLanding();
+    void restoreChestplateAfterLanding({ force: settledInWater || timedOut });
   }
 
-  const restoreChestplateAfterLanding = async () => {
+  const restoreChestplateAfterLanding = async ({ force = false } = {}) => {
     if (bot.inventory?.slots?.[6]?.name !== 'elytra') return { ok: true, restored: null };
-    if (bot.entity?.onGround !== true) {
+    if (!force && bot.entity?.onGround !== true && !bot.entity?.isInWater) {
       if (!waitingForGround && bot.entity && !bot._client?.ended) {
         waitingForGround = true;
+        waitingSince = Date.now();
         bot.on?.('physicsTick', onLanding);
         bot.once?.('end', stopWaitingForGround);
         bot.once?.('death', stopWaitingForGround);
@@ -372,6 +390,7 @@ export function createElytraFlightController(bot, { say, isOpKitEnabled, onPhase
     if (prevPromise) {
       await prevPromise.catch(() => {});
     }
+    stopWaitingForGround();
     if (prevAbort && internalAbort === prevAbort) {
       internalAbort = null;
       activeFlightPromise = null;
@@ -382,6 +401,8 @@ export function createElytraFlightController(bot, { say, isOpKitEnabled, onPhase
       }
       await restoreChestplateAfterLanding();
       setPhase(ELYTRA_PHASES.IDLE);
+    } else if (bot.inventory?.slots?.[6]?.name === 'elytra' && (bot.entity?.onGround === true || bot.entity?.isInWater)) {
+      await restoreChestplateAfterLanding({ force: true });
     }
     return { ok: true };
   };
@@ -412,9 +433,10 @@ export function createElytraFlightController(bot, { say, isOpKitEnabled, onPhase
 
     if (waitingForGround) return { ok: false, reason: 'awaiting_landing' };
 
+    const hasExplicitY = y !== undefined && y !== null && Number.isFinite(Number(y));
     const targetPos = new Vec3(
       Number(x),
-      Number.isFinite(Number(y)) ? Number(y) : bot.entity.position.y,
+      hasExplicitY ? Number(y) : bot.entity.position.y,
       Number(z)
     );
     const startPos = bot.entity.position.clone();
@@ -511,7 +533,7 @@ export function createElytraFlightController(bot, { say, isOpKitEnabled, onPhase
           const yaw = computeYawToTarget(cur, targetPos);
           const glidingNow = isEntityGliding(bot);
 
-          const nearTarget = horizDist <= arrivalRadius && Math.abs(cur.y - targetPos.y) <= 3.5;
+          const nearTarget = horizDist <= arrivalRadius && (!hasExplicitY || Math.abs(cur.y - targetPos.y) <= 3.5);
           if (bot.entity.onGround === true) {
             if (nearTarget) return { ok: true, arrived: true, boostsUsed, pos: { x: cur.x, y: cur.y, z: cur.z } };
             setPhase(ELYTRA_PHASES.FAILED);

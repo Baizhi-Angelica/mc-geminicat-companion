@@ -322,6 +322,24 @@ export function normalizeChestPair(pos, opts = {}) {
   };
 }
 
+/** 从 Mineflayer 方块对象提取共享箱/木桶的朝向与双箱半边元数据，防止双箱被当 2 个箱子重复统计或二次开箱 */
+export function extractChestBlockOpts(block) {
+  if (!block || typeof block !== 'object') return {};
+  const name = String(block.name || '').toLowerCase();
+  const props = typeof block.getProperties === 'function' ? block.getProperties() : block._properties || {};
+  const facing = props?.facing ? String(props.facing).toLowerCase() : null;
+  const type = props?.type ? String(props.type).toLowerCase() : null;
+  if (name === 'barrel') {
+    return { kind: 'barrel', ...(facing ? { facing } : {}) };
+  }
+  const isDouble = type === 'left' || type === 'right';
+  return {
+    ...(facing ? { facing } : {}),
+    ...(type ? { type } : {}),
+    ...(isDouble ? { isDouble: true, kind: 'double_chest' } : {}),
+  };
+}
+
 function parseTimestampMs(ts) {
   if (!ts) return 0;
   const ms = Date.parse(ts);
