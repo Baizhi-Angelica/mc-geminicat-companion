@@ -3678,11 +3678,13 @@ export async function giveMacro(bot, { item, count = 1, player, baseState, waitA
   const isGiveAll = raw === 'all' || raw === 'all_resources' || raw === '材料' || raw === '资源' || raw === '东西';
   const ironKitUnlocked = Boolean(baseState?.isIronKitUnlocked?.());
 
-  let targetPlayerObj = player ? findPlayerRecord(bot, player) : null;
+  const requestedPlayer = String(player || '').trim();
+  const hasExplicitPlayer = Boolean(requestedPlayer && requestedPlayer !== 'YourMainMCName');
+  let targetPlayerObj = hasExplicitPlayer ? findPlayerRecord(bot, requestedPlayer) : null;
   if (targetPlayerObj && targetPlayerObj.username === bot.username) {
     targetPlayerObj = null;
   }
-  if (!targetPlayerObj) {
+  if (!targetPlayerObj && !hasExplicitPlayer) {
     targetPlayerObj =
       Object.values(bot.players ?? {}).find(
         (p) => p?.username && p.username !== bot.username
@@ -3894,9 +3896,11 @@ export async function giveMacro(bot, { item, count = 1, player, baseState, waitA
 export async function gotoMacro(bot, { x, y, z, player, range = 2, signal } = {}) {
   checkAborted(signal);
   let targetPos = null;
-  if (player && bot.players[player]?.entity) {
-    targetPos = bot.players[player].entity.position;
-  } else if (Number.isFinite(Number(x)) && Number.isFinite(Number(z))) {
+  if (player) {
+    const resolvedEnt = resolvePlayerTarget(bot, player).entity;
+    if (resolvedEnt?.position) targetPos = resolvedEnt.position;
+  }
+  if (!targetPos && Number.isFinite(Number(x)) && Number.isFinite(Number(z))) {
     const ny = Number.isFinite(Number(y)) ? Number(y) : bot.entity.position.y;
     targetPos = new Vec3(Number(x), ny, Number(z));
   }

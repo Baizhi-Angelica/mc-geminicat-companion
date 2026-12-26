@@ -384,7 +384,7 @@ export function updateProactiveState(tracker, { ownerOnline, ownerDist, ownerAct
 export function buildWorldSnapshot(
   bot,
   {
-    includeEnv = false, ownerUsername = '', baseState = null, ownerOnline = true, millenaireBuilder = null,
+    includeEnv = false, ownerUsername = '', viewerUsername = '', baseState = null, ownerOnline = true, millenaireBuilder = null,
     serverActivity = null, tracker = { proactiveTpaHistory: [] }, proactiveEnabled = true,
   } = {}
 ) {
@@ -420,9 +420,12 @@ export function buildWorldSnapshot(
   if (sameDimension && ownerOnline && pos && !ownerEntity && Array.isArray(serverActivity?.pos)) {
     ownerDist = Number(pos.distanceTo(new Vec3(...serverActivity.pos)).toFixed(1));
   }
-  const playerLookingAt = ownerEntity ? computePlayerLookingAt(bot, ownerEntity, 32) : null;
+  const viewerEntity = viewerUsername && String(viewerUsername).toLowerCase() !== String(owner.name || ownerUsername || '').toLowerCase()
+    ? resolvePlayerTarget(bot, viewerUsername).entity
+    : ownerEntity;
+  const playerLookingAt = (viewerEntity || ownerEntity) ? computePlayerLookingAt(bot, viewerEntity || ownerEntity, 32) : null;
   const ownerActivity = serverActivity ?? (ownerEntity && ownerDist <= 64
-    ? localOwnerActivity(bot, ownerEntity, playerLookingAt, dimension) : null);
+    ? localOwnerActivity(bot, ownerEntity, viewerEntity === ownerEntity ? playerLookingAt : computePlayerLookingAt(bot, ownerEntity, 32), dimension) : null);
   const proactiveState = updateProactiveState(tracker, {
     ownerOnline, ownerDist, ownerActivity, ownerName: ownerUsername, proactiveEnabled,
   });
@@ -483,8 +486,9 @@ export function buildWorldSnapshot(
     if (baseState) {
       const sharedChestsEnabled = isSharedChestsEnabled(baseState);
       const home = baseState.getHome();
+      const homeDimOk = !home?.dimension || String(home.dimension).replace(/^minecraft:/, '') === dimension;
       const nearHome = Boolean(
-        home && pos && Math.hypot(pos.x - home.x, pos.z - home.z) <= 40
+        home && pos && homeDimOk && Math.hypot(pos.x - home.x, pos.z - home.z) <= 40
       );
       const chestItems = sharedChestsEnabled ? baseState.getAggregatedChestItems() : {};
       // 只给模型最关键的前 12 类共享箱子库存，保持上下文精简
