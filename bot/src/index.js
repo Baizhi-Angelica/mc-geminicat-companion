@@ -62,6 +62,8 @@ import {
   goBackMacro,
   placeTorchMacro,
   sleepMacro,
+  wakeBotSafe,
+  collectNearbyDrops,
   defendNearbyHostiles,
   equipBestArmor,
   stowShield,
@@ -580,6 +582,7 @@ function startBotSession() {
   let deathEpoch = 0;
   let deathRecoveryTimerId = null;
   let buildPauseReason = null; // 'night' | 'danger' | 'manual_stop' | 'rest_break' | null
+  let nightBuildOverrideKey = null; // 玩家夜间主动发「继续建造」后，本夜不再强制再暂停回家
   let resolveDeathRecovery = null;
   const sessionTimeouts = new Set();
   const activePlannerControllers = new Map(); // AbortController -> { kind, epoch, startedAt }
@@ -907,6 +910,9 @@ function startBotSession() {
         ctx.pushOutcome('[中断] ' + describeWork(continuousWork));
       }
       continuousWork = null;
+      if (guardMode) {
+        exitGuardMode('cancel_active_task');
+      }
     }
     if (preserveBuild && millenaireBuilder?.getStatus?.()?.building) {
       const existingPausedReason = millenaireBuilder?.getStatus?.()?.activeJob?.pausedReason;
@@ -958,13 +964,15 @@ function startBotSession() {
   const lastBusyReply = new Map();
   function explainBusy(activity, actor, requestedFollow = null) {
     const sender = actor.toLowerCase();
-    const target = continuousWork?.mode === 'follow' && String(continuousWork.actor).toLowerCase();
-    if (target && sender === target && String(requestedFollow || '').toLowerCase() === target) {
+    const followTarget = continuousWork?.mode === 'follow' && String(continuousWork.actor).toLowerCase();
+    const guardTarget = (continuousWork?.mode === 'guard' || guardMode) && String(continuousWork?.actor || guardOwner || '').toLowerCase();
+    const openEndedTarget = followTarget || guardTarget;
+    if (followTarget && sender === followTarget && String(requestedFollow || '').toLowerCase() === followTarget) {
       return { ok: true, mode: 'follow', alreadyFollowing: true };
     }
-    // 主人或被跟随者换任务时保留当前跟随，不对本人说“等我忙完”。
+    // 主人或被跟随/保护对象换任务时保留当前模式，不对本人说“等我忙完”。
     const owner = OWNER_USERNAME && OWNER_USERNAME !== 'YourMainMCName' && isOwner(actor);
-    const message = target && (sender === target || owner)
+    const message = openEndedTarget && (sender === openEndedTarget || owner)
       ? '想换任务的话，先叫我「停下」喵~'
       : `我正在${activity}，等我忙完再叫我一起去吧喵~`;
     const now = Date.now();
@@ -1079,6 +1087,7 @@ function startBotSession() {
 
   async function runExclusiveTask(label, fn, { preserveContinuous = false, source = null } = {}) {
     if (!isSessionActive()) return null;
+    if (source === 'player') pendingJoin = null;
     cancelActiveTask({ preserveContinuous, preserveRetreat: label === 'self_defense' });
     const controller = new AbortController();
     activeTaskController = controller;
@@ -1244,6 +1253,7 @@ function startBotSession() {
     if (!isSessionActive()) return { ok: false, reason: 'session_inactive' };
     const name = { tree: '砍树', mine: '挖矿', fish: '钓鱼' }[mode];
     if (!name) return { ok: false, reason: 'unknown_continuous_mode' };
+    if (!resume) pendingJoin = null;
     exitGuardMode(`continuous:${mode}`);
     const workToken = bumpModeToken('work');
     const label = `continuous:${mode}`;
@@ -1442,12 +1452,14 @@ function startBotSession() {
       case 'stop':
         bumpCancelEpoch();
         abortActivePlanners();
-        exitGuardMode('night_home');
+        exitGuardMode('stop_action');
         cancelActiveTask({ pauseBuildReason: 'manual_stop' });
         return { ok: true };
 
       case 'follow': {
         const targetUser = args.player || defaultSender;
+        nightHomeStandby = false;
+        if (bot.isSleeping) await wakeBotSafe(bot);
         if (targetUser && followMacro(bot, targetUser, clampIntArg(args.range, 2, 1, 16), {
           smoothEnabled: featureFlags.smoothFollow,
           isSmoothEnabled: () => featureFlags.smoothFollow,
@@ -1938,8 +1950,17 @@ function startBotSession() {
         actionable.some(step => !['gift_food', 'mark_landmark'].includes(step.action))) {
       cancelActiveTask();
     }
+    const isFollowOrGuardTpa =
+      actionable.length === 1 &&
+      actionable[0].action === 'tpa' &&
+      Boolean(followWork() || guardMode) &&
+      (() => {
+        const curActor = String(continuousWork?.actor || guardOwner || '').toLowerCase();
+        const reqActor = String(actionable[0].args?.player || defaultSender || '').toLowerCase();
+        return Boolean(reqActor && (reqActor === curActor || isOwner(defaultSender)));
+      })();
     const activity = triggerEvent?.sender && actionable.length && currentActivity({ includePlanning: false });
-    if (activity) {
+    if (activity && !isFollowOrGuardTpa) {
       if (actionable.length === 1 && actionable[0].action === 'gift_food') {
         const args = actionable[0].args || {};
         return orderFood(triggerEvent.sender, args.dish || args.food || args.query || args.item, args.culture);
@@ -1968,7 +1989,13 @@ function startBotSession() {
       if (actionable[0].action === 'home' && triggerEvent?.type === 'chat') {
         return executeLocalIntent('go_home', defaultSender);
       }
-      cancelActiveTask();
+      if (actionable[0].action === 'tpa' && isFollowOrGuardTpa) {
+        nightHomeStandby = false;
+        if (bot.isSleeping) await wakeBotSafe(bot);
+        await executeSingleStep(actionable[0], defaultSender, triggerEvent, null);
+        return;
+      }
+      cancelActiveTask(actionable[0].action === 'stop' ? { pauseBuildReason: 'manual_stop' } : {});
       const res = await executeSingleStep(actionable[0], defaultSender, triggerEvent, null);
       if (actionable[0].action === 'follow' && res?.ok && isSessionActive() && cancelEpoch === expectedEpoch) {
         continuousWork = { mode: 'follow', actor: actionable[0].args?.player || defaultSender, startedAt: Date.now() };
@@ -2259,6 +2286,9 @@ function startBotSession() {
   function checkManualResume() {
     const status = millenaireBuilder.getStatus();
     if (!status.activeJob) return { ok: false, reason: 'no_paused_job', message: '目前没有已暂停的建造任务呀~' };
+    if (activeTaskSource === 'autonomous') {
+      cancelActiveTask();
+    }
     const activity = currentActivity({ includePlanning: false });
     if (activity) return { ok: false, reason: 'busy', message: '我正在' + activity + '，先叫我停下再继续施工喵~' };
     return millenaireBuilder.checkResumeSite();
@@ -2273,7 +2303,19 @@ function startBotSession() {
 
     const cooperativeTask = ['follow_player', 'toggle_guard', 'tpa_to_player', 'mine_wood', 'mine_ore',
       'start_fishing', 'deposit_chest', 'place_torch', 'go_sleep', 'go_back'].includes(intent);
-    const activity = cooperativeTask && currentActivity({ includePlanning: false });
+    if (cooperativeTask && activeTaskSource === 'autonomous') {
+      // 玩家显式快捷指令/面板按钮始终优先抢占后台自主巡检杂活
+      cancelActiveTask();
+    }
+    const tpaDuringFollowOrGuard =
+      intent === 'tpa_to_player' &&
+      Boolean(followWork() || guardMode) &&
+      (() => {
+        const curActor = String(continuousWork?.actor || guardOwner || '').toLowerCase();
+        const reqActor = String(actor || '').toLowerCase();
+        return Boolean(reqActor && (reqActor === curActor || isOwner(actor)));
+      })();
+    const activity = cooperativeTask && !tpaDuringFollowOrGuard && currentActivity({ includePlanning: false });
     if (activity && !(intent === 'toggle_guard' && guardMode && guardOwner === actor)) {
       recentCommands.delete(normalizeCommandFingerprint({ intent, actor }));
       return explainBusy(activity, actor, intent === 'follow_player' ? actor : null);
@@ -2282,10 +2324,12 @@ function startBotSession() {
     if (intent === 'follow_player') {
       bumpCancelEpoch();
       abortActivePlanners();
+      nightHomeStandby = false;
       exitGuardMode('follow_player');
       const myModeToken = bumpModeToken('follow');
       dangerPausedEpoch = -1;
       cancelActiveTask();
+      if (bot.isSleeping) await wakeBotSafe(bot);
       if (followMacro(bot, actor, 2, {
         smoothEnabled: featureFlags.smoothFollow,
         isSmoothEnabled: () => featureFlags.smoothFollow,
@@ -2303,6 +2347,7 @@ function startBotSession() {
       bumpCancelEpoch();
       abortActivePlanners();
       voiceChatClient?.invalidatePendingTranscripts?.('stop_action');
+      nightHomeStandby = false;
       exitGuardMode('stop_action');
       const myModeToken = bumpModeToken('idle');
       dangerPausedEpoch = -1;
@@ -2312,6 +2357,14 @@ function startBotSession() {
       return { ok: true, mode: 'idle', modeToken: myModeToken };
     } else if (intent === 'tpa_to_player') {
       if (!actor) return { ok: false, reason: 'missing_actor', error: '未找到目标玩家' };
+      nightHomeStandby = false;
+      if (bot.isSleeping) await wakeBotSafe(bot);
+      if (tpaDuringFollowOrGuard) {
+        // 跟随/护卫期间响应拉人传送：保持原有跟随/护卫模式，避免发 tpwo 被拒或误退护卫
+        bot.chat(`/tpa ${actor}`);
+        safeChat('嗖的一下传送到你身边啦~');
+        return { ok: true, preservedMode: guardMode ? 'guard' : 'follow' };
+      }
       bumpCancelEpoch();
       abortActivePlanners();
       dangerPausedEpoch = -1;
@@ -2331,6 +2384,7 @@ function startBotSession() {
       bumpCancelEpoch();
       abortActivePlanners();
       voiceChatClient?.invalidatePendingTranscripts?.('go_home');
+      nightHomeStandby = false;
       exitGuardMode('go_home');
       bumpModeToken('idle');
       dangerPausedEpoch = -1;
@@ -2347,6 +2401,7 @@ function startBotSession() {
     } else if (intent === 'go_back') {
       bumpCancelEpoch();
       abortActivePlanners();
+      nightHomeStandby = false;
       dangerPausedEpoch = -1;
       cancelActiveTask();
       await goBackMacro(bot);
@@ -2358,6 +2413,7 @@ function startBotSession() {
       voiceChatClient?.invalidatePendingTranscripts?.('pause_proactive');
       proactiveEnabled = false;
       pausedAtHome = true;
+      nightHomeStandby = false;
       exitGuardMode('pause_proactive');
       bumpModeToken('idle');
       dangerPausedEpoch = -1;
@@ -2402,11 +2458,13 @@ function startBotSession() {
       const nextGuard = explicitFight ? true : !guardMode;
       const myEpoch = bumpCancelEpoch();
       abortActivePlanners();
+      nightHomeStandby = false;
       dangerPausedEpoch = -1;
       guardOwner = actor;
       if (nextGuard) {
         const myModeToken = bumpModeToken('guard');
         cancelActiveTask();
+        if (bot.isSleeping) await wakeBotSafe(bot);
         guardMode = true;
         const guardWork = { mode: 'guard', actor: guardOwner, modeToken: myModeToken, startedAt: Date.now() };
         continuousWork = guardWork;
@@ -2441,6 +2499,9 @@ function startBotSession() {
       if (!res) return { ok: false, reason: 'interrupted' };
       if (res?.ok) {
         safeChat('晚安喵~');
+      } else if (res?.reason === 'unsafe_dimension_bed_explosion') {
+        safeChat('下界和末地不能放床睡觉哦，会直接炸床的喵！');
+        bodyLanguage?.trigger('shake');
       } else {
         safeChat('附近没找到空床，或者现在还不能睡呢（你直接躺床就能跳过夜晚啦）~');
         bodyLanguage?.trigger('shake');
@@ -2477,6 +2538,11 @@ function startBotSession() {
         safeChat(check.message);
         return check;
       }
+      nightHomeStandby = false;
+      if (isSleepableNight(bot)) {
+        nightBuildOverrideKey = getNightCycleKey(bot);
+      }
+      if (bot.isSleeping) await wakeBotSafe(bot);
       buildPauseReason = null;
       safeChat('收到，继续刚才的断点施工喵！');
       const res = await runExclusiveTask('resume_build', (signal) =>
@@ -2615,7 +2681,7 @@ function startBotSession() {
     if (!isBotConnected() || restCycle.isRestingOffline()) return;
     if (bot.isSleeping) {
       try {
-        await bot.wake();
+        await wakeBotSafe(bot);
       } catch {
         // server may already wake bot at dawn
       }
@@ -2743,10 +2809,18 @@ function startBotSession() {
     const buildStatus = millenaireBuilder?.getStatus?.();
     const isBuildingNow = Boolean(buildStatus?.building);
     const hasNightPausedBuild = buildStatus?.activeJob?.pausedReason === 'night';
+    const cycleKey = sleepable ? getNightCycleKey(bot) : null;
+    if (!sleepable && nightBuildOverrideKey) {
+      nightBuildOverrideKey = null;
+    }
+    const manualNightBuildOverride = Boolean(cycleKey && nightBuildOverrideKey === cycleKey);
+    const playerFollowOrGuardActive = Boolean(followWork() || guardMode);
     const shouldSleepNow =
       featureFlags.autoNightHome &&
       sleepable &&
       !pausedAtHome &&
+      !manualNightBuildOverride &&
+      !playerFollowOrGuardActive &&
       (!ownerNowOnline || isBuildingNow || hasNightPausedBuild);
 
     if (!shouldSleepNow) {
@@ -2757,13 +2831,16 @@ function startBotSession() {
             ? '已关闭夜间自动回家开关'
             : pausedAtHome
               ? '已切换到手动暂停'
-              : '主人已上线';
+              : playerFollowOrGuardActive
+                ? '正在陪伴或护卫玩家'
+                : manualNightBuildOverride
+                  ? '玩家要求夜间继续施工'
+                  : '主人已上线';
         await exitNightHomeStandby(reason);
       }
       return;
     }
 
-    const cycleKey = getNightCycleKey(bot);
     nightHomeStandby = true;
 
     if (nightHomeTriggeredKey !== cycleKey || isBuildingNow) {
@@ -2812,7 +2889,7 @@ function startBotSession() {
       return;
     }
 
-    if (!bot.isSleeping && !isBusy && Date.now() >= nightSleepRetryAt) {
+    if (!bot.isSleeping && !isBusy && !followWork() && !guardMode && Date.now() >= nightSleepRetryAt) {
       nightSleepRetryAt = Date.now() + 30000;
       nightHomeBusy = true;
       try {
@@ -3287,7 +3364,7 @@ function startBotSession() {
     },
     pauseAtHome: async () => {
       const res = await dispatchPlayerCommand({
-        username: OWNER_USERNAME,
+        username: getOnlineOwnerName() || (OWNER_USERNAME && OWNER_USERNAME !== 'YourMainMCName' ? OWNER_USERNAME : '主人'),
         intent: 'pause_proactive',
         source: 'panel',
       });
@@ -3295,7 +3372,7 @@ function startBotSession() {
     },
     resume: async () => {
       const res = await dispatchPlayerCommand({
-        username: OWNER_USERNAME,
+        username: getOnlineOwnerName() || (OWNER_USERNAME && OWNER_USERNAME !== 'YourMainMCName' ? OWNER_USERNAME : '主人'),
         intent: 'resume_proactive',
         source: 'panel',
       });
@@ -3318,7 +3395,8 @@ function startBotSession() {
       const clean = String(message || '').trim();
       if (!clean) return { ok: false, reason: 'empty_message', error: 'Empty message', state: buildPanelState() };
       const sender =
-        OWNER_USERNAME && OWNER_USERNAME !== 'YourMainMCName' ? OWNER_USERNAME : '主人';
+        getOnlineOwnerName() ||
+        (OWNER_USERNAME && OWNER_USERNAME !== 'YourMainMCName' ? OWNER_USERNAME : '主人');
       const res = await dispatchPlayerCommand({ username: sender, message: clean, source: 'panel' });
       return { ...res, state: buildPanelState() };
     },
@@ -3693,6 +3771,7 @@ function startBotSession() {
             isFollowing: Boolean(followWork()) || isFollowActive(bot),
             isGuardMode: guardMode,
             isFlying: Boolean(elytraFlight?.getStatus?.()?.isFlying),
+            isPaused: pausedAtHome || !hasOwnerJoinedThisSession,
           })
         ) {
           await triggerHumanlikeRestBreak();
@@ -3832,7 +3911,7 @@ function startBotSession() {
           if (!hasCloseCreeper && !realLowHp && hp >= 11 && hasWeapon && canEngage && !isBusy) {
             console.log(`[Threat] 附近有 ${nearest.name} (${Math.round(nearest.dist)}格)，血量健康且有武器，触发自卫反击`);
             await runExclusiveTask('self_defense', (signal) =>
-              defendNearbyHostiles(bot, { maxRange: 6, signal })
+              defendNearbyHostiles(bot, { maxRange: 12, signal })
             );
           } else {
             const reason = nearest
@@ -3909,10 +3988,16 @@ function startBotSession() {
   let pendingJoin = null;
   function tryJoinOwner(join) {
     if (pendingJoin !== join || !isSessionActive() || !featureFlags.autoTpOnJoin ||
-        pausedAtHome || !bot.players?.[join.name] || cancelEpoch !== join.epoch) return false;
+        pausedAtHome || !bot.players?.[join.name] || cancelEpoch !== join.epoch) {
+      if (pendingJoin === join) pendingJoin = null;
+      return false;
+    }
     const pos = resolvePlayerTarget(bot, join.name).entity?.position;
-    if (pos && bot.entity?.position && pos.distanceTo(bot.entity.position) <= 18) return false;
-    if (currentActivity() || bot.isSleeping || bot.pathfinder?.isMoving?.()) {
+    if (pos && bot.entity?.position && pos.distanceTo(bot.entity.position) <= 18) {
+      pendingJoin = null;
+      return false;
+    }
+    if (currentActivity({ includePlanning: false }) || bot.isSleeping || bot.pathfinder?.isMoving?.()) {
       scheduleSessionTimeout(() => tryJoinOwner(join), 5000);
       return false;
     }
@@ -3938,7 +4023,7 @@ function startBotSession() {
       if (pendingJoin !== join || !isSessionActive() || !bot.players?.[ownerName]) return;
       await exitNightHomeStandby('主人上线汇合');
       if (pendingJoin !== join || !isSessionActive() || !bot.players?.[ownerName]) return;
-      const activity = currentActivity();
+      const activity = currentActivity({ includePlanning: false });
       const requested = tryJoinOwner(join);
       const welcome = wasReturning ? '欢迎回来喵！' : '欢迎上线喵！';
       const update = activity ? `我正在${activity}喵~` : requested ? '我发了汇合请求喵~' : '今天一起玩吧~';
@@ -4035,10 +4120,12 @@ function startBotSession() {
       resolveDeathRecovery();
       resolveDeathRecovery = null;
     }
-    const pos = bot.entity?.position;
+    const rawPos = bot.entity?.position;
+    const pos = rawPos ? (typeof rawPos.clone === 'function' ? rawPos.clone() : { ...rawPos }) : null;
     const posText = pos ? `(${Math.round(pos.x)},${Math.round(pos.y)},${Math.round(pos.z)})` : '';
     const isDay = Boolean(bot.time?.isDay);
-    console.log(`[MC] Bot 死亡于 ${posText} (isDay=${isDay}, lava=${lastDeathCauseWasLava})`);
+    const diedInNonOverworld = isNonOverworldDimension(bot);
+    console.log(`[MC] Bot 死亡于 ${posText} (isDay=${isDay}, lava=${lastDeathCauseWasLava}, nonOverworld=${diedInNonOverworld})`);
     scheduleSessionTimeout(() => bodyLanguage?.trigger('cry'), 4500);
     nightHomeBusy = false;
     dangerPausedEpoch = -1;
@@ -4057,11 +4144,16 @@ function startBotSession() {
         try {
           // 必须在 try 内退出，确保 finally 唤醒等待回捡结束的续建检查。
           if (cancelEpoch !== recoveryEpoch || !isSessionActive() || currentActivity({ includePlanning: false }) || bot.health <= 0) return;
-          if (isDay && !lastDeathCauseWasLava && featureFlags.autoBackOnDayDeath) {
+          if (isDay && !lastDeathCauseWasLava && !diedInNonOverworld && featureFlags.autoBackOnDayDeath) {
             if (isOwnerOnline()) {
               safeChat(`呜呜刚才在 ${posText} 大意倒下了，趁白天我先自己 /back 回去捡装备喵~`);
             }
             await goBackMacro(bot);
+            if (cancelEpoch === recoveryEpoch && isSessionActive() && !currentActivity({ includePlanning: false }) && bot.health > 0) {
+              const pickupAc = new AbortController();
+              await collectNearbyDrops(bot, pos || bot.entity?.position, pickupAc.signal, { radius: 8, maxDrops: 12, waitMs: 650 }).catch(() => {});
+              await equipBestArmor(bot, { signal: pickupAc.signal }).catch(() => {});
+            }
           } else {
             if (baseState.getHome()) {
               await goHomeMacro(bot, { baseState });
@@ -4087,7 +4179,7 @@ function startBotSession() {
   });
 
   // 监听系统消息：自动 /tpaccept（3s 去抖）+ 玩家进度欢呼 + 玩家阵亡 /back 提醒 + 识别自身岩浆死因
-  bot.on('messagestr', (message) => {
+  bot.on('messagestr', (message, position) => {
     if (!isSessionActive()) return;
     const text = message.trim();
     if (!text || text.startsWith(PLAYER_STATE_PREFIX)) return;
@@ -4102,7 +4194,7 @@ function startBotSession() {
       featureFlags.advancementCheers &&
       ownerName &&
       text.startsWith(ownerName) &&
-      /(has made the advancement|取得了进度|完成了挑战)/i.test(text)
+      /(has made the advancement|has reached the goal|has completed the challenge|取得了进度|达成了目标|完成了挑战)/i.test(text)
     ) {
       for (const item of ADVANCEMENT_CHEERS) {
         if (item.match.test(text)) {
@@ -4124,7 +4216,7 @@ function startBotSession() {
     if (
       ownerName &&
       text.startsWith(ownerName) &&
-      /(was slain|was shot|fell from|drowned|burned|blew up|hit the ground|tried to swim in lava|died)/i.test(text)
+      /(was slain|was shot|was blown up|went up in flames|suffocated in a wall|was fireballed by|was killed by|was squashed|was impaled|fell from|fell out of|drowned|burned|blew up|hit the ground|tried to swim in lava|withered away|starved to death|froze to death|experienced kinetic energy|discovered the floor was lava|died)/i.test(text)
     ) {
       bodyLanguage?.trigger('cry');
       const spokeViaChatter = eventChatter?.notifyOwnerDeath?.() || false;
@@ -4136,6 +4228,9 @@ function startBotSession() {
       }
       return;
     }
+
+    // 普通玩家聊天（如“怎么要我打 /tpaccept”）绝不触发自动 /tpaccept
+    if (position === 'chat' || /^<[^>]+>\s/.test(text)) return;
 
     const isTpaPrompt =
       /has requested (to teleport to you|that you teleport to them)/i.test(text) ||
@@ -4234,9 +4329,18 @@ function startBotSession() {
     // 聊天换装只影响当前会话，面板负责保存下次启动的默认皮肤。
     const skin = matchSkinChange(cleanMsg);
     if (skin) {
+      ctx.pushChat(actor, formattedChatMsg);
       bot.chat(`/geminicat_skin ${bot.username} ${skin}`);
       process.env.CPM_SKIN_VARIANT = skin;
       process.env.CPM_3D_SKIN_ENABLED = String(skin !== 'vanilla');
+      const skinLabels = {
+        kimono: '3D 星空和服',
+        starry_dress: '3D 设定星空裙',
+        winter_cloak: '3D 冬日雪绒红斗篷',
+        vanilla: '原版 2D 皮肤',
+      };
+      safeChat(`好哒，这就换上「${skinLabels[skin] || skin}」喵~`);
+      bodyLanguage?.trigger('happy');
       return { ok: true, accepted: true, route: 'skin_change', variant: skin };
     }
 

@@ -114,11 +114,17 @@ export function createRestCycleManager({
     isFollowing = false,
     isGuardMode = false,
     isFlying = false,
+    isPaused = false,
     allowInterruptGuard = false,
     now = nowFn(),
   } = {}) {
     if (!checkEnabled()) return false;
     if (isRestingOffline()) return false;
+    if (isPaused) {
+      // 玩家尚未上线或处于手动居家挂机暂停期，不累计工作疲劳时长，避免玩家刚进服就触发下线休息
+      workStartedAt = now;
+      return false;
+    }
     if (isFlying) return false;
     if (isGuardMode && !allowInterruptGuard) return false;
     if (isFollowing && !(isGuardMode && allowInterruptGuard)) return false;
