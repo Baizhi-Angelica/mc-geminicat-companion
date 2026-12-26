@@ -6478,7 +6478,12 @@ async function checkIssue111() {
       const pending = getActiveFoodOffer();
       assert.equal(pending?.intendedRecipient,'Alice');
       const show = events.findIndex(e => typeof e === 'string' && e.includes(' offer_food ') && e.endsWith(' Alice ' + pending.foodId));
-      assert.ok(show > 0 && events.slice(0, show).some(e => e[0] === 'look' && e[1] === 2));
+      if (reason === 'housewarming') {
+        // 忙碌直给模式（direct=true，Issue #137）不抢视角/不收盾，直接触发 offer_food 主手展示
+        assert.ok(show >= 0 && !events.slice(0, show).some(e => e[0] === 'look'));
+      } else {
+        assert.ok(show > 0 && events.slice(0, show).some(e => e[0] === 'look' && e[1] === 2));
+      }
       assert.equal(claimActiveFoodOffer('Bob'),false);
       if (reason !== 'owner_request') assert.ok(claimActiveFoodOffer('Alice'));
       const result = await gift;

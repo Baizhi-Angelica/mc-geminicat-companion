@@ -2789,6 +2789,9 @@ function slotCapacity(slot, item) {
 }
 
 function rangeCapacity(container, item, start, end) {
+  if (!Array.isArray(container?.slots) || !Number.isFinite(start) || !Number.isFinite(end)) {
+    return item?.count || 0;
+  }
   let room = 0;
   for (let i = start; i < end && room < item.count; i++) {
     room += slotCapacity(container.slots[i], item);
@@ -2797,12 +2800,13 @@ function rangeCapacity(container, item, start, end) {
 }
 
 async function cleanupContainerCursor(bot, container) {
-  if (!container?.selectedItem) return;
+  if (!container?.selectedItem || !Array.isArray(container?.slots)) return;
   try {
     // putSelectedItemRange 在空间不足时会把余量丢到 -999。只点可接收的槽，熔炉不作通用储物箱。
     const ranges = [[container.inventoryStart, container.inventoryEnd]];
     if (!container.outputItem) ranges.push([0, container.inventoryStart]);
     for (const [start, end] of ranges) {
+      if (!Number.isFinite(start) || !Number.isFinite(end)) continue;
       for (let i = start; i < end && container.selectedItem; i++) {
         if (slotCapacity(container.slots[i], container.selectedItem) > 0) await bot.clickWindow(i, 0, 0);
       }
@@ -3534,8 +3538,12 @@ export async function depositMacro(bot, { radius = 24, baseState, say, signal, c
         baseState?.upsertSharedChest?.(chestBlock.position, summarizeContainer(container), extractChestBlockOpts(targetChest));
       }
       // 某类物品塞不下时，其他种类仍可能在第二轮合并到未满的堆叠。
-      const chestFull = container.slots.slice(0, container.inventoryStart)
-        .every(slot => slot && slot.count >= (slot.stackSize || 64));
+      const chestSlots = Array.isArray(container.slots) && Number.isFinite(container.inventoryStart)
+        ? container.slots.slice(0, container.inventoryStart)
+        : null;
+      const chestFull = Boolean(
+        chestSlots && chestSlots.length > 0 && chestSlots.every(slot => slot && slot.count >= (slot.stackSize || 64))
+      );
       return { chestFull };
     } finally {
       try {
