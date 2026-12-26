@@ -3127,8 +3127,6 @@ function startBotSession() {
       enchants: extractItemEnchants(it),
     }));
     const slotName = (idx) => bot.inventory?.slots?.[idx]?.name || null;
-    const chestItems = baseState.getAggregatedChestItems();
-
     return {
       connected: isSessionActive(),
       username: bot.username,
@@ -3183,17 +3181,7 @@ function startBotSession() {
       recentOutcomes: ctx.recentOutcomes,
       memories: ctx.memories.slice(-12),
       recentChat: ctx.recentChat,
-      base: {
-        home: baseState.getHome(),
-        sharedChests: baseState.getSharedChests(),
-        aggregatedChestItems: chestItems,
-        introducedTips: baseState.getIntroducedTips(),
-        next121Tips: selectRelevant121Suggestions({
-          botInv: snap.inv,
-          chestInv: chestItems,
-          introducedIds: baseState.getIntroducedTips(),
-        }),
-      },
+      base: buildPanelBase(snap.inv),
       planner: getPlannerTelemetry(),
       voice: voiceChatClient
         ? voiceChatClient.getStatus()
@@ -3379,8 +3367,11 @@ function startBotSession() {
       return { ...res, state: buildPanelState() };
     },
     quickCmd: async (intent) => {
+      const needsPlayer = ['tpa_to_player', 'follow_player', 'toggle_guard'].includes(intent);
+      const fallbackOwner = OWNER_USERNAME && OWNER_USERNAME !== 'YourMainMCName' ? OWNER_USERNAME : '';
+      const sender = getOnlineOwnerName() || fallbackOwner || (needsPlayer ? '' : '主人');
       const res = await dispatchPlayerCommand({
-        username: getOnlineOwnerName() || OWNER_USERNAME,
+        username: sender,
         intent,
         source: 'panel',
       });
@@ -4278,7 +4269,8 @@ function startBotSession() {
       return { ok: false, accepted: false, reason: 'invalid_sender' };
     }
 
-    if (isOwner(actor)) {
+    // 面板可用离线名字或“主人”代发指令，不能据此判定玩家上线。
+    if (isOwner(actor) && (source !== 'panel' || isOwnerOnline())) {
       hasOwnerJoinedThisSession = true;
       ownerLeftAt = 0;
     }
@@ -4660,6 +4652,154 @@ function updateBotPid(register) {
   fs.renameSync(temp, file);
 }
 
+function buildPanelBase(botInv = {}) {
+  const chestInv = baseState.getAggregatedChestItems();
+  const introducedIds = baseState.getIntroducedTips();
+  return {
+    home: baseState.getHome(),
+    sharedChests: baseState.getSharedChests(),
+    aggregatedChestItems: chestInv,
+    introducedTips: introducedIds,
+    next121Tips: selectRelevant121Suggestions({ botInv, chestInv, introducedIds }),
+  };
+}
+
+function buildOfflinePanelState() {
+  const publicTts = getPublicTtsStatus(getLiveTtsConfig());
+  let offlineVillage = { buildings: [], activeJob: null };
+  try {
+    if (fs.existsSync(buildingsPath)) {
+      offlineVillage = JSON.parse(fs.readFileSync(buildingsPath, 'utf-8')) || offlineVillage;
+    }
+  } catch {}
+  return {
+    connected: false,
+    username: process.env.MC_USERNAME || 'GeminiCat',
+    version: process.env.MC_VERSION || '1.21.11',
+    ownerUsername: OWNER_USERNAME && OWNER_USERNAME !== 'YourMainMCName' ? OWNER_USERNAME : '',
+    ownerOnline: false,
+    hasOwnerJoinedThisSession: false,
+    companionMode: 'offline',
+    proactiveEnabled: true,
+    pausedAtHome: false,
+    guardMode: false,
+    isBusy: false,
+    isPlanning: false,
+    vitals: { hp: 20, food: 20, pos: null, time: 'day', held: 'empty', freeSlots: 36, ownerDist: null },
+    equipment: { head: null, torso: null, legs: null, feet: null, offhand: null, hand: null },
+    inventory: [],
+    activePlan: null,
+    recentOutcomes: ctx.recentOutcomes,
+    memories: ctx.memories.slice(-12),
+    recentChat: ctx.recentChat,
+    base: buildPanelBase(),
+    planner: getPlannerTelemetry(),
+    voice: {
+      enabled: featureFlags.voiceChat,
+      connected: false,
+      handshakeStage: 'offline',
+      serverPort: null,
+      hearDistance: runtimeConfig.voiceHearDistance,
+      speaking: false,
+      lastTranscript: null,
+      lastTranscriptAt: null,
+      lastSpokenAt: null,
+      recentTranscripts: [],
+      error: null,
+      tts: publicTts,
+    },
+    tts: publicTts,
+    village: {
+      building: false,
+      paused: Boolean(offlineVillage?.activeJob?.paused),
+      activeJob: offlineVillage?.activeJob || null,
+      buildings: Array.isArray(offlineVillage?.buildings) ? offlineVillage.buildings : [],
+    },
+    opKit: {
+      enabled: featureFlags.opSelfKit && isOpSelfKitEnabled(),
+      ironKitUnlocked: baseState.isIronKitUnlocked(),
+      warehouseIron: computeWarehouseIronCount(baseState),
+      threshold: getIronUpgradeThreshold(),
+      protectedItems: 0,
+    },
+    structuredMemory: structuredMemory.getStateForPanel(),
+    lastVisionAt: null,
+    runtimeConfig: {
+      ...runtimeConfig,
+      tts: publicTts,
+    },
+    featureFlags: { ...featureFlags },
+  };
+}
+
+function applyGlobalSettings(patch = {}) {
+  let timerChanged = false;
+  if (Number.isFinite(Number(patch.proactiveIntervalMs))) {
+    runtimeConfig.proactiveIntervalMs = Math.max(30000, Number(patch.proactiveIntervalMs));
+    timerChanged = true;
+  }
+  if (Number.isFinite(Number(patch.progressCheckinIntervalMs))) {
+    runtimeConfig.progressCheckinIntervalMs = Math.max(60000, Number(patch.progressCheckinIntervalMs));
+    timerChanged = true;
+  }
+  if (Number.isFinite(Number(patch.offlineChoreMaxMinutes))) {
+    runtimeConfig.offlineChoreMaxMinutes = Math.max(0, Number(patch.offlineChoreMaxMinutes));
+  }
+  if (Number.isFinite(Number(patch.plannerCooldownMs))) {
+    runtimeConfig.plannerCooldownMs = Math.max(1000, Number(patch.plannerCooldownMs));
+  }
+  if (Number.isFinite(Number(patch.voiceHearDistance))) {
+    runtimeConfig.voiceHearDistance = Math.max(2, Math.min(64, Number(patch.voiceHearDistance)));
+  }
+  if (Number.isFinite(Number(patch.buildStepDelayMs))) {
+    runtimeConfig.buildStepDelayMs = Math.max(0, Math.min(2000, Number(patch.buildStepDelayMs)));
+  }
+  if (patch.features && typeof patch.features === 'object') {
+    for (const [k, v] of Object.entries(patch.features)) {
+      if (k in featureFlags) featureFlags[k] = Boolean(v);
+    }
+  }
+  if (patch.envPatch && typeof patch.envPatch === 'object') {
+    for (const [k, v] of Object.entries(patch.envPatch)) {
+      if (v !== undefined && v !== null) process.env[k] = String(v);
+    }
+    const envToFlag = [
+      ['AUTO_NIGHT_HOME', 'autoNightHome'],
+      ['BODY_LANGUAGE', 'bodyLanguage'],
+      ['EVENT_CHATTER', 'eventChatter'],
+      ['SMOOTH_FOLLOW', 'smoothFollow'],
+      ['VOICE_ENABLED', 'voiceChat'],
+      ['TTS_ENABLED', 'ttsOutput'],
+      ['OP_SELF_KIT', 'opSelfKit'],
+      ['MINING_PARTNER', 'miningPartner'],
+      ['MILLENAIRE_FOOD_GIFT', 'millenaireFoodGift'],
+      ['SHARED_CHESTS_ENABLED', 'sharedChestEnabled'],
+      ['NETHER_SURVIVAL', 'netherSurvival'],
+      ['ELYTRA_FLIGHT', 'elytraFlight'],
+      ['AUTO_REST_BREAK', 'autoRestBreak'],
+    ];
+    for (const [envKey, flagKey] of envToFlag) {
+      if (envKey in patch.envPatch && !(patch.features && flagKey in patch.features)) {
+        featureFlags[flagKey] = isEnvFlagEnabled(envKey, true);
+      }
+    }
+    if (Object.keys(patch.envPatch).some((key) => key.startsWith('TTS_'))) {
+      runtimeConfig.tts = getTtsConfig();
+    }
+  }
+  const ttsPatch = patch.ttsConfig || patch.tts;
+  if (ttsPatch && typeof ttsPatch === 'object') {
+    const clearKey = ttsPatch.clearApiKey || ttsPatch.clear_ttsApiKey;
+    runtimeConfig.tts = getTtsConfig({
+      ...getLiveTtsConfig(),
+      ...ttsPatch,
+      apiKey: clearKey ? '' : ttsPatch.apiKey?.trim() || runtimeConfig.tts.apiKey,
+    });
+    featureFlags.ttsOutput = runtimeConfig.tts.enabled;
+  }
+  return { timerChanged };
+}
+
 function startBotControlServer() {
   const server = http.createServer(async (req, res) => {
     const urlPath = (req.url || '/').split('?')[0];
@@ -4674,11 +4814,13 @@ function startBotControlServer() {
     }
 
     if (req.method === 'GET' && urlPath === '/state') {
-      const data = activeSessionApi
-        ? { ...activeSessionApi.getState(), restCycle: restCycle.getStatus() }
-        : { connected: false, restCycle: restCycle.getStatus() };
-      res.writeHead(200);
-      res.end(JSON.stringify(data));
+      try {
+        const state = activeSessionApi ? activeSessionApi.getState() : buildOfflinePanelState();
+        res.end(JSON.stringify({ ...state, restCycle: restCycle.getStatus() }));
+      } catch (err) {
+        res.writeHead(500);
+        res.end(JSON.stringify({ ok: false, error: err.message }));
+      }
       return;
     }
 
@@ -4952,6 +5094,40 @@ function startBotControlServer() {
       };
       try {
         const payload = await readJsonBody(req);
+        if (payload.action === 'update_settings') {
+          const patch = payload.settings || {};
+          const state = activeSessionApi
+            ? activeSessionApi.applySettings(patch)
+            : (() => {
+                applyGlobalSettings(patch);
+                return { ...buildOfflinePanelState(), restCycle: restCycle.getStatus() };
+              })();
+          res.writeHead(200);
+          res.end(JSON.stringify({ ok: true, state }));
+          return;
+        }
+        if (payload.action === 'set_chest_category' && payload.pos) {
+          if (activeSessionApi) {
+            const result = activeSessionApi.setChestCategory(payload.pos, payload.category);
+            sendControlResult(result);
+          } else {
+            const pos = payload.pos;
+            const valid = pos && Number.isFinite(Number(pos.x)) && Number.isFinite(Number(pos.y)) && Number.isFinite(Number(pos.z));
+            if (!valid) {
+              sendControlResult({ ok: false, error: 'Invalid chest coordinates' });
+            } else {
+              const rec = baseState.setChestCategory({ x: Number(pos.x), y: Number(pos.y), z: Number(pos.z) }, payload.category);
+              sendControlResult({ ok: Boolean(rec), chest: rec, state: { ...buildOfflinePanelState(), restCycle: restCycle.getStatus() } });
+            }
+          }
+          return;
+        }
+        if (payload.action === 'test_provider' && payload.provider) {
+          const result = await testProviderConnection(payload.provider, payload.overrides);
+          res.writeHead(200);
+          res.end(JSON.stringify(result));
+          return;
+        }
         if (!activeSessionApi) {
           const reason = restCycle.getBlockReason() || 'bot_not_ready';
           res.writeHead(503);
@@ -4976,9 +5152,6 @@ function startBotControlServer() {
         } else if (payload.action === 'panel_chat' && payload.message) {
           const result = await activeSessionApi.panelChat(payload.message);
           sendControlResult(result);
-        } else if (payload.action === 'set_chest_category' && payload.pos) {
-          const result = activeSessionApi.setChestCategory(payload.pos, payload.category);
-          sendControlResult(result);
         } else if (payload.action === 'mill_gear') {
           const result = await activeSessionApi.giftMillGear({
             query: payload.query || 'random',
@@ -4986,14 +5159,6 @@ function startBotControlServer() {
             count: Number(payload.count || 1),
           });
           sendControlResult(result);
-        } else if (payload.action === 'update_settings') {
-          const state = activeSessionApi.applySettings(payload.settings || {});
-          res.writeHead(200);
-          res.end(JSON.stringify({ ok: true, state }));
-        } else if (payload.action === 'test_provider' && payload.provider) {
-          const result = await testProviderConnection(payload.provider, payload.overrides);
-          res.writeHead(200);
-          res.end(JSON.stringify(result));
         } else {
           res.writeHead(400);
           res.end(JSON.stringify({ ok: false, reason: 'unknown_control_action', error: 'Unknown control action' }));

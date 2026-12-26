@@ -687,7 +687,7 @@
           <div style="display:flex;gap:8px;align-items:center">
             <span class="badge ok" id="tts-status-badge">已就绪 · 动森语音 (peppy)</span>
             <label class="switch" title="开启或关闭语音播报输出（不影响 ASR 语音识别）">
-              <input type="checkbox" id="tts-enabled" checked onchange="setTtsEnabled(this.checked)" />
+              <input type="checkbox" id="tts-enabled" checked onchange="toggleFeature('ttsOutput', this.checked)" />
               <span class="slider"></span>
             </label>
           </div>
@@ -1108,6 +1108,7 @@ const ACTION_LABELS = {
   voice_test: '试听 TTS 语音',
   vision_capture: '拍摄第一人称视角',
   test_provider: '模型连通性测试',
+  poll: 'Bot 控制桥连接',
   skin_mode: '切换皮肤',
   update_settings: '保存配置',
   'quick_cmd:tpa_to_player': '传到身边',
@@ -1130,6 +1131,7 @@ let activeBannerKey = null;
 function getActionLabel(actionKey) {
   if (actionKey?.startsWith('quick_cmd:emote_')) return '表情互动';
   if (actionKey === 'quick_cmd:gift_food') return '捧食点餐';
+  if (actionKey?.startsWith('test_provider:')) return '模型连通性测试';
   return ACTION_LABELS[actionKey] || actionKey || '面板操作';
 }
 
@@ -1439,6 +1441,7 @@ function renderDashboard(data) {
   document.getElementById('dot-paper').className = 'dot ' + (services.paper ? 'on' : '');
   document.getElementById('dot-gk').className = 'dot ' + (services.gatekeeper ? 'on' : '');
   document.getElementById('dot-bot').className = 'dot ' + (services.botConnected ? 'on' : services.bot ? 'warn' : '');
+  if (services.bot) dismissActionBanner('poll');
 
   // Pause / Resume button
   const paused = !b.proactiveEnabled || b.pausedAtHome;
@@ -1737,7 +1740,7 @@ function renderVillageVoiceMemory(data, b, config) {
         : `已就绪 · ${tts.provider}`;
     } else {
       ttsBadge.className = 'badge warn';
-      ttsBadge.textContent = `未就绪 · 请填写 Base URL`;
+      ttsBadge.textContent = tts.provider === 'mimo' ? '未就绪 · 请填写 MiMo API Key' : '未就绪 · 请填写 Base URL';
     }
   }
   const ttsKeyStatus = document.getElementById('tts-key-status');
@@ -1764,7 +1767,8 @@ function renderVillageVoiceMemory(data, b, config) {
   const transcripts = v.recentTranscripts || [];
   document.getElementById('voice-transcripts').innerHTML = transcripts.length
     ? transcripts.slice(-5).reverse().map((t) => {
-        const text = typeof t === 'string' ? t : `${t.player ? t.player + ': ' : ''}${t.text || ''}`;
+        const speaker = typeof t === 'object' ? (t.player || t.sender || '') : '';
+        const text = typeof t === 'string' ? t : `${speaker ? speaker + ': ' : ''}${t.text || ''}`;
         const meta = typeof t === 'object' && t.dist != null ? ` (${Number(t.dist).toFixed(1)}格)` : '';
         return `<div>🎙️ ${escapeHtml(text)}${escapeHtml(meta)}</div>`;
       }).join('')
@@ -2521,7 +2525,8 @@ function connectSse() {
         const key = errPayload.action || errPayload.source || 'sse_error';
         const label = getActionLabel(errPayload.action || errPayload.source);
         const reason = errPayload.error || errPayload.reason || '控制桥或后台任务异常';
-        showActionBanner('error', `${label}异常`, reason, errPayload.code || '', key);
+        const level = errPayload.level === 'warn' ? 'warn' : 'error';
+        showActionBanner(level, level === 'warn' ? `${label}提示` : `${label}异常`, reason, errPayload.code || '', key);
       } catch {}
       return;
     }

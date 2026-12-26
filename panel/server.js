@@ -343,7 +343,10 @@ function buildPublicTtsConfig(env) {
 }
 
 function buildPublicConfig(env) {
-  const backups = getConfiguredBackupProviders(env).map((b) => ({
+  const backups = getConfiguredBackupProviders({
+    ...env,
+    BACKUP_API_ORDER: 'deepseek,glm,gemini,mimo,custom',
+  }).map((b) => ({
     id: b.id,
     label: b.label,
     configured: b.configured,
@@ -643,7 +646,8 @@ export async function buildDashboardPayload() {
   const publicTts = buildPublicTtsConfig(env);
 
   let effectiveBotState = botState;
-  if (!effectiveBotState) {
+  const needsOfflineFallback = !effectiveBotState || !effectiveBotState.featureFlags || !effectiveBotState.runtimeConfig;
+  if (needsOfflineFallback) {
     const offlineBase = readJsonFileSafe(path.join(DATA_DIR, 'base_state.json'), {
       home: null,
       sharedChests: [],
@@ -680,7 +684,7 @@ export async function buildDashboardPayload() {
     } catch {}
     const offlineHearDist = Number(env.VOICE_HEAR_MAX_DISTANCE || 20);
     const offlineBuildDelay = Number(env.BUILD_STEP_DELAY_MS || 140);
-    effectiveBotState = {
+    const offlineFallback = {
       connected: false,
       username: env.MC_USERNAME || 'GeminiCat',
       version: env.MC_VERSION || '1.21.11',
@@ -754,7 +758,7 @@ export async function buildDashboardPayload() {
       featureFlags: {
         autoTpOnJoin: true,
         offlineBaseChores: true,
-        sharedChestEnabled: true,
+        sharedChestEnabled: isEnvFlagEnabled(env.SHARED_CHESTS_ENABLED, true),
         autoSethome: true,
         autoBackOnDayDeath: true,
         guide121Enabled: true,
@@ -774,6 +778,7 @@ export async function buildDashboardPayload() {
         autoRestBreak: isEnvFlagEnabled(env.AUTO_REST_BREAK, true),
       },
     };
+    effectiveBotState = effectiveBotState ? { ...offlineFallback, ...effectiveBotState } : offlineFallback;
   }
 
   return {
@@ -796,11 +801,18 @@ export async function buildDashboardPayload() {
 }
 
 function runPsScriptDetached(scriptPath) {
-  spawn(
-    'powershell',
-    ['-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', scriptPath],
-    { detached: true, stdio: 'ignore', windowsHide: false }
-  ).unref();
+  return new Promise((resolve, reject) => {
+    const child = spawn(
+      'powershell',
+      ['-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', scriptPath],
+      { detached: true, stdio: 'ignore', windowsHide: false }
+    );
+    child.once('error', reject);
+    child.once('spawn', () => {
+      child.unref();
+      resolve();
+    });
+  });
 }
 
 // The launcher and the panel share one save/exit state machine.
@@ -1314,6 +1326,7 @@ async function handlePanelRequest(req, res, serverRef) {
       }
       if (body.features && typeof body.features === 'object') {
         const featureEnvMap = {
+          sharedChestEnabled: 'SHARED_CHESTS_ENABLED',
           autoNightHome: 'AUTO_NIGHT_HOME',
           bodyLanguage: 'BODY_LANGUAGE',
           eventChatter: 'EVENT_CHATTER',
@@ -1550,6 +1563,7 @@ async function handlePanelRequest(req, res, serverRef) {
       if (!appliedInGame) {
         broadcastSseEvent('error', {
           ts: Date.now(),
+          level: 'warn',
           source: 'skin',
           action: 'skin_mode',
           code,
@@ -1596,7 +1610,7 @@ async function handlePanelRequest(req, res, serverRef) {
 
       if (body.action === 'start_stack') {
         try {
-          runPsScriptDetached(path.join(PROJECT_ROOT, 'launch_everything.ps1'));
+          await runPsScriptDetached(path.join(PROJECT_ROOT, 'launch_everything.ps1'));
           res.writeHead(200);
           res.end(JSON.stringify({ ok: true, message: '已触发一键启动私服 + Gatekeeper + 猫猫 Bot！' }));
         } catch (err) {
@@ -1673,7 +1687,7 @@ async function handlePanelRequest(req, res, serverRef) {
           broadcastSseEvent('error', {
             ts: Date.now(),
             source: 'provider',
-            action: 'test_provider',
+            action: `test_provider:${body.provider}`,
             code: result?.code || 'PROVIDER_TEST_FAILED',
             reason: result?.reason || errMsg,
             error: errMsg,

@@ -4,6 +4,7 @@
  * - 支持直连优先 + HTTP_PROXY/HTTPS_PROXY CONNECT 隧道回退
  * - 提供 Mia TTS 语音合成（48kHz 单声道 Int16Array + 24 条 LRU 缓存）与 ASR 语音识别
  */
+import { createHash } from 'node:crypto';
 import fs from 'node:fs';
 import http from 'node:http';
 import https from 'node:https';
@@ -576,13 +577,17 @@ export function sanitizeTtsText(text) {
 }
 
 /** 合成 Mia 48kHz 单声道 Int16Array 语音（带 24 条 LRU 缓存） */
-export async function synthesizeMiaPcm48k(text, { moodStyle, voice } = {}) {
+export async function synthesizeMiaPcm48k(text, { moodStyle, voice, model, apiKey, baseUrl } = {}) {
   const cleanText = sanitizeTtsText(text);
   if (!cleanText) return new Int16Array(0);
 
   const resolvedVoice = String(voice || process.env.MIMO_TTS_VOICE || 'Mia').trim();
   const resolvedStyle = String(moodStyle || DEFAULT_MOOD_STYLE).trim();
-  const cacheKey = `${resolvedVoice}|${resolvedStyle}|${cleanText}`;
+  const resolvedModel = String(model || process.env.MIMO_TTS_MODEL || 'mimo-v2.5-tts').trim();
+  const resolvedBase = String(baseUrl || getMiMoBaseUrl()).trim().replace(/\/+$/, '');
+  const resolvedKey = String(apiKey || '').trim() || resolveMiMoApiKey();
+  const keyId = createHash('sha256').update(resolvedKey).digest('hex');
+  const cacheKey = `${keyId}|${resolvedBase}|${resolvedModel}|${resolvedVoice}|${resolvedStyle}|${cleanText}`;
 
   const cached = getLruEntry(cacheKey);
   if (cached) {
@@ -591,7 +596,7 @@ export async function synthesizeMiaPcm48k(text, { moodStyle, voice } = {}) {
 
   const data = await postMiMoChatCompletion(
     {
-      model: process.env.MIMO_TTS_MODEL || 'mimo-v2.5-tts',
+      model: resolvedModel,
       messages: [
         {
           role: 'assistant',
@@ -603,7 +608,11 @@ export async function synthesizeMiaPcm48k(text, { moodStyle, voice } = {}) {
         format: 'wav',
       },
     },
-    { timeoutMs: 25000 }
+    {
+      timeoutMs: 25000,
+      apiKey: resolvedKey,
+      ...(baseUrl ? { baseUrl } : {}),
+    }
   );
 
   const audioDataRaw = data?.choices?.[0]?.message?.audio?.data;
