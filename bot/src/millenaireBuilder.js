@@ -2377,6 +2377,7 @@ export function createMillenaireBuilder({
         const wx = anchor.x + dx;
         const wz = anchor.z + dz;
         if (isTempChestPos({ x: wx, y: surfaceY, z: wz })) continue;
+        if (intersectsProtectedNotreDame({ minX: wx, maxX: wx, minY: surfaceY - 4, maxY: surfaceY + 5, minZ: wz, maxZ: wz }, 2)) continue;
         if (isInsideExistingBuilding(wx, surfaceY, wz, 0)) continue;
 
         // 1) 削平过高的陡峭山坡（ring 1 允许到 surfaceY+1，ring 2 允许到 surfaceY+2）
@@ -2507,7 +2508,25 @@ export function createMillenaireBuilder({
         const previous = isUpgrade && store.buildings.find(b => b.id === job.buildingId ||
           (!job.buildingId && b.blueprintId === bp.id && samePos(b.anchor, anchor)));
         if (isUpgrade && (!previous || previous.status === 'demolishing')) throw new Error('升级目标已失效。');
-        const scan = scanSite(bp, plan, job, previous);
+        let scan = scanSite(bp, plan, job, previous);
+        if (!scan.ok && scan.reason === 'unloaded' && bot?.entity?.position && bot.pathfinder) {
+          const cx = Math.floor(anchor.x + plan.rotWidth / 2);
+          const cz = Math.floor(anchor.z + plan.rotDepth / 2);
+          const horiz = Math.hypot(bot.entity.position.x - cx, bot.entity.position.z - cz);
+          if (horiz > 24) {
+            try {
+              await gotoWithAbort(bot, new GoalNearXZ(cx, cz, 12), {
+                allowClearFoliage: true,
+                timeoutMs: 25000,
+                signal,
+              });
+              await sleep(300);
+              scan = scanSite(bp, plan, job, previous);
+            } catch (err) {
+              if (err?.name === 'AbortError' || signal?.aborted) throw err;
+            }
+          }
+        }
         if (!scan.ok) {
           if (scan.reason === 'unloaded') {
             paused = true;
@@ -3541,6 +3560,7 @@ export function createMillenaireBuilder({
     getStatus,
     getResumableJob,
     getProtectedRegionSpecs,
+    isInsideExistingBuilding,
     intersectsProtectedNotreDame,
     chooseTempChestPlacement,
     isTempChestPos,

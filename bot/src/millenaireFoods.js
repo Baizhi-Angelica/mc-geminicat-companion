@@ -759,11 +759,11 @@ export async function giftMillenaireFood(
 
     if (getOwnerDist() > 6) return await directFallback('remote_fallback', received);
 
-    // 走近以后先收起副手盾牌再装备食物，避免双手捧食动画与副手盾牌穿模，也避免寻路切换工具覆盖手持物。
-    if (bot.inventory?.slots?.[45]?.name === 'shield') {
+    // 走近以后先收起副手盾牌再装备食物，避免双手捧食动画与副手盾牌穿模，也避免寻路切换工具覆盖手持物（direct 忙碌直给模式不扰动盾牌/视角）。
+    if (!direct && bot.inventory?.slots?.[45]?.name === 'shield') {
       await stowShield(bot).catch(() => {});
     }
-    if (foodItem) {
+    if (!direct && foodItem) {
       try {
         await bot.equip(foodItem, 'hand');
       } catch {
@@ -778,7 +778,7 @@ export async function giftMillenaireFood(
         ?? matches.find(it => preInventory.get(it.slot)?.signature !== first.signature && !addedSlots.some(e => e.slot === it.slot));
       if (moved) first.slot = moved.slot;
     }
-    const needsDisplay = !foodItem || (Boolean(bodyLanguage) && !isMillenaireFoodItem(bot.heldItem, food));
+    const needsDisplay = direct || !foodItem || (Boolean(bodyLanguage) && !isMillenaireFoodItem(bot.heldItem, food));
     const latestOwner = getOwnerEntityFresh();
     if (latestOwner?.position) {
       const eyeTarget = latestOwner.position.offset(0, (latestOwner.height || 1.8) * 0.85, 0);
@@ -827,7 +827,7 @@ export async function giftMillenaireFood(
 
         // 持续轻轻面向收件人，保证双手捧食正面朝向玩家
         const curOwner = getOwnerEntityFresh();
-        if (curOwner?.position) {
+        if (!direct && curOwner?.position) {
           const curEyeTarget = curOwner.position.offset(0, (curOwner.height || 1.8) * 0.85, 0);
           try {
             await bot.lookAt(curEyeTarget, true);

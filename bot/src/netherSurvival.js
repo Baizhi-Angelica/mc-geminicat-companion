@@ -282,7 +282,30 @@ export async function ensureFireResistance(
         say?.('哇烫烫烫！猫猫赶紧朝脚下砸了一瓶抗火药水，没事啦喵~');
         return { ok: true, method: 'threw_potion', suppliedByOp, opSafetyApplied };
       }
-      if (typeof bot.consume === 'function') {
+      if (typeof bot.activateItem === 'function' && bot._client) {
+        const beforeCount = (bot.inventory?.items?.() ?? []).filter((i) => isFireResistancePotionItem(i)).length;
+        const beforeBottles = (bot.inventory?.items?.() ?? []).filter((i) => i.name === 'glass_bottle').length;
+        await sleep(100);
+        bot.activateItem();
+        let confirmed = false;
+        try {
+          const deadline = Date.now() + 2200;
+          while (Date.now() < deadline) {
+            await sleep(100);
+            const afterCount = (bot.inventory?.items?.() ?? []).filter((i) => isFireResistancePotionItem(i)).length;
+            const afterBottles = (bot.inventory?.items?.() ?? []).filter((i) => i.name === 'glass_bottle').length;
+            if (afterCount < beforeCount || afterBottles > beforeBottles) {
+              confirmed = true;
+              break;
+            }
+          }
+        } finally {
+          try { bot.deactivateItem?.(); } catch { /* ignore */ }
+        }
+        if (!confirmed && typeof bot.consume === 'function') {
+          await bot.consume();
+        }
+      } else if (typeof bot.consume === 'function') {
         await bot.consume();
       }
       console.log(`[Nether] 已饮用抗火药水脱险 (reason=${reason}, opSupplied=${suppliedByOp})`);

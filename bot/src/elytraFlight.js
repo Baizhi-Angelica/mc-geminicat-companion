@@ -325,6 +325,7 @@ export function createElytraFlightController(bot, { say, isOpKitEnabled, onPhase
     bot.removeListener?.('physicsTick', onLanding);
     bot.removeListener?.('end', stopWaitingForGround);
     bot.removeListener?.('death', stopWaitingForGround);
+    bot.removeListener?.('respawn', stopWaitingForGround);
   }
   function onLanding() {
     const settledInWater = Boolean(bot.entity?.isInWater);
@@ -343,6 +344,7 @@ export function createElytraFlightController(bot, { say, isOpKitEnabled, onPhase
         bot.on?.('physicsTick', onLanding);
         bot.once?.('end', stopWaitingForGround);
         bot.once?.('death', stopWaitingForGround);
+        bot.once?.('respawn', stopWaitingForGround);
       }
       return { ok: false, reason: 'awaiting_landing' };
     }
@@ -376,7 +378,7 @@ export function createElytraFlightController(bot, { say, isOpKitEnabled, onPhase
     }
   };
 
-  const stop = async () => {
+  const stop = async ({ clearPendingRestore = false } = {}) => {
     const prevAbort = internalAbort;
     const prevPromise = activeFlightPromise;
     if (prevAbort) {
@@ -390,7 +392,9 @@ export function createElytraFlightController(bot, { say, isOpKitEnabled, onPhase
     if (prevPromise) {
       await prevPromise.catch(() => {});
     }
-    stopWaitingForGround();
+    if (clearPendingRestore || !prevPromise || bot.entity?.onGround === true || bot.entity?.isInWater) {
+      stopWaitingForGround();
+    }
     if (prevAbort && internalAbort === prevAbort) {
       internalAbort = null;
       activeFlightPromise = null;
@@ -428,7 +432,7 @@ export function createElytraFlightController(bot, { say, isOpKitEnabled, onPhase
       return { ok: false, reason: 'invalid_target' };
     }
     if (active || activeFlightPromise) {
-      await stop();
+      await stop({ clearPendingRestore: true });
     }
 
     if (waitingForGround) return { ok: false, reason: 'awaiting_landing' };
@@ -440,6 +444,7 @@ export function createElytraFlightController(bot, { say, isOpKitEnabled, onPhase
       Number(z)
     );
     const startPos = bot.entity.position.clone();
+    const startDimension = String(bot.game?.dimension || '');
     const targetCruiseY = Number.isFinite(Number(cruiseAltitude))
       ? Number(cruiseAltitude)
       : Math.max(startPos.y + 22, targetPos.y + 18, 96);
@@ -523,6 +528,14 @@ export function createElytraFlightController(bot, { say, isOpKitEnabled, onPhase
             setPhase(ELYTRA_PHASES.FAILED);
             return { ok: false, reason: 'flight_timeout', boostsUsed };
           }
+          if (bot._client?.ended || (typeof bot.health === 'number' && bot.health <= 0)) {
+            setPhase(ELYTRA_PHASES.FAILED);
+            return { ok: false, reason: 'bot_unavailable', boostsUsed };
+          }
+          if (startDimension && String(bot.game?.dimension || '') !== startDimension) {
+            setPhase(ELYTRA_PHASES.ABORTED);
+            return { ok: false, reason: 'dimension_changed', boostsUsed };
+          }
           const cur = bot.entity?.position;
           if (!cur) {
             setPhase(ELYTRA_PHASES.FAILED);
@@ -534,7 +547,7 @@ export function createElytraFlightController(bot, { say, isOpKitEnabled, onPhase
           const glidingNow = isEntityGliding(bot);
 
           const nearTarget = horizDist <= arrivalRadius && (!hasExplicitY || Math.abs(cur.y - targetPos.y) <= 3.5);
-          if (bot.entity.onGround === true) {
+          if (bot.entity.onGround === true || bot.entity.isInWater === true) {
             if (nearTarget) return { ok: true, arrived: true, boostsUsed, pos: { x: cur.x, y: cur.y, z: cur.z } };
             setPhase(ELYTRA_PHASES.FAILED);
             return { ok: false, reason: 'landed_off_target', boostsUsed };

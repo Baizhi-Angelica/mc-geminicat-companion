@@ -22,6 +22,7 @@ import org.bukkit.World;
 import org.bukkit.attribute.Attribute;
 import org.bukkit.attribute.AttributeInstance;
 import org.bukkit.block.Block;
+import org.bukkit.block.BlockFace;
 import org.bukkit.block.BlockState;
 import org.bukkit.block.Container;
 import org.bukkit.block.data.BlockData;
@@ -219,6 +220,7 @@ public final class GeminiVillageWandPlugin extends JavaPlugin implements Listene
     private NamespacedKey marvelTokenKey;
 
     private final Map<String, MillBlockDef> millBlocksById = new LinkedHashMap<>();
+    private final Map<String, MillBlockDef> millBlocksByStateKey = new LinkedHashMap<>();
     private final List<MillBlockDef> millBlocks = new ArrayList<>();
     private final Map<String, MillFoodDef> millFoodsById = new LinkedHashMap<>();
     private final List<MillFoodDef> millFoods = new ArrayList<>();
@@ -321,6 +323,17 @@ public final class GeminiVillageWandPlugin extends JavaPlugin implements Listene
             }
             ensureCpmRecommendedSafety();
         }, 40L);
+        try {
+            File paperGlobal = new File(getServer().getWorldContainer(), "config/paper-global.yml");
+            if (paperGlobal.isFile()) {
+                String content = java.nio.file.Files.readString(paperGlobal.toPath(), StandardCharsets.UTF_8);
+                if (content.contains("disable-noteblock-updates: false")) {
+                    getLogger().warning("paper-global.yml has block-updates.disable-noteblock-updates: false! "
+                            + "Set it to true to prevent Millenaire custom NoteBlocks from reverting on neighbor updates.");
+                }
+            }
+        } catch (Exception ignored) {
+        }
         getLogger().info("GeminiVillageWand enabled (" + millBlocks.size() + " Millenaire blocks, "
                 + millFoods.size() + " foods, " + millGear.size() + " gear items, " + protectedRegions.size() + " protected regions, "
                 + shopBuildings.size() + " shop buildings, spawnRadius="
@@ -878,25 +891,47 @@ public final class GeminiVillageWandPlugin extends JavaPlugin implements Listene
         return true;
     }
 
-    private static boolean hasNonElytraArmor(Player botPlayer) {
+    private boolean isMillGearItem(ItemStack item) {
+        if (item == null || item.getType().isAir() || !item.hasItemMeta() || millGearKey == null) {
+            return false;
+        }
+        ItemMeta meta = item.getItemMeta();
+        if (meta == null) {
+            return false;
+        }
+        String gearId = meta.getPersistentDataContainer().get(millGearKey, PersistentDataType.STRING);
+        return gearId != null && !gearId.isBlank();
+    }
+
+    private boolean isVisibleBotArmor(ItemStack item, boolean allowElytra) {
+        if (item == null || item.getType().isAir()) {
+            return false;
+        }
+        if (allowElytra && item.getType() == Material.ELYTRA) {
+            return true;
+        }
+        return isMillGearItem(item);
+    }
+
+    private boolean hasNonElytraArmor(Player botPlayer) {
         ItemStack head = botPlayer.getInventory().getHelmet();
-        if (head != null && !head.getType().isAir()) {
+        if (head != null && !head.getType().isAir() && !isVisibleBotArmor(head, false)) {
             return true;
         }
         ItemStack chest = botPlayer.getInventory().getChestplate();
-        if (chest != null && !chest.getType().isAir() && chest.getType() != Material.ELYTRA) {
+        if (chest != null && !chest.getType().isAir() && !isVisibleBotArmor(chest, true)) {
             return true;
         }
         ItemStack legs = botPlayer.getInventory().getLeggings();
-        if (legs != null && !legs.getType().isAir()) {
+        if (legs != null && !legs.getType().isAir() && !isVisibleBotArmor(legs, false)) {
             return true;
         }
         ItemStack feet = botPlayer.getInventory().getBoots();
-        return feet != null && !feet.getType().isAir();
+        return feet != null && !feet.getType().isAir() && !isVisibleBotArmor(feet, false);
     }
 
     /**
-     * 对其他在线玩家隐藏 GeminiCat 的四件护甲外观渲染（保留全部真实护甲防御与附魔；鞘翅飞行时保留鞘翅可见）。
+     * 对其他在线玩家隐藏 GeminiCat 的原版护甲外观渲染（保留全部真实护甲防御与附魔；鞘翅与千年村庄 3D 特色护甲保留可见）。
      * 使用 Paper 原生 Player#sendEquipmentChange，无需 ProtocolLib。
      */
     private void syncBotHiddenArmor(Player botPlayer, boolean forceRestoreWhenOff) {
@@ -913,21 +948,16 @@ public final class GeminiVillageWandPlugin extends JavaPlugin implements Listene
         ItemStack air = new ItemStack(Material.AIR);
         Map<EquipmentSlot, ItemStack> packetMap = new EnumMap<>(EquipmentSlot.class);
 
+        ItemStack head = botPlayer.getInventory().getHelmet();
+        ItemStack chest = botPlayer.getInventory().getChestplate();
+        ItemStack legs = botPlayer.getInventory().getLeggings();
+        ItemStack feet = botPlayer.getInventory().getBoots();
         if (hideBotArmor) {
-            packetMap.put(EquipmentSlot.HEAD, air);
-            ItemStack chest = botPlayer.getInventory().getChestplate();
-            if (chest != null && chest.getType() == Material.ELYTRA) {
-                packetMap.put(EquipmentSlot.CHEST, chest);
-            } else {
-                packetMap.put(EquipmentSlot.CHEST, air);
-            }
-            packetMap.put(EquipmentSlot.LEGS, air);
-            packetMap.put(EquipmentSlot.FEET, air);
+            packetMap.put(EquipmentSlot.HEAD, isVisibleBotArmor(head, false) ? head : air);
+            packetMap.put(EquipmentSlot.CHEST, isVisibleBotArmor(chest, true) ? chest : air);
+            packetMap.put(EquipmentSlot.LEGS, isVisibleBotArmor(legs, false) ? legs : air);
+            packetMap.put(EquipmentSlot.FEET, isVisibleBotArmor(feet, false) ? feet : air);
         } else {
-            ItemStack head = botPlayer.getInventory().getHelmet();
-            ItemStack chest = botPlayer.getInventory().getChestplate();
-            ItemStack legs = botPlayer.getInventory().getLeggings();
-            ItemStack feet = botPlayer.getInventory().getBoots();
             packetMap.put(EquipmentSlot.HEAD, head != null ? head : air);
             packetMap.put(EquipmentSlot.CHEST, chest != null ? chest : air);
             packetMap.put(EquipmentSlot.LEGS, legs != null ? legs : air);
@@ -966,15 +996,19 @@ public final class GeminiVillageWandPlugin extends JavaPlugin implements Listene
             boolean ok = applyCpmSkinViaReflection(target, null, false, true);
             if (!ok) {
                 try {
-                    Bukkit.dispatchCommand(Bukkit.getConsoleSender(), "cpm setskin -r " + target.getName());
-                    ok = true;
+                    if (Bukkit.getPluginManager().isPluginEnabled("CustomPlayerModels")) {
+                        Bukkit.dispatchCommand(Bukkit.getConsoleSender(), "cpm setskin -r " + target.getName());
+                        ok = true;
+                    }
                 } catch (Exception ignored) {
                 }
             }
             if (ok) {
                 getLogger().info("Reset CPM 3D skin to vanilla 2D for " + target.getName());
+                sender.sendMessage("[GeminiSkin] OK: reset " + target.getName() + " to vanilla");
             } else {
                 getLogger().warning("CPM plugin not installed; could not reset 3D skin for " + target.getName());
+                sender.sendMessage("[GeminiSkin] FAILED: CPM plugin unavailable for " + target.getName());
             }
             return true;
         }
@@ -982,15 +1016,17 @@ public final class GeminiVillageWandPlugin extends JavaPlugin implements Listene
         String b64 = loadBundledCpmSkinBase64(variant);
         if (b64 == null) {
             getLogger().warning("Missing bundled CPM Base64 skin for variant: " + variant);
-            sender.sendMessage("Missing bundled CPM skin data for: " + variant);
+            sender.sendMessage("[GeminiSkin] FAILED: missing bundled skin data for " + variant);
             return true;
         }
 
         boolean ok = applyCpmSkinViaReflection(target, b64, true, true);
         if (ok) {
             getLogger().info("Applied CPM 3D skin '" + variant + "' to " + target.getName() + " (" + b64.length() + " b64 chars).");
+            sender.sendMessage("[GeminiSkin] OK: applied " + variant + " to " + target.getName());
         } else {
             getLogger().warning("CPM plugin unavailable or reflection failed for variant '" + variant + "'.");
+            sender.sendMessage("[GeminiSkin] FAILED: CPM unavailable for " + variant);
         }
         return true;
     }
@@ -999,6 +1035,44 @@ public final class GeminiVillageWandPlugin extends JavaPlugin implements Listene
     public void onBlockPhysics(BlockPhysicsEvent event) {
         if (isMillenaireCustomBlock(event.getBlock())) {
             event.setCancelled(true);
+        }
+    }
+
+    @EventHandler(priority = EventPriority.HIGH, ignoreCancelled = true)
+    public void onMillBlockBreak(BlockBreakEvent event) {
+        Block broken = event.getBlock();
+        if (isMillenaireCustomBlock(broken) && broken.getBlockData() instanceof NoteBlock nb) {
+            String stateKey = nb.getInstrument().name() + ":" + nb.getNote().getId();
+            MillBlockDef def = millBlocksByStateKey.get(stateKey);
+            if (def != null) {
+                event.setDropItems(false);
+                Player breaker = event.getPlayer();
+                if (breaker == null || breaker.getGameMode() != GameMode.CREATIVE) {
+                    broken.getWorld().dropItemNaturally(broken.getLocation().add(0.5, 0.5, 0.5), createMillBlockItem(def, 1));
+                }
+            }
+        }
+        // Snapshot vertical Millenaire custom block neighbors before removal so Paper NoteBlock#updateShape cannot corrupt them.
+        List<Map.Entry<Block, BlockData>> savedNeighbors = null;
+        for (BlockFace face : new BlockFace[] { BlockFace.UP, BlockFace.DOWN }) {
+            Block neighbor = broken.getRelative(face);
+            if (isMillenaireCustomBlock(neighbor)) {
+                if (savedNeighbors == null) {
+                    savedNeighbors = new ArrayList<>(2);
+                }
+                savedNeighbors.add(Map.entry(neighbor, neighbor.getBlockData().clone()));
+            }
+        }
+        if (savedNeighbors != null) {
+            final List<Map.Entry<Block, BlockData>> toRestore = savedNeighbors;
+            Bukkit.getScheduler().runTask(this, () -> {
+                for (Map.Entry<Block, BlockData> entry : toRestore) {
+                    Block nb = entry.getKey();
+                    if (nb.getType() == Material.NOTE_BLOCK && !nb.getBlockData().equals(entry.getValue())) {
+                        nb.setBlockData(entry.getValue(), false);
+                    }
+                }
+            });
         }
     }
 
@@ -5400,6 +5474,7 @@ public final class GeminiVillageWandPlugin extends JavaPlugin implements Listene
 
     private void loadMillenaireBlocks() {
         millBlocksById.clear();
+        millBlocksByStateKey.clear();
         millBlocks.clear();
         try (InputStream is = getResource("millenaire_blocks_registry.json")) {
             if (is == null) {
@@ -5427,6 +5502,7 @@ public final class GeminiVillageWandPlugin extends JavaPlugin implements Listene
                     Instrument instrument = Instrument.valueOf(instStr);
                     MillBlockDef def = new MillBlockDef(id, zhName, culture, instrument, note);
                     millBlocksById.put(id, def);
+                    millBlocksByStateKey.put(instrument.name() + ":" + note, def);
                     millBlocks.add(def);
                 } catch (Exception entryEx) {
                     getLogger().warning("Skipping malformed millenaire block entry: " + entryEx.getMessage());

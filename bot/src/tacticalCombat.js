@@ -6,7 +6,7 @@ import minecraftData from 'minecraft-data';
 import { equipBestArmor, scoreMeleeWeapon, selectBestBow, normalizeItemEnchants, stowShield } from './macros.js';
 import { activeEffect, combatPotion, ensurePersonalToolForSuffix, hasBuildTag, isPersonalOpTagged, supplyCombatItems } from './opKitManager.js';
 import { outsideOwnerFence, requestReunion, placeSurvivalBlock } from './companionSafety.js';
-import { getBotDimension, hasFireResistanceEffect, isInNether, needsLavaEscape } from './netherSurvival.js';
+import { ensureFireResistance, getBotDimension, hasFireResistanceEffect, isInNether, needsLavaEscape } from './netherSurvival.js';
 
 const BLOCKS = ['netherrack', 'cobblestone', 'cobbled_deepslate', 'dirt', 'coarse_dirt',
   'planks', 'stone', 'deepslate', 'blackstone', 'basalt', 'andesite', 'diorite', 'granite',
@@ -1072,13 +1072,13 @@ async function lowerPerch(bot, state, signal) {
   const support = bot.blockAt(feet.minus(UP));
   const below = bot.blockAt(feet.offset(0, -2, 0));
   const height = feet.y - base.y;
-  if (height <= 0 || !ownBlock(bot, support) || combatHazard(bot)) return;
+  if (height <= 0 || !ownBlock(bot, support) || combatHazard(bot)) return false;
   if (await stepOffPerch(bot, state, feet, signal)) return !state.perch;
   if (below?.boundingBox !== 'block' ||
-      /magma|lava|fire|cactus|powder_snow/.test(below.name)) return;
+      /magma|lava|fire|cactus|powder_snow/.test(below.name)) return false;
   const safe = () => !combatHazard(bot) && feetCell(bot).equals(feet) &&
     bot.blockAt(below.position)?.name === below.name;
-  if (!await digCombatBlock(bot, support, signal, 'own', safe)) return;
+  if (!await digCombatBlock(bot, support, signal, 'own', safe)) return false;
   const next = feet.minus(UP);
   const landedBy = Date.now() + 650;
   while ((!bot.entity.onGround || bot.entity.position.y >= feet.y) && Date.now() < landedBy) {
@@ -1971,6 +1971,12 @@ export async function runTacticalCombat(bot, { scan, chase, isHostile,
               await delay(60, null, { signal: active });
               continue;
             }
+          } else if (autoCombatSupplies && bot._opKitContext?.isEnabled?.()) {
+            const opRes = await ensureFireResistance(bot, { isOpKitEnabled: true, reason: 'combat_lava' });
+            if (opRes?.ok && hasFireResistanceEffect(bot)) {
+              await delay(60, null, { signal: active });
+              continue;
+            }
           }
         }
         await swimToSafety(bot, active, rescue);
@@ -2804,18 +2810,34 @@ export async function runTacticalCombat(bot, { scan, chase, isHostile,
         bot.setControlState('sneak', true);
         bot.setControlState('forward', true);
       } else if (action === 'descend') {
+        const beforeY = feetCell(bot).y;
         const lowered = bot.entity.onGround ? await lowerPerch(bot, state, active) : undefined;
         if (lowered === false && bot.entity.onGround && state.perch) {
-          // 已尝试迈步但仍在台上（碰撞或服务器纠偏）。重置无进展计时，让下一轮重新选射击目标。
-          // 正在回中、逐层拆柱或尚未落地时不能打断下降。
-          state.descending = false;
-          lastReductionAt = Date.now();
+          if (returningDown) {
+            if (!state.descentStuckSince || feetCell(bot).y < beforeY) {
+              state.descentStuckSince = Date.now();
+            } else if (Date.now() - state.descentStuckSince > 2500) {
+              state.perch = null;
+              state.perchCells = [];
+              state.sniping = state.descending = false;
+              state.descentStuckSince = 0;
+            }
+          } else {
+            // 已尝试迈步但仍在台上（碰撞或服务器纠偏）。重置无进展计时，让下一轮重新选射击目标。
+            // 正在回中、逐层拆柱或尚未落地时不能打断下降。
+            state.descending = false;
+            state.descentStuckSince = 0;
+            lastReductionAt = Date.now();
+          }
         } else if (lowered) {
+          state.descentStuckSince = 0;
           const enemy = hidden ?? threats[0]?.entity;
           if (sword) await hold(bot, sword, active, true);
           bot.setControlState('sneak', false);
           lastSeen = Date.now();
           if (enemy && enemy.name !== 'creeper') await pursue(enemy);
+        } else if (feetCell(bot).y < beforeY) {
+          state.descentStuckSince = 0;
         }
       } else if (action === 'reacquire') {
         // Follow only a previously visible enemy via the non-digging pathfinder.
@@ -3036,8 +3058,8 @@ export async function runTacticalCombat(bot, { scan, chase, isHostile,
           if (!lowOwn && !highOwn) continue;
           if (!lowOwn && lowBlk?.boundingBox === 'block') continue;
           if (!highOwn && highBlk?.boundingBox === 'block') continue;
-          if (lowOwn) await digCombatBlock(bot, lowBlk, active, 'exit');
-          if (highOwn) await digCombatBlock(bot, highBlk, active, 'exit');
+          if (lowOwn) await digCombatBlock(bot, lowBlk, active, 'own');
+          if (highOwn) await digCombatBlock(bot, highBlk, active, 'own');
           if (walkable(bot, out)) break;
         }
       }

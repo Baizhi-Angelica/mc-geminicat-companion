@@ -3700,10 +3700,10 @@ function startBotSession() {
         : isEnvFlagEnabled('CPM_3D_SKIN_ENABLED', false)
           ? 'kimono'
           : 'vanilla';
-      if (variant !== 'vanilla') {
+      if (variant !== 'vanilla' || rawVar === 'vanilla') {
         try {
           bot.chat(`/geminicat_skin ${bot.username} ${variant}`);
-          console.log(`[CPM] 上线自动下发 3D 猫娘皮肤: ${variant}`);
+          console.log(`[CPM] 上线自动下发皮肤状态: ${variant}`);
         } catch {
           // ignore if disconnected
         }
@@ -4493,10 +4493,10 @@ function startBotSession() {
         : isEnvFlagEnabled('CPM_3D_SKIN_ENABLED', false)
           ? 'kimono'
           : 'vanilla';
-      if (variant !== 'vanilla') {
+      if (variant !== 'vanilla' || rawVar === 'vanilla') {
         try {
           bot.chat(`/geminicat_skin ${bot.username} ${variant}`);
-          console.log(`[CPM] 上线自动下发 3D 猫娘皮肤: ${variant}`);
+          console.log(`[CPM] 上线自动下发皮肤状态: ${variant}`);
         } catch {
           // ignore if disconnected
         }
