@@ -441,6 +441,7 @@ export function attachVoiceChatClient(
   let consecutiveUdpRecoveries = 0;
 
   function channelFailure(stage, message) {
+    if (udpRecoveryTimer) return;
     connected = false;
     handshakeStage = stage;
     lastError = message;
@@ -448,7 +449,7 @@ export function attachVoiceChatClient(
     console.warn(`[VoiceChat] ${stage}：${message}`);
     emitState();
     const transient = stage === 'udp_error' || stage === 'auth_timeout' || stage === 'check_timeout';
-    if (!stopped && transient && secret && consecutiveUdpRecoveries < 3 && !udpRecoveryTimer) {
+    if (!stopped && transient && secret && consecutiveUdpRecoveries < 3) {
       consecutiveUdpRecoveries += 1;
       const delayMs = 10000 * consecutiveUdpRecoveries;
       udpRecoveryTimer = setTimeout(() => {

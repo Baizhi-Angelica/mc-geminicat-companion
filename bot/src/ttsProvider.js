@@ -9,6 +9,7 @@
  *   - mimo: 小米 MiMo Mia（复用 mimoSpeech.js）
  * - 统一输出 48kHz 单声道 Int16Array，内置 24 条 LRU 缓存，永不返回或打印 API Key
  */
+import { createHash } from 'node:crypto';
 import {
   parseWavToMonoFloat,
   resampleTo48kInt16,
@@ -293,10 +294,13 @@ export async function synthesizeTtsPcm48k(text, { moodStyle, configOverride } = 
     return { ok: false, pcm: null, reason: 'empty_text', provider: cfg.provider };
   }
 
+  // 换密钥试听同一句话时，不能复用旧凭据的合成结果。
+  const apiKey = cfg.apiKey || (cfg.provider === 'mimo' ? resolveMiMoApiKey() : '');
+  const keyId = createHash('sha256').update(JSON.stringify([apiKey, cfg.extraHeadersJson])).digest('hex');
   const cacheKey =
     cfg.provider === 'mori_animalese'
       ? `mori_animalese|${cfg.moriPreset}|${cfg.moriSpeed}|${cfg.moriPitch}|${cfg.moriVolume}|${moodStyle || ''}|${cleanText}`
-      : `${cfg.provider}|${cfg.baseUrl}|${cfg.model}|${cfg.voice}|${cfg.format}|${cfg.sampleRate}|${moodStyle || ''}|${cleanText}`;
+      : `${keyId}|${cfg.provider}|${cfg.baseUrl}|${cfg.model}|${cfg.voice}|${cfg.format}|${cfg.sampleRate}|${moodStyle || ''}|${cleanText}`;
   const cached = getLruEntry(cacheKey);
   if (cached) {
     return {
@@ -331,7 +335,7 @@ export async function synthesizeTtsPcm48k(text, { moodStyle, configOverride } = 
         moodStyle,
         ...(cfg.voice ? { voice: cfg.voice } : {}),
         ...(cfg.model ? { model: cfg.model } : {}),
-        ...(cfg.apiKey ? { apiKey: cfg.apiKey } : {}),
+        apiKey,
         ...(cfg.baseUrl ? { baseUrl: cfg.baseUrl } : {}),
       });
       if (!pcm || !pcm.length) {

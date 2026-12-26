@@ -687,7 +687,7 @@
           <div style="display:flex;gap:8px;align-items:center">
             <span class="badge ok" id="tts-status-badge">已就绪 · 动森语音 (peppy)</span>
             <label class="switch" title="开启或关闭语音播报输出（不影响 ASR 语音识别）">
-              <input type="checkbox" id="tts-enabled" checked onchange="setTtsEnabled(this.checked); saveTtsSettings();" />
+              <input type="checkbox" id="tts-enabled" checked onchange="toggleFeature('ttsOutput', this.checked)" />
               <span class="slider"></span>
             </label>
           </div>
@@ -1740,7 +1740,7 @@ function renderVillageVoiceMemory(data, b, config) {
         : `已就绪 · ${tts.provider}`;
     } else {
       ttsBadge.className = 'badge warn';
-      ttsBadge.textContent = `未就绪 · 请填写 Base URL`;
+      ttsBadge.textContent = tts.provider === 'mimo' ? '未就绪 · 请填写 MiMo API Key' : '未就绪 · 请填写 Base URL';
     }
   }
   const ttsKeyStatus = document.getElementById('tts-key-status');

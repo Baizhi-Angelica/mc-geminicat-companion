@@ -3127,8 +3127,6 @@ function startBotSession() {
       enchants: extractItemEnchants(it),
     }));
     const slotName = (idx) => bot.inventory?.slots?.[idx]?.name || null;
-    const chestItems = baseState.getAggregatedChestItems();
-
     return {
       connected: isSessionActive(),
       username: bot.username,
@@ -3183,17 +3181,7 @@ function startBotSession() {
       recentOutcomes: ctx.recentOutcomes,
       memories: ctx.memories.slice(-12),
       recentChat: ctx.recentChat,
-      base: {
-        home: baseState.getHome(),
-        sharedChests: baseState.getSharedChests(),
-        aggregatedChestItems: chestItems,
-        introducedTips: baseState.getIntroducedTips(),
-        next121Tips: selectRelevant121Suggestions({
-          botInv: snap.inv,
-          chestInv: chestItems,
-          introducedIds: baseState.getIntroducedTips(),
-        }),
-      },
+      base: buildPanelBase(snap.inv),
       planner: getPlannerTelemetry(),
       voice: voiceChatClient
         ? voiceChatClient.getStatus()
@@ -4281,7 +4269,8 @@ function startBotSession() {
       return { ok: false, accepted: false, reason: 'invalid_sender' };
     }
 
-    if (isOwner(actor)) {
+    // 面板可用离线名字或“主人”代发指令，不能据此判定玩家上线。
+    if (isOwner(actor) && (source !== 'panel' || isOwnerOnline())) {
       hasOwnerJoinedThisSession = true;
       ownerLeftAt = 0;
     }
@@ -4663,6 +4652,18 @@ function updateBotPid(register) {
   fs.renameSync(temp, file);
 }
 
+function buildPanelBase(botInv = {}) {
+  const chestInv = baseState.getAggregatedChestItems();
+  const introducedIds = baseState.getIntroducedTips();
+  return {
+    home: baseState.getHome(),
+    sharedChests: baseState.getSharedChests(),
+    aggregatedChestItems: chestInv,
+    introducedTips: introducedIds,
+    next121Tips: selectRelevant121Suggestions({ botInv, chestInv, introducedIds }),
+  };
+}
+
 function buildOfflinePanelState() {
   const publicTts = getPublicTtsStatus(getLiveTtsConfig());
   let offlineVillage = { buildings: [], activeJob: null };
@@ -4671,14 +4672,6 @@ function buildOfflinePanelState() {
       offlineVillage = JSON.parse(fs.readFileSync(buildingsPath, 'utf-8')) || offlineVillage;
     }
   } catch {}
-  const baseSnap = baseState.getSnapshot();
-  const agg = baseSnap.aggregatedChestItems || {};
-  const warehouseIron =
-    Number(agg.iron_ingot || 0) +
-    Number(agg.iron_block || 0) * 9 +
-    Number(agg.raw_iron || 0) +
-    Number(agg.raw_iron_block || 0) * 9;
-  const smSnap = structuredMemory.getSnapshot();
   return {
     connected: false,
     username: process.env.MC_USERNAME || 'GeminiCat',
@@ -4696,16 +4689,10 @@ function buildOfflinePanelState() {
     equipment: { head: null, torso: null, legs: null, feet: null, offhand: null, hand: null },
     inventory: [],
     activePlan: null,
-    recentOutcomes: ctx.recentOutcomes?.slice?.(-10) || [],
-    memories: ctx.getMemories?.()?.slice?.(-12) || [],
-    recentChat: [],
-    base: {
-      home: baseSnap.home,
-      sharedChests: baseSnap.sharedChests || [],
-      aggregatedChestItems: agg,
-      introducedTips: baseSnap.introducedTips || [],
-      next121Tips: [],
-    },
+    recentOutcomes: ctx.recentOutcomes,
+    memories: ctx.memories.slice(-12),
+    recentChat: ctx.recentChat,
+    base: buildPanelBase(),
     planner: getPlannerTelemetry(),
     voice: {
       enabled: featureFlags.voiceChat,
@@ -4730,16 +4717,12 @@ function buildOfflinePanelState() {
     },
     opKit: {
       enabled: featureFlags.opSelfKit && isOpSelfKitEnabled(),
-      ironKitUnlocked: Boolean(baseSnap.ironKitUnlocked),
-      warehouseIron,
+      ironKitUnlocked: baseState.isIronKitUnlocked(),
+      warehouseIron: computeWarehouseIronCount(baseState),
       threshold: getIronUpgradeThreshold(),
       protectedItems: 0,
     },
-    structuredMemory: {
-      landmarks: Array.isArray(smSnap?.landmarks) ? smSnap.landmarks : [],
-      episodes: Array.isArray(smSnap?.episodes) ? smSnap.episodes.slice(-20) : [],
-      emotion: smSnap?.emotion || { mood: 'energetic', label: '元气满满', valence: 0.8, reason: '离线待机' },
-    },
+    structuredMemory: structuredMemory.getStateForPanel(),
     lastVisionAt: null,
     runtimeConfig: {
       ...runtimeConfig,
@@ -4831,11 +4814,13 @@ function startBotControlServer() {
     }
 
     if (req.method === 'GET' && urlPath === '/state') {
-      const data = activeSessionApi
-        ? { ...activeSessionApi.getState(), restCycle: restCycle.getStatus() }
-        : { ...buildOfflinePanelState(), restCycle: restCycle.getStatus() };
-      res.writeHead(200);
-      res.end(JSON.stringify(data));
+      try {
+        const state = activeSessionApi ? activeSessionApi.getState() : buildOfflinePanelState();
+        res.end(JSON.stringify({ ...state, restCycle: restCycle.getStatus() }));
+      } catch (err) {
+        res.writeHead(500);
+        res.end(JSON.stringify({ ok: false, error: err.message }));
+      }
       return;
     }
 
