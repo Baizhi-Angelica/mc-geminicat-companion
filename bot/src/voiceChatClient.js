@@ -437,6 +437,9 @@ export function attachVoiceChatClient(
     return Buffer.concat([decipher.update(ct), decipher.final()]);
   }
 
+  let udpRecoveryTimer = null;
+  let consecutiveUdpRecoveries = 0;
+
   function channelFailure(stage, message) {
     connected = false;
     handshakeStage = stage;
@@ -444,6 +447,15 @@ export function attachVoiceChatClient(
     clearUdpTimers();
     console.warn(`[VoiceChat] ${stage}：${message}`);
     emitState();
+    const transient = stage === 'udp_error' || stage === 'auth_timeout' || stage === 'check_timeout';
+    if (!stopped && transient && secret && consecutiveUdpRecoveries < 3 && !udpRecoveryTimer) {
+      consecutiveUdpRecoveries += 1;
+      const delayMs = 10000 * consecutiveUdpRecoveries;
+      udpRecoveryTimer = setTimeout(() => {
+        udpRecoveryTimer = null;
+        if (!stopped && !connected) startPluginHandshake();
+      }, delayMs);
+    }
   }
 
   async function sendUdpPacket(packetId, payloadBuf = Buffer.alloc(0)) {
@@ -480,6 +492,10 @@ export function attachVoiceChatClient(
     if (keepAliveTimer) {
       clearInterval(keepAliveTimer);
       keepAliveTimer = null;
+    }
+    if (udpRecoveryTimer) {
+      clearTimeout(udpRecoveryTimer);
+      udpRecoveryTimer = null;
     }
   }
 
@@ -842,6 +858,7 @@ export function attachVoiceChatClient(
           }
           if (!connected && handshakeStage === 'checking') {
             connected = true;
+            consecutiveUdpRecoveries = 0;
             handshakeStage = 'connected';
             lastSpeechError = null;
             console.log(`[VoiceChat] Simple Voice Chat UDP 握手成功 (${targetHost}:${serverPort})`);

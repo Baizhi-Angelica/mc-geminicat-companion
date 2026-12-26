@@ -12,6 +12,7 @@
 import {
   parseWavToMonoFloat,
   resampleTo48kInt16,
+  resolveMiMoApiKey,
   sanitizeTtsText,
   synthesizeMiaPcm48k,
 } from './mimoSpeech.js';
@@ -209,11 +210,12 @@ export function getTtsPreviewConfig(payload, live = getTtsConfig()) {
 /** 返回脱敏后的 TTS 状态（绝不返回 apiKey 原文） */
 export function getPublicTtsStatus(overrides = {}) {
   const cfg = getTtsConfig(overrides);
+  const mimoKeyReady = cfg.provider === 'mimo' && Boolean(cfg.apiKey || resolveMiMoApiKey());
   const ready = Boolean(
     cfg.enabled &&
       cfg.provider !== 'disabled' &&
       SUPPORTED_PROVIDERS.has(cfg.provider) &&
-      (cfg.provider === 'mori_animalese' || cfg.provider === 'mimo' || Boolean(cfg.baseUrl))
+      (cfg.provider === 'mori_animalese' || mimoKeyReady || (cfg.provider !== 'mimo' && Boolean(cfg.baseUrl)))
   );
   return {
     enabled: cfg.enabled,
@@ -227,7 +229,7 @@ export function getPublicTtsStatus(overrides = {}) {
     moriSpeed: cfg.moriSpeed,
     moriPitch: cfg.moriPitch,
     moriVolume: cfg.moriVolume,
-    apiKeyConfigured: Boolean(cfg.apiKey),
+    apiKeyConfigured: Boolean(cfg.apiKey || (cfg.provider === 'mimo' && resolveMiMoApiKey())),
     ready,
   };
 }
@@ -328,6 +330,9 @@ export async function synthesizeTtsPcm48k(text, { moodStyle, configOverride } = 
       const pcm = await synthesizeMiaPcm48k(cleanText, {
         moodStyle,
         ...(cfg.voice ? { voice: cfg.voice } : {}),
+        ...(cfg.model ? { model: cfg.model } : {}),
+        ...(cfg.apiKey ? { apiKey: cfg.apiKey } : {}),
+        ...(cfg.baseUrl ? { baseUrl: cfg.baseUrl } : {}),
       });
       if (!pcm || !pcm.length) {
         return { ok: false, pcm: null, reason: 'empty_pcm', provider: 'mimo' };
