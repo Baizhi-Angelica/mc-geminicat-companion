@@ -1078,6 +1078,20 @@ function startBotSession() {
     return ['guard', 'follow'].includes(continuousWork?.mode) ? continuousWork : null;
   }
 
+  function followOrGuardActor() {
+    return followWork()?.actor || (guardMode ? guardOwner : '');
+  }
+
+  function interruptAssistForTpa(actor) {
+    if (activeTaskSource !== 'autonomous') return;
+    cancelActiveTask({ preserveContinuous: true });
+    // 中断协助也会停止跟随宏，且原计划的 finally 不再负责归队。
+    followMacro(bot, actor, guardMode ? 3 : 2, {
+      smoothEnabled: featureFlags.smoothFollow,
+      isSmoothEnabled: () => featureFlags.smoothFollow,
+    });
+  }
+
   function schedulePersonalKitSync(delayMs = 2500) {
     if (kitSyncTimerId) clearTimeout(kitSyncTimerId);
     kitSyncTimerId = setTimeout(() => {
@@ -1919,7 +1933,8 @@ function startBotSession() {
     const helpStep = nearby && !visiting && actionable.find(s => LIGHT_ACTIONS.has(s.action));
     if (visiting) {
       const onlineOwner = getOnlineOwnerName();
-      if (following && onlineOwner && String(following.actor || '').toLowerCase() !== onlineOwner.toLowerCase()) return;
+      const companion = followWork();
+      if (companion && onlineOwner && String(companion.actor || '').toLowerCase() !== onlineOwner.toLowerCase()) return;
       if (!isIdleTick || !onlineOwner ||
           !worldSnapshot(false, triggerEvent.ownerActivity).proactiveState.proactiveTpaQuota.allowed) return;
       // 只执行一次探班。装备准备由 visitOwner 按实际维度处理，避免重复喝药。
@@ -1972,19 +1987,13 @@ function startBotSession() {
       }
     } else if (isIdleTick && !following && decision.planMode === 'append') return;
     // 收到实际工作指令后才抢占自主杂活，聊天和点餐不需要移动控制权。
-    if (triggerEvent?.sender && activeTaskSource === 'autonomous' &&
+    const tpaCompanion = actionable.length === 1 && actionable[0].action === 'tpa' && followOrGuardActor();
+    const isFollowOrGuardTpa = tpaCompanion &&
+      String(actionable[0].args?.player || defaultSender).toLowerCase() === tpaCompanion.toLowerCase();
+    if (triggerEvent?.sender && activeTaskSource === 'autonomous' && !tpaCompanion &&
         actionable.some(step => !['gift_food', 'mark_landmark'].includes(step.action))) {
       cancelActiveTask();
     }
-    const isFollowOrGuardTpa =
-      actionable.length === 1 &&
-      actionable[0].action === 'tpa' &&
-      Boolean(followWork() || guardMode) &&
-      (() => {
-        const curActor = String(continuousWork?.actor || guardOwner || '').toLowerCase();
-        const reqActor = String(actionable[0].args?.player || defaultSender || '').toLowerCase();
-        return Boolean(reqActor && reqActor === curActor);
-      })();
     const activity = triggerEvent?.sender && actionable.length && currentActivity({ includePlanning: false });
     if (activity && !isFollowOrGuardTpa) {
       if (actionable.length === 1 && actionable[0].action === 'gift_food') {
@@ -2016,6 +2025,7 @@ function startBotSession() {
         return executeLocalIntent('go_home', defaultSender);
       }
       if (actionable[0].action === 'tpa' && isFollowOrGuardTpa) {
+        interruptAssistForTpa(tpaCompanion);
         nightHomeStandby = false;
         if (bot.isSleeping) await wakeBotSafe(bot);
         await executeSingleStep(actionable[0], defaultSender, triggerEvent, null);
@@ -2335,18 +2345,12 @@ function startBotSession() {
 
     const cooperativeTask = ['follow_player', 'toggle_guard', 'tpa_to_player', 'mine_wood', 'mine_ore',
       'start_fishing', 'deposit_chest', 'place_torch', 'go_sleep', 'go_back'].includes(intent);
-    if (cooperativeTask && activeTaskSource === 'autonomous') {
+    const tpaCompanion = intent === 'tpa_to_player' && followOrGuardActor();
+    const tpaDuringFollowOrGuard = tpaCompanion && String(actor).toLowerCase() === tpaCompanion.toLowerCase();
+    if (cooperativeTask && activeTaskSource === 'autonomous' && !tpaCompanion) {
       // 玩家显式快捷指令/面板按钮始终优先抢占后台自主巡检杂活
       cancelActiveTask();
     }
-    const tpaDuringFollowOrGuard =
-      intent === 'tpa_to_player' &&
-      Boolean(followWork() || guardMode) &&
-      (() => {
-        const curActor = String(continuousWork?.actor || guardOwner || '').toLowerCase();
-        const reqActor = String(actor || '').toLowerCase();
-        return Boolean(reqActor && reqActor === curActor);
-      })();
     const activity = cooperativeTask && !tpaDuringFollowOrGuard && currentActivity({ includePlanning: false });
     const sameGuardActor = Boolean(guardMode && guardOwner && actor && String(guardOwner).toLowerCase() === String(actor).toLowerCase());
     if (activity && !(intent === 'toggle_guard' && sameGuardActor)) {
@@ -2391,6 +2395,7 @@ function startBotSession() {
       return { ok: true, mode: 'idle', modeToken: myModeToken };
     } else if (intent === 'tpa_to_player') {
       if (!actor) return { ok: false, reason: 'missing_actor', error: '未找到目标玩家' };
+      if (tpaDuringFollowOrGuard) interruptAssistForTpa(tpaCompanion);
       nightHomeStandby = false;
       if (bot.isSleeping) await wakeBotSafe(bot);
       if (tpaDuringFollowOrGuard) {
@@ -2502,7 +2507,7 @@ function startBotSession() {
         return { ok: false, reason: res?.reason || 'no_torch_or_spot', message: msg };
       }
     } else if (intent === 'toggle_guard') {
-      const rawGuardCmd = String(meta?.message || '').trim().toLowerCase().replace(/[！!？?。.~～]+$/u, '').trim();
+      const rawGuardCmd = normalizeEchoText(meta?.message);
       const explicitEngage = rawGuardCmd === 'fight' || rawGuardCmd === '打怪' || rawGuardCmd === '保护我';
       if (explicitEngage && sameGuardActor) {
         safeChat('正在护卫你呢，放心交给我喵~');
