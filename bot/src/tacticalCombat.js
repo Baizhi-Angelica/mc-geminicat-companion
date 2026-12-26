@@ -153,7 +153,7 @@ export function rankThreats(bot, isHostile, range, owner, previous = new Map()) 
     e?.name === 'ghast' && alive(e) && e.position?.distanceTo(pos) <= 128);
   const surface = b => /_(?:log|wood|leaves)$|^(?:grass_block|dirt|coarse_dirt|rooted_dirt|podzol|mud|sand|gravel)$/.test(b?.name);
   for (const entity of Object.values(bot.entities)) {
-    if (!entity?.position || entity === bot.entity || !isHostile(entity) || !alive(entity)) continue;
+    if (!entity?.position || entity === bot.entity || !isHostile(entity) || !alive(entity) || entity.name === 'creaking') continue;
     const d = entity.position.distanceTo(pos);
     const ownerDist = owner ? entity.position.distanceTo(owner) : Infinity;
     const limit = combatRange(entity.name, netherRaid ? Math.max(36, search) : search);
@@ -394,7 +394,7 @@ export function decideTactics(threats, { health, canBuild, canShoot, canEat, ele
   if (canShoot && shot && canArrow(shot) && (shot.entity?.name === 'ghast' || shot.entity?.name === 'phantom' || shot.creeper || shot.d >= 5 || (elevated && (shot.ranged || shot.d > 3.5)))) {
     return { action: 'bow', target: shot };
   }
-  const melee = threats.find(t => !t.creeper && t.entity?.name !== 'ghast');
+  const melee = threats.find(t => !t.creeper && t.entity?.name !== 'ghast' && !(t.entity?.name === 'phantom' && t.dy < -3));
   return melee ? { action: 'melee', target: melee } : { action: 'sprint', target: first };
 }
 
@@ -1732,6 +1732,7 @@ export async function runTacticalCombat(bot, { scan, chase, isHostile,
   let kiting = false, closingGhast, leafRetryAt = 0;
   let rallyUntil, viewpoint, viewTarget, viewUntil = 0;
   let blockedRun, detour, sideSign = 1, detourTargetId = null, detourAttempts = 0;
+  let blockedOnlySince = 0;
   const detourBlacklist = [];
   let retryUseAt = 0;
   let lastReductionAt = Date.now(), lastClearGhastAt, relocateRaid = false;
@@ -1960,6 +1961,18 @@ export async function runTacticalCombat(bot, { scan, chase, isHostile,
       if (needsLavaEscape(bot)) {
         reset();
         state.perch = null;
+        if (!hasFireResistanceEffect(bot)) {
+          const firePot = bot.inventory.items().find(i =>
+            ['fire_resistance', 'long_fire_resistance'].includes(combatPotion(i)));
+          if (firePot) {
+            state.ledger = ledger ??= { targets: new WeakSet() };
+            await consumeCombatItem(bot, firePot, ledger, active);
+            if (hasFireResistanceEffect(bot)) {
+              await delay(60, null, { signal: active });
+              continue;
+            }
+          }
+        }
         await swimToSafety(bot, active, rescue);
         await delay(60, null, { signal: active });
         continue;
@@ -2219,6 +2232,18 @@ export async function runTacticalCombat(bot, { scan, chase, isHostile,
         .sort((a, b) => feet.distanceTo(a.position) - feet.distanceTo(b.position))[0];
       const returningDown = elevated && !threats.length && !hidden;
       if (!returningDown && !cloud && !tower && !(elevated && hidden) && (!lastSeen || now - lastSeen > (hidden ? 8000 : 2600))) break;
+      const allWallBlocked = !boss && !tower && !elevated && threats.length > 0 &&
+        threats.every(t => t.blocked && !t.leaf && !t.swelling && !t.danger) &&
+        !threats.some(t => {
+          const hit = rayBlock(bot, bot.entity.position.offset(0, bot.entity.eyeHeight ?? 1.62, 0), aimAt(t.entity));
+          return Boolean(hit && ownBlock(bot, hit));
+        });
+      if (allWallBlocked) {
+        blockedOnlySince ||= now;
+        if (now - Math.max(start, lastHitAt, lastShotAt) > 9000 && now - blockedOnlySince > 8000) break;
+      } else {
+        blockedOnlySince = 0;
+      }
       const drawing = using?.action === 'bow';
       const offset = elevated && perchOffset(feet, state.perch);
       // A steep downward shot can require a crouched step toward the rim.
@@ -2995,6 +3020,27 @@ export async function runTacticalCombat(bot, { scan, chase, isHostile,
         if (!bot.entity.onGround) await centerPerch(bot, state, active);
       }
       await delay(60, null, { signal: active });
+    }
+    if (!active.aborted && bot.health > 0 && state.placedByBot.size > 0 && bot.entity?.onGround && !state.perch) {
+      const exitFeet = feetCell(bot);
+      const dirs = [new Vec3(1, 0, 0), new Vec3(-1, 0, 0), new Vec3(0, 0, 1), new Vec3(0, 0, -1)];
+      if (dirs.every(dir => !walkable(bot, exitFeet.plus(dir)))) {
+        for (const dir of dirs) {
+          const out = exitFeet.plus(dir);
+          const floor = bot.blockAt(out.minus(UP));
+          if (floor?.boundingBox !== 'block' || /magma|fire|lava|cactus|powder_snow|wither_rose/.test(floor.name)) continue;
+          const lowBlk = bot.blockAt(out);
+          const highBlk = bot.blockAt(out.plus(UP));
+          const lowOwn = ownBlock(bot, lowBlk);
+          const highOwn = ownBlock(bot, highBlk);
+          if (!lowOwn && !highOwn) continue;
+          if (!lowOwn && lowBlk?.boundingBox === 'block') continue;
+          if (!highOwn && highBlk?.boundingBox === 'block') continue;
+          if (lowOwn) await digCombatBlock(bot, lowBlk, active, 'exit');
+          if (highOwn) await digCombatBlock(bot, highBlk, active, 'exit');
+          if (walkable(bot, out)) break;
+        }
+      }
     }
     return { ok: Boolean(lastSeen), reason: lastSeen ? undefined : 'no_hostiles', shots, hits };
   } finally {

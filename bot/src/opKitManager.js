@@ -112,6 +112,9 @@ function supplyCombatPickaxe(bot, ledger, space, now) {
 export function supplyCombatItems(bot, ledger, boss) {
   const quota = boss ? 3 : 1;
   if (!bot.username || !bot.chat) return;
+  const ctxEnabled = typeof bot._opKitContext?.isEnabled === 'function' ? bot._opKitContext.isEnabled() : true;
+  if (!ctxEnabled || !isOpSelfKitEnabled()) return;
+  if (typeof bot._opKitContext?.isEnabled === 'function') ensureCommandFeedbackDisabled(bot);
   const life = supplyLife(bot);
   if (!(bot.health > 0)) {
     recentSupply.delete(bot);

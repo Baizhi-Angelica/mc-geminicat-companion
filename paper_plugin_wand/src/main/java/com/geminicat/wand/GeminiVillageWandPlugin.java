@@ -1886,7 +1886,7 @@ public final class GeminiVillageWandPlugin extends JavaPlugin implements Listene
             return;
         }
 
-        Location anchor = new Location(clicked.getWorld(), clicked.getX(), clicked.getY() + 1.0, clicked.getZ());
+        Location anchor = resolveGroundAnchor(clicked);
         String lookDir = yawToCardinal(player.getLocation().getYaw());
         String doorFacing = oppositeCardinal(lookDir);
         String blueprintId = getSelectedBlueprintId(item);
@@ -3550,7 +3550,7 @@ public final class GeminiVillageWandPlugin extends JavaPlugin implements Listene
         NamespacedKey key = new NamespacedKey(this, "geminicat_build");
         String owner = world.getUID() + "/" + bot.getUniqueId() + "/" + job;
         if ("create".equals(args[1])) {
-            if (!block.getType().isAir()) return;
+            if (!block.getType().isAir() && !block.isReplaceable()) return;
             block.setType(Material.BARREL, false);
             if (block.getState() instanceof Container crate) {
                 crate.getPersistentDataContainer().set(key, PersistentDataType.STRING, owner);
@@ -5714,7 +5714,7 @@ public final class GeminiVillageWandPlugin extends JavaPlugin implements Listene
         }
 
         Block clicked = event.getClickedBlock();
-        Location anchor = new Location(clicked.getWorld(), clicked.getX(), clicked.getY() + 1.0, clicked.getZ());
+        Location anchor = resolveGroundAnchor(clicked);
         String lookDir = yawToCardinal(player.getLocation().getYaw());
         String doorFacing = oppositeCardinal(lookDir);
 
@@ -5734,6 +5734,15 @@ public final class GeminiVillageWandPlugin extends JavaPlugin implements Listene
         }
 
         startMarvelPreview(player, anchor, lookDir, doorFacing);
+    }
+
+    private Location resolveGroundAnchor(Block clicked) {
+        Block base = clicked;
+        int minY = base.getWorld().getMinHeight();
+        while (base.isReplaceable() && base.getY() > minY) {
+            base = base.getRelative(0, -1, 0);
+        }
+        return new Location(base.getWorld(), base.getX(), base.getY() + 1.0, base.getZ());
     }
 
     private void startMarvelPreview(Player player, Location anchor, String lookDir, String doorFacing) {

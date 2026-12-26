@@ -2007,6 +2007,11 @@ export function createMillenaireBuilder({
     }
   }
 
+  let activeUpgradeOwnedBlocks = null;
+  function isOwnedUpgradeBlock(pos, blockName) {
+    return Boolean(activeUpgradeOwnedBlocks && blockName && activeUpgradeOwnedBlocks.get(`${pos.x},${pos.y},${pos.z}`) === blockName);
+  }
+
   // Beds and workbenches are ordinary replaceable parts of the building.
   function protectedContents(name) {
     return isProtectedClearingBlock(name) && !name.endsWith('_bed') && name !== 'crafting_table';
@@ -2023,7 +2028,7 @@ export function createMillenaireBuilder({
     checkBuildingConnection();
     const block = bot.blockAt(pos);
     if (!block) throw new Error(`区块未加载 ${coord(pos)}`);
-    if (protectedContents(block.name)) {
+    if (protectedContents(block.name) && !isOwnedUpgradeBlock(pos, block.name)) {
       throw new Error(`受保护方块 ${block.name} ${coord(pos)}`);
     }
     return block;
@@ -2043,7 +2048,8 @@ export function createMillenaireBuilder({
     }
     // Compare again on the server, after the network round trip.
     const xyz = `${pos.x} ${pos.y} ${pos.z}`;
-    bot.chat(`/minecraft:execute if block ${xyz} minecraft:${block.name} run minecraft:setblock ${xyz} ${target} ${mode}`);
+    const effectiveMode = isOwnedUpgradeBlock(pos, block.name) ? 'destroy' : mode;
+    bot.chat(`/minecraft:execute if block ${xyz} minecraft:${block.name} run minecraft:setblock ${xyz} ${target} ${effectiveMode}`);
   }
 
   function taskMatches(task) {
@@ -2072,7 +2078,7 @@ export function createMillenaireBuilder({
       if (taskMatches(task)) return;
       const block = bot.blockAt(pos);
       checkBuildingConnection();
-      if (n === 2 || !block || protectedContents(block.name)) {
+      if (n === 2 || !block || (protectedContents(block.name) && !isOwnedUpgradeBlock(pos, block.name))) {
         const stats = store.activeJob.stats;
         stats.placementWarnings = (stats.placementWarnings || 0) + 1;
         retries.set(task, 3);
@@ -2501,6 +2507,39 @@ export function createMillenaireBuilder({
         const previous = isUpgrade && store.buildings.find(b => b.id === job.buildingId ||
           (!job.buildingId && b.blueprintId === bp.id && samePos(b.anchor, anchor)));
         if (isUpgrade && (!previous || previous.status === 'demolishing')) throw new Error('升级目标已失效。');
+        const scan = scanSite(bp, plan, job, previous);
+        if (!scan.ok) {
+          if (scan.reason === 'unloaded') {
+            paused = true;
+            job.paused = true;
+            // 区块未加载时不清空已验证的 completedKeys，也不覆盖原 pausedReason 为 repair，便于靠近后自动/手动续建
+            job.lastError = scan.message;
+            saveStore();
+            say?.(`施工暂停：${scan.message}`);
+            return fail('unloaded', scan.message);
+          }
+          throw new Error(scan.message);
+        }
+        if (previous && Number.isInteger(previous.level) && previous.anchor && previous.facing) {
+          try {
+            const prevPlan = buildTransformedPlan(bp, {
+              anchor: previous.anchor,
+              facing: previous.facing,
+              targetLevel: previous.level,
+              isUpgrade: false,
+            });
+            const owned = new Map();
+            for (const t of prevPlan.allGrid.values()) {
+              const bname = stripNamespace(t.name);
+              if (protectedContents(bname)) owned.set(`${t.wx},${t.wy},${t.wz}`, bname);
+            }
+            activeUpgradeOwnedBlocks = owned.size ? owned : null;
+          } catch {
+            activeUpgradeOwnedBlocks = null;
+          }
+        } else {
+          activeUpgradeOwnedBlocks = null;
+        }
         {
           const verified = new Set();
           for (const [prefix, tasks] of [['p1', plan.pass1], ['p2', plan.pass2]]) {
@@ -2518,8 +2557,6 @@ export function createMillenaireBuilder({
           job.completedKeys = [...completedSet];
           job.placed = verified.size;
         }
-        const scan = scanSite(bp, plan, job, previous);
-        if (!scan.ok) throw new Error(scan.message);
         delete job.lastError;
         job.paused = false;
         job.pausedReason = null;
@@ -2785,6 +2822,7 @@ export function createMillenaireBuilder({
         if (activeAbortController === localController) {
           activeAbortController = null;
         }
+        activeUpgradeOwnedBlocks = null;
         buildingLock = false;
       }
     })();
@@ -2881,6 +2919,17 @@ export function createMillenaireBuilder({
     if (!bp.marvel && intersectsProtectedNotreDame(bounds)) return fail('notre_dame_protected', '工地靠近圣母院保护区。');
     const surfaceY = anchor.y - plan.groundYOffset;
     const completed = new Set(job.completedKeys);
+    let prevPlan = null;
+    if (existing && Number.isInteger(existing.level) && existing.anchor && existing.facing) {
+      try {
+        prevPlan = buildTransformedPlan(bp, {
+          anchor: existing.anchor,
+          facing: existing.facing,
+          targetLevel: existing.level,
+          isUpgrade: false,
+        });
+      } catch {}
+    }
     const pad = existing ? 0 : 2;
     for (let x = bounds.minX - pad; x <= bounds.maxX + pad; x++) {
       for (let z = bounds.minZ - pad; z <= bounds.maxZ + pad; z++) {
@@ -2896,7 +2945,10 @@ export function createMillenaireBuilder({
           if (!block) return fail('unloaded', `工地未加载 ${coord(pos)}，请靠近后重试。`);
           const key = `${dx},${y-anchor.y},${dz}`;
           const task = plan.allGrid.get(key);
+          const prevTask = existing ? prevPlan?.allGrid?.get(key) : null;
+          const ownedByPrevBlueprint = Boolean(prevTask && stripNamespace(prevTask.name) === block.name);
           if ((!existing || task) && protectedContents(block.name) &&
+              !ownedByPrevBlueprint &&
               !(task && stripNamespace(task.name) === block.name &&
                 (existing || completed.has(`p${isPass2Block(task.name) ? 2 : 1}:${key}`)))) {
             return fail('protected_block', `工地有受保护方块 ${block.name} ${coord(pos)}。`);
