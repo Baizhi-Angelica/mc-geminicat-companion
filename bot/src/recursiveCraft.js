@@ -4,6 +4,7 @@
  * 优先复用背包库存并从附近共享箱子借取缺失原料，按自底向上顺序合成并按需自动放置工作台。
  */
 import minecraftData from 'minecraft-data';
+import { CHEST_CONTENT_STALE_MS } from './baseState.js';
 import { withdrawMacro, ensureCraftingTable, isSharedChestsEnabled, canDirectlySeeBlock } from './macros.js';
 
 function checkAborted(signal) {
@@ -337,7 +338,7 @@ export async function recursiveCraft(
 
   let { res, withdrawNeeds, flags } = tryBuildPlan();
 
-  // 若共享箱子缓存尚未记录库存，但附近确有未同步的物理箱子/木桶，尝试顺手拉取候选原料再重算一次
+  // 缺料时补查从未同步或库存已过期的箱子，再用更新后的库存重算。
   if (!res.ok && isSharedChestsEnabled(baseState, bot)) {
     const chestIds = ['chest', 'trapped_chest', 'barrel']
       .map((n) => bot.registry?.blocksByName?.[n]?.id)
@@ -347,24 +348,24 @@ export async function recursiveCraft(
           matching: block => chestIds.includes(block.type) && !bot.isTempChestPos?.(block.position),
           maxDistance: 24,
           count: 16,
-        }) ?? (bot.findBlock?.({
+        }) ?? [bot.findBlock?.({
           matching: block => chestIds.includes(block.type) && !bot.isTempChestPos?.(block.position),
           maxDistance: 24,
-        }) ? [true] : []))
+        })?.position].filter(Boolean))
       : [];
-    const knownChests = baseState?.getSharedChests?.() ?? [];
-    const hasUnsyncedNearbyChest = nearbyChests.length > 0 && (
-      !knownChests.length ||
-      nearbyChests.some((cp) => {
-        if (cp === true) return true;
+    const hasStaleNearbyChest = () => {
+      const knownChests = baseState?.getSharedChests?.() ?? [];
+      return nearbyChests.some((cp) => {
         const rec = knownChests.find((c) =>
           (c.x === cp.x && c.y === cp.y && c.z === cp.z) ||
           (c.secondary && c.secondary.x === cp.x && c.secondary.y === cp.y && c.secondary.z === cp.z)
         );
-        return !rec || rec.contentSyncedAt == null;
-      })
-    );
-    if (hasUnsyncedNearbyChest) {
+        const synced = rec?.contentSyncedAt;
+        const ms = typeof synced === 'number' ? synced : Date.parse(synced);
+        return !ms || Date.now() - ms > CHEST_CONTENT_STALE_MS;
+      });
+    };
+    if (hasStaleNearbyChest()) {
       const candidateNames = collectCandidateLeafIngredients(bot, mcData, targetDef.id, 0, Math.min(2, maxDepth));
       for (const cand of candidateNames) {
         checkAborted(signal);
@@ -373,7 +374,9 @@ export async function recursiveCraft(
           .reduce((acc, i) => acc + i.count, 0);
         if (have < 16) {
           try {
-            await withdrawMacro(bot, { item: cand, count: 16 - have, radius: 24, baseState, signal });
+            const result = await withdrawMacro(bot, { item: cand, count: 16 - have, radius: 24, baseState, signal });
+            // 未取足说明已遍历所有可达箱，后续原料交给更新后的库存计划按需取。
+            if (result.withdrawn < 16 - have || !hasStaleNearbyChest()) break;
           } catch (err) {
             if (err.name === 'AbortError') throw err;
           }

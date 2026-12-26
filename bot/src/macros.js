@@ -4,6 +4,7 @@
  * deposit（自动存箱子留工具食物）、placeTorch（自动插火把）、sleep（找床睡觉）、
  * give（定向或批量递交资源）、goto、follow、flee、equipBestArmor、defendNearbyHostiles
  */
+import { isDeepStrictEqual } from 'node:util';
 import { isSpawner, protectSpawners } from './companionSafety.js';
 import { combatDigLocked, combatLanding, combatRange, inTacticalCombat, pursuitRange, rankThreats, runTacticalCombat } from './tacticalCombat.js';
 import { extractMillItemTag } from './millenaireItemTag.js';
@@ -1766,7 +1767,7 @@ function treeColumns(bot, pos, name) {
   const columns = [];
   for (const base of candidates) {
     const soil = bot.blockAt(base.offset(0, -1, 0));
-    if (!SAPLING_SOIL_BLOCKS.has(soil?.name) && !['mud', 'muddy_mangrove_roots', 'mangrove_roots', 'mycelium', 'snow_block', 'stone'].includes(soil?.name)) return [];
+    if (!SAPLING_SOIL_BLOCKS.has(soil?.name) && !['mud', 'muddy_mangrove_roots', 'mangrove_roots', 'mycelium', 'snow_block'].includes(soil?.name)) return [];
     const logs = [];
     for (let y = 0; y <= 32; y++) {
       const p = base.offset(0, y, 0);
@@ -2776,36 +2777,39 @@ function isSingleChestLidBlocked(bot, pos) {
 function isChestLidBlocked(bot, block) {
   if (!block?.position) return false;
   if (block.name !== 'chest' && block.name !== 'trapped_chest') return false;
-  if (isSingleChestLidBlocked(bot, block.position)) return true;
   const pair = normalizeChestPair(block.position, extractChestBlockOpts(block));
-  if (pair?.secondary) {
-    const secPos = new Vec3(pair.secondary.x, pair.secondary.y, pair.secondary.z);
-    if (isSingleChestLidBlocked(bot, secPos)) return true;
+  return [pair?.primary, pair?.secondary].some(p => p && isSingleChestLidBlocked(bot, new Vec3(p.x, p.y, p.z)));
+}
+
+function slotCapacity(slot, item) {
+  if (!slot) return item.stackSize || 64;
+  if (slot.type !== item.type || slot.metadata !== item.metadata ||
+      !isDeepStrictEqual(slot.nbt, item.nbt) || !isDeepStrictEqual(slot.components, item.components)) return 0;
+  return Math.max(0, (slot.stackSize || 64) - slot.count);
+}
+
+function rangeCapacity(container, item, start, end) {
+  let room = 0;
+  for (let i = start; i < end && room < item.count; i++) {
+    room += slotCapacity(container.slots[i], item);
   }
-  return false;
+  return room;
 }
 
 async function cleanupContainerCursor(bot, container) {
-  if (!container?.selectedItem || typeof bot?.putSelectedItemRange !== 'function') return;
+  if (!container?.selectedItem) return;
   try {
-    const invStart = typeof container.inventoryStart === 'number' ? container.inventoryStart : 27;
-    const invEnd = typeof container.inventoryEnd === 'number' ? container.inventoryEnd : invStart + 36;
-    await bot.putSelectedItemRange(invStart, invEnd, container, null);
+    // putSelectedItemRange 在空间不足时会把余量丢到 -999。只点可接收的槽，熔炉不作通用储物箱。
+    const ranges = [[container.inventoryStart, container.inventoryEnd]];
+    if (!container.outputItem) ranges.push([0, container.inventoryStart]);
+    for (const [start, end] of ranges) {
+      for (let i = start; i < end && container.selectedItem; i++) {
+        if (slotCapacity(container.slots[i], container.selectedItem) > 0) await bot.clickWindow(i, 0, 0);
+      }
+    }
   } catch {
     // best-effort cursor return
   }
-}
-
-function hasContainerSpaceForItem(container, item) {
-  if (!container || !Array.isArray(container.slots)) return true;
-  const start = typeof container.inventoryStart === 'number' ? container.inventoryStart : 0;
-  if (start <= 0) return true;
-  for (let i = 0; i < start; i++) {
-    const slot = container.slots[i];
-    if (!slot) return true;
-    if (slot.type === item.type && slot.count < (slot.stackSize || 64)) return true;
-  }
-  return false;
 }
 
 /** 带超时保护的容器打开封装，防止 mineflayer 默认 20s windowOpen 卡死并抛出未捕获异常 */
@@ -3258,10 +3262,6 @@ export async function smeltMacro(bot, { item, count = 4, baseState, signal } = {
   const fuelItem = FUEL_PRIORITY
     .map((name) => bot.inventory.items().find((i) => i.name === name))
     .find(Boolean);
-  if (!fuelItem) {
-    console.log('[Macro:smelt] 背包里缺少煤炭/木炭/木板等燃料');
-    return { ok: false, reason: 'no_fuel' };
-  }
 
   const SMOKER_FOODS = new Set([
     'beef',
@@ -3300,31 +3300,28 @@ export async function smeltMacro(bot, { item, count = 4, baseState, signal } = {
       return origin ? a.position.distanceTo(origin) - b.position.distanceTo(origin) : 0;
     });
 
-  let furnaceBlock = null;
+  const qty = Math.min(inputItem.count, Math.max(1, Math.min(8, Number(count) || 4)));
+  let skipped = null;
   for (const cand of furnaceCandidates) {
     const nav = await navigateToInteractableBlock(bot, cand, { allowClearFoliage: true, signal });
-    if (nav.ok) {
-      furnaceBlock = nav.block || cand;
-      break;
-    }
+    if (!nav.ok) continue;
+    const result = await smeltAtFurnace(bot, nav.block || cand, inputItem, fuelItem, qty, signal);
+    if (!['furnace_busy', 'furnace_open_failed', 'chest_open_timeout', 'no_fuel'].includes(result.reason)) return result;
+    if (!skipped || skipped.reason === 'furnace_busy') skipped = result;
   }
+  if (skipped) return skipped;
+  if (!fuelItem) return { ok: false, reason: 'no_fuel' };
 
-  if (!furnaceBlock) {
-    if (furnaceCandidates.length > 0 && !bot.inventory.items().some((i) => i.name === 'furnace')) {
-      console.log('[Macro:smelt] 附近已有熔炉均无法到达可视开阔侧，尝试合成并放置新熔炉');
-    }
-    if (!bot.inventory.items().some((i) => i.name === 'furnace')) {
-      const crafted = await craftMacro(bot, { item: 'furnace', count: 1, baseState, signal });
-      if (!crafted.ok) return { ok: false, reason: furnaceCandidates.length > 0 ? 'furnace_obstructed' : 'no_furnace' };
-    }
-    furnaceBlock = await placeUtilityBlockNearBot(bot, 'furnace', signal);
-    if (!furnaceBlock) return { ok: false, reason: 'cannot_place_furnace' };
+  if (!bot.inventory.items().some((i) => i.name === 'furnace')) {
+    const crafted = await craftMacro(bot, { item: 'furnace', count: 1, baseState, signal });
+    if (!crafted.ok) return { ok: false, reason: furnaceCandidates.length > 0 ? 'furnace_obstructed' : 'no_furnace' };
   }
+  const furnaceBlock = await placeUtilityBlockNearBot(bot, 'furnace', signal);
+  if (!furnaceBlock) return { ok: false, reason: 'cannot_place_furnace' };
+  return smeltAtFurnace(bot, furnaceBlock, inputItem, fuelItem, qty, signal);
+}
 
-  const qty = Math.min(inputItem.count, Math.max(1, Math.min(8, Number(count) || 4)));
-  const itemsPerFuel = getFuelItemsPerUnit(fuelItem.name);
-  const fuelNeeded = Math.min(fuelItem.count, Math.max(1, Math.ceil(qty / itemsPerFuel)));
-
+async function smeltAtFurnace(bot, furnaceBlock, inputItem, fuelItem, qty, signal) {
   const { container: furnace, timedOut: furnaceTimedOut, error: furnaceOpenErr } = await openContainerWithTimeout(
     bot,
     furnaceBlock,
@@ -3335,29 +3332,35 @@ export async function smeltMacro(bot, { item, count = 4, baseState, signal } = {
     return { ok: false, reason: furnaceTimedOut ? 'chest_open_timeout' : 'furnace_open_failed' };
   }
   try {
-    const isWindowOpen = () => !bot.currentWindow || bot.currentWindow === furnace;
-    const preOut = furnace.outputItem?.();
-    if (preOut && preOut.count > 0 && isWindowOpen()) {
-      try {
-        await furnace.takeOutput();
-      } catch {
-        // ignore pre-existing output take error
-      }
-    }
+    const isWindowOpen = () => bot.currentWindow === furnace || bot.currentWindow === undefined;
     const existingInput = furnace.inputItem?.();
-    if (existingInput && existingInput.type !== inputItem.type) {
-      console.log(`[Macro:smelt] 熔炉正在烧炼其他物品 (${existingInput.name})，跳过放入`);
+    if (slotCapacity(existingInput, inputItem) < qty) {
       return { ok: false, reason: 'furnace_busy', input: inputItem.name };
     }
-    const existingFuel = furnace.fuelItem?.();
-    if (!existingFuel || (existingFuel.type === fuelItem.type && existingFuel.count < fuelNeeded)) {
-      const addFuel = existingFuel ? Math.max(1, fuelNeeded - existingFuel.count) : fuelNeeded;
-      await furnace.putFuel(fuelItem.type, null, Math.min(fuelItem.count, addFuel));
-    }
-    await furnace.putInput(inputItem.type, null, qty);
-    console.log(`[Macro:smelt] 已放入熔炉: ${inputItem.name} x${qty}，燃料 ${fuelItem.name} x${fuelNeeded}`);
+    const canCollect = item => rangeCapacity(furnace, item, furnace.inventoryStart, furnace.inventoryEnd) >= item.count;
+    const preOut = furnace.outputItem?.();
+    if (preOut && !canCollect(preOut)) return { ok: false, reason: 'inventory_full', count: 0 };
 
     const fastFurnace = furnaceBlock.name === 'blast_furnace' || furnaceBlock.name === 'smoker';
+    const existingFuel = furnace.fuelItem?.();
+    const stored = existingFuel ? existingFuel.count * getFuelItemsPerUnit(existingFuel.name) : 0;
+    const burning = (furnace.fuelSeconds || 0) / (fastFurnace ? 5 : 10);
+    const deficit = qty - stored - burning;
+    if (!fuelItem && deficit > 0) return { ok: false, reason: 'no_fuel', count: 0 };
+    if (preOut) await furnace.takeOutput();
+
+    // 异种残余燃料先烧，最后一份点燃腾出槽位后再补足差额。
+    let pending = deficit > 0 ? Math.min(fuelItem.count, Math.ceil(deficit / getFuelItemsPerUnit(fuelItem.name))) : 0;
+    const refill = async () => {
+      if (!pending) return;
+      const fuel = furnace.fuelItem?.();
+      if (fuel && fuel.type !== fuelItem.type) return;
+      await furnace.putFuel(fuelItem.type, null, pending);
+      pending = 0;
+    };
+    await refill();
+    await furnace.putInput(inputItem.type, null, qty);
+
     const maxWaitMs = Math.min(95000, qty * (fastFurnace ? 6000 : 11000) + 5000);
     const start = Date.now();
     let lastOutCount = furnace.outputItem?.()?.count || 0;
@@ -3374,6 +3377,7 @@ export async function smeltMacro(bot, { item, count = 4, baseState, signal } = {
       const inCount = inNow?.count || 0;
       if (outCount >= qty) break;
       if (!inNow) break;
+      await refill();
       if (outCount > lastOutCount || inCount < lastInCount) {
         lastOutCount = outCount;
         lastInCount = inCount;
@@ -3387,13 +3391,14 @@ export async function smeltMacro(bot, { item, count = 4, baseState, signal } = {
     }
 
     const outItem = furnace.outputItem?.();
-    let taken = 0;
-    if (outItem && isWindowOpen()) {
-      taken = outItem.count;
-      await furnace.takeOutput();
-      console.log(`[Macro:smelt] 取出成品: ${outItem.name} x${taken}`);
-    }
-    return { ok: true, input: inputItem.name, output: outItem?.name || 'smelting', count: taken || qty };
+    if (!outItem || !isWindowOpen()) return { ok: false, reason: 'smelt_incomplete', count: 0 };
+    if (!canCollect(outItem)) return { ok: false, reason: 'inventory_full', count: 0 };
+    const taken = outItem.count;
+    await furnace.takeOutput();
+    return {
+      ok: taken >= qty, input: inputItem.name, output: outItem.name, count: taken,
+      ...(taken < qty ? { reason: 'smelt_incomplete' } : {}),
+    };
   } finally {
     try {
       await cleanupContainerCursor(bot, furnace);
@@ -3459,21 +3464,21 @@ export async function depositMacro(bot, { radius = 24, baseState, say, signal, c
       }
       return true;
     });
-    if (!candidates.length) return { visited: false, chestFull: false };
+    if (!candidates.length) return {};
     if (isChestLidBlocked(bot, chestBlock)) {
       console.log('[Macro:store] 箱子上方被实心方块压住无法打开，跳过该箱子');
-      return { visited: false, chestFull: true, obstructed: true };
+      return { obstructed: true };
     }
 
     const nav = await approachSharedChest(bot, chestBlock, signal, baseState, Boolean(chore));
     if (!nav.ok) {
       console.log(`[Macro:store] 无法到达箱子可视开阔侧 (${nav.reason})，跳过该箱子`);
-      return { visited: false, chestFull: true, obstructed: true };
+      return { obstructed: true };
     }
     const targetChest = nav.block || chestBlock;
     if (isChestLidBlocked(bot, targetChest) || !canDirectlySeeBlock(bot, targetChest)) {
       console.log('[Macro:store] 箱子不可见或顶部受阻，跳过该箱子');
-      return { visited: false, chestFull: true, obstructed: true };
+      return { obstructed: true };
     }
 
     const { container, timedOut, error: openErr } = await openContainerWithTimeout(bot, targetChest, {
@@ -3484,9 +3489,8 @@ export async function depositMacro(bot, { radius = 24, baseState, say, signal, c
     if (!container) {
       if (timedOut) openTimeouts += 1;
       console.log('[Macro:store] 打开箱子超时/失败，跳过该箱子:', openErr?.message || 'chest_open_timeout');
-      return { visited: false, chestFull: true, timedOut };
+      return { timedOut };
     }
-    let chestFull = false;
     try {
       const allInv = bot.inventory.items();
       for (const item of allInv) {
@@ -3495,10 +3499,8 @@ export async function depositMacro(bot, { radius = 24, baseState, say, signal, c
         if (!(qty > 0)) continue;
         const itemCat = classifyItemCategory(item.name, normalizeItemEnchants(item, bot.registry));
         if (filterCat && itemCat !== filterCat) continue;
-        if (!hasContainerSpaceForItem(container, item)) {
-          chestFull = true;
-          continue;
-        }
+        const movable = Math.min(qty, rangeCapacity(container, item, 0, container.inventoryStart));
+        if (!movable) continue;
         const hasEarlierProtected = (bot.inventory?.items?.() ?? []).some(
           (other) =>
             other.type === item.type &&
@@ -3516,25 +3518,25 @@ export async function depositMacro(bot, { radius = 24, baseState, say, signal, c
               await bot.clickWindow(winSlot, 0, 1);
               const afterCount = container.slots?.[winSlot]?.count ?? 0;
               const moved = Math.max(0, beforeCount - afterCount);
-              if (moved <= 0) {
-                chestFull = true;
-                continue;
-              }
+              if (moved <= 0) continue;
               record(item, itemCat, moved);
             }
             continue;
           }
-          await container.deposit(item.type, null, qty);
-          record(item, itemCat, qty);
+          await container.deposit(item.type, null, movable);
+          record(item, itemCat, movable);
         } catch {
           await cleanupContainerCursor(bot, container);
-          chestFull = true;
-          break;
+          if (container.selectedItem) break;
         }
       }
       if (isSharedChestsEnabled(baseState)) {
         baseState?.upsertSharedChest?.(chestBlock.position, summarizeContainer(container), extractChestBlockOpts(targetChest));
       }
+      // 某类物品塞不下时，其他种类仍可能在第二轮合并到未满的堆叠。
+      const chestFull = container.slots.slice(0, container.inventoryStart)
+        .every(slot => slot && slot.count >= (slot.stackSize || 64));
+      return { chestFull };
     } finally {
       try {
         await cleanupContainerCursor(bot, container);
@@ -3545,7 +3547,6 @@ export async function depositMacro(bot, { radius = 24, baseState, say, signal, c
         // ignore
       }
     }
-    return { visited: true, chestFull };
   };
 
   // 大仓库内先分类、再溢出，最后才轮到仓外箱子（包括带分类标签的旧箱）。
@@ -3569,8 +3570,7 @@ export async function depositMacro(bot, { radius = 24, baseState, say, signal, c
     ];
     for (const entry of fallbackChests) {
       if (skipPass2.has(entry.block)) continue;
-      const res = await depositIntoChest(entry.block, null);
-      if (res.visited && !res.chestFull) break;
+      await depositIntoChest(entry.block, null);
     }
   }
 
