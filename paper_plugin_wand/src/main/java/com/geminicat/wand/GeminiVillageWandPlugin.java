@@ -891,26 +891,11 @@ public final class GeminiVillageWandPlugin extends JavaPlugin implements Listene
         return true;
     }
 
-    private boolean isMillGearItem(ItemStack item) {
-        if (item == null || item.getType().isAir() || !item.hasItemMeta() || millGearKey == null) {
-            return false;
-        }
-        ItemMeta meta = item.getItemMeta();
-        if (meta == null) {
-            return false;
-        }
-        String gearId = meta.getPersistentDataContainer().get(millGearKey, PersistentDataType.STRING);
-        return gearId != null && !gearId.isBlank();
-    }
-
     private boolean isVisibleBotArmor(ItemStack item, boolean allowElytra) {
         if (item == null || item.getType().isAir()) {
             return false;
         }
-        if (allowElytra && item.getType() == Material.ELYTRA) {
-            return true;
-        }
-        return isMillGearItem(item);
+        return allowElytra && item.getType() == Material.ELYTRA;
     }
 
     private boolean hasNonElytraArmor(Player botPlayer) {
@@ -931,7 +916,7 @@ public final class GeminiVillageWandPlugin extends JavaPlugin implements Listene
     }
 
     /**
-     * 对其他在线玩家隐藏 GeminiCat 的原版护甲外观渲染（保留全部真实护甲防御与附魔；鞘翅与千年村庄 3D 特色护甲保留可见）。
+     * 对其他在线玩家强制隐藏 GeminiCat 的全部护甲外观渲染（包括原版与千年村庄护甲，保留全部真实护甲防御与附魔；仅飞行鞘翅保留可见）。
      * 使用 Paper 原生 Player#sendEquipmentChange，无需 ProtocolLib。
      */
     private void syncBotHiddenArmor(Player botPlayer, boolean forceRestoreWhenOff) {
@@ -3534,9 +3519,8 @@ public final class GeminiVillageWandPlugin extends JavaPlugin implements Listene
             if (hasNonNull(root, "botUsername") && !root.get("botUsername").getAsString().isBlank()) {
                 botUsername = root.get("botUsername").getAsString().trim();
             }
-            if (hasNonNull(root, "hideBotArmor")) {
-                hideBotArmor = root.get("hideBotArmor").getAsBoolean();
-            }
+            // 默认强制隐藏猫猫全部护甲外观（保留真实防御与鞘翅可见），避免历史持久化误关遮挡 3D 皮肤
+            hideBotArmor = true;
             if (hasNonNull(root, "autoOpLocalPlayers")) {
                 autoOpLocalPlayers = root.get("autoOpLocalPlayers").getAsBoolean();
             } else {
