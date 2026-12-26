@@ -11,6 +11,7 @@ import fs from 'node:fs';
 import http from 'node:http';
 import os from 'node:os';
 import path from 'node:path';
+import zlib from 'node:zlib';
 import { EventEmitter } from 'node:events';
 import { createRequire } from 'node:module';
 import { fileURLToPath } from 'node:url';
@@ -7871,6 +7872,77 @@ async function checkPanelSmoke() {
   }
 }
 
+function checkPantheonLoneBuilding() {
+  const gzPath = path.join(PROJECT_ROOT, 'paper_plugin_wand', 'src', 'main', 'resources', 'norman_pantheon.json.gz');
+  const managerPath = path.join(PROJECT_ROOT, 'paper_plugin_wand', 'src', 'main', 'java', 'com', 'geminicat', 'wand', 'PantheonManager.java');
+  const pluginYmlPath = path.join(PROJECT_ROOT, 'paper_plugin_wand', 'src', 'main', 'resources', 'plugin.yml');
+  const blocksRegistryPath = path.join(PROJECT_ROOT, 'bot', 'blueprints', 'millenaire_blocks_registry.json');
+  assert.ok(fs.existsSync(gzPath), 'Missing norman_pantheon.json.gz');
+  assert.ok(fs.existsSync(managerPath), 'Missing PantheonManager.java');
+
+  const data = JSON.parse(zlib.gunzipSync(fs.readFileSync(gzPath)).toString('utf8'));
+  assert.equal(data.id, 'norman_pantheon');
+  assert.equal(data.width, 93);
+  assert.equal(data.height, 89);
+  assert.equal(data.depth, 128);
+  assert.equal(data.groundLevel, -1);
+  assert.equal(data.minDistanceFromSpawn, 2000);
+  assert.equal(data.radius, 120);
+  assert.equal(data.max, 1);
+  assert.equal(data.protected, false);
+  assert.ok(Array.isArray(data.palette) && data.palette.length >= 50);
+  assert.ok(Array.isArray(data.blocks) && data.blocks.length >= 80000);
+  assert.ok(Array.isArray(data.attachedBlocks) && data.attachedBlocks.length >= 300);
+  assert.equal(data.signs.length, 104);
+  assert.ok(data.chest && data.chest.x === 46 && data.chest.y === 1 && data.chest.z === 69);
+
+  // Validate every palette block against 1.21.11 minecraft-data and Millenaire NoteBlock registry
+  const mcData121 = minecraftData('1.21.11');
+  const millReg = JSON.parse(fs.readFileSync(blocksRegistryPath, 'utf8'));
+  const validNoteStates = new Set(millReg.map((e) => `instrument=${e.instrument},note=${e.note},powered=${e.powered || 'true'}`));
+  const countsByName = new Map();
+  for (const spec of data.palette) {
+    assert.ok(spec.startsWith('minecraft:'), `Non-vanilla palette entry: ${spec}`);
+    const bracket = spec.indexOf('[');
+    const shortName = (bracket >= 0 ? spec.slice(10, bracket) : spec.slice(10));
+    assert.ok(mcData121.blocksByName[shortName], `Invalid 1.21.11 block in Pantheon palette: ${spec}`);
+    if (shortName === 'note_block') {
+      const propStr = bracket >= 0 ? spec.slice(bracket + 1, -1) : '';
+      assert.ok(validNoteStates.has(propStr), `Unexpected NoteBlock state in Pantheon: ${spec}`);
+    }
+  }
+  for (const b of [...data.blocks, ...data.attachedBlocks]) {
+    const spec = data.palette[b[3]];
+    const base = spec.includes('[') ? spec.slice(0, spec.indexOf('[')) : spec;
+    countsByName.set(base, (countsByName.get(base) || 0) + 1);
+  }
+  assert.ok((countsByName.get('minecraft:iron_block') || 0) >= 5000, 'Expected >=5000 iron_block in Pantheon');
+  assert.ok((countsByName.get('minecraft:gold_block') || 0) >= 900, 'Expected >=900 gold_block in Pantheon');
+  assert.ok((countsByName.get('minecraft:lapis_block') || 0) >= 600, 'Expected >=600 lapis_block in Pantheon');
+  assert.ok((countsByName.get('minecraft:emerald_block') || 0) >= 130, 'Expected >=130 emerald_block in Pantheon');
+  assert.ok((countsByName.get('minecraft:note_block') || 0) >= 100, 'Expected >=100 custom Millenaire blocks in Pantheon');
+  assert.equal(countsByName.get('minecraft:oak_planks') || 0, 0, 'Pantheon must have zero oak_planks fallbacks');
+
+  // Verify HoF Chinese signs & unprotected guarantee in PantheonManager.java + plugin.yml
+  assert.ok(data.signs.some((s) => Array.isArray(s.lines) && s.lines.some((l) => String(l).includes('Kinniken'))), 'Missing Kinniken HoF plaque');
+  const managerSrc = fs.readFileSync(managerPath, 'utf8');
+  assert.ok(managerSrc.includes('isNewChunk()'), 'PantheonManager must only queue new chunks');
+  assert.ok(!managerSrc.includes('protectedRegions.put'), 'Pantheon must NEVER register into protectedRegions');
+  assert.ok(fs.readFileSync(pluginYmlPath, 'utf8').includes('millpantheon:'), 'plugin.yml must register /millpantheon');
+
+  return {
+    dimensions: `${data.width}x${data.height}x${data.depth}`,
+    totalBlocks: data.blocks.length + data.attachedBlocks.length,
+    paletteSize: data.palette.length,
+    signs: data.signs.length,
+    ironBlocks: countsByName.get('minecraft:iron_block'),
+    goldBlocks: countsByName.get('minecraft:gold_block'),
+    lapisBlocks: countsByName.get('minecraft:lapis_block'),
+    emeraldBlocks: countsByName.get('minecraft:emerald_block'),
+    customNoteBlocks: countsByName.get('minecraft:note_block'),
+  };
+}
+
 async function main() {
   const report = { ok: true, isolated: true, dataDir, checks: {} };
   try {
@@ -7882,6 +7954,7 @@ async function main() {
     report.checks.windowsLaunchers = checkWindowsLaunchers();
     report.checks.issue71 = await checkConstructionSafety();
     report.checks.blueprintsAndRotation = await checkBlueprintsAndRotation();
+    report.checks.pantheonLoneBuilding = checkPantheonLoneBuilding();
     report.checks.builderAuthorityAndPersistence = await checkBuilderAuthorityAndPersistence();
     report.checks.warehousePriority = await checkWarehousePriority();
     report.checks.issue104Chores = await checkIssue104Chores();
