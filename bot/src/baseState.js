@@ -272,8 +272,8 @@ function computePartnerFromFacingType(pos, facing, chestType) {
   const f = String(facing || '').trim().toLowerCase();
   const t = String(chestType || '').trim().toLowerCase();
   if (t !== 'left' && t !== 'right') return null;
-  if (f === 'north') return { x: pos.x + (t === 'right' ? 1 : -1), y: pos.y, z: pos.z };
-  if (f === 'south') return { x: pos.x + (t === 'right' ? -1 : 1), y: pos.y, z: pos.z };
+  if (f === 'north') return { x: pos.x + (t === 'left' ? 1 : -1), y: pos.y, z: pos.z };
+  if (f === 'south') return { x: pos.x + (t === 'left' ? -1 : 1), y: pos.y, z: pos.z };
   if (f === 'west') return { x: pos.x, y: pos.y, z: pos.z + (t === 'right' ? 1 : -1) };
   if (f === 'east') return { x: pos.x, y: pos.y, z: pos.z + (t === 'right' ? -1 : 1) };
   return null;

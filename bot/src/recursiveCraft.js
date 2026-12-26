@@ -4,7 +4,7 @@
  * 优先复用背包库存并从附近共享箱子借取缺失原料，按自底向上顺序合成并按需自动放置工作台。
  */
 import minecraftData from 'minecraft-data';
-import { withdrawMacro, ensureCraftingTable } from './macros.js';
+import { withdrawMacro, ensureCraftingTable, isSharedChestsEnabled, canDirectlySeeBlock } from './macros.js';
 
 function checkAborted(signal) {
   if (signal?.aborted) {
@@ -337,15 +337,34 @@ export async function recursiveCraft(
 
   let { res, withdrawNeeds, flags } = tryBuildPlan();
 
-  // 若共享箱子缓存尚未记录库存，但附近确有箱子/木桶，尝试顺手拉取候选原料再重算一次
-  if (!res.ok) {
-    const chestIds = ['chest', 'barrel']
+  // 若共享箱子缓存尚未记录库存，但附近确有未同步的物理箱子/木桶，尝试顺手拉取候选原料再重算一次
+  if (!res.ok && isSharedChestsEnabled(baseState, bot)) {
+    const chestIds = ['chest', 'trapped_chest', 'barrel']
       .map((n) => bot.registry?.blocksByName?.[n]?.id)
       .filter((id) => id !== undefined);
-    const hasPhysicalChest = chestIds.length > 0 && Boolean(bot.findBlock({
-      matching: block => chestIds.includes(block.type) && !bot.isTempChestPos?.(block.position), maxDistance: 24,
-    }));
-    if (hasPhysicalChest) {
+    const nearbyChests = chestIds.length > 0
+      ? (bot.findBlocks?.({
+          matching: block => chestIds.includes(block.type) && !bot.isTempChestPos?.(block.position),
+          maxDistance: 24,
+          count: 16,
+        }) ?? (bot.findBlock?.({
+          matching: block => chestIds.includes(block.type) && !bot.isTempChestPos?.(block.position),
+          maxDistance: 24,
+        }) ? [true] : []))
+      : [];
+    const knownChests = baseState?.getSharedChests?.() ?? [];
+    const hasUnsyncedNearbyChest = nearbyChests.length > 0 && (
+      !knownChests.length ||
+      nearbyChests.some((cp) => {
+        if (cp === true) return true;
+        const rec = knownChests.find((c) =>
+          (c.x === cp.x && c.y === cp.y && c.z === cp.z) ||
+          (c.secondary && c.secondary.x === cp.x && c.secondary.y === cp.y && c.secondary.z === cp.z)
+        );
+        return !rec || rec.contentSyncedAt == null;
+      })
+    );
+    if (hasUnsyncedNearbyChest) {
       const candidateNames = collectCandidateLeafIngredients(bot, mcData, targetDef.id, 0, Math.min(2, maxDepth));
       for (const cand of candidateNames) {
         checkAborted(signal);
@@ -404,7 +423,8 @@ export async function recursiveCraft(
       const tableTooFar =
         !tableBlock ||
         !tableBlock.position ||
-        (bot.entity?.position && bot.entity.position.distanceTo(tableBlock.position) > 4.2);
+        (bot.entity?.position && bot.entity.position.distanceTo(tableBlock.position) > 4.2) ||
+        (bot.world?.raycast && !canDirectlySeeBlock(bot, tableBlock));
       if (tableTooFar) {
         tableBlock = await ensureCraftingTable(bot, mcData, signal);
       }
