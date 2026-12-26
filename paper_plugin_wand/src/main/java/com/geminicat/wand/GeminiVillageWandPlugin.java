@@ -996,9 +996,8 @@ public final class GeminiVillageWandPlugin extends JavaPlugin implements Listene
             boolean ok = applyCpmSkinViaReflection(target, null, false, true);
             if (!ok) {
                 try {
-                    if (Bukkit.getPluginManager().isPluginEnabled("CustomPlayerModels")) {
-                        Bukkit.dispatchCommand(Bukkit.getConsoleSender(), "cpm setskin -r " + target.getName());
-                        ok = true;
+                    if (findCpmPlugin() != null) {
+                        ok = Bukkit.dispatchCommand(Bukkit.getConsoleSender(), "cpm setskin -r " + target.getName());
                     }
                 } catch (Exception ignored) {
                 }
@@ -1007,8 +1006,8 @@ public final class GeminiVillageWandPlugin extends JavaPlugin implements Listene
                 getLogger().info("Reset CPM 3D skin to vanilla 2D for " + target.getName());
                 sender.sendMessage("[GeminiSkin] OK: reset " + target.getName() + " to vanilla");
             } else {
-                getLogger().warning("CPM plugin not installed; could not reset 3D skin for " + target.getName());
-                sender.sendMessage("[GeminiSkin] FAILED: CPM plugin unavailable for " + target.getName());
+                getLogger().warning("Could not reset CPM 3D skin to vanilla for " + target.getName());
+                sender.sendMessage("[GeminiSkin] FAILED: could not reset " + target.getName() + " to vanilla");
             }
             return true;
         }

@@ -780,7 +780,7 @@ export async function giftMillenaireFood(
     }
     const needsDisplay = direct || !foodItem || (Boolean(bodyLanguage) && !isMillenaireFoodItem(bot.heldItem, food));
     const latestOwner = getOwnerEntityFresh();
-    if (latestOwner?.position) {
+    if (!direct && latestOwner?.position) {
       const eyeTarget = latestOwner.position.offset(0, (latestOwner.height || 1.8) * 0.85, 0);
       try {
         await bot.lookAt(eyeTarget, true);

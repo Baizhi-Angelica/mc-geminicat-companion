@@ -6,14 +6,11 @@
  *   再检查背包或 OP 补发延长版抗火药水并自动切手饮用
  * - 下界巡检：自动去重记录下界传送门、下界要塞、猪灵堡垒地标（带 dimension='the_nether'），并对附近恶魂预警
  */
+import { setTimeout as sleep } from 'node:timers/promises';
 import { ensureCommandFeedbackDisabled, combatPotion } from './opKitManager.js';
 
 // Entity effect ids are registry-dependent (zero-based in 1.21.11).
 const FIRE_RESISTANCE_EFFECT_ID = 11;
-
-function sleep(ms) {
-  return new Promise((resolve) => setTimeout(resolve, ms));
-}
 
 /** 将 Mineflayer 的 bot.game.dimension 标准化为 overworld / the_nether / the_end */
 export function getBotDimension(bot) {
@@ -231,6 +228,23 @@ export async function ensureNetherGoldArmor(bot, { isOpKitEnabled, say } = {}) {
   return { ok: false, reason: 'no_gold_armor' };
 }
 
+// Mineflayer 的 consume() 不接收 signal，取消时主动松手并停止等待回执。
+async function consumeFirePotion(bot, signal) {
+  if (!signal) return bot.consume();
+  signal.throwIfAborted();
+  let onAbort;
+  const aborted = new Promise((_, reject) => {
+    onAbort = () => reject(signal.reason);
+    signal.addEventListener('abort', onAbort, { once: true });
+  });
+  try {
+    await Promise.race([bot.consume(), aborted]);
+  } finally {
+    signal.removeEventListener('abort', onAbort);
+    if (signal.aborted) bot.deactivateItem?.();
+  }
+}
+
 /**
  * 掉岩浆 / 着火抗火药水急救：
  * 1. 私服 OP 安全垫：先给予 20 秒抗火效果，确保 1.6s 喝药动画期间不会烧死
@@ -238,8 +252,9 @@ export async function ensureNetherGoldArmor(bot, { isOpKitEnabled, say } = {}) {
  */
 export async function ensureFireResistance(
   bot,
-  { isOpKitEnabled, say, force = false, reason = 'lava_hazard' } = {}
+  { isOpKitEnabled, say, force = false, reason = 'lava_hazard', signal } = {}
 ) {
+  signal?.throwIfAborted();
   if (!bot?.entity || !bot.inventory) {
     return { ok: false, reason: 'bot_not_ready' };
   }
@@ -264,20 +279,25 @@ export async function ensureFireResistance(
       `/minecraft:give ${bot.username} minecraft:potion[minecraft:potion_contents={potion:"minecraft:long_fire_resistance"},minecraft:custom_data={geminicat_personal:1b}] 1`
     );
     suppliedByOp = true;
-    await sleep(450);
+    await sleep(450, null, { signal });
     potion = (bot.inventory.items?.() ?? []).find((i) => isFireResistancePotionItem(i));
   }
 
   if (potion) {
     try {
       await bot.equip(potion, 'hand');
+      signal?.throwIfAborted();
       const potionName = String(potion.name || '').toLowerCase();
       if (potionName === 'splash_potion' || potionName === 'lingering_potion') {
         const yaw = Number.isFinite(bot.entity?.yaw) ? bot.entity.yaw : 0;
         await bot.look?.(yaw, -Math.PI / 2, true);
+        signal?.throwIfAborted();
         bot.activateItem?.();
-        await sleep(120);
-        bot.deactivateItem?.();
+        try {
+          await sleep(120, null, { signal });
+        } finally {
+          bot.deactivateItem?.();
+        }
         console.log(`[Nether] 已投掷抗火喷溅/滞留药水脱险 (reason=${reason}, opSupplied=${suppliedByOp})`);
         say?.('哇烫烫烫！猫猫赶紧朝脚下砸了一瓶抗火药水，没事啦喵~');
         return { ok: true, method: 'threw_potion', suppliedByOp, opSafetyApplied };
@@ -285,13 +305,13 @@ export async function ensureFireResistance(
       if (typeof bot.activateItem === 'function' && bot._client) {
         const beforeCount = (bot.inventory?.items?.() ?? []).filter((i) => isFireResistancePotionItem(i)).length;
         const beforeBottles = (bot.inventory?.items?.() ?? []).filter((i) => i.name === 'glass_bottle').length;
-        await sleep(100);
+        await sleep(100, null, { signal });
         bot.activateItem();
         let confirmed = false;
         try {
           const deadline = Date.now() + 2200;
           while (Date.now() < deadline) {
-            await sleep(100);
+            await sleep(100, null, { signal });
             const afterCount = (bot.inventory?.items?.() ?? []).filter((i) => isFireResistancePotionItem(i)).length;
             const afterBottles = (bot.inventory?.items?.() ?? []).filter((i) => i.name === 'glass_bottle').length;
             if (afterCount < beforeCount || afterBottles > beforeBottles) {
@@ -303,15 +323,16 @@ export async function ensureFireResistance(
           try { bot.deactivateItem?.(); } catch { /* ignore */ }
         }
         if (!confirmed && typeof bot.consume === 'function') {
-          await bot.consume();
+          await consumeFirePotion(bot, signal);
         }
       } else if (typeof bot.consume === 'function') {
-        await bot.consume();
+        await consumeFirePotion(bot, signal);
       }
       console.log(`[Nether] 已饮用抗火药水脱险 (reason=${reason}, opSupplied=${suppliedByOp})`);
       say?.('哇烫烫烫！猫猫赶紧咕咚喝了一瓶抗火药水，没事啦喵~');
       return { ok: true, method: 'drank_potion', suppliedByOp, opSafetyApplied };
     } catch (err) {
+      signal?.throwIfAborted();
       console.warn('[Nether] 饮用抗火药水异常，已由 OP 抗火兜底:', err?.message || err);
       if (opSafetyApplied) {
         return { ok: true, method: 'op_effect_fallback', suppliedByOp, opSafetyApplied };

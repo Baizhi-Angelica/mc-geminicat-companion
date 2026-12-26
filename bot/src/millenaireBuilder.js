@@ -2377,7 +2377,8 @@ export function createMillenaireBuilder({
         const wx = anchor.x + dx;
         const wz = anchor.z + dz;
         if (isTempChestPos({ x: wx, y: surfaceY, z: wz })) continue;
-        if (intersectsProtectedNotreDame({ minX: wx, maxX: wx, minY: surfaceY - 4, maxY: surfaceY + 5, minZ: wz, maxZ: wz }, 2)) continue;
+        const bounds = { minX: wx, maxX: wx, minY: surfaceY - 4, maxY: surfaceY + 5, minZ: wz, maxZ: wz };
+        if (intersectsProtectedNotreDame(bounds, getRecordDimension(store.activeJob), 2)) continue;
         if (isInsideExistingBuilding(wx, surfaceY, wz, 0)) continue;
 
         // 1) 削平过高的陡峭山坡（ring 1 允许到 surfaceY+1，ring 2 允许到 surfaceY+2）

@@ -1972,7 +1972,7 @@ export async function runTacticalCombat(bot, { scan, chase, isHostile,
               continue;
             }
           } else if (autoCombatSupplies && bot._opKitContext?.isEnabled?.()) {
-            const opRes = await ensureFireResistance(bot, { isOpKitEnabled: true, reason: 'combat_lava' });
+            const opRes = await ensureFireResistance(bot, { isOpKitEnabled: true, reason: 'combat_lava', signal: active });
             if (opRes?.ok && hasFireResistanceEffect(bot)) {
               await delay(60, null, { signal: active });
               continue;

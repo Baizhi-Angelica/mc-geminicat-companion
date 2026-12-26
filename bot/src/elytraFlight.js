@@ -392,7 +392,7 @@ export function createElytraFlightController(bot, { say, isOpKitEnabled, onPhase
     if (prevPromise) {
       await prevPromise.catch(() => {});
     }
-    if (clearPendingRestore || !prevPromise || bot.entity?.onGround === true || bot.entity?.isInWater) {
+    if (clearPendingRestore || bot._client?.ended || bot.entity?.onGround === true || bot.entity?.isInWater) {
       stopWaitingForGround();
     }
     if (prevAbort && internalAbort === prevAbort) {
