@@ -14,12 +14,15 @@ export function resolvePlayerTarget(bot, requestedName) {
   const name = player?.username || entry?.[0] || (wanted ? requested : '');
   const linked = player?.entity;
   let entity = live(linked) && (!linked.username || matches(linked.username)) ? linked : null;
-  if (!entity || (entity.id != null && bot.entities && bot.entities[entity.id] !== entity)) {
-    entity = Object.values(bot.entities ?? {}).find(e => {
+  const hasEntityMap = Boolean(bot.entities && Object.keys(bot.entities).length > 0);
+  const linkedStale = Boolean(entity && entity.id != null && hasEntityMap && bot.entities[entity.id] !== entity);
+  if (!entity || linkedStale) {
+    const fresh = Object.values(bot.entities ?? {}).find(e => {
       if (!live(e) || (e.type && e.type !== 'player')) return false;
       if (player?.uuid && e.uuid === player.uuid) return true;
       return name ? e.username?.toLowerCase() === name.toLowerCase() && matches(e.username) : matches(e.username);
-    }) || entity;
+    }) || null;
+    entity = fresh || (linkedStale ? null : entity);
   }
   return { name: entity?.username || name, online: Boolean(player || entity), entity };
 }

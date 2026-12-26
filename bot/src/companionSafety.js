@@ -6,17 +6,23 @@ const lastRequests = new WeakMap();
 const dimensionId = value => String(value).replace(/^minecraft:/, '');
 
 export function outsideOwnerFence(bot, name, owner = name && resolvePlayerTarget(bot, name).entity) {
-  if (!name) return false;
+  if (!name || !bot.entity?.position) return false;
   return !owner?.position || owner.isValid === false ||
     (owner.dimension != null && bot.game?.dimension != null && dimensionId(owner.dimension) !== dimensionId(bot.game.dimension)) ||
     bot.entity.position.distanceTo(owner.position) > 128;
 }
 
 export function requestReunion(bot, name, now = Date.now()) {
+  if (!name) return false;
+  const hasPlayersMap = Boolean(bot.players && Object.keys(bot.players).length > 0);
+  const resolved = resolvePlayerTarget(bot, name);
+  if (hasPlayersMap && !resolved.online) return false;
+  const canonical = resolved.name || name;
+  const key = canonical.toLowerCase();
   const last = lastRequests.get(bot);
-  if (!name || (last?.name === name && now - last.time < 15000)) return false;
-  lastRequests.set(bot, { name, time: now });
-  bot.chat(`/tpa ${name}`);
+  if (last?.key === key && now - last.time < 15000) return false;
+  lastRequests.set(bot, { name: canonical, key, time: now });
+  bot.chat(`/tpa ${canonical}`);
   return true;
 }
 

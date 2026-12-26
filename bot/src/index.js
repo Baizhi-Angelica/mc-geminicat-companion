@@ -270,9 +270,9 @@ const FAST_COMMANDS = {
   emote_sleepy: new Set(['打瞌睡', '犯困']),
   emote_beg: new Set(['卖萌', '撒娇', '卖个萌', '贴贴']),
   emote_shy: new Set(['害羞', '脸红', '好可爱', '真可爱']),
-  emote_starry: new Set(['星星眼', '哇塞', '厉害']),
-  emote_sing: new Set(['哼歌', '唱歌', '开心']),
-  emote_question: new Set(['歪头', '问号', '？']),
+  emote_starry: new Set(['星星眼']),
+  emote_sing: new Set(['哼歌', '唱歌']),
+  emote_question: new Set(['歪头', '问号']),
   emote_cry: new Set(['委屈', '哭哭']),
   emote_angry: new Set(['生气', '气鼓鼓']),
 };
@@ -292,8 +292,9 @@ const ADVANCEMENT_CHEERS = [
 function matchFastCommand(rawMessage) {
   const trimmed = String(rawMessage || '').trim();
   const cmd = trimmed.toLowerCase();
+  const cmdStripped = cmd.replace(/[！!？?。.~～]+$/u, '').trim();
   for (const [intent, aliases] of Object.entries(FAST_COMMANDS)) {
-    if (aliases.has(cmd)) return { intent, meta: {} };
+    if (aliases.has(cmd) || (cmdStripped && aliases.has(cmdStripped))) return { intent, meta: {} };
   }
   const lmMatch = trimmed.match(/^(?:记住这里叫|记地标)\s*(.+)$/);
   if (lmMatch && lmMatch[1].trim()) {
@@ -647,10 +648,25 @@ function startBotSession() {
   function markTargetUnreachable(key, reason = 'unreachable') {
     const cleanKey = String(key || '').trim().toLowerCase();
     if (!cleanKey) return;
+    const rawPos = bot.entity?.position;
     unreachableTargets.set(cleanKey, {
       until: Date.now() + UNREACHABLE_TARGET_TTL_MS,
       reason: String(reason || 'unreachable'),
+      dim: bot.game?.dimension || null,
+      pos: rawPos ? (typeof rawPos.clone === 'function' ? rawPos.clone() : { x: rawPos.x, y: rawPos.y, z: rawPos.z }) : null,
     });
+  }
+
+  function isUnreachableRecordStale(rec, now = Date.now()) {
+    if (!rec || now >= rec.until) return true;
+    const curDim = bot.game?.dimension || null;
+    if (rec.dim && curDim && rec.dim !== curDim) return true;
+    const curPos = bot.entity?.position;
+    if (curPos && rec.pos) {
+      const dist = Math.hypot(curPos.x - rec.pos.x, curPos.y - rec.pos.y, curPos.z - rec.pos.z);
+      if (dist > 48) return true;
+    }
+    return false;
   }
 
   function isTargetUnreachable(key) {
@@ -658,7 +674,7 @@ function startBotSession() {
     if (!cleanKey) return false;
     const rec = unreachableTargets.get(cleanKey);
     if (!rec) return false;
-    if (Date.now() >= rec.until) {
+    if (isUnreachableRecordStale(rec)) {
       unreachableTargets.delete(cleanKey);
       return false;
     }
@@ -683,7 +699,7 @@ function startBotSession() {
     const now = Date.now();
     const list = [];
     for (const [k, rec] of unreachableTargets.entries()) {
-      if (now >= rec.until) {
+      if (isUnreachableRecordStale(rec, now)) {
         unreachableTargets.delete(k);
       } else {
         const remainingSec = Math.max(1, Math.ceil((rec.until - now) / 1000));
@@ -892,10 +908,17 @@ function startBotSession() {
     return Boolean(getOnlineOwnerName());
   }
 
-  function worldSnapshot(includeEnv = false, serverActivity = null) {
+  function hasAnyOnlinePlayer() {
+    const selfName = String(bot.username || '').toLowerCase();
+    return Object.values(bot.players ?? {}).some(
+      (p) => p?.username && p.username.toLowerCase() !== selfName
+    );
+  }
+
+  function worldSnapshot(includeEnv = false, serverActivity = null, viewerUsername = '') {
     const ownerName = getOnlineOwnerName();
     return buildWorldSnapshot(bot, {
-      includeEnv, ownerUsername: ownerName || OWNER_USERNAME, ownerOnline: Boolean(ownerName),
+      includeEnv, ownerUsername: ownerName || OWNER_USERNAME, viewerUsername, ownerOnline: Boolean(ownerName),
       baseState, millenaireBuilder, serverActivity, tracker, proactiveEnabled,
     });
   }
@@ -1053,6 +1076,20 @@ function startBotSession() {
 
   function followWork() {
     return ['guard', 'follow'].includes(continuousWork?.mode) ? continuousWork : null;
+  }
+
+  function followOrGuardActor() {
+    return followWork()?.actor || (guardMode ? guardOwner : '');
+  }
+
+  function interruptAssistForTpa(actor) {
+    if (activeTaskSource !== 'autonomous') return;
+    cancelActiveTask({ preserveContinuous: true });
+    // 中断协助也会停止跟随宏，且原计划的 finally 不再负责归队。
+    followMacro(bot, actor, guardMode ? 3 : 2, {
+      smoothEnabled: featureFlags.smoothFollow,
+      isSmoothEnabled: () => featureFlags.smoothFollow,
+    });
   }
 
   function schedulePersonalKitSync(delayMs = 2500) {
@@ -1254,15 +1291,18 @@ function startBotSession() {
     const name = { tree: '砍树', mine: '挖矿', fish: '钓鱼' }[mode];
     if (!name) return { ok: false, reason: 'unknown_continuous_mode' };
     if (!resume) pendingJoin = null;
+    nightHomeStandby = false;
     exitGuardMode(`continuous:${mode}`);
     const workToken = bumpModeToken('work');
     const label = `continuous:${mode}`;
+    const rawActor = actor || getOnlineOwnerName() || OWNER_USERNAME;
+    const canonicalActor = (rawActor && resolvePlayerTarget(bot, rawActor).name) || rawActor;
     const modeInfo = resume ? { ...resume, resumed: true } : {
       mode,
       name,
       currentCount: 0,
       ...(mode === 'mine' ? { oreCount: 0, stoneCount: 0 } : {}),
-      actor: actor || getOnlineOwnerName() || OWNER_USERNAME,
+      actor: canonicalActor,
       targetStack: CONTINUOUS_STACK_TARGET,
       startedAt: Date.now(),
     };
@@ -1272,6 +1312,7 @@ function startBotSession() {
       continuousWork = modeInfo;
       const revision = taskRevision;
       try {
+        if (bot.isSleeping) await wakeBotSafe(bot);
         const sample = trackHarvest(modeInfo);
         sampleCurrentHarvest = sample;
         const targets = mode === 'tree' ? ['log'] : ['coal', 'iron', 'copper', 'gold', 'diamond', 'stone'];
@@ -1638,7 +1679,7 @@ function startBotSession() {
         let ty = clampCoordArg(args.y, -64, 320);
         let tz = clampCoordArg(args.z);
         if ((!Number.isFinite(tx) || !Number.isFinite(tz)) && args.player) {
-          const pEnt = bot.players?.[args.player]?.entity;
+          const pEnt = resolvePlayerTarget(bot, args.player).entity;
           if (pEnt?.position) {
             tx = clampCoordArg(pEnt.position.x);
             ty = clampCoordArg(pEnt.position.y, -64, 320);
@@ -1749,7 +1790,7 @@ function startBotSession() {
         });
 
       case 'look_at_scene': {
-        const snapshot = worldSnapshot();
+        const snapshot = worldSnapshot(false, null, defaultSender);
         const ownerPos = resolvePlayerTarget(bot, defaultSender).entity?.position.offset(0, 1.2, 0);
         const targetPos = args.targetPos || snapshot.playerLookingAt?.pos || ownerPos;
         const vis = await describeSceneWithVlm(bot, {
@@ -1771,10 +1812,7 @@ function startBotSession() {
       }
 
       case 'mark_landmark': {
-        const ownerPos =
-          defaultSender && bot.players?.[defaultSender]?.entity?.position
-            ? bot.players[defaultSender].entity.position
-            : null;
+        const ownerPos = defaultSender ? resolvePlayerTarget(bot, defaultSender).entity?.position || null : null;
         const lmPos = args.pos || ownerPos || bot.entity?.position;
         const lm = structuredMemory.addLandmark(
           args.name || '纪念地标',
@@ -1894,7 +1932,10 @@ function startBotSession() {
     const nearby = isIdleTick && ownerDistance(actor) <= 32;
     const helpStep = nearby && !visiting && actionable.find(s => LIGHT_ACTIONS.has(s.action));
     if (visiting) {
-      if (!isIdleTick || !getOnlineOwnerName() ||
+      const onlineOwner = getOnlineOwnerName();
+      const companion = followWork();
+      if (companion && onlineOwner && String(companion.actor || '').toLowerCase() !== onlineOwner.toLowerCase()) return;
+      if (!isIdleTick || !onlineOwner ||
           !worldSnapshot(false, triggerEvent.ownerActivity).proactiveState.proactiveTpaQuota.allowed) return;
       // 只执行一次探班。装备准备由 visitOwner 按实际维度处理，避免重复喝药。
       actionable = [{ action: 'tpa' }];
@@ -1915,7 +1956,7 @@ function startBotSession() {
         const args = first.args ?? {};
         const landmark = args.landmark && structuredMemory.findLandmark(args.landmark, bot.game?.dimension);
         if (args.landmark && (!landmark || landmark.crossDimension)) return;
-        if (!landmark && !bot.players?.[args.player]?.entity &&
+        if (!landmark && !(args.player && resolvePlayerTarget(bot, args.player).entity) &&
             !(Number.isFinite(clampCoordArg(args.x)) && Number.isFinite(clampCoordArg(args.z)))) return;
         if (first.action === 'fly_to' && (!featureFlags.elytraFlight || !elytraFlight)) return;
       }
@@ -1946,19 +1987,13 @@ function startBotSession() {
       }
     } else if (isIdleTick && !following && decision.planMode === 'append') return;
     // 收到实际工作指令后才抢占自主杂活，聊天和点餐不需要移动控制权。
-    if (triggerEvent?.sender && activeTaskSource === 'autonomous' &&
+    const tpaCompanion = actionable.length === 1 && actionable[0].action === 'tpa' && followOrGuardActor();
+    const isFollowOrGuardTpa = tpaCompanion &&
+      String(actionable[0].args?.player || defaultSender).toLowerCase() === tpaCompanion.toLowerCase();
+    if (triggerEvent?.sender && activeTaskSource === 'autonomous' && !tpaCompanion &&
         actionable.some(step => !['gift_food', 'mark_landmark'].includes(step.action))) {
       cancelActiveTask();
     }
-    const isFollowOrGuardTpa =
-      actionable.length === 1 &&
-      actionable[0].action === 'tpa' &&
-      Boolean(followWork() || guardMode) &&
-      (() => {
-        const curActor = String(continuousWork?.actor || guardOwner || '').toLowerCase();
-        const reqActor = String(actionable[0].args?.player || defaultSender || '').toLowerCase();
-        return Boolean(reqActor && (reqActor === curActor || isOwner(defaultSender)));
-      })();
     const activity = triggerEvent?.sender && actionable.length && currentActivity({ includePlanning: false });
     if (activity && !isFollowOrGuardTpa) {
       if (actionable.length === 1 && actionable[0].action === 'gift_food') {
@@ -1990,6 +2025,7 @@ function startBotSession() {
         return executeLocalIntent('go_home', defaultSender);
       }
       if (actionable[0].action === 'tpa' && isFollowOrGuardTpa) {
+        interruptAssistForTpa(tpaCompanion);
         nightHomeStandby = false;
         if (bot.isSleeping) await wakeBotSafe(bot);
         await executeSingleStep(actionable[0], defaultSender, triggerEvent, null);
@@ -1998,7 +2034,9 @@ function startBotSession() {
       cancelActiveTask(actionable[0].action === 'stop' ? { pauseBuildReason: 'manual_stop' } : {});
       const res = await executeSingleStep(actionable[0], defaultSender, triggerEvent, null);
       if (actionable[0].action === 'follow' && res?.ok && isSessionActive() && cancelEpoch === expectedEpoch) {
-        continuousWork = { mode: 'follow', actor: actionable[0].args?.player || defaultSender, startedAt: Date.now() };
+        const rawFollowActor = actionable[0].args?.player || defaultSender;
+        const canonicalFollowActor = (rawFollowActor && resolvePlayerTarget(bot, rawFollowActor).name) || rawFollowActor;
+        continuousWork = { mode: 'follow', actor: canonicalFollowActor, startedAt: Date.now() };
         rememberSkip(decision);
       }
       return;
@@ -2022,6 +2060,10 @@ function startBotSession() {
     let retryRevision;
     await runExclusiveTask(`plan:${planGoal}`, async (signal) => {
       if (!isSessionActive() || signal.aborted || cancelEpoch !== expectedEpoch) return;
+      if (triggerEvent?.sender && !actionable.every((s) => s.action === 'sleep')) {
+        nightHomeStandby = false;
+        if (bot.isSleeping) await wakeBotSafe(bot);
+      }
       const myPlan = {
         goal: planGoal,
         steps: actionable,
@@ -2303,20 +2345,15 @@ function startBotSession() {
 
     const cooperativeTask = ['follow_player', 'toggle_guard', 'tpa_to_player', 'mine_wood', 'mine_ore',
       'start_fishing', 'deposit_chest', 'place_torch', 'go_sleep', 'go_back'].includes(intent);
-    if (cooperativeTask && activeTaskSource === 'autonomous') {
+    const tpaCompanion = intent === 'tpa_to_player' && followOrGuardActor();
+    const tpaDuringFollowOrGuard = tpaCompanion && String(actor).toLowerCase() === tpaCompanion.toLowerCase();
+    if (cooperativeTask && activeTaskSource === 'autonomous' && !tpaCompanion) {
       // 玩家显式快捷指令/面板按钮始终优先抢占后台自主巡检杂活
       cancelActiveTask();
     }
-    const tpaDuringFollowOrGuard =
-      intent === 'tpa_to_player' &&
-      Boolean(followWork() || guardMode) &&
-      (() => {
-        const curActor = String(continuousWork?.actor || guardOwner || '').toLowerCase();
-        const reqActor = String(actor || '').toLowerCase();
-        return Boolean(reqActor && (reqActor === curActor || isOwner(actor)));
-      })();
     const activity = cooperativeTask && !tpaDuringFollowOrGuard && currentActivity({ includePlanning: false });
-    if (activity && !(intent === 'toggle_guard' && guardMode && guardOwner === actor)) {
+    const sameGuardActor = Boolean(guardMode && guardOwner && actor && String(guardOwner).toLowerCase() === String(actor).toLowerCase());
+    if (activity && !(intent === 'toggle_guard' && sameGuardActor)) {
       recentCommands.delete(normalizeCommandFingerprint({ intent, actor }));
       return explainBusy(activity, actor, intent === 'follow_player' ? actor : null);
     }
@@ -2330,11 +2367,12 @@ function startBotSession() {
       dangerPausedEpoch = -1;
       cancelActiveTask();
       if (bot.isSleeping) await wakeBotSafe(bot);
-      if (followMacro(bot, actor, 2, {
+      const canonicalActor = (actor && resolvePlayerTarget(bot, actor).name) || actor;
+      if (followMacro(bot, canonicalActor, 2, {
         smoothEnabled: featureFlags.smoothFollow,
         isSmoothEnabled: () => featureFlags.smoothFollow,
       })) {
-        continuousWork = { mode: 'follow', actor, modeToken: myModeToken, startedAt: Date.now() };
+        continuousWork = { mode: 'follow', actor: canonicalActor, modeToken: myModeToken, startedAt: Date.now() };
         safeChat('来啦，我会一直跟着你！（发 stop 或 home 结束跟随）');
         return { ok: true, mode: 'follow', modeToken: myModeToken };
       } else {
@@ -2357,6 +2395,7 @@ function startBotSession() {
       return { ok: true, mode: 'idle', modeToken: myModeToken };
     } else if (intent === 'tpa_to_player') {
       if (!actor) return { ok: false, reason: 'missing_actor', error: '未找到目标玩家' };
+      if (tpaDuringFollowOrGuard) interruptAssistForTpa(tpaCompanion);
       nightHomeStandby = false;
       if (bot.isSleeping) await wakeBotSafe(bot);
       if (tpaDuringFollowOrGuard) {
@@ -2434,33 +2473,53 @@ function startBotSession() {
     } else if (intent === 'report_status') {
       safeChat(formatStatusReport());
     } else if (intent === 'deposit_chest') {
-      const res = await runExclusiveTask('store', (signal) => depositMacro(bot, { radius: 24, baseState, signal }), { source: 'player' });
+      nightHomeStandby = false;
+      const res = await runExclusiveTask('store', async (signal) => {
+        if (bot.isSleeping) await wakeBotSafe(bot);
+        return depositMacro(bot, { radius: 24, baseState, signal });
+      }, { source: 'player' });
       if (!res) return { ok: false, reason: 'interrupted' };
       if (res?.ok) {
         safeChat(`已把 ${res.deposited} 件多余物资存进共享箱子啦（工具和食物留着呢）~`);
         bodyLanguage?.trigger('nod');
+        return { ok: true, deposited: res.deposited };
       } else {
-        safeChat(res?.reason === 'no_chest' ? '附近 24 格没找到共享箱子或木桶呀~' : '背包里没有多余东西需要存进箱子~');
+        const msg = res?.reason === 'no_chest' ? '附近 24 格没找到共享箱子或木桶呀~' : '背包里没有多余东西需要存进箱子~';
+        safeChat(msg);
         bodyLanguage?.trigger('shake');
+        return { ok: false, reason: res?.reason || 'nothing_to_deposit', message: msg };
       }
     } else if (intent === 'place_torch') {
-      const res = await runExclusiveTask('torch', (signal) => placeTorchMacro(bot, { baseState, signal }), { source: 'player' });
+      nightHomeStandby = false;
+      const res = await runExclusiveTask('torch', async (signal) => {
+        if (bot.isSleeping) await wakeBotSafe(bot);
+        return placeTorchMacro(bot, { baseState, signal });
+      }, { source: 'player' });
       if (!res) return { ok: false, reason: 'interrupted' };
       if (res?.ok) {
         safeChat('插好火把啦，亮堂多了~');
         bodyLanguage?.trigger('nod');
+        return { ok: true };
       } else {
-        safeChat('我身上没火把也没煤和木棍呀~');
+        const msg = '我身上没火把也没煤和木棍呀~';
+        safeChat(msg);
         bodyLanguage?.trigger('shake');
+        return { ok: false, reason: res?.reason || 'no_torch_or_spot', message: msg };
       }
     } else if (intent === 'toggle_guard') {
-      const explicitFight = String(meta?.message || '').trim().toLowerCase() === 'fight';
-      const nextGuard = explicitFight ? true : !guardMode;
+      const rawGuardCmd = normalizeEchoText(meta?.message);
+      const explicitEngage = rawGuardCmd === 'fight' || rawGuardCmd === '打怪' || rawGuardCmd === '保护我';
+      if (explicitEngage && sameGuardActor) {
+        safeChat('正在护卫你呢，放心交给我喵~');
+        return { ok: true, mode: 'guard', guardMode: true, alreadyActive: true, modeToken };
+      }
+      const nextGuard = explicitEngage ? true : !guardMode;
       const myEpoch = bumpCancelEpoch();
       abortActivePlanners();
       nightHomeStandby = false;
       dangerPausedEpoch = -1;
-      guardOwner = actor;
+      const canonicalGuardActor = (actor && resolvePlayerTarget(bot, actor).name) || actor;
+      guardOwner = canonicalGuardActor;
       if (nextGuard) {
         const myModeToken = bumpModeToken('guard');
         cancelActiveTask();
@@ -2499,12 +2558,17 @@ function startBotSession() {
       if (!res) return { ok: false, reason: 'interrupted' };
       if (res?.ok) {
         safeChat('晚安喵~');
+        return { ok: true };
       } else if (res?.reason === 'unsafe_dimension_bed_explosion') {
-        safeChat('下界和末地不能放床睡觉哦，会直接炸床的喵！');
+        const msg = '下界和末地不能放床睡觉哦，会直接炸床的喵！';
+        safeChat(msg);
         bodyLanguage?.trigger('shake');
+        return { ok: false, reason: res.reason, message: msg };
       } else {
-        safeChat('附近没找到空床，或者现在还不能睡呢（你直接躺床就能跳过夜晚啦）~');
+        const msg = '附近没找到空床，或者现在还不能睡呢（你直接躺床就能跳过夜晚啦）~';
+        safeChat(msg);
         bodyLanguage?.trigger('shake');
+        return { ok: false, reason: res?.reason || 'cannot_sleep', message: msg };
       }
     } else if (intent === 'start_fishing') {
       return startContinuousWorkMode('fish', actor);
@@ -2514,12 +2578,14 @@ function startBotSession() {
       return startContinuousWorkMode('mine', actor);
     } else if (intent === 'give_wand') {
       if (!actor) {
-        safeChat('我看不到你的玩家名呀，你在游戏里打 /wand 也能直接领营造权杖哦~');
-        return;
+        const msg = '我看不到你的玩家名呀，你在游戏里打 /wand 也能直接领营造权杖哦~';
+        safeChat(msg);
+        return { ok: false, reason: 'missing_actor', message: msg };
       }
       bot.chat(`/execute as ${actor} run wand`);
       safeChat('给你递上 ✦ 千年村庄·营造权杖 ✦ 啦！右键地面预览，12秒内再右键确认开工，潜行右键打开蓝图菜单喵~');
       bodyLanguage?.trigger('nod');
+      return { ok: true };
     } else if (intent === 'upgrade_building') {
       safeChat('请持营造权杖右键要升级的建筑，预览后12秒内再次右键确认。');
     } else if (intent === 'pause_build') {
@@ -2528,11 +2594,14 @@ function startBotSession() {
         buildPauseReason = 'manual_stop';
         safeChat('好哒，先把建造进度保存暂停啦，喊「继续建造」就能断点续建喵~');
         bodyLanguage?.trigger('nod');
+        return { ok: true };
       } else {
-        safeChat('目前没有正在施工的建筑哦~');
+        const msg = '目前没有正在施工的建筑哦~';
+        safeChat(msg);
+        return { ok: false, reason: res?.reason || 'no_active_build', message: msg };
       }
     } else if (intent === 'resume_build') {
-      if (!millenaireBuilder) return;
+      if (!millenaireBuilder) return { ok: false, reason: 'builder_not_ready' };
       const check = checkManualResume();
       if (!check.ok) {
         safeChat(check.message);
@@ -2551,13 +2620,15 @@ function startBotSession() {
       if (res && !res.ok && res.reason === 'no_paused_job') {
         safeChat('目前没有已暂停的建造任务呀~');
       }
+      return res || { ok: false, reason: 'interrupted' };
     } else if (intent === 'cancel_build') {
       const res = await millenaireBuilder?.cancelBuild();
       safeChat(res?.message || '当前没有施工任务。');
+      return res || { ok: false, reason: 'no_active_build' };
     } else if (intent === 'gift_food') {
       if (!foodGifter) {
         safeChat('我还在准备村庄小厨房，稍等一下下喵~');
-        return;
+        return { ok: false, reason: 'food_gifter_not_ready' };
       }
       // 捧食窗口本身长达 10 秒，语音队列和面板无需等待领取。
       orderFood(actor, meta?.query || meta?.message || '', meta?.culture || '').then(res => {
@@ -2578,7 +2649,7 @@ function startBotSession() {
       }[id];
       if (line) safeChat(line);
     } else if (intent === 'look_scene') {
-      const snapshot = worldSnapshot();
+      const snapshot = worldSnapshot(false, null, actor);
       const ownerPos = resolvePlayerTarget(bot, actor).entity?.position.offset(0, 1.2, 0);
       const targetPos = snapshot.playerLookingAt?.pos || ownerPos;
       const vis = await describeSceneWithVlm(bot, {
@@ -2595,28 +2666,34 @@ function startBotSession() {
       safeChat(vis.description);
     } else if (intent === 'mark_landmark') {
       const lmPos =
-        (actor && bot.players?.[actor]?.entity?.position) ||
+        (actor && resolvePlayerTarget(bot, actor).entity?.position) ||
         bot.entity?.position;
       const lm = structuredMemory.addLandmark(meta?.name, lmPos, 'landmark', bot.game?.dimension);
       if (lm) {
         safeChat(`记住啦！永久地标「${lm.name}」已登记在 (${lm.x},${lm.y},${lm.z}) 喵~`);
         bodyLanguage?.trigger('nod');
+        return { ok: true, landmark: lm };
       } else {
-        safeChat('告诉我这个地标想叫什么名字呀~');
+        const msg = '告诉我这个地标想叫什么名字呀~';
+        safeChat(msg);
+        return { ok: false, reason: 'invalid_landmark_name', message: msg };
       }
     } else if (intent === 'tag_chest') {
       const reg = bot.registry?.blocksByName;
-      const chestIds = reg ? ['chest', 'barrel'].map((n) => reg[n]?.id).filter((id) => id !== undefined) : [];
+      const chestIds = reg ? ['chest', 'barrel', 'trapped_chest'].map((n) => reg[n]?.id).filter((id) => id !== undefined) : [];
       const nearestChest = chestIds.length ? bot.findBlock({ matching: chestIds, maxDistance: 12 }) : null;
       if (!nearestChest?.position) {
-        safeChat('附近 12 格内没找到箱子或木桶呀，站到箱子旁边再叫我标记喵~');
+        const msg = '附近 12 格内没找到箱子或木桶呀，站到箱子旁边再叫我标记喵~';
+        safeChat(msg);
         bodyLanguage?.trigger('shake');
+        return { ok: false, reason: 'no_chest_nearby', message: msg };
       } else {
         const normalized = normalizeChestCategory(meta?.category);
         const rec = baseState.setChestCategory(nearestChest.position, normalized);
         const label = normalized ? (CHEST_CATEGORIES[normalized] || normalized) : '自动识别';
         safeChat(`记好啦！箱子 (${rec.x},${rec.y},${rec.z}) 已设为「${label}」分类箱，以后存东西优先按类放进去喵~`);
         bodyLanguage?.trigger('nod');
+        return { ok: true, chest: rec };
       }
     } else if (intent === 'gift_gear') {
       const targetPlayer = actor && actor !== bot.username ? actor : OWNER_USERNAME;
@@ -2805,6 +2882,7 @@ function startBotSession() {
     if (nightHomeBusy) return;
 
     const ownerNowOnline = isOwnerOnline();
+    const anyPlayerOnline = hasAnyOnlinePlayer();
     const sleepable = isSleepableNight(bot);
     const buildStatus = millenaireBuilder?.getStatus?.();
     const isBuildingNow = Boolean(buildStatus?.building);
@@ -2821,7 +2899,7 @@ function startBotSession() {
       !pausedAtHome &&
       !manualNightBuildOverride &&
       !playerFollowOrGuardActive &&
-      (!ownerNowOnline || isBuildingNow || hasNightPausedBuild);
+      (!anyPlayerOnline || isBuildingNow || hasNightPausedBuild);
 
     if (!shouldSleepNow) {
       if (nightHomeStandby) {
@@ -2853,7 +2931,7 @@ function startBotSession() {
         if (isBuildingNow) {
           buildPauseReason = 'night';
           millenaireBuilder.pauseBuild({ reason: 'night' });
-          if (ownerNowOnline) {
+          if (ownerNowOnline || anyPlayerOnline) {
             safeChat('天黑啦喵！先把施工进度存好回床休息，等你也上床睡觉或天亮后我再继续盖~');
           }
         }
@@ -2870,7 +2948,7 @@ function startBotSession() {
           !isSleepableNight(bot) ||
           !featureFlags.autoNightHome ||
           pausedAtHome ||
-          (isOwnerOnline() && !millenaireBuilder?.getStatus?.()?.activeJob)
+          (hasAnyOnlinePlayer() && !millenaireBuilder?.getStatus?.()?.activeJob)
         ) {
           return;
         }
@@ -3238,7 +3316,7 @@ function startBotSession() {
       if (action === 'give_wand') {
         if (!player || !bot?.entity) return { ok: false, message: 'Bot 或玩家不在线' };
         const id = payload.blueprintId;
-        if (!millenaireBuilder?.getCatalogSummaries().some(bp => bp.id === id) || !/^[\w.-]+$/.test(id)) {
+        if (!millenaireBuilder?.getCatalogSummaries().some(bp => bp.id === id) || !/^[\w.\-\u4e00-\u9fa5]+$/.test(id)) {
           return { ok: false, message: '请选择有效的蓝图。' };
         }
         bot.chat(`/execute as ${player} run wand ${id}`);
@@ -4038,10 +4116,16 @@ function startBotSession() {
   bot.on('playerLeft', (player) => {
     if (!isSessionActive()) return;
     if (!player?.username || player.username === bot.username) return;
-    if (interruptedWork?.work.actor === player.username) interruptedWork = null;
-    if (continuousWork?.actor === player.username && ['follow', 'guard'].includes(continuousWork.mode)) {
+    const leftLower = player.username.toLowerCase();
+    if (String(interruptedWork?.work.actor || '').toLowerCase() === leftLower) interruptedWork = null;
+    const leftFollowOrGuard =
+      (String(continuousWork?.actor || '').toLowerCase() === leftLower && ['follow', 'guard'].includes(continuousWork?.mode)) ||
+      (guardMode && String(guardOwner || '').toLowerCase() === leftLower);
+    if (leftFollowOrGuard) {
       exitGuardMode('player_left');
-      continuousWork = null;
+      if (String(continuousWork?.actor || '').toLowerCase() === leftLower && ['follow', 'guard'].includes(continuousWork?.mode)) {
+        continuousWork = null;
+      }
       stopFollowMacro(bot);
     }
     if (!isOwner(player.username) || !hasOwnerJoinedThisSession) return;
@@ -4055,7 +4139,7 @@ function startBotSession() {
 
     if (!activePlan && baseState.getHome() && !nightHomeStandby) {
       scheduleSessionTimeout(() => {
-        if (!isOwnerOnline() && !currentActivity() && !nightHomeStandby) {
+        if (!hasAnyOnlinePlayer() && !currentActivity({ includePlanning: false }) && !nightHomeStandby) {
           goHomeMacro(bot, { baseState }).catch(() => {});
         }
       }, 2000);
@@ -4162,6 +4246,9 @@ function startBotSession() {
           if (resolveDeathRecovery === resolve) {
             resolveDeathRecovery = null;
           }
+          if (deathRecoveryPromise === myPromise) {
+            deathRecoveryPromise = null;
+          }
           resolve();
         }
       }, 3500);
@@ -4229,13 +4316,6 @@ function startBotSession() {
 
     if (!isTpaPrompt) return;
     if (Date.now() - lastTpAcceptAt < 3000) return;
-
-    if (OWNER_USERNAME && OWNER_USERNAME !== 'YourMainMCName') {
-      if (!/\/tpaccept/i.test(text) && !text.toLowerCase().includes(OWNER_USERNAME.toLowerCase())) {
-        console.log(`[TPA] 忽略非主人的传送请求: ${text}`);
-        return;
-      }
-    }
 
     lastTpAcceptAt = Date.now();
     console.log(`[TPA] 检测到玩家传送请求，自动执行 /tpaccept: ${text}`);
