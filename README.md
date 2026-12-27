@@ -117,7 +117,7 @@ cd mc-geminicat-companion
 .\setup.ps1
 ```
 
-> 如需代理下载 HuggingFace 模型，可传参：`.\setup.ps1 -Proxy http://127.0.0.1:7890`。若核显机器想跳过光影配置，可加 `-SkipShaders`。
+> 如需代理下载千年村庄资源包或光影包，可传参：`.\setup.ps1 -Proxy http://127.0.0.1:7890`。若核显机器想跳过光影配置，可加 `-SkipShaders`。
 
 #### 2. 配置 `.env`
 
@@ -163,7 +163,8 @@ cd mc-geminicat-companion
 | `tpwo` / `tp我` / `拉我` / `tpa` | 让猫猫向你发 `/tpa`（配合 `/tpauto` 秒传到身边） |
 | `tree` / `砍树`、`mine` / `挖矿`、`fish` / `钓鱼` | 开启持续工作模式，目标为采满 64 个后回家存箱。猫猫可以根据现场情况改变计划，换任务前会说一声。 |
 | `护卫` / `fight` / `保护我` / `打怪` | 开关纯生存战术护卫模式（支持普通与文化剑甲、剑击冷却、弓箭走位、紧急垫高与岩浆/猪灵堡垒应对） |
-| `stop` / `停` / `别动` | 立即中断当前计划、持续工作与护卫，原地待命 |
+| `stop` / `停` / `别动` / `停一下` | 立即中断当前计划、持续工作与护卫，原地待命（语音播报中可抢占打断） |
+| `救命` / `快跑` / `快撤` / `撤退` | 立即触发紧急避险撤离并保留当前工作/建造检查点，危险解除后自动恢复（语音播报中可抢占打断） |
 | `背包` / `状态` / `bag` | 秒回血量、饱食度、坐标、家坐标、共享箱数、计划进度与背包摘要 |
 | `存箱子` / `存东西` / `store` | 将多余矿石/原木/作物/鱼分类存入共享箱子（保留工具、武器、防具与食物） |
 | `插火把` / `点亮` | 在脚边插火把（无火把时自动尝试用煤+木棍现搓） |
@@ -260,8 +261,9 @@ mc-geminicat-companion/
 │   ├── restScheduler.js      # 拟人化 1 小时工作 -> 10 分钟回家离线休息调度器
 │   ├── structuredMemory.js   # 三分仓记忆（永久地标 / 40条共同经历 / 情绪语气衰减）
 │   ├── tacticalCombat.js     # 困难模式群战与 Boss 战 AI（MLG 落地水、用剑解网、风弹人/幻翼/女巫/凋灵/末影龙/监守者）
+│   ├── threatScore.js        # 纯 Node.js 本地同步威胁评分（替代旧版 Python 门控，零网络/异步等待）
 │   ├── visionVlm.js          # 按需纯 JS 3D DDA 第一人称渲染 + VLM 视觉点评
-│   └── voiceChatClient.js    # Simple Voice Chat 2.6.27 UDP AES-128-GCM 音频收发、3D 门限、回声防护与打断
+│   └── voiceChatClient.js    # Simple Voice Chat 2.6.27 UDP AES-128-GCM 音频收发、3D 门限、回放包络/回声防护与打断
 ├── bot/scripts/
 │   ├── cpm_outfit.py                    # 共享离线 CPM 3D 皮肤编码器、UV 去重图集与四视角光栅化渲染器
 │   ├── build_cpm_catgirl_assets.py      # 生成 3D 星空和服 CPM 模型与四视角光栅化预览图
@@ -271,10 +273,12 @@ mc-geminicat-companion/
 │   ├── build_millenaire_resourcepack.py # 自动从 millenaire.org 生成 1.21.11 千年方块与美食资源包
 │   ├── setup_shaders.py                 # 一键从 Modrinth 拉取 Iris/Sodium + Complementary Unbound/BSL 预设
 │   ├── setup_voicechat.mjs              # 自动配置客户端 Simple Voice Chat 按键说话（V/J）与降噪
-│   └── verify_all_systems.mjs           # 端到端与离线全量校验套件
+│   ├── verify_all_systems.mjs           # 端到端与离线全量校验套件
+│   └── verify_legacy_update.mjs         # 旧版更新器跨版本直升回归校验脚本
 ├── paper_plugin_wand/        # Paper 1.21.11 插件源码（权杖/全息/分批拆除/防爆/隐藏护甲/奇观保护/野外万神殿/本机自动OP）
 ├── gatekeeper/
-│   └── requirements.txt     # 仅兼容旧版更新器，勿安装
+│   ├── README.md             # 旧版更新器首跳兼容说明
+│   └── requirements.txt      # 仅兼容旧版更新器，保持与 1853d77 字节一致，勿安装
 ├── panel/
 │   ├── server.js             # 控制面板零依赖本地后端 (127.0.0.1:8780，含 SSE /api/events 实时推送)
 │   └── public/index.html     # 互动 3D 皮肤渲染 + 18 套表情面板 + Mori 试听 + 背包/计划/备用 API UI

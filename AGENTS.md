@@ -11,7 +11,7 @@
 2. **慢规划层后端偏好**：
    - 默认推荐：官方 `agy` CLI（`gemini-4-hydrogen-low`，零 API 费用；需本机已登录 `agy`）；
    - 或填写一路备用/主力 API（DeepSeek / 智谱 GLM / Google Gemini / 本地 Ollama），也可部署完再在 **控制面板** 里填写。
-3. **本机是否使用 HTTP 代理**（例如 Windows 常见的 `http://127.0.0.1:7890`，用于加速下载 HuggingFace 模型、Paper、Java 21 与 Modrinth Mod）。
+3. **本机是否使用 HTTP 代理**（例如 Windows 常见的 `http://127.0.0.1:7890`，用于加速下载 Paper、Java 21、资源包与 Modrinth Mod）。
 
 ---
 
@@ -172,7 +172,7 @@ $REPO_ROOT/
    - 确认下界安全守护（`netherSurvival.js`）、鞘翅飞行（`elytraFlight.js`）与拟人化 1 小时工作/10 分钟离线休息（`restScheduler.js`）模块正常加载无报错；
    - `GeminiCat` 以 `1.21.11` 协议成功入服，且 `bot.players['GeminiCat'].skinData` 为目标 Slim 皮肤；
    - `gamerule minecraft:players_sleeping_percentage` 确认为 `1`；
-   - 运行 `stop_everything.ps1` 验证通过 RCON `save-all` + `stop` 优雅存档并退出（无残留 `java.exe` / `node.exe` / `uvicorn`）。
+   - 运行 `stop_everything.ps1` 验证通过 RCON `save-all` + `stop` 优雅存档并退出（无残留 `java.exe` / `node.exe` 及旧版 `gatekeeper\server.py` 进程）。
 
 ---
 
