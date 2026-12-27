@@ -9,7 +9,9 @@ import net from 'node:net';
 import path from 'node:path';
 import { spawn, execFileSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
-import { testProviderConnection, getConfiguredBackupProviders } from '../bot/src/plannerBridge.js';
+import { AGY_DEFAULT } from '../bot/src/agyModels.js';
+import { notices, inspectComponent } from './maintenance.js';
+import { listAgyModels, testProviderConnection, getConfiguredBackupProviders } from '../bot/src/plannerBridge.js';
 import { getPublicTtsStatus, getTtsPreviewConfig, synthesizeTtsPcm48k } from '../bot/src/ttsProvider.js';
 import { moriAnimaleseToWav } from '../bot/src/moriAnimalese.js';
 import { CHEST_CATEGORIES } from '../bot/src/baseState.js';
@@ -358,7 +360,8 @@ function buildPublicConfig(env) {
     mcVersion: env.MC_VERSION || '1.21.11',
     plannerBackend: env.PLANNER_BACKEND || 'agy',
     plannerProvider: env.PLANNER_MODEL_PROVIDER || 'antigravity-acp',
-    plannerModel: env.PLANNER_MODEL || 'gemini-4-hydrogen-low',
+    plannerModel: env.PLANNER_MODEL || (env.PLANNER_BACKEND === 'pi' ? 'gemini-4-hydrogen-low' : AGY_DEFAULT),
+    agyFallbackModels: env.AGY_FALLBACK_MODELS || 'auto',
     plannerEffort: env.PLANNER_EFFORT || 'low',
     plannerCooldownMs: Number(env.PLANNER_COOLDOWN_MS || 4000),
     proactiveIntervalMs: Number(env.PROACTIVE_TASK_INTERVAL_MS || 120000),
@@ -876,58 +879,13 @@ function buildAgentUpdatePrompt(info) {
     : `   - [${info.remoteShort || 'latest'}] ${info.remoteMessage || 'GitHub main 最新更新'}`;
 
   return [
-    '你是一个严谨的本地项目更新助手。请严格按照下面 7 个步骤，按顺序逐条执行命令，将我的 Minecraft AI 伙伴项目（mc-geminicat-companion）更新到 GitHub 最新版本。',
-    '',
-    '【项目信息】',
-    `- 本地仓库路径：${repoPath}`,
-    `- GitHub 仓库：${info.repoUrl}`,
-    `- 当前本地版本：${info.localShort}（分支：${info.localBranch}）`,
-    `- GitHub 最新版本：${info.remoteShort || 'main 最新'}（落后 ${info.behindBy ?? '未知'} 个提交）`,
-    '- 本次主要更新内容：',
+    `请在 ${repoPath} 按 AGENTS.md 更新 GeminiCat。当前 ${info.localShort}，目标 ${info.repoUrl} 的 main。`,
     changesText,
-    '',
-    '【严禁事项（红线，务必遵守）】',
-    '1. 绝对不要修改、覆盖或删除 `.env`、`data/`、`models/`、`paper_server_1.21.11/world*`、`开玩点这里/`。',
-    '2. 绝对不要自己手动重写或删改源码文件，只允许通过 `git pull` 拉取官方最新代码。',
-    '3. 每一步命令必须等上一步成功后再执行；如果任意一步报错，立刻停止并把完整报错原样发给我，不要盲目重试或强行 `git reset --hard`。',
-    '',
-    '【必须严格按顺序执行的 7 个步骤（Windows PowerShell）】',
-    '',
-    '步骤 1：进入项目目录并确认路径正确',
-    `cd "${repoPath}"`,
-    'pwd',
-    '',
-    '步骤 2：先安全停止正在运行的私服与猫猫 Bot（防止文件占用）',
-    'powershell -NoProfile -ExecutionPolicy Bypass -File .\\stop_everything.ps1',
-    '',
-    '步骤 3：检查本地是否有未提交改动；如果有，先暂存备份（绝不丢数据）',
-    'git status --short',
-    '# 如果上面有输出改动文件，先执行下面这句；如果输出为空则跳过：',
-    'git stash push -u -m "auto-backup-before-update"',
-    '',
-    '步骤 4：拉取 GitHub main 分支最新代码',
-    'git fetch origin main',
-    'git checkout main',
-    'git pull --ff-only origin main',
-    'git rev-parse --short HEAD',
-    '# 确认最后一行输出的短提交号与 GitHub 最新版本一致。',
-    '',
-    '步骤 5：更新 Bot 与控制面板所需的 Node.js 依赖（如有新增依赖）',
-    'cd bot',
-    'npm install',
-    'cd ..',
-    '',
-    '步骤 6：重新编译 Paper 服务端插件 GeminiVillageWand.jar（仅当 paper_server_1.21.11 目录存在时执行）',
-    'if (Test-Path ".\\paper_server_1.21.11") { powershell -NoProfile -ExecutionPolicy Bypass -File .\\paper_plugin_wand\\build_plugin.ps1 }',
-    '',
-    '步骤 7：做最基本的语法自检并向我汇报完成',
-    'node --check bot/src/index.js',
-    'node --check panel/server.js',
-    '',
-    '【完成后请按下面格式回复我】',
-    '- 更新前版本 -> 更新后版本（7 位提交号）',
-    '- 依赖与插件编译结果（成功 / 跳过）',
-    '- 提醒我双击 `0_GeminiCat控制面板.bat` 并点击「▶ 一键启动全部」即可体验新版本。',
+    '先检查工作区、保存本地改动。不要自行 stash、reset 或覆盖用户数据、配置、旧环境和存档。',
+    '在仓库根目录执行 powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\\update.ps1',
+    '由更新器负责存档停服、快进、迁移、同步皮肤和按需编译。不要先执行 git pull。',
+    '失败时保留 pending，排除报错后重试同一入口。汇报时隐藏密钥。',
+    '成功后核对版本和启动情况，报告升级范围、验证结果和未测项。',
   ].join('\n');
 }
 
@@ -1231,6 +1189,32 @@ async function handlePanelRequest(req, res, serverRef) {
 
     res.setHeader('Content-Type', 'application/json; charset=utf-8');
 
+    if (req.method === 'GET' && urlPath === '/api/agy-models') {
+      loadFreshEnv();
+      res.setHeader('Cache-Control', 'no-store');
+      res.end(JSON.stringify(await listAgyModels(urlObj.searchParams.get('refresh') === '1')));
+      return;
+    }
+    if (urlPath === '/api/notices' && ['GET', 'POST'].includes(req.method)) {
+      const id = req.method === 'POST' ? (await readBody(req)).id : undefined;
+      res.setHeader('Cache-Control', 'no-store');
+      res.end(JSON.stringify(await notices(PROJECT_ROOT, id)));
+      return;
+    }
+    if (req.method === 'POST' && urlPath === '/api/legacy-components') {
+      const body = await readBody(req);
+      if (body.action === 'inspect') {
+        const items = await Promise.all(['model', 'venv'].map(id => inspectComponent(PROJECT_ROOT, id)));
+        res.end(JSON.stringify(items.filter(Boolean)));
+      } else if (body.action === 'remove' && body.exclusive === true && ['model', 'venv'].includes(body.id)) {
+        res.end(JSON.stringify(await inspectComponent(PROJECT_ROOT, body.id, body)));
+      } else {
+        res.writeHead(400);
+        res.end(JSON.stringify({ error: '未确认清理' }));
+      }
+      return;
+    }
+
     if (req.method === 'GET' && urlPath === '/api/dashboard') {
       const payload = await buildDashboardPayload();
       res.writeHead(200);
@@ -1268,6 +1252,7 @@ async function handlePanelRequest(req, res, serverRef) {
         plannerBackend: 'PLANNER_BACKEND',
         plannerProvider: 'PLANNER_MODEL_PROVIDER',
         plannerModel: 'PLANNER_MODEL',
+        agyFallbackModels: 'AGY_FALLBACK_MODELS',
         plannerEffort: 'PLANNER_EFFORT',
         backupOrder: 'BACKUP_API_ORDER',
         deepseekBaseUrl: 'DEEPSEEK_BASE_URL',

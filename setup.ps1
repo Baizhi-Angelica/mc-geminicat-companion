@@ -30,7 +30,8 @@ if (-not (Test-Path ".env")) {
 Write-Host "`n[2/6] 安装 bot (Mineflayer) Node.js 依赖..." -ForegroundColor Yellow
 Push-Location "bot"
 try {
-    npm install
+    npm.cmd install
+    if ($LASTEXITCODE -ne 0) { throw "npm install failed" }
 } finally {
     Pop-Location
 }
@@ -146,6 +147,7 @@ $MinecraftDir = Join-Path $PlayDir ".minecraft"
 $FabricDir = Join-Path $MinecraftDir "versions\1.21.11-Fabric"
 $VoiceDir = if (Test-Path -LiteralPath $FabricDir) { $FabricDir } else { $MinecraftDir }
 & node (Join-Path $PSScriptRoot "bot\scripts\setup_voicechat.mjs") $VoiceDir
+if ($LASTEXITCODE -ne 0) { throw "Voice setup failed" }
 $Utf8NoBom = [System.Text.UTF8Encoding]::new($false)
 $BatEntries = @(
     @{ Name = "0_GeminiCat控制面板.bat"; Script = "launch_panel.ps1" },
