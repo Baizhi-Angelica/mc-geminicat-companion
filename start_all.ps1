@@ -106,7 +106,11 @@ function Test-LegacyCompanionProcess($Process) {
 
 function Start-CompanionStack([switch]$WaitForPaper) {
     if ($WaitForPaper) {
-        $deadline = [DateTime]::UtcNow.AddSeconds(90)
+        # Plugin libraries are downloaded on the first boot. Keep the short
+        # timeout for existing worlds, and allow for that one-time preparation.
+        $server = Get-CompanionPaperDirectory
+        $waitSeconds = if (Test-Path -LiteralPath (Join-Path $server 'world/level.dat')) { 90 } else { 420 }
+        $deadline = [DateTime]::UtcNow.AddSeconds($waitSeconds)
         while (!(Test-CompanionPort $env:MC_HOST $env:MC_PORT)) {
             if ([DateTime]::UtcNow -ge $deadline) { throw "Paper unavailable on port $env:MC_PORT" }
             Start-Sleep -Milliseconds 500

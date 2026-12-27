@@ -1,0 +1,7 @@
+推荐用 AI Agent 按仓库 AGENTS.md 全自动安装（含 HMCL、便携 JDK、Mod、皮肤和资源），无需下载这个 ZIP。
+本包供已有客户端的玩家使用。需 Windows 10/11、Git for Windows、Node.js 22.19+（推荐 24）、JDK 21（含 javac），都应加入 PATH。
+1. 将 ZIP 完整解压到单独的短路径，例如 D:\GeminiCat。运行“第一次使用请点我.bat”。阅读并同意 Minecraft EULA 后输入 YES。首次安装、开服均需要联网，失败可在原目录重试。
+2. 在 mc-gemini-companion\.env 填写 OWNER_USERNAME（游戏名），登录官方 agy 或在控制面板配置自己的模型。新装默认 agy Helium Low。
+3. 打开“开玩点这里”，双击 0 打开面板，1 启动本地 Paper 1.21.11 和猫猫。首次启动下载插件依赖可能较慢。用自己的 1.21.11 客户端连接 127.0.0.1。语音和立体皮肤需另装对应客户端 Mod。
+4. 用 3 存档关闭，以后用 4 更新到 main。不要用源码 ZIP 覆盖安装。保留整个目录，含隐藏的 .git。
+范围：引导包在线安装服务端、插件、Bot 和面板。客户端、HMCL、Mod、光影、资源包、皮肤绑定、模型账号及第三方程序由玩家另行准备。完整配置见仓库 AGENTS.md。

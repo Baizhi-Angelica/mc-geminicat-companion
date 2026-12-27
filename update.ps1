@@ -3,7 +3,10 @@ param(
     [switch]$SkipStop,
     [switch]$ForceRebuild,
     [switch]$DryRun,
-    [string]$Proxy
+    [string]$Proxy,
+    # Internal handoff: both revisions are verified against the local repository.
+    [string]$DeployFrom,
+    [string]$PreviousHead
 )
 
 $ErrorActionPreference = 'Stop'
@@ -106,16 +109,18 @@ try {
     } else { Write-Host '未发现代理，使用直连' }
     if ($Proxy) { $env:ALL_PROXY = $env:HTTP_PROXY = $env:HTTPS_PROXY = $Proxy }
 
-    $stage = '确认服务已安全关闭，请检查服务进程、端口和 RCON'
-    if ($SkipStop) { Write-Warning '已按参数跳过停服，请确保服务处于关闭状态。' }
-    elseif (Test-ServicesRunning) {
-        Write-Host '检测到服务，需安全存档并停服。'
-        if (!$DryRun) {
-            & powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\stop_everything.ps1 -ForUpdate
-            if ($LASTEXITCODE -ne 0 -or (Test-ServicesRunning)) { throw 'Shutdown unconfirmed' }
-        }
-    } else { Write-Host '未检测到运行中的服务。' }
+    if (!$DeployFrom) {
+        $stage = '确认服务已安全关闭，请检查服务进程、端口和 RCON'
+        if ($SkipStop) { Write-Warning '已按参数跳过停服，请确保服务处于关闭状态。' }
+        elseif (Test-ServicesRunning) {
+            Write-Host '检测到服务，需安全存档并停服。'
+            if (!$DryRun) {
+                & powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\stop_everything.ps1 -ForUpdate
+                if ($LASTEXITCODE -ne 0 -or (Test-ServicesRunning)) { throw 'Shutdown unconfirmed' }
+            }
+        } else { Write-Host '未检测到运行中的服务。' }
 
+    }
     $stage = '检查 Git 工作区'
     $null = Get-Command git.exe -ErrorAction Stop
     $before = Invoke-UpdateGit rev-parse HEAD
@@ -137,17 +142,38 @@ try {
             $base = [IO.File]::ReadAllText($pending).Trim()
             if ($base -notmatch '^[0-9a-f]{40,64}$') { throw 'Invalid baseline' }
         }
-        # Ignored local files can otherwise be overwritten if upstream starts tracking them.
-        $null = Invoke-UpdateGit fetch origin main
-        $remotePaths = @(Invoke-UpdateGit ls-tree --name-only FETCH_HEAD)
-        if ($remotePaths -match '^(\.env|data|paper_server_1\.21\.11)$' -or
-            (Invoke-UpdateGit ls-tree --name-only FETCH_HEAD -- 开玩点这里)) {
-            $stage = '保护本地数据，远端包含保留路径'
-            throw 'Protected path'
+        if (!$DeployFrom) {
+            # Fetch once. Merge exactly the tree checked for reserved paths. A second
+            # pull here could install an unchecked commit if main advanced mid-update.
+            $null = Invoke-UpdateGit fetch origin main
+            $target = Invoke-UpdateGit rev-parse FETCH_HEAD
+            $remotePaths = @(Invoke-UpdateGit -c core.quotePath=false ls-tree --name-only $target)
+            if ($remotePaths -match '^(\.env|data|models|paper_server_1\.21\.11)$' -or
+                (Invoke-UpdateGit ls-tree --name-only $target -- 开玩点这里 gatekeeper/.venv)) {
+                $stage = '保护本地数据，远端包含保留路径'
+                throw 'Protected path'
+            }
+            [IO.File]::WriteAllText($pending, $base)
+            $null = Invoke-UpdateGit -c merge.autoStash=false merge --ff-only $target
+            if ((Invoke-UpdateGit rev-parse HEAD) -ne $target) { throw 'Local checkout ahead of main' }
+
+            # The current PowerShell process still holds the previous functions.
+            # Only the fresh process performs deployment and clears the pending file.
+            $stage = '运行新版更新脚本'
+            $handoff = @('-DeployFrom', $base, '-PreviousHead', $before)
+            if ($SkipStop) { $handoff += '-SkipStop' }
+            if ($ForceRebuild) { $handoff += '-ForceRebuild' }
+            if ($Proxy) { $handoff += @('-Proxy', $Proxy) }
+            & powershell.exe -NoProfile -ExecutionPolicy Bypass -File $PSCommandPath @handoff
+            exit $LASTEXITCODE
         }
-        [IO.File]::WriteAllText($pending, $base)
-        $null = Invoke-UpdateGit -c merge.autoStash=false pull --ff-only origin main
-        $after = Invoke-UpdateGit rev-parse HEAD
+        if (!(Test-Path -LiteralPath $pending) -or $DeployFrom -ne $base -or $PreviousHead -notmatch '^[0-9a-f]{40,64}$') {
+            throw 'Invalid handoff'
+        }
+        $after = $before
+        $before = $PreviousHead
+        $null = Invoke-UpdateGit merge-base --is-ancestor $base $after
+        $null = Invoke-UpdateGit merge-base --is-ancestor $before $after
         $changes = @(Invoke-UpdateGit diff --no-renames --name-only $base $after --)
         if ($before -eq $after) {
             Write-Host "版本 $(Format-ShortCommit $after)（已是最新）"
@@ -201,6 +227,49 @@ try {
     }
     if ($DryRun) { Write-Host '预演完成。' -ForegroundColor Green }
     else {
+        # Numbered migrations are idempotent. Only mark a step after successful
+        # completion so a retry (even to a later main) resumes in order.
+        $state = Join-Path (Split-Path -Parent $pending) 'companion-update'
+        $scripts = Join-Path $PSScriptRoot 'updates\migrations'
+        if (Test-Path -LiteralPath $scripts) {
+            $null = [IO.Directory]::CreateDirectory($state)
+            foreach ($step in (Get-ChildItem -LiteralPath $scripts -File -Filter '*.ps1' | Sort-Object Name)) {
+                $stage = "迁移 $($step.BaseName)"
+                $done = Join-Path $state "$($step.BaseName).done"
+                if (Test-Path -LiteralPath $done) { continue }
+                # A migration may fail by throwing or returning a nonzero exit code.
+                # Neither may advance the checkpoint or clear pending.
+                $LASTEXITCODE = 0
+                & $step.FullName -StateDir $state
+                if ($LASTEXITCODE -ne 0) {
+                    Write-Host "更新中止。失败步骤：$stage。" -ForegroundColor Red
+                    exit $LASTEXITCODE
+                }
+                [IO.File]::WriteAllText($done, $after)
+            }
+        }
+        $stage = '处理更新公告'
+        if (Test-Path -LiteralPath 'updates/notices.json') {
+            $notices = [IO.File]::ReadAllText((Join-Path $PSScriptRoot 'updates/notices.json')) | ConvertFrom-Json
+            $oldIds = @()
+            if ($changes -contains 'updates/notices.json' -and (Invoke-UpdateGit ls-tree --name-only $base -- updates/notices.json)) {
+                $originalEncoding = [Console]::OutputEncoding
+                try {
+                    [Console]::OutputEncoding = [Text.Encoding]::UTF8
+                    $oldIds = @(((Invoke-UpdateGit show "${base}:updates/notices.json") -join "`n" | ConvertFrom-Json) | ForEach-Object { $_.id })
+                } finally { [Console]::OutputEncoding = $originalEncoding }
+            }
+            foreach ($notice in $notices) {
+                if ($oldIds -contains $notice.id) { continue }
+                if ($notice.id -notmatch '^[a-z0-9.-]+$') { throw 'Invalid notice ID' }
+                $marker = Join-Path $state "notices/$($notice.id).new"
+                if ($base -ne $after -and $changes -contains 'updates/notices.json' -and !(Test-Path -LiteralPath $marker) -and !(Test-Path -LiteralPath ([IO.Path]::ChangeExtension($marker, 'read')))) {
+                    Write-Host "[$($notice.id)]" -ForegroundColor Cyan
+                    foreach ($line in $notice.lines) { Write-Host "  $line" }
+                    [IO.File]::WriteAllText($marker, $after)
+                }
+            }
+        }
         $stage = '完成更新记录'
         Remove-Item -LiteralPath $pending
         Write-Host '更新完成' -ForegroundColor Green

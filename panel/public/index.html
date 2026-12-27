@@ -444,6 +444,7 @@
   </div>
 
   <div class="top-actions">
+    <button class="btn" id="news-badge" style="display:none" hidden onclick="openUpdateModal()"></button>
     <button class="btn" id="btn-version-update" onclick="openUpdateModal()" title="检查 GitHub 最新版本并生成 AI Agent 一键更新提示词">🔄 检查版本中...</button>
     <button class="btn primary" onclick="sendControl({action:'start_stack'})">▶ 一键启动全部</button>
     <button class="btn pause" id="btn-pause-toggle" onclick="togglePauseAtHome()">🏠 暂时停止（回基地挂机）</button>
@@ -517,7 +518,7 @@
       <div class="meta-row"><span>世界时间 / 主人距离</span><b id="meta-time">--</b></div>
       <div class="meta-row"><span>基地 /sethome</span><b id="meta-home">未设置</b></div>
       <div class="meta-row"><span>共享箱子</span><b id="meta-chests">0 处</b></div>
-      <div class="meta-row"><span>当前主脑引擎</span><b id="meta-engine">agy (hydrogen-low)</b></div>
+      <div class="meta-row"><span>当前主脑引擎</span><b id="meta-engine">等候主脑</b></div>
     </div>
 
     <div class="quick-grid">
@@ -855,7 +856,7 @@
         <div class="form-grid">
           <div class="field">
             <label>主规划引擎模式</label>
-            <select id="cfg-backend">
+            <select id="cfg-backend" onchange="configureAgy()">
               <option value="agy">agy CLI 官方无头直连（推荐，零 API 费）</option>
               <option value="pi">pi + antigravity-acp（通过 Pi 桥接）</option>
               <option value="auto">auto（先 agy 后 pi，失败自动进备用链）</option>
@@ -868,15 +869,33 @@
             </select>
           </div>
           <div class="field">
-            <label>主引擎模型 Slug（agy / pi）</label>
-            <input id="cfg-model" value="gemini-4-hydrogen-low" placeholder="gemini-4-hydrogen-low" />
+            <label for="cfg-model">agy 模型 ID</label>
+            <select id="agy-picker" aria-label="本机 agy 模型" onchange="selectAgy(this.value)">
+              <option value="">自定义模型 ID</option>
+            </select>
+            <input id="cfg-model" placeholder="gemini-helium-low" oninput="syncAgyEffort()" />
+          </div>
+          <div class="field">
+            <label for="pi-model">pi 模型 ID（独立保存）</label>
+            <input id="pi-model" placeholder="gemini-4-hydrogen-low" />
+          </div>
+          <div class="field" id="agy-options">
+            <label for="agy-order">agy 备用模型（按顺序用逗号分隔）</label>
+            <input id="agy-order" list="agy-choices" placeholder="auto" />
+            <datalist id="agy-choices"></datalist>
+            <small>auto 选其他 Gemini Low，off 关闭。可填本机列表中的 ID。</small>
+            <button class="btn sm" onclick="configureAgy(true)">刷新本机模型</button>
+            <small id="agy-status" aria-live="polite"></small>
           </div>
           <div class="field">
             <label>推理强度（Effort）</label>
-            <select id="cfg-effort">
+            <select id="cfg-effort" onchange="changeAgyEffort()">
               <option value="low">low（快速省额，推荐）</option>
               <option value="medium">medium</option>
               <option value="high">high</option>
+              <option value="xhigh">xhigh</option>
+              <option value="max">max</option>
+              <option value="minimal">minimal</option>
             </select>
           </div>
           <div class="field">
@@ -887,6 +906,8 @@
         <div style="margin-top:10px;display:flex;gap:8px;flex-wrap:wrap">
           <button class="btn sm" onclick="testProvider('agy')">🧪 测试 agy 主通道</button>
           <button class="btn sm" onclick="testProvider('pi')">🧪 测试 pi-agy-acp</button>
+          <small id="test-res-agy" aria-live="polite"></small>
+          <small id="test-res-pi" aria-live="polite"></small>
         </div>
       </div>
 
@@ -1041,6 +1062,9 @@
       <h3 id="update-modal-title">⬆️ 版本检查与 AI Agent 一键更新助手</h3>
       <button class="btn sm" onclick="closeUpdateModal()">✕ 关闭</button>
     </div>
+    <div id="news" style="line-height:1.65"></div>
+    <div><button class="btn sm" onclick="inspectLegacy()">检查旧门控占用</button>
+      <div id="cleanup" style="overflow-wrap:anywhere" aria-live="polite"></div></div>
     <div class="modal-meta" id="update-modal-meta">正在比对本地与 GitHub main 分支版本...</div>
     <div style="font-size:12px;color:#cbd5e1;line-height:1.5;">
       把下面这段 <b>零歧义逐步更新 Prompt</b> 复制发给你的任意 AI Agent（如 Antigravity / Claude Code / Cursor / 本地 Qwen4-4B 等），它就能严格按步骤安全更新且不破坏你的存档和 <code>.env</code>：
@@ -1489,7 +1513,7 @@ function renderDashboard(data) {
   document.getElementById('meta-chests').textContent = `${(b.base?.sharedChests || []).length} 处`;
   if (config && config.cpmSkinVariant) syncSkinModeUi(config.cpmSkinVariant, false);
   else if (config && typeof config.cpm3dSkinEnabled === 'boolean') syncSkinModeUi(config.cpm3dSkinEnabled ? 'kimono' : 'vanilla', false);
-  document.getElementById('meta-engine').textContent = `${b.planner?.lastBackend || config.plannerBackend} (${b.planner?.lastModel || config.plannerModel})`;
+  document.getElementById('meta-engine').textContent = `${b.planner?.lastBackend || config.plannerBackend} (${b.planner?.lastModel || (config.plannerBackend === 'pi' ? config.piModel : config.plannerModel)})`;
 
   // Plan timeline
   const planBadge = document.getElementById('plan-status-badge');
@@ -1619,8 +1643,8 @@ function renderDashboard(data) {
   document.getElementById('tel-last-backend').textContent = p.lastBackend ? `${p.lastBackend} · ${p.lastModel || ''}` : '尚未触发调用';
   document.getElementById('tel-stats').textContent = p.totalCalls ? `${p.lastLatencyMs ?? '--'} ms · 总调用 ${p.totalCalls} 次（回退 ${p.fallbackCalls} 次）` : '0 次';
   document.getElementById('tel-fallback').textContent = p.quotaFallbackActive
-    ? `⚠️ 主通道异常/额度受限，已自动切入备用：${p.lastBackend}`
-    : '✅ 主通道正常，5 小时额度耗尽时将按顺序自动切入备用 API';
+    ? `⚠️ ${p.switchReason || '主通道异常或额度受限'} → ${p.lastBackend} · ${p.lastModel || ''}`
+    : '主通道优先，按设置自动回退';
   const tb = document.getElementById('telemetry-badge');
   tb.className = 'badge ' + (p.quotaFallbackActive ? 'warn' : 'ok');
   tb.textContent = p.quotaFallbackActive ? '备用回退中' : '主通道就绪';
@@ -1669,8 +1693,11 @@ function renderDashboard(data) {
   if (!formHydrated) {
     formHydrated = true;
     document.getElementById('cfg-backend').value = config.plannerBackend || 'agy';
-    document.getElementById('cfg-model').value = config.plannerModel || 'gemini-4-hydrogen-low';
+    document.getElementById('cfg-model').value = config.plannerModel || 'gemini-helium-low';
+    document.getElementById('pi-model').value = config.piModel || 'gemini-4-hydrogen-low';
+    document.getElementById('agy-order').value = config.agyFallbackModels || 'auto';
     document.getElementById('cfg-effort').value = config.plannerEffort || 'low';
+    configureAgy();
     document.getElementById('cfg-backup-order').value = config.backupOrder || 'deepseek,glm,gemini,custom';
     for (const bk of (config.backups || [])) {
       if (bk.id === 'deepseek') {
@@ -2099,10 +2126,61 @@ async function saveTtsSettings() {
   }
 }
 
+const engineField = id => document.getElementById(id);
+const effortSuffix = /-(low|medium|high|xhigh|max|minimal)$/;
+const usesAgy = () => ['agy', 'auto'].includes(engineField('cfg-backend').value);
+
+function syncAgyEffort() {
+  if (!usesAgy()) return;
+  const slug = engineField('cfg-model').value.trim();
+  const picker = engineField('agy-picker');
+  picker.value = Array.from(picker.options).some(o => o.value === slug) ? slug : '';
+  const level = slug.match(effortSuffix)?.[1];
+  if (level) engineField('cfg-effort').value = level;
+}
+
+function selectAgy(slug) {
+  if (slug) engineField('cfg-model').value = slug;
+  else { engineField('cfg-model').select(); return; }
+  syncAgyEffort();
+}
+
+function changeAgyEffort() {
+  if (!usesAgy()) return;
+  const field = engineField('cfg-model');
+  field.value = field.value.trim().replace(effortSuffix, '-' + engineField('cfg-effort').value);
+  syncAgyEffort();
+}
+
+async function configureAgy(refresh = false) {
+  const picker = engineField('agy-picker');
+  picker.style.display = engineField('agy-options').style.display = usesAgy() ? '' : 'none';
+  if (!usesAgy()) return;
+  syncAgyEffort();
+  const status = engineField('agy-status');
+  status.textContent = '读取中…';
+  try {
+    const res = await fetch('/api/agy-models' + (refresh ? '?refresh=1' : ''));
+    const data = await res.json();
+    if (!data.ok) { status.textContent = data.error || '列表不可用，可手填'; return; }
+    const choices = engineField('agy-choices');
+    choices.replaceChildren(new Option('自动', 'auto'), new Option('关闭', 'off'));
+    picker.replaceChildren(new Option('自定义模型 ID', ''));
+    for (const {label, id} of data.models) {
+      picker.add(new Option(label, id));
+      choices.append(new Option(label, id));
+    }
+    syncAgyEffort();
+    status.textContent = picker.value ? '列表已刷新，额度以调用结果为准' : '当前为自定义 ID，已保留';
+  } catch { status.textContent = '列表不可用，可继续手填'; }
+}
+
 async function saveEngineSettings() {
   const payload = {
     plannerBackend: document.getElementById('cfg-backend').value,
     plannerModel: document.getElementById('cfg-model').value,
+    piModel: document.getElementById('pi-model').value,
+    agyFallbackModels: document.getElementById('agy-order').value.trim() || 'auto',
     plannerEffort: document.getElementById('cfg-effort').value,
     backupOrder: document.getElementById('cfg-backup-order').value,
     deepseekApiKey: document.getElementById('key-deepseek').value,
@@ -2146,7 +2224,7 @@ async function saveParams() {
 function collectProviderOverrides(provider) {
   if (provider === 'agy' || provider === 'pi') {
     return {
-      model: document.getElementById('cfg-model')?.value?.trim() || '',
+      model: document.getElementById(provider === 'pi' ? 'pi-model' : 'cfg-model')?.value?.trim() || '',
       effort: document.getElementById('cfg-effort')?.value?.trim() || '',
     };
   }
@@ -2355,6 +2433,70 @@ async function checkGithubVersionUI(force = false) {
   }
 }
 
+async function loadNotices(id) {
+  try {
+    const res = await fetch('/api/notices', id ? {
+      method: 'POST', headers: {'Content-Type':'application/json'}, body: JSON.stringify({id})
+    } : {});
+    const {entries, unread} = await res.json();
+    const news = engineField('news');
+    const badge = engineField('news-badge');
+    news.replaceChildren();
+    badge.hidden = !unread.length;
+    badge.style.display = unread.length ? '' : 'none';
+    badge.textContent = entries.some(e => e.important && unread.includes(e.id)) ? '📣 重要更新' : '📣 更新公告';
+    for (const item of entries.slice().reverse()) {
+      if (item !== entries.at(-1) && !unread.includes(item.id)) continue;
+      const title = document.createElement('b');
+      title.textContent = item.id + (item.important ? ' · 重要更新' : ' · 更新');
+      news.append(title);
+      for (const line of item.lines) {
+        const row = document.createElement('div');
+        row.textContent = '· ' + line;
+        news.append(row);
+      }
+      if (unread.includes(item.id)) {
+        const button = document.createElement('button');
+        button.className = 'btn sm';
+        button.textContent = '知道了';
+        button.onclick = () => loadNotices(item.id);
+        news.append(button);
+      }
+    }
+    if (!id && unread.length) showToast(badge.textContent + ' · ' + entries.findLast(e => unread.includes(e.id)).lines[0], 6000);
+  } catch { engineField('news').textContent = '公告暂时不可用'; }
+}
+
+async function inspectLegacy(item) {
+  const area = engineField('cleanup');
+  if (item && !confirm('确认该组件仅由本项目使用，未被其他程序共用，且已停用。永久删除以下内容？\n' + item.path + '\n' + item.bytes + ' 字节')) return;
+  area.textContent = '正在核对本地组件…';
+  try {
+    const response = await fetch('/api/legacy-components', {
+      method:'POST', headers:{'Content-Type':'application/json'},
+      body:JSON.stringify(item ? {action:'remove', id:item.id, path:item.path, bytes:item.bytes, exclusive:true} : {action:'inspect'})
+    });
+    const data = await response.json();
+    if (item) {
+      area.textContent = data.removed ? '已清理所选组件，请重新检查剩余项目。' : (data.reason || '未完成，请重新检查。');
+      return;
+    }
+    area.textContent = data.length ? '仅在确认没有其他项目使用时清理。' : '未检测到旧版组件。';
+    for (const entry of data) {
+      const row = document.createElement('div');
+      row.textContent = entry.path + ' · ' + (entry.bytes/1048576).toFixed(1) + ' MiB ';
+      if (entry.safe) {
+        const remove = document.createElement('button');
+        remove.textContent = '清理';
+        remove.className = 'btn sm';
+        remove.onclick = () => inspectLegacy(entry);
+        row.append(remove);
+      } else row.append(entry.reason);
+      area.append(row);
+    }
+  } catch { area.textContent = '检查失败，请稍后重试。'; }
+}
+
 function openUpdateModal() {
   const modal = document.getElementById('update-modal');
   if (modal) modal.classList.add('open');
@@ -2543,6 +2685,7 @@ window.addEventListener('beforeunload', () => {
 
 init3DSkin();
 refresh();
+loadNotices();
 checkGithubVersionUI(false);
 schedulePolling(2500);
 connectSse();

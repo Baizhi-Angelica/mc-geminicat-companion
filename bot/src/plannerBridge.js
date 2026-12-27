@@ -1,8 +1,9 @@
 /**
  * 慢规划层桥接模块（bot/src/plannerBridge.js）
- * 主引擎：官方 agy CLI (gemini-4-hydrogen-low) 或 pi (antigravity-acp)
+ * 主引擎：官方 agy CLI (gemini-helium-low) 或 pi (antigravity-acp)
  * 自动回退链（5 小时额度耗尽 / 429 / 超时无缝切换）：DeepSeek API -> 智谱 GLM API -> Gemini 官方 API -> 自定义 OpenAI 兼容端点 -> 本地规则兜底
  */
+import { AGY_DEFAULT, agyArgs, modelCatalog, modelFailure, runAgy } from './agyModels.js';
 import fs from 'node:fs';
 import { MAX_PLAN_STEPS } from './planReview.js';
 import { SYSTEM_PROMPT } from './contextManager.js';
@@ -74,8 +75,12 @@ export function getPlannerTelemetry() {
 }
 
 function resolveAgyBin() {
+  const selected = process.env.AGY_BIN?.trim();
+  if (selected) {
+    // Panel and bot can start from different working directories.
+    return /[\\/]/.test(selected) ? path.resolve(import.meta.dirname, '../..', selected) : selected;
+  }
   const candidates = [
-    process.env.AGY_BIN,
     path.join(process.env.LOCALAPPDATA || '', 'agy', 'bin', 'agy.exe'),
     'agy.exe',
     'agy',
@@ -250,7 +255,8 @@ function spawnCommand(cmd, args, { timeoutMs = 45000, useShell = false, stdinTex
         return;
       }
       if (code !== 0) {
-        reject(new Error(`CLI exited with code ${code}: ${(stderr || stdout).slice(0, 300)}`));
+        const diagnostic = extractFirstJsonObject(stdout)?.error || stderr || stdout;
+        reject(new Error(`CLI exited with code ${code}: ${String(diagnostic).slice(0, 300)}`));
       } else {
         resolve({ stdout, stderr });
       }
@@ -528,22 +534,24 @@ function isLikelyQuotaError(msg) {
   return /quota|rate.?limit|429|exhausted|5.?hour|credit|capacity|too many requests|limit reached/i.test(String(msg || ''));
 }
 
+const catalog = modelCatalog(async bin => (await spawnCommand(bin, ['models'], { timeoutMs: 3000 })).stdout);
+export const listAgyModels = (refresh = false) => catalog(resolveAgyBin(), refresh);
+
 async function callAgyCli(prompt, { model, effort, timeoutMs, signal = null }) {
   if (signal?.aborted) throw createPlannerAbortError();
   const agyBin = resolveAgyBin();
   const timeoutSec = Math.max(15, Math.round(timeoutMs / 1000));
   const args = ['-p', prompt, '--output-format', 'json', '--print-timeout', `${timeoutSec}s`];
-  if (model) args.push('--model', model);
-  if (effort) args.push('--effort', effort);
+  args.push(...agyArgs(model, effort));
 
-  const { stdout } = await spawnCommand(agyBin, args, { timeoutMs: timeoutMs + 5000, useShell: false, signal });
+  const { stdout } = await spawnCommand(agyBin, args, { timeoutMs, useShell: false, signal });
   if (signal?.aborted) throw createPlannerAbortError();
   // 检查 agy json 信封里的 ERROR 状态（例如额度用尽）
   const env = extractFirstJsonObject(stdout);
   if (env && env.status === 'ERROR') {
     throw new Error(env.error || 'agy returned status=ERROR');
   }
-  return { parsed: parsePlannerOutput(stdout), model: model || 'agy-default' };
+  return { parsed: parsePlannerOutput(stdout), model: typeof env?.model === 'string' ? env.model : model };
 }
 
 async function callPiCli(prompt, { provider, model, timeoutMs, signal = null }) {
@@ -557,7 +565,7 @@ async function callPiCli(prompt, { provider, model, timeoutMs, signal = null }) 
   }
 
   const { stdout } = await spawnCommand(piBin, args, {
-    timeoutMs: timeoutMs + 5000,
+    timeoutMs,
     useShell: process.platform === 'win32',
     stdinText: prompt,
     signal,
@@ -875,7 +883,7 @@ export async function testProviderConnection(providerId, overrides = {}) {
   try {
     if (providerId === 'agy') {
       const r = await callAgyCli(testPrompt, {
-        model: pickStr(ov.model, process.env.PLANNER_MODEL || 'gemini-4-hydrogen-low'),
+        model: pickStr(ov.model, process.env.PLANNER_MODEL || AGY_DEFAULT),
         effort: pickStr(ov.effort, process.env.PLANNER_EFFORT || 'low'),
         timeoutMs,
       });
@@ -884,7 +892,7 @@ export async function testProviderConnection(providerId, overrides = {}) {
     if (providerId === 'pi') {
       const r = await callPiCli(testPrompt, {
         provider: pickStr(ov.provider, process.env.PLANNER_MODEL_PROVIDER || 'antigravity-acp'),
-        model: pickStr(ov.model, process.env.PLANNER_MODEL || 'gemini-4-hydrogen-low'),
+        model: pickStr(ov.model, process.env.PI_MODEL?.trim() || process.env.PLANNER_MODEL || 'gemini-4-hydrogen-low'),
         timeoutMs,
       });
       return { ok: Boolean(r.parsed), provider: 'pi', model: r.model, latencyMs: Date.now() - t0 };
@@ -987,9 +995,10 @@ export async function requestSlowPlan(
   const requestSeq = ++plannerRequestSeq;
   const backend = (process.env.PLANNER_BACKEND || 'agy').trim().toLowerCase();
   const provider = (process.env.PLANNER_MODEL_PROVIDER || 'antigravity-acp').trim();
-  const model = (process.env.PLANNER_MODEL || 'gemini-4-hydrogen-low').trim();
+  const configuredModel = process.env.PLANNER_MODEL?.trim();
+  const model = configuredModel || AGY_DEFAULT;
   const effort = (process.env.PLANNER_EFFORT || 'low').trim();
-  const timeoutMs = Number(process.env.PLANNER_TIMEOUT_MS || 45000);
+  const timeoutMs = clampFiniteInt(process.env.PLANNER_TIMEOUT_MS || 45000, 45000, 1, 300000);
 
   plannerTelemetry.totalCalls += 1;
   const t0 = Date.now();
@@ -1005,31 +1014,45 @@ export async function requestSlowPlan(
             ? []
             : ['agy', 'pi'];
 
+  // Keep the original channel order and cap the remaining chain even if
+  // several configured endpoints hang. A single agy switch gets no extra time.
+  const remaining = () => 2 * timeoutMs - (Date.now() - t0);
+  let switchReason = '';
   let sawPrimaryFailure = false;
   let sawQuotaFailure = false;
   let lastErrMsg = null;
   let attemptIndex = 0;
 
+  // Keep the existing pi/API order. Only the agy step shares a single budget
+  // across models; never replay actions after a cancellation or a newer epoch.
+  const runPrimary = () => runAgy({
+    model, timeoutMs, signal, check: throwIfStale, list: listAgyModels,
+    preference: process.env.AGY_FALLBACK_MODELS?.trim() || 'auto',
+    invoke: (id, remaining) => callAgyCli(prompt.fullPrompt, { model: id, effort, timeoutMs: remaining, signal }),
+  });
+
   // 1. 尝试主引擎（agy / pi）
   for (const step of primaryChain) {
     throwIfStale();
+    if (remaining() <= 0) break;
     const curAttempt = attemptIndex;
     attemptIndex += 1;
     try {
       const res =
         step === 'agy'
-          ? await callAgyCli(prompt.fullPrompt, { model, effort, timeoutMs, signal })
-          : await callPiCli(prompt.fullPrompt, { provider, model, timeoutMs, signal });
+          ? await runPrimary()
+          : await callPiCli(prompt.fullPrompt, { provider, model: process.env.PI_MODEL?.trim() || configuredModel || 'gemini-4-hydrogen-low', timeoutMs: Math.min(timeoutMs, remaining()), signal });
       throwIfStale();
       if (res?.parsed) {
-        if (curAttempt > 0 || sawPrimaryFailure) plannerTelemetry.fallbackCalls += 1;
+        if (curAttempt > 0 || sawPrimaryFailure || res.switchReason) plannerTelemetry.fallbackCalls += 1;
         plannerTelemetry.lastBackend = step;
         plannerTelemetry.cachedTokens = null;
         plannerTelemetry.lastModel = res.model;
         plannerTelemetry.lastLatencyMs = Date.now() - t0;
         plannerTelemetry.lastAt = new Date().toISOString();
         plannerTelemetry.lastError = curAttempt > 0 ? lastErrMsg : null;
-        plannerTelemetry.quotaFallbackActive = curAttempt > 0 && sawQuotaFailure;
+        plannerTelemetry.switchReason = res.switchReason || switchReason;
+        plannerTelemetry.quotaFallbackActive = Boolean(res.switchReason) || curAttempt > 0;
         return {
           ...res.parsed,
           backend: step,
@@ -1047,6 +1070,7 @@ export async function requestSlowPlan(
       }
       sawPrimaryFailure = true;
       lastErrMsg = err.message;
+      switchReason ||= step + ' · ' + (modelFailure(err.message) || (isLikelyQuotaError(err.message) ? '通道额度不足' : '通道不可用'));
       if (isLikelyQuotaError(err.message)) sawQuotaFailure = true;
       console.warn(`[Planner:${step}] 调用失败${sawQuotaFailure ? '（疑似额度耗尽）' : ''}，自动切换备用通道:`, err.message);
     }
@@ -1074,6 +1098,7 @@ export async function requestSlowPlan(
 
     for (const b of orderedApis) {
       throwIfStale();
+      if (remaining() <= 0) break;
       const curAttempt = attemptIndex;
       attemptIndex += 1;
       try {
@@ -1083,7 +1108,7 @@ export async function requestSlowPlan(
                 apiKey: b.apiKey,
                 baseUrl: b.baseUrl,
                 model: b.model,
-                timeoutMs: Math.min(timeoutMs, 30000),
+                timeoutMs: Math.max(1, Math.min(timeoutMs, 30000, remaining())),
                 signal,
               })
             : b.kind === 'mimo'
@@ -1091,14 +1116,14 @@ export async function requestSlowPlan(
                   model: b.model,
                   apiKey: b.apiKey,
                   baseUrl: b.baseUrl,
-                  timeoutMs: Math.min(timeoutMs, 30000),
+                  timeoutMs: Math.max(1, Math.min(timeoutMs, 30000, remaining())),
                   signal,
                 })
               : await callOpenAICompatApi(prompt, {
                   apiKey: b.apiKey,
                   baseUrl: b.baseUrl,
                   model: b.model,
-                  timeoutMs: Math.min(timeoutMs, 30000),
+                  timeoutMs: Math.max(1, Math.min(timeoutMs, 30000, remaining())),
                   providerId: b.id,
                   signal,
                 });
@@ -1112,6 +1137,7 @@ export async function requestSlowPlan(
           plannerTelemetry.lastLatencyMs = Date.now() - t0;
           plannerTelemetry.lastAt = new Date().toISOString();
           plannerTelemetry.lastError = isFallbackAttempt ? lastErrMsg : null;
+          plannerTelemetry.switchReason = switchReason;
           plannerTelemetry.quotaFallbackActive = isFallbackAttempt;
           if (isFallbackAttempt) {
             console.log(`[Planner] 已无缝回退到备用接口 ${b.label} (${res.model})`);
@@ -1149,6 +1175,7 @@ export async function requestSlowPlan(
   plannerTelemetry.lastLatencyMs = Date.now() - t0;
   plannerTelemetry.lastAt = new Date().toISOString();
   plannerTelemetry.lastError = lastErrMsg;
+  plannerTelemetry.switchReason = switchReason;
   plannerTelemetry.quotaFallbackActive = sawPrimaryFailure;
 
   return {

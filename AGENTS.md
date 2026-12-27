@@ -5,11 +5,17 @@
 
 ---
 
+## 安装入口和版本
+
+优先直接克隆仓库按本手册部署，不要求下载 ZIP。若玩家指定 Release，先在全新的克隆中将本地 main 指向该标签的提交，核对 SHA 并保留 origin/main 上游。不要重置已有安装。首次使用请先确认 [Minecraft EULA](https://aka.ms/MinecraftEULA)。`setup.ps1` 本身仅准备 Bot、面板、可选客户端资源和快捷方式，不会装好整套私服和客户端。Windows 引导 ZIP 是已有客户端玩家的备用方案，范围见 README。
+
+已有安装使用 `4_一键更新.bat` 或 `powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\update.ps1`。不要先手动 pull 或覆盖 .env。新进程从原始基线部署并执行 `updates/migrations/` 下按序编号的幂等脚本。新增迁移使用三位递增编号，失败必须 throw，成功才写入完成标记。已发布脚本保留原名和语义。按旧到新追加 `updates/notices.json`，每版使用唯一 id、important 和六行 lines。旧脚本首次直升不运行新脚本，需兼容新版首次启动，面板通过本地 Git 快进历史提示公告。
+
 ## 0. 部署前先向用户确认 3 个简短问题（一次问完）
 
 1. **你的 Minecraft 游戏 ID**（用于 `.env` 的 `OWNER_USERNAME`、自动 `/tpa` 汇合与 OP 权限；若用户暂不填可先留空）。
 2. **慢规划层后端偏好**：
-   - 默认推荐：官方 `agy` CLI（`gemini-4-hydrogen-low`，零 API 费用；需本机已登录 `agy`）；
+   - 默认推荐：官方 `agy` CLI（`gemini-helium-low`，零 API 费用；需本机已登录 `agy`）；
    - 或填写一路备用/主力 API（DeepSeek / 智谱 GLM / Google Gemini / 本地 Ollama），也可部署完再在 **控制面板** 里填写。
 3. **本机是否使用 HTTP 代理**（例如 Windows 常见的 `http://127.0.0.1:7890`，用于加速下载 Paper、Java 21、资源包与 Modrinth Mod）。
 
@@ -54,8 +60,10 @@ $REPO_ROOT/
 
 ### 步骤 1：Bot 环境初始化
 1. **Bot 依赖**：检查 Node.js `>= 22.19`（推荐 `v24+`），在 `bot/` 下执行 `npm install`（确保 `mineflayer` `>= 4.39.0` 原生支持 `1.21.11`）。
-2. **兼容旧版更新器**。保持 `gatekeeper/requirements.txt` 与 `1853d77` 逐字节相同。不要安装这些包、启动旧服务或删除用户旧环境。Python 仅供可选的客户端资源工具使用。
+2. **兼容旧版更新器**。保持 `gatekeeper/requirements.txt` 与 `1853d77` 逐字节相同。不要安装这些包、启动旧服务或代玩家清理旧环境。仅在玩家点击面板并确认独占后，允许内置清理流程处理已核实且停用的组件。Python 仅供可选的客户端资源工具使用。
 3. **生成 `.env`**：从 `.env.example` 复制生成 `.env`，填入用户的 `OWNER_USERNAME`、代理与主/备用规划引擎配置；若用户选 `agy` 且本机未安装，引导安装官方 Antigravity CLI（`irm https://antigravity.google/cli/install.ps1 | iex`）并完成一次登录。
+
+4. **校验 agy**。在实际运行账户下用 `agy models` 列举可用 ID，无需为探测发推理。仅新装且未指定时使用 `gemini-helium-low`，不替换已有模型。玩家可在面板手填模型、测试和选择备用偏好。`AGY_FALLBACK_MODELS=auto` 只自动选择其他 Gemini Low，`off` 关闭内部回退。不要改写独立 API 的模型名或备用顺序。
 
 ### 步骤 2：搭建本地 Paper 1.21.11 私服 + 便携 Java 21 + 服务端插件（含 `GeminiVillageWand.jar`）
 1. **下载便携版 OpenJDK 21 JDK**（不改动用户系统 Java，使用 `image_type=jdk` 以便自带 `javac`/`jar` 编译 `GeminiVillageWand.jar`）：
@@ -68,7 +76,7 @@ $REPO_ROOT/
    - `EssentialsX`：从 GitHub Releases `https://api.github.com/repos/EssentialsX/Essentials/releases/latest` 获取 `EssentialsX-<ver>.jar`（主包，~4.8MB）。
    - `SkinsRestorer`：Modrinth API `slug=skinsrestorer&loaders=["paper"]`。
    - `ChestSort`：Modrinth / Spigot 兼容 1.21 的版本（或搜 Modrinth `chestsort` / `chest-sort`）。
-   - `BackpackPlus`：Modrinth API 搜 `backpackplus`（`loaders=["paper"]`）。
+   - `BackpackPlus`：Modrinth 项目 `backpack-plus`（ID `lDAFcnRN`，注意连字符）（`loaders=["paper"]`）。
    - **`GeminiVillageWand.jar`（仓库内置源码编译部署）**：在 Paper 首次生成 `libraries/` 目录后，执行：
      ```powershell
      powershell -ExecutionPolicy Bypass -File paper_plugin_wand/build_plugin.ps1
@@ -110,7 +118,7 @@ $REPO_ROOT/
 ### 步骤 3：打造「开玩点这里」极简启动中心 + HMCL + 8 个 Fabric 1.21.11 Mod + 一键光影配置
 1. 创建 `$REPO_ROOT/开玩点这里/`、`.minecraft/mods/`。
 2. **下载官方最新便携版 HMCL**：
-   - 查询 `https://hmcl.huangyuhui.net/api/update_link?channel=stable` 获取版本号 `<ver>`，下载 `https://hmcl.glavo.site/download/HMCL-<ver>.exe` 为 `开玩点这里/2_HMCL-<ver>.exe`。
+   - 查询 `https://hmcl.huangyuhui.net/api/update_link?channel=stable` 获取版本号 `<ver>`，下载 `https://hmcl.glavo.site/download/HMCL-<ver>.exe` 为 `开玩点这里/2_HMCL-<ver>.exe`。若更新接口不可用，可从 [HMCL 官方 Releases](https://github.com/HMCL-dev/HMCL/releases) 获取稳定版，并核对附件 SHA-256。
 3. **预配置 `开玩点这里/hmcl.json`**：
    - 指向当前目录 `.minecraft`、`downloadType: "bmclapi"`、`java: "Custom"` + `javaDir: "<绝对路径到 jre21\\...\\java.exe>"`、`maxMemory: 6144`、`gameDirType: 0`。
 4. **从 Modrinth 下载并校验全部 8 个 Fabric 1.21.11 客户端 Mod**（`loaders=["fabric"]&game_versions=["1.21.11"]`，每个必须做 ZIP 完整性检查！）：
@@ -175,6 +183,12 @@ $REPO_ROOT/
    - 运行 `stop_everything.ps1` 验证通过 RCON `save-all` + `stop` 优雅存档并退出（无残留 `java.exe` / `node.exe` 及旧版 `gatekeeper\server.py` 进程）。
 
 ---
+
+### 部署与模型变更的专项验证
+
+- 执行 `node bot/scripts/verify_release.mjs` 和 `node bot/scripts/verify_all_systems.mjs --skip-live-mimo`。模型夹具仅验证协议与行为，不能当作真实推理通过。
+- 提交候选版后，在 PATH 放好 Git、JDK 21 和 PowerShell。将 `COMPANION_TEST_LIBRARIES` 指向已初始化的 Paper 1.21.11 的 libraries 目录，运行 `node bot/scripts/verify_legacy_update.mjs 1853d77` 和 `node bot/scripts/verify_legacy_update.mjs 4e42777`。仅临时裸库的 main 指向候选版，验证原版更新器、失败重试、自举及公告。
+- 用 `python distribution/build.py <已核验的合并提交> <输出.zip>` 生成引导附件，在独立目录检查内容和实际安装、启动、更新。确认标签指向该合并提交，按需发布预发布版。
 
 ## 4. 安全与合规红线
 

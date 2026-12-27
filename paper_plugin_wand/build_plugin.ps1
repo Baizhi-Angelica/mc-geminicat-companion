@@ -35,7 +35,7 @@ $JarFiles = @(Get-ChildItem -Path $LibsDir -Recurse -Filter "*.jar" -ErrorAction
 if ($JarFiles.Count -eq 0) {
     throw "No dependency JARs found under $LibsDir. Please start Paper 1.21.11 once to generate libraries/ first."
 }
-$Classpath = ($JarFiles -join ";")
+$Classpath = ($JarFiles -join [IO.Path]::PathSeparator)
 
 $JavaSources = @(Get-ChildItem -Path (Join-Path $PluginRoot "src\main\java") -Recurse -Filter "*.java" | Select-Object -ExpandProperty FullName)
 if ($JavaSources.Count -eq 0) {
