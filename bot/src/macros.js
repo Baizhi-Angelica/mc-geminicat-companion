@@ -438,6 +438,23 @@ const ITEM_ALIASES = {
   篝火: 'campfire',
   烟熏炉: 'smoker',
   高炉: 'blast_furnace',
+  制箭台: 'fletching_table',
+  制箭师工作台: 'fletching_table',
+  制图台: 'cartography_table',
+  砂轮: 'grindstone',
+  锻造台: 'smithing_table',
+  切石机: 'stonecutter',
+  堆肥桶: 'composter',
+  讲台: 'lectern',
+  织布机: 'loom',
+  木桶: 'barrel',
+  炼药台: 'brewing_stand',
+  炼药锅: 'cauldron',
+  灯笼: 'lantern',
+  木炭: 'charcoal',
+  燧石: 'flint',
+  平滑石头: 'smooth_stone',
+  弩: 'crossbow',
   狼铠: 'wolf_armor',
   皮革: 'leather',
   线: 'string',
@@ -683,7 +700,7 @@ const openDoor = b => woodenDoor(b?.name) && String(b.getProperties?.()?.open) =
 
 function createSafeMovements(
   bot,
-  { allowClearFoliage = false, canOpenDoors = true, allowParkour = true, netherMode = false } = {}
+  { allowClearFoliage = false, canOpenDoors = true, allowParkour = true, netherMode = false, avoidFarmland = true, farmlandStepCost = 18 } = {}
 ) {
   const movements = new Movements(bot);
   for (const name of ['spawner', 'trial_spawner']) {
@@ -707,6 +724,25 @@ function createSafeMovements(
     }
     return block;
   };
+  if (avoidFarmland && !netherMode) {
+    if (Array.isArray(movements.exclusionAreasStep) && farmlandStepCost > 0) {
+      movements.exclusionAreasStep.push((b) => {
+        const p = b?.position ?? b;
+        return p && bot.blockAt?.(p.offset(0, -1, 0))?.name === 'farmland' ? farmlandStepCost : 0;
+      });
+    }
+    const rawGetNeighbors = movements.getNeighbors.bind(movements);
+    movements.getNeighbors = (node) => rawGetNeighbors(node).filter((next) => {
+      const floor = bot.blockAt?.(next.offset(0, -1, 0));
+      const curFloor = bot.blockAt?.(node.offset(0, -1, 0));
+      if (floor?.name === 'farmland') {
+        if (next.y !== node.y) return false;
+        if (next.parkourForward || Math.hypot(next.x - node.x, next.z - node.z) > 1.5) return false;
+      }
+      if (next.y > node.y && curFloor?.name === 'farmland') return false;
+      return true;
+    });
+  }
   movements.liquidCost = netherMode ? 16 : 8;
   if (netherMode) {
     movements.maxDropDown = 2;
@@ -834,7 +870,7 @@ export async function gotoWithAbort(
   } = {}
 ) {
   checkAborted(signal);
-  const movements = careful ? createSafeMovements(bot, { canOpenDoors, allowParkour: false }) :
+  const movements = careful ? createSafeMovements(bot, { canOpenDoors, allowParkour: false, farmlandStepCost: 4 }) :
     buildSafeMovements(bot, { allowClearFoliage, canOpenDoors, allowParkour });
   if (careful) {
     // Parkour and ordinary one-block jumps are separate pathfinder moves.
@@ -846,11 +882,8 @@ export async function gotoWithAbort(
       if (!isSafeInteractFloor(floor) || floor.getProperties?.()?.waterlogged === true) return false;
       if (next.y !== node.y) {
         if (Math.abs(next.y - node.y) > 1) return false;
-        if (next.y < node.y && floor.name === 'farmland') return false;
-        if (next.y > node.y && bot.blockAt(node.offset(0, -1, 0))?.name === 'farmland') {
-          const headAbove = bot.blockAt(node.offset(0, 2, 0));
-          if (headAbove && headAbove.boundingBox === 'block') return false;
-        }
+        if (floor.name === 'farmland') return false;
+        if (next.y > node.y && bot.blockAt(node.offset(0, -1, 0))?.name === 'farmland') return false;
       }
       return !/water|lava|fire|powder_snow/.test(bot.blockAt(next)?.name);
     });
@@ -1740,9 +1773,23 @@ async function tryReplantSapling(bot, rootPos, logName, signal) {
     if (!space || (space.name !== 'air' && space.name !== 'cave_air' && space.name !== 'void_air')) {
       return false;
     }
+    if (bot.entity.position.distanceTo(rootPos.offset(0.5, 0.5, 0.5)) > 4.6) {
+      try {
+        await gotoWithAbort(bot, new GoalNear(rootPos.x, rootPos.y, rootPos.z, 2), {
+          careful: true,
+          timeoutMs: 3000,
+          stuckTimeoutMs: 1400,
+          signal,
+        });
+      } catch {
+        checkAborted(signal);
+      }
+    }
     if (bot.entity.position.distanceTo(rootPos.offset(0.5, 0.5, 0.5)) > 4.6) return false;
+    const freshSapling = (bot.inventory?.items() ?? []).find(i => i.name === preferredName);
+    if (!freshSapling) return false;
 
-    await bot.equip(sapling, 'hand');
+    await bot.equip(freshSapling, 'hand');
     await bot.lookAt(soil.position.offset(0.5, 1.0, 0.5), true);
     if (signal?.aborted || bot.heldItem?.name !== preferredName || isLikelyBuildingStructureLog(bot, rootPos)) return false;
     await bot.placeBlock(soil, new Vec3(0, 1, 0));
@@ -3230,25 +3277,64 @@ export function getFuelItemsPerUnit(fuelName) {
   return 1;
 }
 
-/** 熔炼/烤肉宏：自动寻找或合成并放置熔炉，放入燃料与矿石/生肉并取回成品 */
+/** 熔炼/烤肉/烧木炭宏：自动寻找或合成并放置熔炉，可按需从共享箱借粗矿/原木与燃料并取回成品 */
 export async function smeltMacro(bot, { item, count = 4, baseState, signal } = {}) {
   checkAborted(signal);
+  const sharedOk = Boolean(baseState && isSharedChestsEnabled(baseState, bot));
+  const desiredQty = Math.max(1, Math.min(8, Number(count) || 4));
   let targetName = item ? resolveItemName(item) : null;
-  if (targetName && SMELT_OUTPUT_TO_INPUT[targetName]) {
+  const wantCharcoal = targetName === 'charcoal';
+
+  if (targetName && !wantCharcoal && SMELT_OUTPUT_TO_INPUT[targetName]) {
     const mapped = SMELT_OUTPUT_TO_INPUT[targetName];
     if (!bot.inventory.items().some((i) => i.name === targetName) || !isSmeltableName(targetName)) {
       targetName = mapped;
     }
   }
-  if (targetName && !isSmeltableName(targetName)) {
+  if (targetName && !wantCharcoal && !isSmeltableName(targetName)) {
     console.log(`[Macro:smelt] ${targetName} 不可熔炼`);
     return { ok: false, reason: 'not_smeltable', item: targetName };
   }
-  let inputItem = targetName
-    ? bot.inventory.items().find((i) => i.name === targetName)
-    : null;
 
-  if (!inputItem && !targetName) {
+  const findLogInBag = () =>
+    bot.inventory.items().find((i) => i.name.endsWith('_log') && !i.name.startsWith('stripped_'))
+    || bot.inventory.items().find((i) => i.name.endsWith('_log'))
+    || null;
+
+  const borrowFromChests = async (itemName, qtyToTake) => {
+    if (!sharedOk || !itemName || qtyToTake <= 0) return false;
+    const chestItems = baseState.getAggregatedChestItems?.() || {};
+    if ((chestItems[itemName] || 0) <= 0) return false;
+    const w = await withdrawMacro(bot, {
+      item: itemName,
+      count: Math.min(qtyToTake, chestItems[itemName]),
+      radius: 24,
+      baseState,
+      signal,
+    }).catch(() => null);
+    return Boolean(w?.ok);
+  };
+
+  let inputItem = null;
+  if (wantCharcoal) {
+    inputItem = findLogInBag();
+    if (!inputItem && sharedOk) {
+      const chestItems = baseState.getAggregatedChestItems?.() || {};
+      const logKey = Object.keys(chestItems).find((k) => k.endsWith('_log') && !k.startsWith('stripped_') && chestItems[k] > 0)
+        || Object.keys(chestItems).find((k) => k.endsWith('_log') && chestItems[k] > 0);
+      if (logKey && await borrowFromChests(logKey, desiredQty)) {
+        inputItem = bot.inventory.items().find((i) => i.name === logKey) || findLogInBag();
+      }
+    }
+    if (inputItem) targetName = inputItem.name;
+  } else if (targetName) {
+    inputItem = bot.inventory.items().find((i) => i.name === targetName) || null;
+    if (!inputItem && sharedOk) {
+      if (await borrowFromChests(targetName, desiredQty)) {
+        inputItem = bot.inventory.items().find((i) => i.name === targetName) || null;
+      }
+    }
+  } else {
     for (const candidate of SMELTABLE_PRIORITY) {
       const found = bot.inventory.items().find((i) => i.name === candidate);
       if (found) {
@@ -3257,15 +3343,68 @@ export async function smeltMacro(bot, { item, count = 4, baseState, signal } = {
         break;
       }
     }
+    if (!inputItem && sharedOk) {
+      const chestItems = baseState.getAggregatedChestItems?.() || {};
+      for (const ore of ['raw_iron', 'raw_copper', 'raw_gold']) {
+        if ((chestItems[ore] || 0) > 0 && await borrowFromChests(ore, desiredQty)) {
+          inputItem = bot.inventory.items().find((i) => i.name === ore) || null;
+          if (inputItem) {
+            targetName = inputItem.name;
+            break;
+          }
+        }
+      }
+    }
+    // 背包与共享箱都缺煤/木炭（<8）且有足够原木时，自动烧一批木炭补燃料
+    if (!inputItem) {
+      const chestItems = sharedOk ? (baseState.getAggregatedChestItems?.() || {}) : {};
+      const totalCoal =
+        countInventoryItems(bot, (i) => i.name === 'coal' || i.name === 'charcoal') +
+        (chestItems.coal || 0) + (chestItems.charcoal || 0);
+      if (totalCoal < 8) {
+        const bagLog = findLogInBag();
+        if (bagLog && bagLog.count >= 4) {
+          inputItem = bagLog;
+          targetName = bagLog.name;
+        } else if (sharedOk) {
+          const logKey = Object.keys(chestItems).find((k) => k.endsWith('_log') && !k.startsWith('stripped_') && chestItems[k] >= 4);
+          if (logKey && await borrowFromChests(logKey, desiredQty)) {
+            inputItem = bot.inventory.items().find((i) => i.name === logKey) || findLogInBag();
+            if (inputItem) targetName = inputItem.name;
+          }
+        }
+      }
+    }
   }
   if (!inputItem) {
-    console.log('[Macro:smelt] 背包里没有可烧炼的矿石或生食');
+    console.log('[Macro:smelt] 背包和共享箱里都没有可烧炼的矿石、原木或生食');
     return { ok: false, reason: 'nothing_to_smelt' };
   }
 
-  const fuelItem = FUEL_PRIORITY
+  let fuelItem = FUEL_PRIORITY
     .map((name) => bot.inventory.items().find((i) => i.name === name))
     .find(Boolean);
+  if (!fuelItem && sharedOk) {
+    const chestItems = baseState.getAggregatedChestItems?.() || {};
+    for (const fuelName of FUEL_PRIORITY) {
+      if ((chestItems[fuelName] || 0) > 0) {
+        const needUnits = Math.max(1, Math.min(8, Math.ceil(desiredQty / getFuelItemsPerUnit(fuelName))));
+        if (await borrowFromChests(fuelName, needUnits)) {
+          fuelItem = bot.inventory.items().find((i) => i.name === fuelName) || null;
+          if (fuelItem) break;
+        }
+      }
+    }
+  }
+  // 烧木炭且没有现成煤/木板时，允许直接用多余原木作引火燃料（至少留 1 块作输入）
+  if (!fuelItem && inputItem.name.endsWith('_log')) {
+    const otherLog = bot.inventory.items().find((i) => i.name.endsWith('_log') && i.name !== inputItem.name);
+    if (otherLog) {
+      fuelItem = otherLog;
+    } else if (inputItem.count >= 2) {
+      fuelItem = inputItem;
+    }
+  }
 
   const SMOKER_FOODS = new Set([
     'beef',
@@ -3304,7 +3443,9 @@ export async function smeltMacro(bot, { item, count = 4, baseState, signal } = {
       return origin ? a.position.distanceTo(origin) - b.position.distanceTo(origin) : 0;
     });
 
-  const qty = Math.min(inputItem.count, Math.max(1, Math.min(8, Number(count) || 4)));
+  const sameLogFuel = Boolean(fuelItem && fuelItem.name === inputItem.name);
+  const maxSmeltCount = sameLogFuel ? Math.max(1, inputItem.count - Math.max(1, Math.ceil(inputItem.count / 3))) : inputItem.count;
+  const qty = Math.min(maxSmeltCount, desiredQty);
   let skipped = null;
   for (const cand of furnaceCandidates) {
     const nav = await navigateToInteractableBlock(bot, cand, { allowClearFoliage: true, signal });
@@ -3436,10 +3577,11 @@ export async function depositMacro(bot, { radius = 24, baseState, say, signal, c
     (isEssentialBotItem(item.name) && !(chore === 'farm' && item.name === 'carrot'));
   // Keep a single planting reserve per species across all stacks and both routing passes.
   const remaining = new Map();
+  const keepSaplings = chore === 'tree' || (bot.inventory.emptySlotCount?.() ?? 36) > 4;
   for (const item of bot.inventory.items()) {
     if (protectedItem(item)) continue;
     const reserve = chore === 'farm' && ['wheat_seeds', 'carrot', 'potato', 'beetroot_seeds', 'nether_wart'].includes(item.name)
-      ? 8 : chore === 'tree' && /(_sapling|mangrove_propagule)$/.test(item.name) ? 4 : 0;
+      ? 8 : keepSaplings && /(_sapling|mangrove_propagule)$/.test(item.name) ? 4 : 0;
     remaining.set(item.name, (remaining.get(item.name) ?? -reserve) + item.count);
   }
   const amount = item => protectedItem(item) ? 0 : Math.min(item.count, remaining.get(item.name) ?? 0);
@@ -4204,19 +4346,46 @@ function clearFollowControls(bot) {
   }
 }
 
-function shouldJumpAhead(bot, yaw) {
+function isFarmlandUnderPos(bot, pos) {
+  if (!bot?.blockAt || !pos) return false;
+  const nearBelow = bot.blockAt(pos.offset(0, -0.2, 0));
+  if (nearBelow?.name === 'farmland') return true;
+  const fullBelow = bot.blockAt(pos.offset(0, -1, 0));
+  return fullBelow?.name === 'farmland';
+}
+
+function isFarmlandAhead(bot, yaw) {
+  const pos = bot?.entity?.position;
+  if (!bot?.blockAt || !pos) return false;
+  const dx = -Math.sin(yaw);
+  const dz = -Math.cos(yaw);
+  const baseY = Math.floor(pos.y + 0.15);
+  for (const dist of [0.65, 1.2]) {
+    const ax = Math.floor(pos.x + dx * dist);
+    const az = Math.floor(pos.z + dz * dist);
+    const atFloor = bot.blockAt(new Vec3(ax, baseY - 1, az));
+    const atFeet = bot.blockAt(new Vec3(ax, baseY, az));
+    if (atFloor?.name === 'farmland' || atFeet?.name === 'farmland') return true;
+  }
+  return false;
+}
+
+export function shouldJumpAhead(bot, yaw) {
   if (!bot?.entity?.position) return false;
   if (bot.entity.isInWater || bot.entity.isInLava) return true;
   if (!bot.entity.onGround) return false;
+  if (isFarmlandUnderPos(bot, bot.entity.position) || isFarmlandAhead(bot, yaw)) return false;
   if (bot.entity.isCollidedHorizontally) return true;
 
   const dx = -Math.sin(yaw);
   const dz = -Math.cos(yaw);
   const pos = bot.entity.position;
+  // 耕地/土径/灵魂沙顶面高度为 0.9375/0.875，需 +0.15 再取整，避免把同层平地误判成前方 1 格障碍而反复原地跳踩田
+  const baseY = Math.floor(pos.y + 0.15);
   for (const dist of [0.75, 1.15]) {
-    const ahead = pos.offset(dx * dist, 0, dz * dist).floored();
+    const ahead = new Vec3(Math.floor(pos.x + dx * dist), baseY, Math.floor(pos.z + dz * dist));
     const footBlk = bot.blockAt(ahead);
-    if (footBlk && footBlk.boundingBox === 'block') {
+    if (footBlk && footBlk.boundingBox === 'block' && footBlk.name !== 'farmland' && footBlk.name !== 'dirt_path') {
       const above1 = bot.blockAt(ahead.offset(0, 1, 0));
       const above2 = bot.blockAt(ahead.offset(0, 2, 0));
       const clear1 = !above1 || above1.boundingBox !== 'block';
@@ -4404,9 +4573,19 @@ export function followMacro(bot, username, range = 2, opts = {}) {
       }
     }
 
+    const curYaw = bot.entity.yaw ?? 0;
+    const onFarmland = isFarmlandUnderPos(bot, curPos);
+    const farmlandAhead = isFarmlandAhead(bot, curYaw);
+    if (!onFarmland && farmlandAhead) {
+      // 前方出现农田时切回带耕地绕行惩罚的 pathfinder，优先沿田边绕路而不是直穿踩田
+      fallbackUntil = now + 2500;
+      switchToPathfinder(liveTarget);
+      return;
+    }
+
     bot.setControlState('forward', true);
-    bot.setControlState('sprint', dist > 5.5);
-    bot.setControlState('jump', shouldJumpAhead(bot, bot.entity.yaw ?? 0));
+    bot.setControlState('sprint', !onFarmland && !farmlandAhead && dist > 5.5);
+    bot.setControlState('jump', !onFarmland && !farmlandAhead && shouldJumpAhead(bot, curYaw));
   };
 
   const session = {

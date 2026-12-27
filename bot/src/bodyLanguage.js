@@ -205,7 +205,15 @@ export function attachBodyLanguage(bot, opts = {}) {
     });
   }
 
+  function isStandingOnFarmland() {
+    const pos = bot?.entity?.position;
+    if (!pos || typeof bot?.blockAt !== 'function') return false;
+    return bot.blockAt(pos.offset(0, -0.2, 0))?.name === 'farmland'
+      || bot.blockAt(pos.offset(0, -1, 0))?.name === 'farmland';
+  }
+
   async function performCelebrate() {
+    if (isStandingOnFarmland()) return await performNod();
     return await runGesture(async (canContinue) => {
       const ownerEnt = findOwnerEntity();
       if (ownerEnt?.position && canContinue()) {
@@ -217,7 +225,7 @@ export function attachBodyLanguage(bot, opts = {}) {
         }
       }
       for (let i = 0; i < 2; i++) {
-        if (!canContinue()) break;
+        if (!canContinue() || isStandingOnFarmland()) break;
         setBodyControl('jump', true);
         await sleep(170);
         setBodyControl('jump', false);
@@ -274,12 +282,16 @@ export function attachBodyLanguage(bot, opts = {}) {
           await lookSeq([[0, -0.22], [0.08, 0.14], [-0.08, -0.2], [0, 0]], 115);
           break;
         case 'celebrate_jump':
-          for (let i = 0; i < 2; i++) {
-            if (!canContinue()) break;
-            setBodyControl('jump', true);
-            await sleep(160);
-            setBodyControl('jump', false);
-            await sleep(360);
+          if (isStandingOnFarmland()) {
+            await lookSeq([[0, -0.22], [0.08, 0.14], [-0.08, -0.2], [0, 0]], 115);
+          } else {
+            for (let i = 0; i < 2; i++) {
+              if (!canContinue() || isStandingOnFarmland()) break;
+              setBodyControl('jump', true);
+              await sleep(160);
+              setBodyControl('jump', false);
+              await sleep(360);
+            }
           }
           break;
         case 'shy_lookdown':
@@ -292,9 +304,11 @@ export function attachBodyLanguage(bot, opts = {}) {
           await lookSeq([[0.32, -0.14], [0.35, -0.16], [0, 0]], 380);
           break;
         case 'beg_hop':
-          setBodyControl('jump', true);
-          await sleep(140);
-          setBodyControl('jump', false);
+          if (!isStandingOnFarmland()) {
+            setBodyControl('jump', true);
+            await sleep(140);
+            setBodyControl('jump', false);
+          }
           await lookSeq([[0.18, -0.18], [-0.18, -0.18], [0, 0]], 160);
           break;
         case 'offer_swing':

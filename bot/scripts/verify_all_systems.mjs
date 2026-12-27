@@ -85,7 +85,10 @@ import {
   decideTactics, runTacticalCombat, equipNormanArmor, tacticalBlock, pillarHeight, pillarSite, endDrop, safeCombatLane, escapeLane,
   bossPhase, combatHazard, combatFood, combatConsumable, consumeCombatItem, bowAim, cageRoute, combatLanding,
 } from '../src/tacticalCombat.js';
-import { nearbyThreats, defendNearbyHostiles, guardChore, followMacro, stopFollowMacro, isFollowActive } from '../src/macros.js';
+import {
+  nearbyThreats, defendNearbyHostiles, guardChore, followMacro, stopFollowMacro, isFollowActive,
+  shouldJumpAhead, buildSafeMovements, resolveItemName, smeltMacro,
+} from '../src/macros.js';
 import { attachMiningPartner, createHazardCooldown } from '../src/miningPartner.js';
 import {
   normalizeEchoText,
@@ -6076,9 +6079,45 @@ async function continuousWorkProbe() {
     assert.equal(messages.filter(x => x === swap.switchSay).length, 1);
     assert.ok(!messages.includes(swap.say));
     await act('follow_player', 'Alice');
-    await advance(4, { ...swap, priority: 1 });
+    await advance(4, { ...swap, priority: 0.8 });
+    assert.equal(getWork().mode, 'follow', 'follow weight is 0.8, equal priority keeps follow');
+    await advance(4, { ...swap, priority: 0.81, switchSay: '' });
+    assert.equal(getWork(), null, 'priority > 0.8 replaces follow');
+    assert.match(messages.at(-1), /先不跟着你跑啦/);
+
+    // 玩家新指令（规划或快捷指令）可直接打断 follow，不再要求先喊「停下」
+    await act('follow_player', 'Alice');
     assert.equal(getWork().mode, 'follow');
+    const craftDuringFollow = await dispatchPlannerDecision(
+      { goal: '帮主人做制箭台', steps: [{ action: 'store', args: { radius: 24 } }], say: '马上帮你做喵~' },
+      playerEvent
+    );
+    assert.notEqual(craftDuringFollow?.reason, 'busy', 'owner new command must interrupt follow directly');
+    assert.equal(getWork(), null, 'follow should be preempted by owner command');
+    assert.ok(!messages.slice(-2).some(m => m.includes('先叫我「停下」')), 'must not ask owner to stop before switching from follow');
+
+    // follow 期间允许 15 分钟新版本小向导就近合成+送礼，并在结束后自动恢复跟随
+    const prevAliceEnt = bot.players.Alice.entity;
+    bot.players.Alice.entity = { position: new Vec3(2, 64, 0) };
+    await act('follow_player', 'Alice');
+    assert.equal(getWork().mode, 'follow');
+    const checkinTimer = timers.get(900000);
+    assert.ok(checkinTimer, 'progress_checkin_15m timer should be registered');
+    now += 15 * 60000;
+    output = {
+      goal: '送木桶体验',
+      tipId: 'barrel',
+      steps: [{ action: 'craft', args: { item: 'barrel', count: 1 } }, { action: 'give', args: { item: 'barrel', count: 1 } }],
+      say: '送你个新版木桶喵~',
+    };
+    bot.followed = null;
+    await checkinTimer();
+    await tick();
+    assert.equal(getWork()?.mode, 'follow', 'follow mode preserved across 15m companion gift');
+    assert.equal(bot.followed, 'Alice', 'follow resumed automatically after 15m gift');
     await act('stop_action', 'Alice');
+    if (prevAliceEnt === undefined) delete bot.players.Alice.entity;
+    else bot.players.Alice.entity = prevAliceEnt;
 
     const mine = { action: 'mine', args: { target: 'iron', count: 16 } };
     const run = dispatchPlannerDecision({ steps: [mine] }, playerEvent);
@@ -8013,6 +8052,145 @@ function checkPantheonLoneBuilding() {
   };
 }
 
+async function checkIssue154FarmlandFollowAndProactive() {
+  const { reviewWeight, canReplace } = await import('../src/planReview.js');
+  const { selectRelevant121Suggestions } = await import('../src/guide121.js');
+  const mcData = minecraftData('1.21.11');
+
+  // 1. follow 权重为 0.8
+  assert.equal(reviewWeight('follow', 'player'), 0.8);
+  assert.equal(canReplace({ planMode: 'replace', priority: 0.8 }, 0.8), false);
+  assert.equal(canReplace({ planMode: 'replace', priority: 0.81 }, 0.8), true);
+
+  // 2. 耕地防跳踩田回归校验（含 y=63.9375 经典取整陷阱）
+  const farmBlocks = new Map();
+  const key = (x, y, z) => `${Math.floor(x)},${Math.floor(y)},${Math.floor(z)}`;
+  for (let x = -2; x <= 4; x++) {
+    for (let z = -2; z <= 4; z++) {
+      const isFarm = x >= 0 && x <= 2 && z >= 0 && z <= 2;
+      farmBlocks.set(key(x, 63, z), {
+        name: isFarm ? 'farmland' : 'grass_block',
+        boundingBox: 'block',
+        position: new Vec3(x, 63, z),
+      });
+    }
+  }
+  farmBlocks.set(key(3, 64, 1), { name: 'stone', boundingBox: 'block', position: new Vec3(3, 64, 1) });
+  const mkBot = (pos, extra = {}) => ({
+    entity: { position: pos, onGround: true, isInWater: false, isInLava: false, isCollidedHorizontally: false, yaw: 0, pitch: 0, ...extra },
+    registry: mcData,
+    blockAt: (p) => farmBlocks.get(key(p.x, p.y, p.z)) || { name: 'air', boundingBox: 'empty', position: p.floored() },
+  });
+
+  // 站在耕地顶面 (y=63.9375) 朝向平地草方块（曾经 Math.floor(63.9375)=63 导致狂跳！）
+  const botOnFarm = mkBot(new Vec3(1.5, 63.9375, 1.5), { isCollidedHorizontally: true });
+  assert.equal(shouldJumpAhead(botOnFarm, -Math.PI / 2), false, 'standing on farmland must never jump');
+  // 站在草地朝向前方耕地 -> 绝不起跳
+  const botFacingFarm = mkBot(new Vec3(-0.4, 64.0, 1.5));
+  assert.equal(shouldJumpAhead(botFacingFarm, -Math.PI / 2), false, 'heading onto farmland must never jump');
+  // 站在普通草地面向 1 格石头台阶 -> 正常起跳不受影响
+  const botFacingStep = mkBot(new Vec3(2.4, 64.0, 3.5));
+  farmBlocks.set(key(3, 64, 3), { name: 'stone', boundingBox: 'block', position: new Vec3(3, 64, 3) });
+  assert.equal(shouldJumpAhead(botFacingStep, -Math.PI / 2), true, 'normal 1-block step on grass still jumps');
+
+  // pathfinder 寻路安全配置必须拦截跳上/落到/离开耕地起跳并带耕地步进惩罚
+  const mv = buildSafeMovements(botOnFarm, { allowClearFoliage: false });
+  assert.ok(mv.exclusionAreasStep.some((fn) => fn({ position: new Vec3(1, 64, 1) }) >= 10), 'farmland step penalty active');
+
+  // bodyLanguage 站在耕地上触发 celebrate 时绝不起跳
+  let jumpedOnFarm = false;
+  const blBot = Object.assign(new EventEmitter(), {
+    ...botOnFarm,
+    username: 'GeminiCat',
+    health: 20,
+    isSleeping: false,
+    players: {},
+    entities: {},
+    setControlState: (ctrl, val) => { if (ctrl === 'jump' && val) jumpedOnFarm = true; },
+    look: async () => {},
+    lookAt: async () => {},
+    chat: () => {},
+  });
+  const bl = attachBodyLanguage(blBot, { ownerUsername: 'Alice', isBusy: () => false });
+  await bl.trigger('celebrate');
+  await new Promise((r) => setTimeout(r, 40));
+  bl.stop();
+  assert.equal(jumpedOnFarm, false, 'bodyLanguage celebrate on farmland must not jump');
+
+  // 3. 新版村民工作方块中文别名 & guide121 1.7.10+ 易合成物品库
+  assert.equal(resolveItemName('制箭台'), 'fletching_table');
+  assert.equal(resolveItemName('切石机'), 'stonecutter');
+  assert.equal(resolveItemName('木炭'), 'charcoal');
+  assert.equal(resolveItemName('灯笼'), 'lantern');
+  const tips = selectRelevant121Suggestions({
+    botInv: { oak_planks: 12, flint: 2, iron_ingot: 2, coal: 2, stick: 4 },
+    chestInv: {},
+    introducedIds: [],
+  });
+  assert.ok(tips.length >= 3 && tips.every((t) => t.canCraftNow), 'basic resources should unlock multiple canCraftNow 1.7.10+ tips');
+
+  // 4. smeltMacro 支持烧木炭 (charcoal) 并优先选普通熔炉而非高炉
+  const oakLogDef = mcData.itemsByName.oak_log;
+  const charcoalDef = mcData.itemsByName.charcoal;
+  const furnaceBlock = { name: 'furnace', position: new Vec3(1, 64, 0) };
+  const blastBlock = { name: 'blast_furnace', position: new Vec3(0, 64, 1) };
+  let openedBlock = null;
+  let putInType = null;
+  let putFuelType = null;
+  let outputTaken = 0;
+  const smeltBot = {
+    entity: { position: new Vec3(0.5, 64, 0.5) },
+    registry: mcData,
+    inventory: {
+      items: () => [{ name: 'oak_log', type: oakLogDef.id, count: 8 }],
+      emptySlotCount: () => 30,
+    },
+    findBlocks: ({ matching }) => {
+      const out = [];
+      if (matching.includes(mcData.blocksByName.furnace.id)) out.push(furnaceBlock.position);
+      if (matching.includes(mcData.blocksByName.blast_furnace.id)) out.push(blastBlock.position);
+      return out;
+    },
+    blockAt: (p) => {
+      if (p.equals(furnaceBlock.position)) return furnaceBlock;
+      if (p.equals(blastBlock.position)) return blastBlock;
+      return { name: 'stone', boundingBox: 'block', position: p };
+    },
+    pathfinder: { setGoal: () => {}, setMovements: () => {} },
+    lookAt: async () => {},
+    openFurnace: async (blk) => {
+      openedBlock = blk.name;
+      let outCount = 0;
+      return {
+        inventoryStart: 3,
+        inventoryEnd: 39,
+        slots: Array(39).fill(null),
+        inputItem: () => (outCount >= 4 ? null : { name: 'oak_log', type: oakLogDef.id, count: 4 - outCount }),
+        fuelItem: () => ({ name: 'oak_log', type: oakLogDef.id, count: 2 }),
+        outputItem: () => (outCount > 0 ? { name: 'charcoal', type: charcoalDef.id, count: outCount } : null),
+        putFuel: async (type) => { putFuelType = type; },
+        putInput: async (type, _m, q) => { putInType = type; outCount = q; },
+        takeOutput: async () => { outputTaken = outCount; },
+        close: () => {},
+      };
+    },
+  };
+  const smeltRes = await smeltMacro(smeltBot, { item: 'charcoal', count: 4 });
+  assert.equal(smeltRes.ok, true, `charcoal smelt failed: ${JSON.stringify(smeltRes)}`);
+  assert.equal(openedBlock, 'furnace', 'charcoal must use regular furnace, never blast_furnace');
+  assert.equal(putInType, oakLogDef.id);
+  assert.equal(putFuelType, oakLogDef.id);
+  assert.equal(outputTaken, 4);
+
+  return {
+    followWeight: 0.8,
+    farmlandJumpBlocked: true,
+    bodyLanguageFarmSafe: true,
+    craftable121Tips: tips.map((t) => t.id),
+    charcoalSmeltOk: true,
+  };
+}
+
 async function main() {
   const report = { ok: true, isolated: true, dataDir, checks: {} };
   try {
@@ -8025,6 +8203,7 @@ async function main() {
     report.checks.issue71 = await checkConstructionSafety();
     report.checks.blueprintsAndRotation = await checkBlueprintsAndRotation();
     report.checks.pantheonLoneBuilding = checkPantheonLoneBuilding();
+    report.checks.issue154FarmlandFollowProactive = await checkIssue154FarmlandFollowAndProactive();
     report.checks.builderAuthorityAndPersistence = await checkBuilderAuthorityAndPersistence();
     report.checks.warehousePriority = await checkWarehousePriority();
     report.checks.issue104Chores = await checkIssue104Chores();
