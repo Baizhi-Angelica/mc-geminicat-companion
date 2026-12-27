@@ -16,7 +16,7 @@ foreach ($line in [IO.File]::ReadAllLines($props)) {
 if ($paperPort -ne [int]$env:MC_PORT) { throw 'MC_PORT does not match the selected Paper server.properties' }
 
 Write-Host "=================================================" -ForegroundColor Magenta
-Write-Host "   MC 1.21.11 私服 + Gatekeeper + 猫猫 Bot 启动中" -ForegroundColor Magenta
+Write-Host "   MC 1.21.11 私服 + 猫猫 Bot 启动中" -ForegroundColor Magenta
 Write-Host "=================================================" -ForegroundColor Magenta
 
 # 保护千年村庄自定义方块 (note_block)：确保 Paper 全局禁用音符盒邻居更新

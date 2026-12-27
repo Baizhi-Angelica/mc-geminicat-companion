@@ -11,7 +11,7 @@ function Initialize-CompanionRuntime {
     $envFile = if ($env:COMPANION_ENV_FILE) { Resolve-CompanionPath $env:COMPANION_ENV_FILE } else { Join-Path $PSScriptRoot '.env' }
     if (Test-Path -LiteralPath $envFile -PathType Leaf) {
         foreach ($line in [IO.File]::ReadAllLines($envFile)) {
-            if ($line -match '^\s*(DATA_DIR|PAPER_DIR|PAPER_SERVER_DIR|MC_HOST|MC_PORT|MC_RCON_PORT|GATEKEEPER_HOST|GATEKEEPER_PORT|BOT_CONTROL_PORT|PANEL_PORT)\s*=\s*(.+)$') {
+            if ($line -match '^\s*(DATA_DIR|PAPER_DIR|PAPER_SERVER_DIR|MC_HOST|MC_PORT|MC_RCON_PORT|BOT_CONTROL_PORT|PANEL_PORT)\s*=\s*(.+)$') {
                 $key = $Matches[1]
                 $value = ($Matches[2] -replace '\s+#.*$', '').Trim().Trim('"', "'")
                 if (![Environment]::GetEnvironmentVariable($key)) { [Environment]::SetEnvironmentVariable($key, $value) }
@@ -21,8 +21,7 @@ function Initialize-CompanionRuntime {
     if (!$env:DATA_DIR) { $env:DATA_DIR = 'data' }
     $env:DATA_DIR = Resolve-CompanionPath $env:DATA_DIR
     if (!$env:MC_HOST) { $env:MC_HOST = '127.0.0.1' }
-    if (!$env:GATEKEEPER_HOST) { $env:GATEKEEPER_HOST = '127.0.0.1' }
-    $defaults = @{ MC_PORT = 25565; GATEKEEPER_PORT = 8765; BOT_CONTROL_PORT = 8766; PANEL_PORT = 8780 }
+    $defaults = @{ MC_PORT = 25565; BOT_CONTROL_PORT = 8766; PANEL_PORT = 8780 }
     foreach ($key in $defaults.Keys) {
         $port = [Environment]::GetEnvironmentVariable($key)
         if (!$port) { $port = $defaults[$key] }
@@ -86,7 +85,7 @@ function Test-CompanionProcess($Records, $Name, $Process, $Port, $Entry) {
     $started = ([DateTimeOffset]$Process.CreationDate).ToUnixTimeMilliseconds()
     # Node reports process.uptime() relative to initialization, shortly after process creation.
     if ([Math]::Abs($started - [long]$Records."$($Name)Started") -gt 2000) { return $false }
-    $expected = @{ bot = 'node.exe'; gatekeeper = 'python.exe'; paper = 'powershell.exe' }
+    $expected = @{ bot = 'node.exe'; paper = 'powershell.exe' }
     return $Process.Name -eq $expected[$Name] -and $Process.CommandLine -match ('(?i)(?:^|[\s"])' + [regex]::Escape($Entry) + '(?:"|\s|$)')
 }
 
@@ -97,33 +96,14 @@ function Get-CompanionProcess($Records, $Name, $Port, $Entry) {
     if (Test-CompanionProcess $Records $Name $proc $Port $Entry) { return $proc }
 }
 
-function Test-CompanionGatekeeper {
-    try {
-        $health = Invoke-RestMethod -Uri "http://$($env:GATEKEEPER_HOST):$($env:GATEKEEPER_PORT)/health" -TimeoutSec 2
-        return $health.ok -or $health.status -eq 'degraded'
-    } catch { return $false }
-}
-
 function Start-CompanionStack([switch]$WaitForPaper) {
-    $ready = Test-CompanionGatekeeper
-    if (!$ready) {
-        if (Test-CompanionPort $env:GATEKEEPER_HOST $env:GATEKEEPER_PORT) {
-            throw "Gatekeeper port $env:GATEKEEPER_PORT already in use"
+    if ($WaitForPaper) {
+        $deadline = [DateTime]::UtcNow.AddSeconds(90)
+        while (!(Test-CompanionPort $env:MC_HOST $env:MC_PORT)) {
+            if ([DateTime]::UtcNow -ge $deadline) { throw "Paper unavailable on port $env:MC_PORT" }
+            Start-Sleep -Milliseconds 500
         }
-        $gate = & (Join-Path $PSScriptRoot 'start_gatekeeper.ps1') -Background
     }
-    $paperUp = !$WaitForPaper
-    $deadline = [DateTime]::UtcNow.AddSeconds(90)
-    while ((!$ready -or !$paperUp) -and [DateTime]::UtcNow -lt $deadline) {
-        if (!$ready) {
-            if ($gate -and $gate.HasExited) { throw 'Gatekeeper exited during startup' }
-            $ready = Test-CompanionGatekeeper
-        }
-        if (!$paperUp) { $paperUp = Test-CompanionPort $env:MC_HOST $env:MC_PORT }
-        if (!$ready -or !$paperUp) { Start-Sleep -Milliseconds 500 }
-    }
-    if (!$paperUp) { throw "Paper unavailable on port $env:MC_PORT" }
-    if (!$ready) { Write-Warning 'Gatekeeper unavailable, starting Bot in fallback mode.' }
     if (Test-CompanionPort '127.0.0.1' $env:BOT_CONTROL_PORT) {
         $records = Get-CompanionRecords
         if (Get-CompanionProcess $records 'bot' $env:BOT_CONTROL_PORT (Join-Path $PSScriptRoot 'bot\src\index.js')) {

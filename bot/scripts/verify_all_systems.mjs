@@ -3908,10 +3908,13 @@ function checkHazardCooldown() {
 }
 
 function checkVoiceEchoFilter() {
-  for (const noise of [' ', '？', '来', '嗯嗯', '[雨声]', '谢谢观看！', '【背景音乐】']) {
+  for (const noise of [' ', '？', '[雨声]', '谢谢观看！', '【背景音乐】']) {
     assert.equal(isNoiseTranscript(noise), true);
   }
-  assert.equal(isNoiseTranscript('跟我来！'), false);
+  for (const speech of ['跟我来！', '来', '嗯嗯', '哈哈哈哈', '好耶', '停']) {
+    assert.equal(isNoiseTranscript(speech), false);
+    assert.equal(isLikelyEchoTranscript(speech, [{ text: '好耶，我回来啦，先停在这儿喵', ts: 1 }], 100), false);
+  }
   assert.equal(normalizeEchoText('  你好，GeminiCat！~ '), '你好geminicat');
   assert.equal(normalizeEchoText('？！...  '), '');
 
@@ -4726,7 +4729,7 @@ async function checkIssue109() {
   for (const action of ALLOWED_ACTIONS) assert.ok(two.systemPrompt.includes(action + ' {'), action);
   assert.doesNotMatch(two.userPrompt, /\(\d+[sm]前\)/);
   let at = -1;
-  for (const title of ['长期记忆','地标','村庄状态','情绪','近期经历','近期计划结果','环境与触发指引','近期对话','世界快照','唤醒事件']) {
+  for (const title of ['长期记忆','地标','世界快照','村庄状态','情绪','近期经历','近期计划结果','环境与触发指引','近期对话','唤醒事件']) {
     const next = two.userPrompt.indexOf('# ' + title);
     assert.ok(next > at, title);
     at = next;
@@ -5832,7 +5835,7 @@ async function continuousWorkProbe() {
     await speak(1, () => 2); // 低能量
     await speak(1, () => 255); // 高频噪声
     await speak(1, () => 20, 40); // 稳态底噪
-    await speak(1, tone, 12); // 短脉冲
+    await speak(1, tone, 8); // 160 ms 短脉冲
     await speak(1, i => i % 12 < 4 ? (i % 2 ? 14 : 28) : 0, 36); // 有效占比过低
     await speak(1, i => i % 2 === 0 ? tone(i) : 0, 32); // 密集按键
     assert.equal(asrCalls, 0);
@@ -5849,7 +5852,7 @@ async function continuousWorkProbe() {
     assert.equal(resolveVoiceSpeaker(bot, '03'.repeat(16)), null);
     const chatCount = chats.length;
     reply = '跟我来';
-    await speak(4);
+    await speak(4, tone, 12); // 240 ms 短口令
     reply = '跟我来！';
     await speak(1);
     reply = '[雨声]';
@@ -6156,9 +6159,7 @@ async function continuousWorkProbe() {
     runtimeConfig.proactiveIntervalMs = 60000;
     schedule();
   }
-  globalThis.fetch = async url => String(url).endsWith('/route_intent')
-    ? Response.json({ intent: 'escalate_to_planner' })
-    : Response.json({ choices: [{ message: { content: '{"action":"chat","say":"你好"}' } }] });
+  globalThis.fetch = async () => Response.json({ choices: [{ message: { content: '{"action":"chat","say":"你好"}' } }] });
   const running = dispatchPlannerDecision({ steps: [
     { action: 'mine', args: { target: 'iron' } }, { action: 'store' },
   ] }, playerEvent);
@@ -6280,41 +6281,62 @@ async function continuousWorkProbe() {
   bot.finish({ ok: false });
   await tick();
 
-  // 门控、模型两处都可能乱序。后来的聊天不取代动作，后来的动作或 stop 可以。
+  // 问号不应在语音标准化中丢失。所有主动输入都进入主脑，系统回执不进入。
+  const inputs = [];
+  globalThis.fetch = async (url, init) => {
+    const prompt = JSON.parse(init.body).messages.at(-1).content;
+    const event = JSON.parse(prompt.split('# 唤醒事件\n').at(-1));
+    inputs.push(event.message);
+    return Response.json({ choices: [{ message: { content: '{"emote":"happy"}' } }] });
+  };
+  await act('follow_player', 'Alice');
+  for (const source of ['voice', 'chat', 'panel']) {
+    for (const message of ['钓鱼？', '嗯嗯', '好耶', '哈哈哈哈', '我不想钓鱼了', '我刚才差点掉进岩浆里',
+      '刚才那个苦力怕吓死我了', '帮我钓三条鱼，然后回家', '不要回家', '给我三把铁剑', '回家?']) {
+      now += 10000;
+      const result = await dispatchPlayerCommand({ username: 'Alice', source, message });
+      assert.equal(result.route, 'slow_planner', message);
+      assert.equal(inputs.at(-1), message);
+      assert.equal(getWork()?.mode, 'follow');
+    }
+  }
+  const receipt = {};
+  bot.emit('message', receipt, 'system');
+  bot.emit('chat', 'Alice', '停', null, receipt);
+  await tick();
+  assert.equal(getWork()?.mode, 'follow');
+  const help = await dispatchPlayerCommand({ username: 'Alice', source: 'voice', message: '有苦力怕，快跑！' });
+  assert.equal(help.intent, 'flee_danger');
+  await act('stop_action', 'Alice');
+  // 主脑可能乱序返回。后来的聊天不取代动作，后来的动作或 stop 可以。
   const send = message => dispatchPlayerCommand({ username: 'Alice', source: 'panel', message });
   const modelReply = action => Response.json({ choices: [{ message: { content: JSON.stringify({ action }) } }] });
-  for (const waitFor of ['gate', 'model', 'new_action', 'stop', 'slow_chat', 'new_chat', 'fast_action', 'gate_action']) {
+  for (const waitFor of ['model', 'new_action', 'stop', 'slow_chat', 'new_chat', 'fast_action']) {
     now += 10000;
     let release;
     let first = true;
     globalThis.fetch = async url => {
-      const gate = String(url).endsWith('/route_intent');
-      const reply = () => gate ? Response.json({ intent: 'escalate_to_planner' })
-        : modelReply(waitFor === 'new_action' ? 'back' : waitFor === 'slow_chat' ? 'store' : 'chat');
-      if (!first || gate !== ['gate', 'gate_action'].includes(waitFor)) return reply();
+      assert.ok(!String(url).includes('8765'), 'no local routing requests');
+      if (!first) return modelReply(waitFor === 'new_action' ? 'back' : waitFor === 'slow_chat' ? 'store' : 'chat');
       first = false;
       return new Promise(resolve => {
-        release = () => resolve(waitFor === 'gate_action' ? Response.json({ intent: 'deposit_chest', confidence: 1 })
-          : gate ? reply() : modelReply(['slow_chat', 'new_chat'].includes(waitFor) ? 'chat' : 'store'));
+        release = () => resolve(modelReply(['slow_chat', 'new_chat'].includes(waitFor) ? 'chat' : 'store'));
       });
     };
     bot.stock = [{ name: 'coal', count: 2 }];
     const pending = send('前一句' + waitFor + '呢');
     await tick();
-    if (waitFor === 'gate') {
-      await send('再聊一句');
-      globalThis.fetch = async () => modelReply('store');
-    } else if (waitFor === 'stop') await act('stop_action', 'Alice');
-    else if (['fast_action', 'gate_action'].includes(waitFor)) await send('挖矿');
+    if (waitFor === 'stop') await act('stop_action', 'Alice');
+    else if (waitFor === 'fast_action') await send('挖矿');
     else await send('后一句' + waitFor);
     assert.ok(release, waitFor);
     release();
     const result = await pending;
     await tick();
-    const replaced = ['new_action', 'stop', 'new_chat', 'fast_action', 'gate_action'].includes(waitFor);
+    const replaced = ['new_action', 'stop', 'new_chat', 'fast_action'].includes(waitFor);
     assert.equal(result.ok, !replaced, waitFor);
     assert.equal(bot.stock.length, replaced ? 1 : 0, waitFor);
-    if (['fast_action', 'gate_action'].includes(waitFor)) {
+    if (waitFor === 'fast_action') {
       assert.equal(getWork()?.mode, 'mine');
       await act('stop_action', 'Alice');
       bot.finish({ ok: false });
@@ -6324,9 +6346,7 @@ async function continuousWorkProbe() {
 
   // #113 PR #114 regression guard: in-flight chat planning must NOT swallow death /back recovery.
   let releaseChat;
-  globalThis.fetch = async url => String(url).endsWith('/route_intent')
-    ? Response.json({ intent: 'escalate_to_planner' })
-    : new Promise(resolve => {
+  globalThis.fetch = async () => new Promise(resolve => {
         releaseChat = () => resolve(Response.json({ choices: [{ message: { content: '{"action":"chat","say":"没事啦"}' } }] }));
       });
   commands.length = 0;
@@ -6361,6 +6381,23 @@ async function checkContinuousWork() {
   finish();
   await busy;
   assert.equal(calls.length, 3);
+  const { scoreThreat } = await import('../src/threatScore.js');
+  assert.deepEqual(scoreThreat({ hp: 16, nearby: [{ type: 'creeper', dist: 12.1 }] }),
+    { score: 0, hostiles: 0, fast_path: true });
+  assert.deepEqual(scoreThreat({ hp: 20, nearby: [{ type: 'creeper', dist: 6 }, { type: 'zombie', dist: 5 }] }),
+    { score: 4.3, hostiles: 2 });
+  assert.deepEqual(scoreThreat({ hp: 15.5, nearby: [null, { type: 'zombie', dist: null }] }),
+    { score: 1.12, hostiles: 0 });
+  const { buildFallbackDecision, parsePlannerOutput } = await import('../src/plannerBridge.js');
+  const fallback = message => buildFallbackDecision({ type: 'chat', message });
+  for (const text of ['你喜欢钓鱼吗', '我不想钓鱼了', '钓鱼？', '帮我钓三条鱼，然后回家', '刚才差点把火把弄丢了',
+    '不要挖煤', '煤矿', '快跑？', '钓鱼然后睡觉', '回家吗', '我想聊聊收纳袋']) {
+    assert.equal(fallback(text).action, 'chat', text);
+  }
+  assert.equal(fallback('帮我去钓鱼吧！').action, 'fish');
+  assert.equal(fallback('帮我砍树').action, 'mine');
+  assert.equal(parsePlannerOutput('{"emote":"happy"}').action, 'chat');
+  assert.equal(parsePlannerOutput('{"emote":"stop"}'), null);
   const { extractTaskPayload } = await import('../../panel/server.js');
   const work = { mode: 'fish', currentCount: 3, targetStack: 64 };
   assert.deepEqual(extractTaskPayload({ continuousWork: work }).continuousWork, work);
@@ -7157,7 +7194,7 @@ function checkWindowsLaunchers() {
   if (process.platform !== 'win32') return { skipped: true };
   const root = path.join(tempRoot, 'mock repo');
   fs.mkdirSync(root);
-  for (const name of ['start_all', 'start_bot', 'start_gatekeeper', 'launch_everything', 'stop_everything', 'update']) {
+  for (const name of ['start_all', 'start_bot', 'launch_everything', 'stop_everything', 'update']) {
     fs.copyFileSync(path.join(PROJECT_ROOT, name + '.ps1'), path.join(root, name + '.ps1'));
   }
   const script = String.raw`
@@ -7687,7 +7724,7 @@ async function moriVoiceProbe() {
   }
 
   // 同一段回录在播报中、尾音内和保护结束后分别发送。只有最后一次可调用 ASR。
-  const { pcm } = await synthesizeTtsPcm48k('测试一下语音回复喵，听得到吗', { configOverride: ttsConfig });
+  const { pcm } = await synthesizeTtsPcm48k('好哒，先原地停下~', { configOverride: ttsConfig });
   assert.ok(pcm.length >= 20 * 960);
   const recording = [];
   for (let i = 0; i <= 20; i++) {
@@ -7751,7 +7788,7 @@ function checkMoriVoice() {
   const probe = runNodeProbe('(' + moriVoiceProbe.toString() + ')().then(() => process.exit(0), err => { console.error(err); process.exit(1); });', {
     COMPANION_ENV_FILE: path.join(dir, 'test.env'), DATA_DIR: dir,
     MC_HOST: '127.0.0.1', OWNER_USERNAME: 'Alice', VOICE_ENABLED: 'true', VOICE_ECHO_TAIL_MS: '1400',
-    VOICE_BARGE_IN_ENABLED: 'true', VOICE_BARGE_IN_RMS: '1', VOICE_BARGE_IN_MS: '20',
+    VOICE_BARGE_IN_ENABLED: 'true',
     VOICE_SPEAK_MAX_DISTANCE: '32', VOICE_HEAR_MAX_DISTANCE: '20', VOICE_MIN_SPEECH_RMS: '480',
   });
   assert.equal(probe.status, 0, probe.stderr || probe.stdout);
@@ -7784,7 +7821,7 @@ async function checkPanelSmoke() {
       env: {
         ...process.env, COMPANION_ENV_FILE: path.join(dir, 'isolated.env'), DATA_DIR: dir,
         PANEL_PORT: String(panelPort), BOT_CONTROL_PORT: String(botPort), BOT_CONTROL_URL: mock,
-        GATEKEEPER_URL: mock, MC_HOST: host, MC_PORT: String(botPort), PANEL_SSE_POLL_MS: '400',
+        MC_HOST: host, MC_PORT: String(botPort), PANEL_SSE_POLL_MS: '400',
       },
     });
     await new Promise((resolve, reject) => {

@@ -39,6 +39,7 @@ import {
   createRestCycleManager,
   DEFAULT_REST_REMINDER_MESSAGE,
 } from './restScheduler.js';
+import { scoreThreat } from './threatScore.js';
 import { attachVoiceChatClient, normalizeEchoText } from './voiceChatClient.js';
 import { getTtsConfig, getPublicTtsStatus, getTtsPreviewConfig, synthesizeTtsPcm48k } from './ttsProvider.js';
 import { StructuredMemoryManager } from './structuredMemory.js';
@@ -111,7 +112,6 @@ for (const level of ['log', 'warn', 'error']) {
 const { pathfinder } = pathfinderPkg;
 const { plugin: pvp } = pvpPkg;
 
-const GATEKEEPER_URL = `http://${process.env.GATEKEEPER_HOST || '127.0.0.1'}:${process.env.GATEKEEPER_PORT || 8765}`;
 const BOT_CONTROL_PORT = Number(process.env.BOT_CONTROL_PORT || 8766);
 if (!Number.isInteger(BOT_CONTROL_PORT) || BOT_CONTROL_PORT < 1 || BOT_CONTROL_PORT > 65535) {
   throw new Error('Invalid BOT_CONTROL_PORT');
@@ -236,7 +236,8 @@ let offlineCapLogged = false;
 // 0ms 本地快捷指令表（无需唤醒任何模型）
 const FAST_COMMANDS = {
   follow_player: new Set(['来', 'lai', 'come', '过来', '跟我来', 'follow']),
-  stop_action: new Set(['stop', '停', '停下', '别动', '原地待命']),
+  stop_action: new Set(['stop', '停', '停下', '停一下', '先停一下', '先停一下吧', '快停', '快停下', '别动', '原地待命']),
+  flee_danger: new Set(['救命', '快跑', '快撤', '撤退', '赶紧跑', '快逃', '逃命', '快躲开']),
   tpa_to_player: new Set(['tpwo', 'tp我', '传送我', '拉我', '来我这', 'tpa']),
   pause_proactive: new Set(['安静', 'quiet', '别自己动', '暂停巡检']),
   resume_proactive: new Set(['继续', 'resume', '自由活动', '恢复巡检']),
@@ -289,13 +290,21 @@ const ADVANCEMENT_CHEERS = [
   { match: /Trial\(s\) Edition|试炼/i, say: '哇发现 1.21 试炼密室啦！小心旋风人和刷怪笼，打完能开宝库抽重锤核心哦！', memory: '发现 1.21 试炼密室' },
 ];
 
-function matchFastCommand(rawMessage) {
-  const trimmed = String(rawMessage || '').trim();
+function matchFastCommand(rawMessage, voice = false) {
+  // 转写常在汉字间插空格。保留问号等语义标点，不能把“钓鱼？”清洗成“钓鱼”。
+  const raw = String(rawMessage || '').trim();
+  const trimmed = voice ? raw.replace(/(?<=\p{Script=Han})\s+(?=\p{Script=Han})/gu, '') : raw;
   const cmd = trimmed.toLowerCase();
-  const cmdStripped = cmd.replace(/[！!？?。.~～]+$/u, '').trim();
+  const cmdStripped = cmd.replace(/[！!。.~～]+$/u, '').trim();
   for (const [intent, aliases] of Object.entries(FAST_COMMANDS)) {
     if (aliases.has(cmd) || (cmdStripped && aliases.has(cmdStripped))) return { intent, meta: {} };
   }
+  // 只直通完整呼救，避免回忆、假设或否定里提到怪物就消耗一次撤退恢复。
+  if (/^(?:(?:有)?(?:苦力怕|岩浆|僵尸)(?:要炸了|来了)?[，,！! ]*(?:快跑|快撤|赶紧跑|救命)|(?:快跑|快撤|救命)[，,！! ]*(?:有)?(?:苦力怕|岩浆|僵尸)(?:要炸了|来了)?)$/u.test(cmdStripped)) {
+    return { intent: 'flee_danger', meta: {} };
+  }
+  // 地标和装备的参数是自由文本，不能把其后的第二个动作当成名字。
+  if (/[?？吗呢，,；;]|然后|接着|顺便|之后|再去|不要|不想|能不能|可不可以|刚才|昨天/.test(trimmed)) return null;
   const lmMatch = trimmed.match(/^(?:记住这里叫|记地标)\s*(.+)$/);
   if (lmMatch && lmMatch[1].trim()) {
     return { intent: 'mark_landmark', meta: { name: lmMatch[1].trim().slice(0, 60) } };
@@ -306,6 +315,7 @@ function matchFastCommand(rawMessage) {
   if (chestTagMatch && chestTagMatch[1]) {
     return { intent: 'tag_chest', meta: { category: chestTagMatch[1] } };
   }
+  if (/(?:\d+|[两二三四五六七八九十百]+)(?:套|件|把|个|组)|再给|再帮|再回|和我/.test(trimmed)) return null;
   const botGearMatch = trimmed.match(/^(?:给猫猫|帮猫猫|猫猫)(?:穿|换上?|发|来)(?:一套|一件|一把)?\s*(.+)$/);
   if (botGearMatch && botGearMatch[1] && matchGearByQuery(botGearMatch[1].trim())) {
     return { intent: 'gift_gear', meta: { query: botGearMatch[1].trim(), forBot: true } };
@@ -374,27 +384,6 @@ function isOwner(username) {
   if (!username) return false;
   if (!OWNER_USERNAME || OWNER_USERNAME === 'YourMainMCName') return true;
   return username.toLowerCase() === OWNER_USERNAME.toLowerCase();
-}
-
-async function callGatekeeper(endpoint, payload, { timeoutMs = 5000 } = {}) {
-  const controller = new AbortController();
-  const ms = Math.max(500, Math.min(30000, Number(timeoutMs) || 5000));
-  const timer = setTimeout(() => controller.abort(), ms);
-  try {
-    const res = await fetch(`${GATEKEEPER_URL}${endpoint}`, {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify(payload),
-      signal: controller.signal,
-    });
-    if (!res.ok) throw new Error(`HTTP ${res.status}`);
-    return await res.json();
-  } catch (err) {
-    console.warn(`[Gatekeeper] 调用失败 (${endpoint}):`, err?.name === 'AbortError' ? `timeout(${ms}ms)` : err.message);
-    return null;
-  } finally {
-    clearTimeout(timer);
-  }
 }
 
 let shuttingDown = false;
@@ -1056,7 +1045,6 @@ function startBotSession() {
       bot.chat(clean.slice(0, 240));
       if (!clean.startsWith('/')) {
         ctx.pushChat(bot.username || 'GeminiCat', clean.slice(0, 240));
-        voiceChatClient?.recordBotOutput?.(clean.slice(0, 240));
       }
     } catch {
       return false;
@@ -2019,7 +2007,10 @@ function startBotSession() {
       }
     }
 
-    if (!actionable.length) return;
+    if (!actionable.length) {
+      if (triggerEvent?.type === 'chat' && decision.emote) bodyLanguage?.trigger(decision.emote);
+      return;
+    }
 
     if (!visiting && actionable.length === 1 && ['stop', 'follow', 'tpa', 'flee', 'sethome', 'home', 'back'].includes(actionable[0].action)) {
       if (!isSessionActive() || cancelEpoch !== expectedEpoch) return;
@@ -2049,6 +2040,7 @@ function startBotSession() {
       triggerEvent?.type === 'chat' &&
       actionable.length === 1 &&
       actionable[0].action === 'mine' &&
+      (actionable[0].args?.count == null || actionable[0].args.count === 64) &&
       isTreeMineTarget(actionable[0].args?.target || actionable[0].args?.block || 'log')
     ) {
       if (!isSessionActive() || cancelEpoch !== expectedEpoch) return;
@@ -2211,10 +2203,6 @@ function startBotSession() {
         return { ok: false, reason: 'autonomous_cooldown' };
       }
       lastAutonomousPlannerWakeAt = now;
-    } else if (plannerKind === 'player') {
-      // 玩家显式请求绝不受自主唤醒冷却阻塞，并立即中止正在进行的自主规划
-      abortActivePlanners({ kind: 'autonomous' });
-      // 上一条在途消息可能是动作。等模型分类后再比较动作序号，stop/home 仍直接取消。
     }
 
     const plannerController = new AbortController();
@@ -2315,8 +2303,10 @@ function startBotSession() {
         if (messageId < (action ? latestPlayerAction : latestChatReply)) {
           return { ok: false, stale: true, reason: 'superseded' };
         }
-        if (action) latestPlayerAction = messageId;
-        else latestChatReply = messageId;
+        if (action) {
+          latestPlayerAction = messageId;
+          abortActivePlanners({ kind: 'autonomous' });
+        } else latestChatReply = messageId;
       }
       const executionEvent = triggerEvent.type === 'proactive_idle_tick' ? { ...triggerEvent, ownerActivity: serverActivity } : triggerEvent;
       dispatchPlannerDecision(decision, executionEvent, { expectedEpoch: myEpoch }).catch((err) => {
@@ -3624,8 +3614,7 @@ function startBotSession() {
       getEpoch: () => cancelEpoch,
       isAcceptingInput: () => isSessionActive(),
       isPriorityTranscript: (text) => {
-        const cmd = normalizeEchoText(text);
-        return FAST_COMMANDS.stop_action.has(cmd) || FAST_COMMANDS.go_home.has(cmd);
+        return ['stop_action', 'go_home', 'flee_danger'].includes(matchFastCommand(text, true)?.intent);
       },
       onTranscript: async (speaker, text, dist, meta = {}) => {
         await handleIncomingPlayerMessage(speaker, text, {
@@ -3940,7 +3929,7 @@ function startBotSession() {
           return;
         }
 
-        // 优先处理贴脸苦力怕或血量危急等即时保命场景，绝不等待 Gatekeeper 阻塞生存响应
+        // 优先处理贴脸苦力怕或血量危急等即时保命场景
         if (hasCloseCreeper || realLowHp) {
           const reason = nearest
             ? `附近有 ${nearest.name} ${Math.max(1, Math.round(nearest.dist))}格`
@@ -3958,23 +3947,9 @@ function startBotSession() {
           dist: Number(h.dist.toFixed(1)),
           dy: h.dy,
         }));
-        const preThreatEpoch = cancelEpoch;
-        const preThreatModeToken = modeToken;
-        const threat = await callGatekeeper(
-          '/score_threat',
-          { snapshot: { ...snap, nearby: visibleNearby } },
-          { timeoutMs: 2500 }
-        );
-        if (
-          !isSessionActive() ||
-          (bot.health ?? 0) <= 0 ||
-          cancelEpoch !== preThreatEpoch ||
-          modeToken !== preThreatModeToken
-        ) {
-          return;
-        }
-
-        const scoreHigh = Boolean(threat && threat.score >= 4.0);
+        // 评分同步完成，无异步窗口。仍沿用同一批最多 8 个可达目标。
+        if (!isSessionActive() || (bot.health ?? 0) <= 0) return;
+        const scoreHigh = scoreThreat({ hp: snap.hp, nearby: visibleNearby }).score >= 4;
 
         if (hasCloseCreeper || realLowHp || scoreHigh || (hasCloseThreat && (hp < 14 || isBusy))) {
           const hasWeapon = Object.keys(snap.inv).some((k) => k.endsWith('_sword') || k.endsWith('_axe'));
@@ -4420,7 +4395,7 @@ function startBotSession() {
     }
 
     // 0. 0ms 快捷指令直通（最高优先级）
-    const fastMatched = matchFastCommand(cleanMsg) || (source === 'voice' && matchFastCommand(normalizeEchoText(cleanMsg)));
+    const fastMatched = matchFastCommand(cleanMsg, source === 'voice');
     if (fastMatched) {
       const fp = normalizeCommandFingerprint({ intent: fastMatched.intent, actor });
       if (isDuplicateCommand(fp, source, fastMatched.intent)) {
@@ -4469,58 +4444,9 @@ function startBotSession() {
       bodyLanguage?.trigger('question');
     }
 
-    const startEpoch = cancelEpoch;
+    // 三个主动输入入口共用同一份对话历史。只有主脑确认有动作后才能抢占工作。
     const messageId = ++messageSequence;
-
-    // 1. 毫秒级唤醒门控（Boolean；来自桌面面板的直聊消息必唤醒）
-    if (source !== 'panel') {
-      const gate = await callGatekeeper('/should_wake', {
-        sender: actor,
-        message: cleanMsg,
-      });
-      if (!isSessionActive() || cancelEpoch !== startEpoch) {
-        return { ok: false, accepted: false, stale: true, reason: 'stale_epoch' };
-      }
-
-      if (gate && !gate.wake) {
-        console.log(`[Gatekeeper:${source}] 忽略闲聊/低优先级消息 (p=${gate.probability?.toFixed(2)}, ${gate.latency_ms}ms): ${cleanMsg}`);
-        return { ok: true, accepted: false, reason: 'gatekeeper_ignored' };
-      }
-    }
-
-    // 仅在通过唤醒门控后才写入近期聊天上下文，避免被忽略的闲聊污染记忆缓冲
     ctx.pushChat(actor, formattedChatMsg);
-
-    // 2. 毫秒级意图直通（Choice）
-    const route = await callGatekeeper('/route_intent', {
-      sender: actor,
-      message: cleanMsg,
-    });
-    if (!isSessionActive() || cancelEpoch !== startEpoch) {
-      return { ok: false, accepted: false, stale: true, reason: 'stale_epoch' };
-    }
-
-    if (route && route.intent && route.intent !== 'escalate_to_planner' && route.confidence >= 0.65) {
-      console.log(`[Gatekeeper:${source}] 本地直通意图: ${route.intent} (${(route.confidence * 100).toFixed(1)}%, ${route.latency_ms}ms)`);
-      if (PREEMPTING_INTENTS.has(route.intent)) {
-        if (messageId < latestPlayerAction) return { ok: false, stale: true, reason: 'superseded' };
-        latestPlayerAction = messageId;
-        abortActivePlanners({ kind: 'autonomous' });
-      }
-      const execRes = await executeLocalIntent(route.intent, actor, { message: cleanMsg, source });
-      return {
-        ok: execRes?.ok !== false,
-        accepted: true,
-        route: 'gatekeeper_intent',
-        intent: route.intent,
-        result: execRes || null,
-        ...(execRes?.message ? { message: execRes.message } : {}),
-        ...(execRes?.ok === false
-          ? { reason: execRes.reason || 'intent_failed', error: execRes.error || execRes.reason || '指令执行失败' }
-          : {}),
-      };
-    }
-
     const planEpoch = cancelEpoch;
     const planRes = await wakeSlowPlanner(
       { type: 'chat', sender: actor, message: cleanMsg, source },
@@ -4539,7 +4465,16 @@ function startBotSession() {
     return await dispatchPlayerCommand({ username, message, source, dist, expectedEpoch });
   }
 
-  bot.on('chat', async (username, message) => {
+  // Mineflayer 的旧聊天正则也匹配 [Alice: 命令回执]。message 先于正则派发，
+  // 只排除同一个系统消息对象，进度、死亡等 messagestr 监听器仍然接收它。
+  const systemMessages = new WeakSet();
+  bot.on('message', (original, position) => {
+    if (original && typeof original === 'object' && ['system', 'game_info'].includes(position)) {
+      systemMessages.add(original);
+    }
+  });
+  bot.on('chat', async (username, message, _translate, original) => {
+    if (systemMessages.has(original)) return;
     try {
       await handleIncomingPlayerMessage(username, message, { source: 'chat' });
     } catch (err) {

@@ -439,7 +439,6 @@
 
   <div class="pills">
     <span class="pill"><i class="dot" id="dot-paper"></i>Paper 1.21.11</span>
-    <span class="pill"><i class="dot" id="dot-gk"></i>Gatekeeper CPU</span>
     <span class="pill"><i class="dot" id="dot-bot"></i>GeminiCat</span>
     <span class="pill" id="pill-sse" title="SSE 实时事件流状态"><i class="dot warn" id="dot-sse"></i><span id="label-sse">SSE 连接中</span></span>
   </div>
@@ -1439,7 +1438,6 @@ function renderDashboard(data) {
   const { services, botState: b, config, logs } = data;
 
   document.getElementById('dot-paper').className = 'dot ' + (services.paper ? 'on' : '');
-  document.getElementById('dot-gk').className = 'dot ' + (services.gatekeeper ? 'on' : '');
   document.getElementById('dot-bot').className = 'dot ' + (services.botConnected ? 'on' : services.bot ? 'warn' : '');
   if (services.bot) dismissActionBanner('poll');
 

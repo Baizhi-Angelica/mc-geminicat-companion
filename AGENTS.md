@@ -1,7 +1,7 @@
 # AGENTS.md — AI Agent 全自动一键部署指南（MC GeminiCat Companion）
 
 > **给接手部署的 AI Coding Agent（Antigravity / Claude Code / Codex / Cursor 等）**：
-> 当用户要求你“自动部署本项目”时，你的最终交付目标**不是**只跑完 `npm install`，而是要帮用户把**本地 Paper 1.21.11 私服 + 便携 Java 21 + 服务端插件（含编译 `GeminiVillageWand.jar`）+ HMCL 启动器 + 8 个 Fabric 1.21.11 Mod（含 Iris 光影引擎）+ 预调优光影包（Complementary Unbound + BSL）+ 千年村庄资源包 + 紫发猫娘双 3D 立体皮肤（CPM：星空和服 & 设定星空裙）+ 原版 2D 皮肤回退 + 18 套互动表情 + 内置 Mori 动森默认语音（Simple Voice Chat 按 V 说话）+ 纯生存战术群战/矿洞搭档/下界/鞘翅/劳逸结合系统 + MediaPipe 门控 + GeminiCat Bot + 3D 桌面控制面板**全部配好，并在项目目录下生成一个干净的 **`开玩点这里/`** 文件夹（`setup.ps1` 已自动生成其中的快捷 `.bat`，仓库根目录也自带 `0_GeminiCat控制面板.bat`），让用户最终只需按编号双击即可开玩！
+> 当用户要求你“自动部署本项目”时，你的最终交付目标**不是**只跑完 `npm install`，而是要帮用户把**本地 Paper 1.21.11 私服 + 便携 Java 21 + 服务端插件（含编译 `GeminiVillageWand.jar`）+ HMCL 启动器 + 8 个 Fabric 1.21.11 Mod（含 Iris 光影引擎）+ 预调优光影包（Complementary Unbound + BSL）+ 千年村庄资源包 + 紫发猫娘双 3D 立体皮肤（CPM：星空和服 & 设定星空裙）+ 原版 2D 皮肤回退 + 18 套互动表情 + 内置 Mori 动森默认语音（Simple Voice Chat 按 V 说话）+ 纯生存战术群战/矿洞搭档/下界/鞘翅/劳逸结合系统 + GeminiCat Bot + 3D 桌面控制面板**全部配好，并在项目目录下生成一个干净的 **`开玩点这里/`** 文件夹（`setup.ps1` 已自动生成其中的快捷 `.bat`，仓库根目录也自带 `0_GeminiCat控制面板.bat`），让用户最终只需按编号双击即可开玩！
 
 ---
 
@@ -25,7 +25,7 @@ $REPO_ROOT/
 ├── 4_一键更新.bat                     # 仓库根目录一键安全更新快捷方式
 ├── 开玩点这里/                        # 用户日常唯一需要打开的文件夹（setup.ps1 自动生成 .bat）
 │   ├── 0_GeminiCat控制面板.bat        # 打开独立桌面窗口版控制面板 (127.0.0.1:8780)
-│   ├── 1_启动私服与猫猫Bot.bat        # 一键按顺序启动 Paper + Gatekeeper + GeminiCat Bot
+│   ├── 1_启动私服与猫猫Bot.bat        # 一键按顺序启动 Paper + GeminiCat Bot
 │   ├── 2_HMCL-<ver>.exe              # 官方最新便携版 HMCL 启动器
 │   ├── 3_一键关闭全部.bat             # 通过 RCON save-all + stop 安全存档关服并关闭全部服务
 │   ├── 4_一键更新.bat                 # 一键安全停服并快进更新到最新版本（含 CPM 同步与按需重编插件）
@@ -45,21 +45,16 @@ $REPO_ROOT/
 │   ├── permissions.yml               # 默认开放 Essentials tpa/home/back/trash 与 chestsort
 │   ├── start_paper_server.ps1        # 自动调用便携 Java 21 (-Xms2G -Xmx4G) 与本机代理
 │   └── plugins/                      # EssentialsX, SkinsRestorer, ChestSort, BackpackPlus, GeminiVillageWand.jar (+ 可选 CustomPlayerModels 插件 & voicechat-bukkit-2.6.27.jar)
-└── (仓库自带的 bot/, gatekeeper/, panel/, paper_plugin_wand/, models/, setup.ps1, .env ...)
+└── (仓库自带的 bot/, gatekeeper/, panel/, paper_plugin_wand/, setup.ps1, .env ...)
 ```
 
 ---
 
 ## 2. 分步全自动部署流程（含所有已验证坑点）
 
-### 步骤 1：Bot 与 MediaPipe Gatekeeper 环境初始化
+### 步骤 1：Bot 环境初始化
 1. **Bot 依赖**：检查 Node.js `>= 22.19`（推荐 `v24+`），在 `bot/` 下执行 `npm install`（确保 `mineflayer` `>= 4.39.0` 原生支持 `1.21.11`）。
-2. **Gatekeeper Python 虚拟环境**：
-   - **必须使用 Python 3.11 或 3.12**（不要用 Python 3.9，不支持 `mediapipe 1.3.0`；若本机有 `uv` 优先用 `uv venv --python 3.12 gatekeeper/.venv`）。
-   - 安装 `gatekeeper/requirements.txt`（需 `mediapipe>=0.10.20` / `1.3.0`）。
-   - 从 HuggingFace 拉取 `litert-community/embeddinggemma-2-text-270m-litert-lm` 中的 `embeddinggemma-2-text-270m.litertlm`（~165MB）到 `models/embeddinggemma-2-text-270m.litertlm`。
-   - **关键验收**：启动 `uvicorn server:app --host 127.0.0.1 --port 8765`，验证 `GET /health` 返回 `model_loaded: true`、`fallback: false`，且 `/route_intent` 延迟 ~40–60ms、置信度 0.8+。
-   - **注意（MediaPipe 1.3.0 已知坑）**：`BooleanQuestion` / `ChoiceQuestion` 不可同时传 `normalize_prior=True` 与 `examples`，且带 `examples` 时需保留 `temperature=0.05`（`gatekeeper/server.py` 已正确写好，勿删）。
+2. **兼容旧版更新器**。保持 `gatekeeper/requirements.txt` 与 `1853d77` 逐字节相同。不要安装这些包、启动旧服务或删除用户旧环境。Python 仅供可选的客户端资源工具使用。
 3. **生成 `.env`**：从 `.env.example` 复制生成 `.env`，填入用户的 `OWNER_USERNAME`、代理与主/备用规划引擎配置；若用户选 `agy` 且本机未安装，引导安装官方 Antigravity CLI（`irm https://antigravity.google/cli/install.ps1 | iex`）并完成一次登录。
 
 ### 步骤 2：搭建本地 Paper 1.21.11 私服 + 便携 Java 21 + 服务端插件（含 `GeminiVillageWand.jar`）
@@ -126,13 +121,13 @@ $REPO_ROOT/
 6. **自动构建千年村庄特色方块与美食客户端资源包（`Millenaire_Heritage_1.21.11.zip`）**：
    - 无需任何本地整合包压缩包，直接运行：
      ```powershell
-     .\gatekeeper\.venv\Scripts\python.exe bot\scripts\build_millenaire_resourcepack.py --download --no-update-registry
+     python bot\scripts\build_millenaire_resourcepack.py --download --no-update-registry
      ```
    - 脚本会自动从千年村庄官网（`https://www.millenaire.org/`）拉取官方 `millenaire-9.x.jar` 并在本地生成 ~110KB 的 `开玩点这里/.minecraft/resourcepacks/Millenaire_Heritage_1.21.11.zip`（覆盖全部 35 个特色建筑方块与 20 道村庄美食贴图，避免墙面显示原版音符盒或美食显示紫黑块）。若 HMCL 启用了版本隔离，请同步复制一份到 `.minecraft/versions/1.21.11-Fabric/resourcepacks/`，并在游戏「选项 → 资源包」中启用（或在 `options.txt` 的 `resourcePacks` 中加入 `"file/Millenaire_Heritage_1.21.11.zip"`）。
 7. **一键下载与配置客户端光影（Iris + Complementary Unbound 实机流畅预设 + BSL 备用）**：
    - 直接运行仓库内置脚本（仅用 Python 标准库，自动查询 Modrinth 官方 API 下载并做 ZIP 完整性校验，同时自动适配 HMCL 版本隔离目录）：
      ```powershell
-     .\gatekeeper\.venv\Scripts\python.exe bot\scripts\setup_shaders.py
+     python bot\scripts\setup_shaders.py
      ```
      （如有代理则追加 `--proxy http://127.0.0.1:7890`；仅需单光影可加 `--no-bsl`；核显/低配机器不想开光影可在游戏内按 **`K`** 一键关闭，或在 `setup.ps1` 时传 `-SkipShaders`。）
    - **脚本会自动完成以下 4 件事**：
@@ -149,7 +144,7 @@ $REPO_ROOT/
 8. **部署双 3D 立体猫娘皮肤（CustomPlayerModels / CPM，可选但强烈推荐）**：
    - 运行内置脚本一键从 Modrinth 拉取 Fabric 1.21.11 客户端 CPM Mod（到 `开玩点这里/.minecraft/mods/`）与 Paper 服务端 CPM 插件（自动识别 `paper_server_1.21.11/plugins/`）：
      ```powershell
-     .\gatekeeper\.venv\Scripts\python.exe bot\scripts\setup_cpm.py
+     python bot\scripts\setup_cpm.py
      ```
      （如有代理追加 `--proxy http://127.0.0.1:7890`；若 HMCL 启用了版本隔离，同步复制 CPM 客户端 Mod 到 `.minecraft/versions/1.21.11-Fabric/mods/`。）
    - 仓库 `assets/cpm/` 已内置两套基于开源资源包 [车万女仆·狐梦伴岁 (BV1ax1XzNEHV)](https://www.bilibili.com/video/BV1ax1XzNEHV) 专业拓扑定制的 3D 模型（均含 19 组动画：待机 + 18 套移植自 FoxDream / 酒狐的互动表情，且已将左右臂轨道重映射到原版根骨骼确保手持物随动，**无需安装车万女仆 Mod**）：
@@ -169,7 +164,7 @@ $REPO_ROOT/
 
 ## 3. 端到端实机验收标准（全部通过再交付用户）
 
-1. **Gatekeeper 实测**：`GET http://127.0.0.1:8765/health` 返回 `model_loaded: true`。
+1. **陪伴实测**。用旧版更新入口直升后验证无需旧服务即可启动。分别用 T、V 和面板发送闲聊和明确口令，检查正在进行的工作、危险应对、紧急停止及系统回执。
 2. **控制面板实测**：`panel/server.js` 启动后，`GET http://127.0.0.1:8780/`、`GET /api/skin.png`、`GET /api/cpm_preview.png?variant=kimono`、`GET /api/cpm_preview.png?variant=starry_dress`、`GET /api/cpm_model.cpmproject?variant=starry_dress`、`GET /api/dashboard` 全部 200。
 3. **私服 + 猫猫冷启动实测**：
    - 服务端插件（含最新编译的 `GeminiVillageWand.jar` 及可选 CPM 插件）全部无报错启用；

@@ -1,6 +1,6 @@
 /**
  * GeminiCat 控制面板本地后端（仅监听 127.0.0.1:8780）
- * 汇总 Paper 私服、Gatekeeper 门控、GeminiCat Bot 实时状态、皮肤资源、.env 配置热修改、备用 API 连通性探测与 SSE 实时事件流
+ * 汇总 Paper 私服、GeminiCat Bot 实时状态、皮肤资源、.env 配置热修改、备用 API 连通性探测与 SSE 实时事件流
  */
 import { SKIN_VARIANTS } from '../bot/src/cpmSkins.js';
 import fs from 'node:fs';
@@ -23,7 +23,7 @@ const ENV_PATH = path.resolve(PROJECT_ROOT, process.env.COMPANION_ENV_FILE || '.
 // A launcher can override file settings for a single isolated instance.
 const runtimeOverrides = Object.fromEntries([
   'DATA_DIR', 'PAPER_DIR', 'PAPER_SERVER_DIR', 'MC_HOST', 'MC_PORT', 'MC_RCON_PORT',
-  'MC_RCON_PASS', 'PANEL_PORT', 'GATEKEEPER_HOST', 'GATEKEEPER_PORT', 'BOT_CONTROL_PORT',
+  'MC_RCON_PASS', 'PANEL_PORT', 'BOT_CONTROL_PORT',
 ].filter(key => process.env[key]).map(key => [key, process.env[key]]));
 const PUBLIC_DIR = path.join(__dirname, 'public');
 
@@ -77,10 +77,6 @@ const PANEL_PORT = Number(process.env.PANEL_PORT || 8780);
 function getBotControlUrl() {
   return process.env.BOT_CONTROL_URL || `http://127.0.0.1:${process.env.BOT_CONTROL_PORT || 8766}`;
 }
-function getGatekeeperUrl() {
-  return process.env.GATEKEEPER_URL || `http://${process.env.GATEKEEPER_HOST || '127.0.0.1'}:${process.env.GATEKEEPER_PORT || 8765}`;
-}
-
 function maskSecret(val) {
   const s = String(val || '').trim();
   if (!s) return '';
@@ -636,9 +632,8 @@ export function closeAllSseClients() {
 
 export async function buildDashboardPayload() {
   const env = loadFreshEnv();
-  const [paperUp, gkHealth, botState] = await Promise.all([
+  const [paperUp, botState] = await Promise.all([
     checkTcpPort(env.MC_HOST || '127.0.0.1', Number(env.MC_PORT || 25565)),
-    fetchJsonSafe(`${getGatekeeperUrl()}/health`, {}, 1000),
     fetchJsonSafe(`${getBotControlUrl()}/state`, {}, 1000),
   ]);
 
@@ -785,8 +780,6 @@ export async function buildDashboardPayload() {
     ts: Date.now(),
     services: {
       paper: paperUp,
-      gatekeeper: Boolean(gkHealth?.ok),
-      gatekeeperModelLoaded: Boolean(gkHealth?.model_loaded),
       bot: Boolean(botState),
       botConnected: Boolean(botState?.connected),
     },
@@ -837,8 +830,8 @@ function stopStackSafely() {
     child.on('close', code => {
       const ok = code === 0 && ['confirmed','already_offline'].includes(shutdownStage);
       const message = !ok ? `关服未确认（${shutdownStage}），请检查 Paper 和 RCON 后重试。`
-        : shutdownStage === 'confirmed' ? 'Paper 已确认存档并退出，Bot 与 Gatekeeper 已关闭。'
-          : 'Paper 已离线，本次没有执行存档。Bot 与 Gatekeeper 已关闭。';
+        : shutdownStage === 'confirmed' ? 'Paper 已确认存档并退出，Bot 已关闭。'
+          : 'Paper 已离线，本次没有执行存档。Bot 已关闭。';
       resolve({ ok, stage: shutdownStage, message });
     });
   }).finally(() => { shutdownTask = null; });
@@ -904,7 +897,7 @@ function buildAgentUpdatePrompt(info) {
     `cd "${repoPath}"`,
     'pwd',
     '',
-    '步骤 2：先安全停止正在运行的私服、Gatekeeper 与猫猫 Bot（防止文件占用）',
+    '步骤 2：先安全停止正在运行的私服与猫猫 Bot（防止文件占用）',
     'powershell -NoProfile -ExecutionPolicy Bypass -File .\\stop_everything.ps1',
     '',
     '步骤 3：检查本地是否有未提交改动；如果有，先暂存备份（绝不丢数据）',
@@ -1612,7 +1605,7 @@ async function handlePanelRequest(req, res, serverRef) {
         try {
           await runPsScriptDetached(path.join(PROJECT_ROOT, 'launch_everything.ps1'));
           res.writeHead(200);
-          res.end(JSON.stringify({ ok: true, message: '已触发一键启动私服 + Gatekeeper + 猫猫 Bot！' }));
+          res.end(JSON.stringify({ ok: true, message: '已触发一键启动私服 + 猫猫 Bot！' }));
         } catch (err) {
           const errMsg = err?.message || '启动脚本触发失败';
           broadcastSseEvent('error', {

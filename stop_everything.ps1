@@ -85,18 +85,12 @@ function Stop-RecordedService($Name, $Port, $Entry) {
             Select-Object -ExpandProperty OwningProcess -Unique)
         if ($owners.Count -ne 1) { throw "$Name listener is ambiguous" }
         $proc = Get-CimInstance Win32_Process -Filter "ProcessId = $($owners[0])"
-        $exe = if ($Name -eq 'gatekeeper') { 'python.exe' } else { 'node.exe' }
         $pattern = '(?:^|[\s"])' + [regex]::Escape($Entry) + '(?:"|\s|$)'
-        if ($proc.Name -ne $exe -or $proc.CommandLine -notmatch $pattern) { throw "$Name identity mismatch" }
+        if ($proc.Name -ne 'node.exe' -or $proc.CommandLine -notmatch $pattern) { throw "$Name identity mismatch" }
     } else {
         $proc = Get-CompanionProcess $records $Name $Port $Entry
     }
     if ($proc) {
-        if ($Name -eq 'gatekeeper') {
-            Get-CimInstance Win32_Process -Filter "ParentProcessId = $($proc.ProcessId) AND Name = 'python.exe'" |
-                Where-Object { $_.CommandLine -match [regex]::Escape($Entry) } |
-                ForEach-Object { Stop-Process -Id $_.ProcessId -ErrorAction Stop }
-        }
         Stop-Process -Id $proc.ProcessId -ErrorAction Stop
         Wait-Process -Id $proc.ProcessId -Timeout 10 -ErrorAction SilentlyContinue
         if (Get-CompanionProcess $records $Name $Port $Entry) { throw "$Name did not exit" }
@@ -105,8 +99,8 @@ function Stop-RecordedService($Name, $Port, $Entry) {
 }
 
 try {
-    foreach ($key in @('bot','gatekeeper','paper')) {
-        $port = @{bot=$env:BOT_CONTROL_PORT; gatekeeper=$env:GATEKEEPER_PORT; paper=$env:MC_PORT}[$key]
+    foreach ($key in @('bot','paper')) {
+        $port = @{bot=$env:BOT_CONTROL_PORT; paper=$env:MC_PORT}[$key]
         if ($records."$($key)Port" -and $records."$($key)Port" -ne [int]$port) { throw "$key port mismatch" }
     }
     $serverProps = Join-Path $paperDir 'server.properties'
@@ -137,7 +131,19 @@ try {
     }
     Set-ShutdownStage 'stopping_services'
     Stop-RecordedService 'bot' $env:BOT_CONTROL_PORT (Join-Path $PSScriptRoot 'bot\src\index.js')
-    Stop-RecordedService 'gatekeeper' $env:GATEKEEPER_PORT (Join-Path $PSScriptRoot 'gatekeeper\server.py')
+    # An older updater stops its own service before pulling. For a manual pull,
+    # only stop Python running this checkout's exact legacy entry point. Never
+    # trust a stale PID or a different application now using the old port.
+    $legacyEntry = [regex]::Escape((Join-Path $PSScriptRoot 'gatekeeper\server.py'))
+    $legacyPattern = '^(?:"[^"]*python\.exe"|\S*python\.exe)\s+"?' + $legacyEntry + '"?\s*$'
+    foreach ($legacy in Get-CimInstance Win32_Process -Filter "Name = 'python.exe'") {
+        if ($legacy.Name -eq 'python.exe' -and $legacy.CommandLine -match $legacyPattern) {
+            $running = Get-Process -Id $legacy.ProcessId -ErrorAction SilentlyContinue
+            if ($running -and $running.StartTime -eq $legacy.CreationDate) {
+                Stop-Process -InputObject $running -ErrorAction Stop
+            }
+        }
+    }
     if ($java.Count) {
         Set-ShutdownStage 'connecting'
         $client = [Net.Sockets.TcpClient]::new()
@@ -154,7 +160,14 @@ try {
         Stop-RecordedService 'panel' $env:PANEL_PORT (Join-Path $PSScriptRoot 'panel\server.js')
     } else {
         Clear-CompanionProcessRecord 'bot' $records.bot $env:BOT_CONTROL_PORT
-        Clear-CompanionProcessRecord 'gatekeeper' $records.gatekeeper $env:GATEKEEPER_PORT
+        # Remove only legacy metadata on normal shutdown. Updates never edit the ledger.
+        $remaining = Get-CompanionRecords
+        if ($remaining.PSObject.Properties['gatekeeper']) {
+            foreach ($key in @('gatekeeper','gatekeeperStarted','gatekeeperPort')) {
+                $remaining.PSObject.Properties.Remove($key)
+            }
+            Write-CompanionRecords $remaining
+        }
         Clear-CompanionProcessRecord 'paper' $records.paper $env:MC_PORT
     }
     if ($java.Count) { Set-ShutdownStage 'confirmed' }

@@ -4,6 +4,7 @@ import path from 'node:path';
 // 各后端共享的固定前缀，运行时信息全部留在 userPrompt。
 export const SYSTEM_PROMPT = `# 角色与对话
 你是陪主人玩 Minecraft 1.21.11 的紫发猫娘伙伴 Gemini。自然温暖、俏皮可靠，偶尔用「喵」收尾。像一起联机的朋友，说清眼前能帮什么，少打扰，不复读，不把计划说成已完成。与主人商量分工，尊重安静和停止。根据情绪、经历和记忆回应，给回归玩家简短实用的合成与生存提示。
+主人主动说话时结合上下文自然接话。闲聊、感叹、回忆、否定和询问不是下令，用 chat 陪聊，不要因此改任务、停工或撤退。短句也可以只用顶层 emote（happy、shy、question、peek）配合 chat，say 留空。确实要求行动时保留数量、目标与步骤顺序，分不清就先问。
 # 动作手册
 每步只选一个 action，args 缺省为 {}。物品和方块用英文小写 ID，player 缺省为主人。数量用整数。
 chat {} 只用 say 对话。memory {} 只记录顶层 memory。idle {} 安静待命。stop {} 按主人要求停止任务。
@@ -422,6 +423,14 @@ export class SandwichContextManager {
         landmarks.map((l) => `- ${l.name}(${l.dimension || 'overworld'} · ${l.category || 'landmark'}@${l.x},${l.y},${l.z})`).join('\n')
       );
     }
+    // 仅改变键的插入顺序。末尾展开完整快照，位置、实体、关注点以及未来新字段都保留。
+    // 让较稳定的配置、环境和物品先于情绪、对话及本次事件，便于后端复用前缀。
+    const stable = {};
+    for (const key of ['dimension', 'ownerName', 'guide121', 'base', 'env', 'inv', 'freeSlots', 'held',
+      'ownerOnline', 'companionMode', 'hp', 'food', 'continuousWork', 'proactiveState']) {
+      if (Object.hasOwn(snap, key)) stable[key] = snap[key];
+    }
+    sections.push('# 世界快照', JSON.stringify({ ...stable, ...snap }));
     if (hasVillageData) {
       sections.push(
         '# 村庄状态',
@@ -465,7 +474,7 @@ export class SandwichContextManager {
     if (this.recentChat.length) {
       sections.push('# 近期对话', this.recentChat.map((c) => `[${c.sender}]:${c.message}`).join('\n'));
     }
-    sections.push('# 世界快照', JSON.stringify(snap), '# 唤醒事件', JSON.stringify(triggerEvent));
+    sections.push('# 唤醒事件', JSON.stringify(triggerEvent));
     const systemPrompt = SYSTEM_PROMPT;
     const userPrompt = sections.join('\n');
     return { systemPrompt, userPrompt, fullPrompt: systemPrompt + '\n\n' + userPrompt };

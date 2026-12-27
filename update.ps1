@@ -59,7 +59,7 @@ function Get-AddedExampleSettings($BaseCommit, $HeadCommit) {
 
 function Test-ServicesRunning {
     $ports = [Net.NetworkInformation.IPGlobalProperties]::GetIPGlobalProperties().GetActiveTcpListeners().Port
-    foreach ($port in @($env:MC_PORT,$env:BOT_CONTROL_PORT,$env:GATEKEEPER_PORT,$env:PANEL_PORT)) {
+    foreach ($port in @($env:MC_PORT,$env:BOT_CONTROL_PORT,$env:PANEL_PORT)) {
         if ($ports -contains [int]$port) { return $true }
     }
     if (!$DryRun) {
@@ -78,7 +78,7 @@ function Test-ServicesRunning {
 # Restore the caller's environment even when invoked from an open PowerShell session.
 $saved = @{}
 foreach ($name in @('HTTP_PROXY','HTTPS_PROXY','ALL_PROXY','DATA_DIR','MC_HOST','PAPER_DIR','PAPER_SERVER_DIR',
-    'MC_PORT','MC_RCON_PORT','GATEKEEPER_HOST','GATEKEEPER_PORT','BOT_CONTROL_PORT','PANEL_PORT')) {
+    'MC_PORT','MC_RCON_PORT','BOT_CONTROL_PORT','PANEL_PORT')) {
     $saved[$name] = [Environment]::GetEnvironmentVariable($name)
 }
 Push-Location -LiteralPath $PSScriptRoot
@@ -125,7 +125,7 @@ try {
     $rebuild = $ForceRebuild -or !(Test-Path -LiteralPath $jar -PathType Leaf)
     if ($DryRun) {
         Write-Host "当前版本 $(Format-ShortCommit $before)"
-        Write-Host '计划快进拉取 origin/main，刷新 4 个 3D 皮肤覆写文件，按变更更新 npm 和 Python 依赖。'
+        Write-Host '计划快进拉取 origin/main，刷新 6 个 3D 皮肤覆写文件，按变更更新 npm 依赖。'
         if ($rebuild) { Write-Host '将重编插件。' } else { Write-Host '插件或 CPM 资源变化时重编。' }
     } else {
         $stage = '拉取 main，请检查网络、代理和本地分支是否可以快进'
@@ -165,7 +165,7 @@ try {
             }
         }
 
-        $plugin = $bot = $python = '无需更新'
+        $plugin = $bot = '无需更新'
         if ($rebuild -or ($changes -match '^(paper_plugin_wand|assets/cpm)/')) {
             $stage = '编译插件，请检查便携 Java 21 和 Paper libraries'
             & powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\paper_plugin_wand\build_plugin.ps1 -ServerDir $paper
@@ -181,14 +181,6 @@ try {
                 if ($LASTEXITCODE -ne 0) { throw 'npm failed' }
                 $bot = '已更新'
             } finally { Pop-Location }
-        }
-        if ($changes -contains 'gatekeeper/requirements.txt') {
-            $stage = '安装 Gatekeeper 依赖，请检查 Python 虚拟环境'
-            if (Test-Path -LiteralPath 'gatekeeper\.venv') {
-                & .\gatekeeper\.venv\Scripts\python.exe -m pip install -r gatekeeper\requirements.txt
-                if ($LASTEXITCODE -ne 0) { throw 'pip failed' }
-                $python = '已更新'
-            } else { $python = '未找到 .venv，已跳过' }
         }
     }
 
@@ -212,7 +204,7 @@ try {
         $stage = '完成更新记录'
         Remove-Item -LiteralPath $pending
         Write-Host '更新完成' -ForegroundColor Green
-        Write-Host "3D 皮肤已刷新（4 个文件）  插件 $plugin  Bot $bot  Gatekeeper $python" -ForegroundColor Green
+        Write-Host "3D 皮肤已刷新（6 个文件）  插件 $plugin  Bot $bot" -ForegroundColor Green
     }
 } catch {
     Write-Host "更新中止。失败步骤：$stage。" -ForegroundColor Red

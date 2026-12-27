@@ -6,7 +6,6 @@
 
 [![Minecraft](https://img.shields.io/badge/Minecraft-1.21.11-52a535?logo=minecraft&logoColor=white)](https://www.minecraft.net/)
 [![Mineflayer](https://img.shields.io/badge/Mineflayer-4.39.0-blueviolet)](https://github.com/PrismarineJS/mineflayer)
-[![MediaPipe](https://img.shields.io/badge/MediaPipe-1.3.0%20CPU-4285F4)](https://ai.google.dev/edge/mediapipe/solutions/guide)
 [![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](LICENSE)
 
 <table>
@@ -51,7 +50,7 @@
 
 **MC GeminiCat Companion** 是一个专为 **Minecraft 1.21.11** 打造的常驻 AI 伴玩 Bot（紫发异色瞳猫娘 `GeminiCat`）。她不是机械回话的聊天机器人，而是真正和你住在同一座基地、共用箱子、会自己砍树挖矿搓工具、烧矿钓鱼、建造千年村庄、陪你探索下界与鞘翅飞行，并带着回归老玩家一路体验 1.21 新玩法的生存伙伴。
 
-- **三层架构，零 API 成本起步**：0ms 快捷指令直通 + ~46ms 纯 CPU 本地门控（MediaPipe + EmbeddingGemma 2，不占显存）+ 官方 `agy` / `pi` 慢规划引擎（内置 DeepSeek / 智谱 GLM / Gemini / 小米 MiMo / 自定义 OpenAI 备用回退链）。
+- **主动输入直达主脑**。普通 T 聊天、按 V 的有效语音转写和面板自由文本交给主脑结合上下文决定陪聊、做表情或执行任务。明确口令、面板按钮、紧急呼救和现场自保仍在本地处理。闲聊也可能产生主脑用量，请按需选择 agy、pi 或备用模型。
 - **像真伙伴一样的陪伴体验**：智能在/离线生命周期、持续工作模式（满一整组自动回家整理）、双向分类共享箱、1.21.11 玩法向导与现场合成送礼、拟人化 1 小时工作/10 分钟休息节律、车万女仆灵感喂食/摸头互动。
 - **零依赖桌面控制面板**：SSE 实时状态推送（`GET /api/events`）、实时 3D 皮肤预览与四态切换、18 套互动表情一键触发、背包/共享箱/计划时间轴、村庄营造与 Mori 动森语音/记忆专页、模型测速与热调参数、GitHub 自动版本检测，以及一键安全存档关服。
 
@@ -64,11 +63,11 @@
 本项目内置了完整的全自动部署手册 **[AGENTS.md](AGENTS.md)**。如果你正在使用 **Antigravity / Claude Code / Codex / Cursor** 等 AI Coding Agent，不需要自己手动折腾 Java 21、Paper 私服、Mod、光影、皮肤或启动器——**直接把下面这句话发给你的 Agent 即可**：
 
 > **复制给你的 AI Agent：**
-> `请帮我克隆 https://github.com/Baizhi-Angelica/mc-geminicat-companion 并严格按照仓库里的 AGENTS.md 全自动部署：配好本地 Paper 1.21.11 私服（含便携 Java 21 与服务端插件）、HMCL 启动器与 8 个 Fabric 1.21.11 Mod（含 Iris 光影引擎）、Complementary Unbound 流畅光影预设（+ BSL 备用）、千年村庄资源包、紫发猫娘皮肤、MediaPipe 门控、GeminiCat Bot 和 3D 控制面板，并在本地生成「开玩点这里」一键启动文件夹，跑通实机验收后告诉我怎么开玩！`
+> `请帮我克隆 https://github.com/Baizhi-Angelica/mc-geminicat-companion 并严格按照仓库里的 AGENTS.md 全自动部署：配好本地 Paper 1.21.11 私服（含便携 Java 21 与服务端插件）、HMCL 启动器与 8 个 Fabric 1.21.11 Mod（含 Iris 光影引擎）、Complementary Unbound 流畅光影预设（+ BSL 备用）、千年村庄资源包、紫发猫娘皮肤、GeminiCat Bot 和 3D 控制面板，并在本地生成「开玩点这里」一键启动文件夹，跑通实机验收后告诉我怎么开玩！`
 
 部署完成后，以后每次开玩只需打开 **`开玩点这里/`**（仓库根目录也自带 `0_GeminiCat控制面板.bat`）按编号双击：
 - **`0_GeminiCat控制面板.bat`** — 打开独立桌面窗口查看 3D 猫娘、背包/计划、切换皮肤/模型/TTS、检查更新或一键暂停回基地
-- **`1_启动私服与猫猫Bot.bat`** — 一键按顺序拉起 Paper 1.21.11 私服 + Gatekeeper + GeminiCat Bot
+- **`1_启动私服与猫猫Bot.bat`** — 一键按顺序拉起 Paper 1.21.11 私服 + GeminiCat Bot
 - **`2_HMCL-3.x.exe`** — 直接进游戏，多人列表已预设好 `127.0.0.1` 私服、全套 Mod 与开箱光影（游戏内按 `K` 随时开关光影）
 - **`3_一键关闭全部.bat`** — 通过 RCON 自动 `save-all` + `stop` 安全存档并关闭全部后台服务
 - **`4_一键更新.bat`** — 安全停服并更新到最新版本
@@ -81,7 +80,9 @@
 
 双击 **`开玩点这里/4_一键更新.bat`**，或在仓库目录运行 `.\update.ps1`。旧安装没有快捷方式时，也可以双击仓库根目录的同名文件。
 
-脚本会先让运行中的私服安全存档并停服，关闭 Bot、Gatekeeper 和面板，再快进拉取 `main`，刷新三套 3D 皮肤的 `.b64` 覆写文件，按需重编插件和更新依赖。停服未确认就会中止。更新脚本不会改动游戏存档、`data/` 或 `.env`，只提示缺少的配置项名。看到绿色汇总后，按平时的方式重新开玩。
+脚本会先让运行中的私服安全存档并停服，关闭 Bot 和面板，再快进拉取 `main`，刷新三套 3D 皮肤的 `.b64` 覆写文件，按需重编插件和更新依赖。停服未确认就会中止。更新脚本不会改动游戏存档、`data/` 或 `.env`，只提示缺少的配置项名。看到绿色汇总后，按平时的方式重新开玩。
+
+从旧版直接使用原有 `4_一键更新.bat` 即可。拉取后仍在执行的旧脚本可能在汇总中显示 Gatekeeper 无需更新。原路径 `gatekeeper/requirements.txt` 仅用于兼容这次拉取，新版不启动该服务，也不清理既有虚拟环境、模型或配置。
 
 想先预览可运行 `.\update.ps1 -DryRun`。需要强制重编插件时用 `.\update.ps1 -ForceRebuild`。
 
@@ -96,15 +97,15 @@
 
 ### 环境要求
 
-- **操作系统**：Windows 10 / 11（推荐，自带一键 `.ps1` 启动脚本；Bot 与 Gatekeeper 核心代码本身跨平台）
+- **操作系统**：Windows 10 / 11（推荐，自带一键 `.ps1` 启动脚本；Bot 核心代码本身跨平台）
 - **Node.js**：`>= 22.19`（推荐 `v24+`）
-- **Python**：`3.11` 或 `3.12`（用于 `mediapipe>=0.10.20` / `1.3.0`）
+- **Python 3** 仅供可选客户端资源包、光影和皮肤辅助脚本使用。Bot 与面板不需要 Python。
 - **Minecraft 私服**：Paper 1.21.11（需 Java 21，`server.properties` 设置 `online-mode=false` 与 `enforce-secure-profile=false`）
 - **规划后端（二选一或组合）**：
   - 官方 [Antigravity CLI (`agy`)](https://antigravity.google/)（登录一次即可，支持官方条款许可的 `agy -p` 无头模式与 `agy acp`）
   - 或在 `.env` / 控制面板中填写 **DeepSeek / 智谱 GLM / Google Gemini / 小米 MiMo / 本地 Ollama** API Key
 
-### 手动部署（仅部署 Bot + Gatekeeper + 控制面板）
+### 手动部署（仅部署 Bot + 控制面板）
 
 #### 1. 克隆并初始化依赖
 
@@ -112,7 +113,7 @@
 git clone https://github.com/Baizhi-Angelica/mc-geminicat-companion.git
 cd mc-geminicat-companion
 
-# 安装 Bot 依赖、配置 Gatekeeper Python 虚拟环境、下载 165MB EmbeddingGemma 模型并生成「开玩点这里/」快捷脚本
+# 安装 Bot 依赖并生成「开玩点这里/」快捷脚本
 .\setup.ps1
 ```
 
@@ -135,7 +136,7 @@ cd mc-geminicat-companion
 #### 3. 启动服务与控制面板
 
 ```powershell
-# 启动 Gatekeeper (127.0.0.1:8765) + GeminiCat Bot (127.0.0.1:8766)
+# 启动 GeminiCat Bot (127.0.0.1:8766)
 .\start_all.ps1
 
 # 启动独立桌面窗口版「GeminiCat 控制面板」(127.0.0.1:8780) —— 也可直接双击根目录自带的 0_GeminiCat控制面板.bat
@@ -201,8 +202,7 @@ flowchart TD
     Player["玩家 (Fabric 1.21.11 客户端)"] <--> Server["本地 Paper 1.21.11 私服<br/>GeminiVillageWand / EssentialsX / SkinsRestorer / ChestSort / BackpackPlus"]
     Server <--> Bot["GeminiCat Bot (Mineflayer 4.39 / Node.js)"]
     Bot --> Fast["0ms 快捷指令 & 安全自卫反射"]
-    Bot --> GK["Gatekeeper 本地 CPU 门控 (127.0.0.1:8765)<br/>MediaPipe 1.3.0 + EmbeddingGemma 2 270M (~46ms)"]
-    GK -->|复杂规划 / 聊天 / 4min 自主巡检 / 15min 科普| Planner["慢规划层 (plannerBridge.js)"]
+    Bot -->|复杂规划 / 聊天 / 4min 自主巡检 / 15min 科普| Planner["慢规划层 (plannerBridge.js)"]
     Planner --> Primary["主引擎: agy CLI (gemini-4-hydrogen-low) / pi-agy-acp"]
     Primary -.->|5h 额度耗尽 / 429 自动回退| Backup["备用链: DeepSeek -> 智谱 GLM -> Gemini API -> MiMo -> 自定义 OpenAI -> 本地规则"]
     Bot <-->|127.0.0.1:8766 热控制| Panel["GeminiCat 桌面控制面板 (127.0.0.1:8780)<br/>3D 皮肤渲染 / 背包规划 / 备用 API / 版本检测 / 一键关服"]
@@ -213,7 +213,7 @@ flowchart TD
 - **OP 随身装备库与 64 铁自动晋级（`opKitManager.js`）**：开启 `OP_SELF_KIT=true` 后自带基础工具/弓箭/钓竿并支持按需补发采集工具与战斗解网用剑，战斗自动按普通/Boss 档位补给力量 II 与附魔金苹果；个人装备均附带 `vanishing_curse` 与 `geminicat_personal` 标记（不爆装、不误存共享箱、不误丢）；共享箱与背包铁储量满 `IRON_UPGRADE_THRESHOLD=64` 自动解锁全套铁装备。
 - **Simple Voice Chat 与可替换 TTS**：默认 `TTS_ENABLED=true`、`TTS_PROVIDER=mori_animalese`。旧配置保留原开关。在面板选择 Mori 会勾选播报开关，点「试听当前 TTS」即可在本机听到未保存的音色。点「保存 TTS 接口配置」后，在线 Bot 即时生效。也可选 `openai_compatible`、`http_custom` 或 `mimo`。
   - **按住 V 说话，松开结束，按 J 打开语音菜单**。`setup.ps1` 默认启用按键说话（PTT）和降噪。若 V 或 J 已被其他普通按键占用，脚本会提示并跳过语音配置。先在游戏控制设置中解决冲突，再退出游戏运行 `node bot/scripts/setup_voicechat.mjs "<游戏目录>"`。启用 HMCL 版本隔离时，游戏目录选 `.minecraft/versions/1.21.11-Fabric`。
-  - Mori 播报期间和结束后默认 1.4 秒内暂停收音，避免把外放声音识别成指令。等尾音结束再按 V 说「跟我来」或「停下」。单字语音除「停」外会被过滤，文字快捷指令保持原样。
+  - 猫猫播报期间及结束后默认 1.4 秒内仍接收 V 输入，按音量变化和转写内容过滤回放。短句「来」「停」也有效。喊「停」「回家」「救命」可打断播报。普通发言默认不掐断播放，设 `VOICE_BARGE_IN_ENABLED=true` 后，普通有效转写也可以打断。
   - 游戏内需开启 3D 近距离语音（`VOICE_ENABLED=true`），确认面板显示 UDP 已连接，玩家安装并连接 Simple Voice Chat，靠近猫猫后点「游戏内试播」。语音采用 AES-128-GCM 加密和 48 kHz 单声道 Opus，每帧 20 ms。猫猫默认能听到 20 格内的玩家，低语限 8 格。
 - **通用递归合成（`recursiveCraft.js`）**：自动展开 Minecraft 1.21.11 配方树递归补齐中间产物，缺工作台自动寻找或临时放置，并分批从共享箱借料。
 - **三分结构化记忆 & 按需视觉（`structuredMemory.js` + `visionVlm.js`）**：`data/structured_memory.json` 分别持久化永久地标册、最近 40 条共同经历与 15 分钟自然回落的情绪状态；按需触发纯 JS 3D DDA 异步光线投射渲染 640×360 PNG 到 `data/last_vision.png`（原子落盘）并交由 VLM 点评。
@@ -274,17 +274,16 @@ mc-geminicat-companion/
 │   └── verify_all_systems.mjs           # 端到端与离线全量校验套件
 ├── paper_plugin_wand/        # Paper 1.21.11 插件源码（权杖/全息/分批拆除/防爆/隐藏护甲/奇观保护/野外万神殿/本机自动OP）
 ├── gatekeeper/
-│   ├── server.py             # MediaPipe 1.3.0 DecisionMaker FastAPI 服务 (~46ms CPU)
-│   └── requirements.txt
+│   └── requirements.txt     # 仅兼容旧版更新器，勿安装
 ├── panel/
 │   ├── server.js             # 控制面板零依赖本地后端 (127.0.0.1:8780，含 SSE /api/events 实时推送)
 │   └── public/index.html     # 互动 3D 皮肤渲染 + 18 套表情面板 + Mori 试听 + 背包/计划/备用 API UI
-├── setup.ps1                 # 一键环境初始化与模型拉取脚本
-├── launch_everything.ps1     # 一键顺序拉起 Paper 私服 + Gatekeeper + Bot
+├── setup.ps1                 # 一键环境初始化与快捷脚本生成
+├── launch_everything.ps1     # 一键顺序拉起 Paper 私服 + Bot
 ├── stop_everything.ps1       # 通过 RCON save-all + stop 安全存档关闭全部服务
 ├── update.ps1                # 一键安全停服、快进更新 main、同步 CPM 皮肤与按需重编插件脚本
 ├── launch_panel.ps1          # 独立桌面应用窗口启动脚本
-├── start_all.ps1             # 一键拉起 Gatekeeper + Bot
+├── start_all.ps1             # 一键拉起 Bot
 ├── .env.example              # 配置模板（不含任何真实密钥）
 ├── THIRD_PARTY_NOTICES.md    # 第三方版权声明与致谢（Millénaire / 狐梦伴岁）
 └── LICENSE                   # MIT License（仅适用于本项目原创代码与原创内容）
@@ -303,7 +302,7 @@ mc-geminicat-companion/
 
 ## 开源协议与致谢
 
-- **本项目原创代码协议**：本项目自行编写的全部源码（Bot、Gatekeeper、Web 控制面板、Paper 插件 Java 源码、脚本与原创蓝图 `geminicat_warehouse` 等）基于 [MIT License](LICENSE) 开源，欢迎自由定制属于你的 Minecraft AI 伙伴！
+- **本项目原创代码协议**：本项目自行编写的全部源码（Bot、Web 控制面板、Paper 插件 Java 源码、脚本与原创蓝图 `geminicat_warehouse` 等）基于 [MIT License](LICENSE) 开源，欢迎自由定制属于你的 Minecraft AI 伙伴！
 - **第三方资产协议边界**：仓库内引用的第三方模组/社区衍生数据**不受上述 MIT 协议覆盖**，其版权归各自原作者所有，完整声明详见 [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md)。
 - **千年村庄（Millénaire）致谢**：本项目的村庄建筑蓝图、巴黎圣母院奇观、万神殿（Panthéon）与先贤名录（Hall of Fame）、文化建筑/美食/装备体系以及玩家本机按需生成的复古材质资源包均源自并致敬经典 Minecraft 模组 **Millénaire**（原作者 **Kinniken** 及历代文化与社区贡献者，官网：[https://millenaire.org/](https://millenaire.org/)）。相关建筑蓝图、文化设定、先贤名录与贴图版权归 **Kinniken & Millénaire Contributors（All Rights Reserved）** 所有，仅供非商业个人游玩与学习；如版权方有任何异议或要求，本项目将第一时间移除仓库内蓝图数据或改为全本地按需拉取。
 - **3D 猫娘模型开源致谢**：项目内置的三套 3D CPM 猫娘模型（冬日雪绒红斗篷 & 设定星空裙 & 星空和服）的骨骼拓扑与手绘像素质感参考改编自车万女仆开源资源包《狐梦伴岁》——[B站原视频 BV1ax1XzNEHV](https://www.bilibili.com/video/BV1ax1XzNEHV)，特此感谢原作者的开源分享。
