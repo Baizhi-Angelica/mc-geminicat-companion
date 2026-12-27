@@ -21,7 +21,7 @@ for (const key of Object.keys(env)) {
 }
 
 function run(cwd, exe, args, status = 0) {
-  const result = spawnSync(exe, args, { cwd, env, input: '\n', encoding: 'utf8', timeout: 60000 });
+  const result = spawnSync(exe, args, { cwd, env, input: exe === 'cmd.exe' ? '\n' : undefined, encoding: 'utf8', timeout: 60000 });
   if (result.error) throw result.error;
   assert.equal(result.status, status, exe + '\n' + result.stdout + result.stderr);
   return result.stdout.trim();
