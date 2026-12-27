@@ -96,6 +96,14 @@ function Get-CompanionProcess($Records, $Name, $Port, $Entry) {
     if (Test-CompanionProcess $Records $Name $proc $Port $Entry) { return $proc }
 }
 
+# A manual pull might leave the old service running. Check the exact entry
+# used by the previous launcher, never a PID from the ledger or an old port.
+function Test-LegacyCompanionProcess($Process) {
+    if ($Process.Name -ne 'python.exe') { return $false }
+    $legacy = [regex]::Escape((Join-Path $PSScriptRoot 'gatekeeper\server.py'))
+    return $Process.CommandLine -match ('^(?:"[^"]*python\.exe"|\S*python\.exe)\s+"?' + $legacy + '"?\s*$')
+}
+
 function Start-CompanionStack([switch]$WaitForPaper) {
     if ($WaitForPaper) {
         $deadline = [DateTime]::UtcNow.AddSeconds(90)

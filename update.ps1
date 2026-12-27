@@ -64,11 +64,11 @@ function Test-ServicesRunning {
     }
     if (!$DryRun) {
         # Also catch services starting up before their ports become available.
-        $entries = @('bot\src\index.js','gatekeeper\server.py','panel\server.js') |
+        $entries = @('bot\src\index.js','panel\server.js') |
             ForEach-Object { [regex]::Escape((Join-Path $PSScriptRoot $_)) }
         $paperPattern = [regex]::Escape($paper + '\')
         foreach ($proc in Get-CimInstance Win32_Process -Filter "Name='java.exe' OR Name='python.exe' OR Name='node.exe'") {
-            if ($proc.CommandLine -match ($entries -join '|') -or
+            if ((Test-LegacyCompanionProcess $proc) -or $proc.CommandLine -match ($entries -join '|') -or
                 ($proc.CommandLine -match $paperPattern -and $proc.CommandLine -match 'paper-1\.21\.11\.jar')) { return $true }
         }
     }

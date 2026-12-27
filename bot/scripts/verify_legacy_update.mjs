@@ -36,7 +36,7 @@ function put(dir, name, content) {
 function update(dir, status = 0) {
   // 隔离副本没有活动服务。绝不让测试触碰主机上的私服进程。
   if (windows) {
-    return run(dir, 'cmd.exe', ['/d', '/c', 'call "开玩点这里\\4_一键更新.bat" -SkipStop'], status);
+    return run(path.join(dir, '开玩点这里'), 'cmd.exe', ['/d', '/c', '4_一键更新.bat', '-SkipStop'], status);
   }
   return run(dir, 'pwsh', ['-NoProfile', '-File', './update.ps1', '-SkipStop'], status);
 }

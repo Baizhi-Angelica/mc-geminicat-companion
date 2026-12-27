@@ -236,7 +236,7 @@ let offlineCapLogged = false;
 // 0ms 本地快捷指令表（无需唤醒任何模型）
 const FAST_COMMANDS = {
   follow_player: new Set(['来', 'lai', 'come', '过来', '跟我来', 'follow']),
-  stop_action: new Set(['stop', '停', '停下', '停一下', '先停一下', '先停一下吧', '快停', '快停下', '别动', '原地待命']),
+  stop_action: new Set(['stop', '停', '停下', '停一下', '先停一下', '先停一下吧', '先停一停', '你先停一停', '别动停下', '先原地等我一下', '快停', '快停下', '别动', '原地待命']),
   flee_danger: new Set(['救命', '快跑', '快撤', '撤退', '赶紧跑', '快逃', '逃命', '快躲开']),
   tpa_to_player: new Set(['tpwo', 'tp我', '传送我', '拉我', '来我这', 'tpa']),
   pause_proactive: new Set(['安静', 'quiet', '别自己动', '暂停巡检']),
@@ -296,11 +296,14 @@ function matchFastCommand(rawMessage, voice = false) {
   const trimmed = voice ? raw.replace(/(?<=\p{Script=Han})\s+(?=\p{Script=Han})/gu, '') : raw;
   const cmd = trimmed.toLowerCase();
   const cmdStripped = cmd.replace(/[！!。.~～]+$/u, '').trim();
+  const urgent = cmdStripped.replace(/^猫猫[，,！! ]*/u, '');
+  if (FAST_COMMANDS.stop_action.has(urgent)) return { intent: 'stop_action', meta: {} };
+  if (FAST_COMMANDS.flee_danger.has(urgent)) return { intent: 'flee_danger', meta: {} };
   for (const [intent, aliases] of Object.entries(FAST_COMMANDS)) {
     if (aliases.has(cmd) || (cmdStripped && aliases.has(cmdStripped))) return { intent, meta: {} };
   }
   // 只直通完整呼救，避免回忆、假设或否定里提到怪物就消耗一次撤退恢复。
-  if (/^(?:(?:有)?(?:苦力怕|岩浆|僵尸)(?:要炸了|来了)?[，,！! ]*(?:快跑|快撤|赶紧跑|救命)|(?:快跑|快撤|救命)[，,！! ]*(?:有)?(?:苦力怕|岩浆|僵尸)(?:要炸了|来了)?)$/u.test(cmdStripped)) {
+  if (/^(?:(?:有)?(?:苦力怕|岩浆|僵尸)(?:要炸了|来了)?[，,！! ]*(?:快跑|快撤|赶紧跑|救命)|(?:快跑|快撤|救命)[，,！! ]*(?:有)?(?:苦力怕|岩浆|僵尸)(?:要炸了|来了)?)$/u.test(urgent)) {
     return { intent: 'flee_danger', meta: {} };
   }
   // 地标和装备的参数是自由文本，不能把其后的第二个动作当成名字。
@@ -368,7 +371,7 @@ function normalizeCommandFingerprint({ intent = '', message = '', actor = '' } =
   if (cleanIntent) {
     return `intent:${cleanIntent}:${cleanActor}`;
   }
-  const normMsg = normalizeEchoText(message);
+  const normMsg = normalizeEchoText(message) + (/[?？]/.test(message) ? '?' : '');
   if (!normMsg) return '';
   return `msg:${normMsg}:${cleanActor}`;
 }
@@ -4272,7 +4275,7 @@ function startBotSession() {
     if (
       ownerName &&
       text.startsWith(ownerName) &&
-      /(was slain|was shot|was blown up|went up in flames|suffocated in a wall|was fireballed by|was killed by|was squashed|was impaled|fell from|fell out of|drowned|burned|blew up|hit the ground|tried to swim in lava|withered away|starved to death|froze to death|experienced kinetic energy|discovered the floor was lava|died)/i.test(text)
+      /(was slain|was shot|was blown up|went up in flames|suffocated in a wall|was fireballed by|was killed\b|was squashed|was impaled|fell from|fell out of|drowned|burned|blew up|hit the ground|tried to swim in lava|withered away|starved to death|froze to death|experienced kinetic energy|discovered the floor was lava|died)/i.test(text)
     ) {
       bodyLanguage?.trigger('cry');
       const spokeViaChatter = eventChatter?.notifyOwnerDeath?.() || false;

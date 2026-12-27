@@ -131,15 +131,11 @@ try {
     }
     Set-ShutdownStage 'stopping_services'
     Stop-RecordedService 'bot' $env:BOT_CONTROL_PORT (Join-Path $PSScriptRoot 'bot\src\index.js')
-    # An older updater stops its own service before pulling. For a manual pull,
-    # only stop Python running this checkout's exact legacy entry point. Never
-    # trust a stale PID or a different application now using the old port.
-    $legacyEntry = [regex]::Escape((Join-Path $PSScriptRoot 'gatekeeper\server.py'))
-    $legacyPattern = '^(?:"[^"]*python\.exe"|\S*python\.exe)\s+"?' + $legacyEntry + '"?\s*$'
     foreach ($legacy in Get-CimInstance Win32_Process -Filter "Name = 'python.exe'") {
-        if ($legacy.Name -eq 'python.exe' -and $legacy.CommandLine -match $legacyPattern) {
+        if (Test-LegacyCompanionProcess $legacy) {
             $running = Get-Process -Id $legacy.ProcessId -ErrorAction SilentlyContinue
-            if ($running -and $running.StartTime -eq $legacy.CreationDate) {
+            # CIM creation time can be rounded to microseconds. Reject a reused PID.
+            if ($running -and [Math]::Abs(($running.StartTime - $legacy.CreationDate).TotalMilliseconds) -lt 1) {
                 Stop-Process -InputObject $running -ErrorAction Stop
             }
         }

@@ -4702,7 +4702,22 @@ async function checkPluggableTtsProvider() {
 
 async function checkIssue109() {
   const { SandwichContextManager } = await import('../src/contextManager.js');
-  const { buildWorldSnapshot, updateProactiveState } = await import('../src/snapshot.js');
+  const { buildWorldSnapshot, updateProactiveState, findEnvironmentBlocks } = await import('../src/snapshot.js');
+  // 单值区段也可能全是目标。保护 128 格边界、同距离排序和原始区段。
+  const emptySection = Object.freeze({ data: Object.freeze({ value: 0 }) });
+  const logsSection = Object.freeze({ data: Object.freeze({ value: 1 }) });
+  const testBot = {
+    entity: { position: new Vec3(0, 0, 0) }, game: { minY: -64, height: 384 },
+    registry: { blocksByStateId: [{ id: 0 }, { id: 7 }] },
+    world: { getColumn(x, z) { return { sections: { 4: x === 8 && z === 0 ? logsSection : emptySection } }; } },
+    findBlocks: () => { throw new Error('unexpected native scan'); },
+  };
+  const search = maxDistance => findEnvironmentBlocks(testBot, { matching: [7], maxDistance, count: 2 });
+  assert.deepEqual(search(127), []);
+  assert.deepEqual(search(128), [new Vec3(128, 0, 0)]);
+  assert.deepEqual(search(129), [new Vec3(128, 0, 0), new Vec3(128, 0, 1)]);
+  testBot.findBlocks = opts => opts.useExtraInfo ? ['native'] : [];
+  assert.deepEqual(findEnvironmentBlocks(testBot, { matching: () => true, useExtraInfo: true }), ['native']);
   const { ALLOWED_ACTIONS, requestSlowPlan, getPlannerTelemetry } = await import('../src/plannerBridge.js');
   const ctx = new SandwichContextManager(path.join(tempRoot, 'planner.json'), {
     structuredMemory: {
@@ -4725,6 +4740,7 @@ async function checkIssue109() {
   assert.equal(ctx.buildPlannerPrompt(event), two.systemPrompt + '\n\n' + two.userPrompt);
   assert.equal(ctx.buildPlannerPrompt(event), two.fullPrompt);
   assert.doesNotMatch(one.systemPrompt, /1111|北岸|爱吃苹果|37,65,79|刚收了麦子/);
+  assert.deepEqual(JSON.parse(two.userPrompt.split('# 世界快照\n')[1].split('\n')[0]), ctx.latestSnapshot);
   assert.equal(ALLOWED_ACTIONS.size, 33);
   for (const action of ALLOWED_ACTIONS) assert.ok(two.systemPrompt.includes(action + ' {'), action);
   assert.doesNotMatch(two.userPrompt, /\(\d+[sm]前\)/);
@@ -6292,7 +6308,7 @@ async function continuousWorkProbe() {
   await act('follow_player', 'Alice');
   for (const source of ['voice', 'chat', 'panel']) {
     for (const message of ['钓鱼？', '嗯嗯', '好耶', '哈哈哈哈', '我不想钓鱼了', '我刚才差点掉进岩浆里',
-      '刚才那个苦力怕吓死我了', '帮我钓三条鱼，然后回家', '不要回家', '给我三把铁剑', '回家?']) {
+      '刚才那个苦力怕吓死我了', '帮我钓三条鱼，然后回家', '不要回家', '给我三把铁剑', '回家?', '猫猫，停下？', '刚才差点要喊救命']) {
       now += 10000;
       const result = await dispatchPlayerCommand({ username: 'Alice', source, message });
       assert.equal(result.route, 'slow_planner', message);
@@ -6305,6 +6321,9 @@ async function continuousWorkProbe() {
   bot.emit('chat', 'Alice', '停', null, receipt);
   await tick();
   assert.equal(getWork()?.mode, 'follow');
+  const stopReply = await dispatchPlayerCommand({ username: 'Alice', source: 'voice', message: '猫猫，停下！' });
+  assert.equal(stopReply.intent, 'stop_action');
+  assert.ok(!getWork());
   const help = await dispatchPlayerCommand({ username: 'Alice', source: 'voice', message: '有苦力怕，快跑！' });
   assert.equal(help.intent, 'flee_danger');
   await act('stop_action', 'Alice');
@@ -6381,6 +6400,18 @@ async function checkContinuousWork() {
   finish();
   await busy;
   assert.equal(calls.length, 3);
+  const ordered = [];
+  let unlock;
+  const fifo = createTranscriptDispatcher(async item => {
+    ordered.push(item.text);
+    if (item.text === '你好') await new Promise(resolve => { unlock = resolve; });
+  });
+  const first = fifo.dispatch({ text: '你好', meta: {} });
+  void fifo.dispatch({ text: '帮我收小麦', meta: {} });
+  void fifo.dispatch({ text: '哈哈哈哈', meta: {} });
+  unlock();
+  await first;
+  assert.deepEqual(ordered, ['你好', '帮我收小麦', '哈哈哈哈']);
   const { scoreThreat } = await import('../src/threatScore.js');
   assert.deepEqual(scoreThreat({ hp: 16, nearby: [{ type: 'creeper', dist: 12.1 }] }),
     { score: 0, hostiles: 0, fast_path: true });
@@ -7442,6 +7473,8 @@ async function checkIssues77_72_73_75() {
   assert.equal(isPlannerRequestStale({ requestEpoch: 1, getCurrentEpoch: () => 2 }), true);
   assert.equal(isPlannerRequestStale({ requestEpoch: 2, getCurrentEpoch: () => 2 }), false);
   assert.equal(typeof getPlannerRequestSeq(), 'number');
+  assert.equal(isDuplicateTranscript('钓鱼！', [{ text: '钓鱼？', ts: 1000 }], 2000, 5000), false);
+  assert.equal(isDuplicateTranscript('钓鱼！', [{ text: '钓鱼。', ts: 1000 }], 2000, 5000), true);
   assert.equal(isDuplicateTranscript('帮我建房子', [{ text: '帮我建房子', ts: 1000 }], 2000, 5000), true);
   assert.equal(isLikelyEchoTranscript('好的主人我马上就来', [{ text: '好的主人，我马上就来！', ts: 1000 }], 2000, 6000), true);
 

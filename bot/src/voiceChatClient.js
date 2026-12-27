@@ -172,7 +172,8 @@ export function isDuplicateTranscript(transcript, recentAccepted, nowMs = Date.n
     const ts = Number(entry.ts);
     if (!Number.isFinite(ts) || nowMs - ts > effectiveWindow) continue;
     const prevNorm = entry.norm ? String(entry.norm) : normalizeEchoText(entry.text);
-    if (prevNorm && prevNorm === norm) return true;
+    // “钓鱼？”紧接着“钓鱼！”是询问后确认，不能因去标点被当成同一次转写。
+    if (prevNorm && prevNorm === norm && /[?？]/.test(entry.text) === /[?？]/.test(transcript)) return true;
   }
   return false;
 }
