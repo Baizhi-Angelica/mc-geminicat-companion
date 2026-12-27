@@ -25,7 +25,7 @@ const ENV_PATH = path.resolve(PROJECT_ROOT, process.env.COMPANION_ENV_FILE || '.
 // A launcher can override file settings for a single isolated instance.
 const runtimeOverrides = Object.fromEntries([
   'DATA_DIR', 'PAPER_DIR', 'PAPER_SERVER_DIR', 'MC_HOST', 'MC_PORT', 'MC_RCON_PORT',
-  'MC_RCON_PASS', 'PANEL_PORT', 'BOT_CONTROL_PORT',
+  'MC_RCON_PASS', 'PANEL_PORT', 'BOT_CONTROL_PORT', 'AGY_BIN', 'PI_BIN',
 ].filter(key => process.env[key]).map(key => [key, process.env[key]]));
 const PUBLIC_DIR = path.join(__dirname, 'public');
 
@@ -360,7 +360,9 @@ function buildPublicConfig(env) {
     mcVersion: env.MC_VERSION || '1.21.11',
     plannerBackend: env.PLANNER_BACKEND || 'agy',
     plannerProvider: env.PLANNER_MODEL_PROVIDER || 'antigravity-acp',
-    plannerModel: env.PLANNER_MODEL || (env.PLANNER_BACKEND === 'pi' ? 'gemini-4-hydrogen-low' : AGY_DEFAULT),
+    plannerModel: env.PLANNER_MODEL || AGY_DEFAULT,
+    // Capture the previous shared value before saving a new agy selection.
+    piModel: env.PI_MODEL || env.PLANNER_MODEL || 'gemini-4-hydrogen-low',
     agyFallbackModels: env.AGY_FALLBACK_MODELS || 'auto',
     plannerEffort: env.PLANNER_EFFORT || 'low',
     plannerCooldownMs: Number(env.PLANNER_COOLDOWN_MS || 4000),
@@ -1252,6 +1254,7 @@ async function handlePanelRequest(req, res, serverRef) {
         plannerBackend: 'PLANNER_BACKEND',
         plannerProvider: 'PLANNER_MODEL_PROVIDER',
         plannerModel: 'PLANNER_MODEL',
+        piModel: 'PI_MODEL',
         agyFallbackModels: 'AGY_FALLBACK_MODELS',
         plannerEffort: 'PLANNER_EFFORT',
         backupOrder: 'BACKUP_API_ORDER',

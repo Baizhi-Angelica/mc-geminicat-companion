@@ -237,7 +237,14 @@ try {
                 $stage = "迁移 $($step.BaseName)"
                 $done = Join-Path $state "$($step.BaseName).done"
                 if (Test-Path -LiteralPath $done) { continue }
+                # A migration may fail by throwing or returning a nonzero exit code.
+                # Neither may advance the checkpoint or clear pending.
+                $LASTEXITCODE = 0
                 & $step.FullName -StateDir $state
+                if ($LASTEXITCODE -ne 0) {
+                    Write-Host "更新中止。失败步骤：$stage。" -ForegroundColor Red
+                    exit $LASTEXITCODE
+                }
                 [IO.File]::WriteAllText($done, $after)
             }
         }

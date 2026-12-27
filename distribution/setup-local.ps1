@@ -35,6 +35,27 @@ enable-rcon=true
 rcon.port=25575
 rcon.password=$([Guid]::NewGuid().ToString('N'))
 "@
+# Seed only new files. The normal launcher corrects an existing false value
+# but Paper has no global config yet on first boot (1.21.11 build 133).
+$null = [IO.Directory]::CreateDirectory((Join-Path $paper 'config'))
+Write-New 'config/paper-global.yml' "_version: 31`nblock-updates:`n  disable-noteblock-updates: true`n"
+Write-New 'permissions.yml' @'
+companion.default:
+  default: true
+  children:
+    essentials.tpa: true
+    essentials.tpahere: true
+    essentials.tpaccept: true
+    essentials.tpdeny: true
+    essentials.home: true
+    essentials.sethome: true
+    essentials.delhome: true
+    essentials.back: true
+    essentials.back.ondeath: true
+    essentials.disposal: true
+    essentials.trash: true
+    chestsort.use: true
+'@
 Write-New 'start_paper_server.ps1' @'
 $ErrorActionPreference = 'Stop'
 Set-Location -LiteralPath $PSScriptRoot

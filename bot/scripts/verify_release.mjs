@@ -1,4 +1,5 @@
 // No login, external requests, player files or actual model inference.
+import { createServer } from 'node:http';
 import assert from 'node:assert/strict';
 import { promises as fs } from 'node:fs';
 import os from 'node:os';
@@ -114,7 +115,7 @@ const args = process.argv.slice(2);
 const id = args[args.indexOf('--model') + 1];
 fs.appendFileSync(__filename+'.log', JSON.stringify(args)+'\\n');
 if (args[0] === 'models') console.log(${JSON.stringify(rows)});
-else if (id === 'gone' || id === 'blocked') {
+else if (id === 'gone' || id === 'blocked' || process.env.FIXTURE_EXHAUSTED) {
   console.log(JSON.stringify({status:'ERROR',error:'model not available'}));process.exitCode = 1;
 } else if (id === 'slow') setTimeout(()=>{},10000);
 else console.log(JSON.stringify({response:'{"action":"chat","say":"喵"}'}));`);
@@ -137,7 +138,44 @@ else console.log(JSON.stringify({response:'{"action":"chat","say":"喵"}'}));`);
     const controller = new AbortController();
     setTimeout(() => controller.abort(), 100);
     await assert.rejects(requestSlowPlan(prompt, 'chat', {}, {signal:controller.signal}), {name:'AbortError'});
-    console.log('CLI first failure, unchanged prompt, test isolation, disabled fallback and stop ok');
+    // No configured pi/API may receive a prompt before agy exhausts its own
+    // choices. Keep the old pi selection even after the primary model changes.
+    const pi = path.join(dir, 'pi');
+    await put(pi, `#!/usr/bin/env node
+const fs = require('fs');
+fs.appendFileSync(__filename+'.log',JSON.stringify(process.argv.slice(2))+'\\n');
+if(process.env.FIXTURE_PI_FAILED) process.exitCode=1;
+else console.log(JSON.stringify({action:'chat',say:'收到'}));`);
+    await fs.chmod(pi, 0o755);
+    const requests = [];
+    const server = createServer(async (req, res) => {
+      let body = '';
+      for await (const chunk of req) body += chunk;
+      requests.push(JSON.parse(body));
+      res.setHeader('Content-Type', 'application/json');
+      res.end(JSON.stringify({choices:[{message:{content:JSON.stringify({action:'chat',say:'ok'})}}]}));
+    });
+    await new Promise(resolve => server.listen(0, '127.0.0.1', resolve));
+    try {
+      Object.assign(process.env, { PLANNER_BACKEND:'auto', PI_MODEL:'pi-previous', PI_BIN:pi,
+        PLANNER_MODEL:hydrogen, AGY_FALLBACK_MODELS:'auto', FIXTURE_EXHAUSTED:'1',
+        CUSTOM_BASE_URL:'http://127.0.0.1:' + server.address().port, CUSTOM_MODEL:'api-previous',
+        CUSTOM_API_KEY:'', BACKUP_API_ORDER:'custom' });
+      const before = (await fs.readFile(cli+'.log','utf8')).length;
+      assert.match((await requestSlowPlan(prompt, 'chat')).model, /pi-previous$/);
+      assert.equal(requests.length, 0);
+      const attempts = (await fs.readFile(cli+'.log','utf8')).slice(before).trim().split('\n').map(s=>JSON.parse(s));
+      assert.deepEqual(attempts.map(a=>a[a.indexOf('--model')+1]), [hydrogen,helium,neon]);
+      assert.ok(attempts.every(a=>a[1]===prompt));
+      process.env.FIXTURE_PI_FAILED='1';
+      assert.equal((await requestSlowPlan(prompt,'chat')).model, 'api-previous');
+      assert.equal(requests.length,1);
+      assert.equal(requests[0].messages.at(-1).content,prompt);
+      assert.equal(process.env.PLANNER_MODEL,hydrogen);
+      await assert.rejects(requestSlowPlan(prompt,'chat',{}, {requestEpoch:1,getCurrentEpoch:()=>2}),{name:'AbortError'});
+      assert.equal(requests.length,1);
+    } finally { server.close(); }
+    console.log('CLI unchanged prompt, test isolation, stop, stale request, auto → pi → API and local fallback ok');
   }
 } finally {
   await fs.rm(dir, {recursive:true,force:true});

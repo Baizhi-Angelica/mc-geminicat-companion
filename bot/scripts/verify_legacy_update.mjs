@@ -124,7 +124,7 @@ try {
       put(seed, 'update.ps1', script);
       put(seed, 'updates/migrations/002-first.ps1', 'param($StateDir)\nAdd-Content (Join-Path $StateDir steps) a');
       put(seed, 'updates/migrations/003-second.ps1', `param($StateDir)
-        if (!(Test-Path (Join-Path $StateDir allow))) { throw 'retry' }
+        if (!(Test-Path (Join-Path $StateDir allow))) { exit 7 }
         Add-Content (Join-Path $StateDir steps) b`);
       const entries = JSON.parse(read('updates/notices.json'));
       entries.push({ id: 'test', lines: ['NEW-NOTICE'] });
@@ -132,7 +132,7 @@ try {
       git(seed, 'add', '.');
       git(seed, '-c', 'user.name=Test', '-c', 'user.email=test@example.com', 'commit', '-qm', 'fixture');
       git(seed, 'push', '-q', 'origin', 'main');
-      assert.match(update(dir, 1), /NEW-DEPLOY/);
+      assert.match(update(dir, 7), /NEW-DEPLOY/);
       assert.equal(read('.git/companion-update-pending').toString().trim(), candidate);
       put(dir, '.git/companion-update/allow', '');
       assert.match(update(dir), /NEW-NOTICE/);

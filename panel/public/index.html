@@ -518,7 +518,7 @@
       <div class="meta-row"><span>世界时间 / 主人距离</span><b id="meta-time">--</b></div>
       <div class="meta-row"><span>基地 /sethome</span><b id="meta-home">未设置</b></div>
       <div class="meta-row"><span>共享箱子</span><b id="meta-chests">0 处</b></div>
-      <div class="meta-row"><span>当前主脑引擎</span><b id="meta-engine">agy (hydrogen-low)</b></div>
+      <div class="meta-row"><span>当前主脑引擎</span><b id="meta-engine">等候主脑</b></div>
     </div>
 
     <div class="quick-grid">
@@ -869,11 +869,15 @@
             </select>
           </div>
           <div class="field">
-            <label>主引擎模型 Slug（agy / pi）</label>
+            <label for="cfg-model">agy 模型 ID</label>
             <select id="agy-picker" aria-label="本机 agy 模型" onchange="selectAgy(this.value)">
               <option value="">自定义模型 ID</option>
             </select>
             <input id="cfg-model" placeholder="gemini-helium-low" oninput="syncAgyEffort()" />
+          </div>
+          <div class="field">
+            <label for="pi-model">pi 模型 ID（独立保存）</label>
+            <input id="pi-model" placeholder="gemini-4-hydrogen-low" />
           </div>
           <div class="field" id="agy-options">
             <label for="agy-order">agy 备用模型（按顺序用逗号分隔）</label>
@@ -1509,7 +1513,7 @@ function renderDashboard(data) {
   document.getElementById('meta-chests').textContent = `${(b.base?.sharedChests || []).length} 处`;
   if (config && config.cpmSkinVariant) syncSkinModeUi(config.cpmSkinVariant, false);
   else if (config && typeof config.cpm3dSkinEnabled === 'boolean') syncSkinModeUi(config.cpm3dSkinEnabled ? 'kimono' : 'vanilla', false);
-  document.getElementById('meta-engine').textContent = `${b.planner?.lastBackend || config.plannerBackend} (${b.planner?.lastModel || config.plannerModel})`;
+  document.getElementById('meta-engine').textContent = `${b.planner?.lastBackend || config.plannerBackend} (${b.planner?.lastModel || (config.plannerBackend === 'pi' ? config.piModel : config.plannerModel)})`;
 
   // Plan timeline
   const planBadge = document.getElementById('plan-status-badge');
@@ -1690,6 +1694,7 @@ function renderDashboard(data) {
     formHydrated = true;
     document.getElementById('cfg-backend').value = config.plannerBackend || 'agy';
     document.getElementById('cfg-model').value = config.plannerModel || 'gemini-helium-low';
+    document.getElementById('pi-model').value = config.piModel || 'gemini-4-hydrogen-low';
     document.getElementById('agy-order').value = config.agyFallbackModels || 'auto';
     document.getElementById('cfg-effort').value = config.plannerEffort || 'low';
     configureAgy();
@@ -2174,6 +2179,7 @@ async function saveEngineSettings() {
   const payload = {
     plannerBackend: document.getElementById('cfg-backend').value,
     plannerModel: document.getElementById('cfg-model').value,
+    piModel: document.getElementById('pi-model').value,
     agyFallbackModels: document.getElementById('agy-order').value.trim() || 'auto',
     plannerEffort: document.getElementById('cfg-effort').value,
     backupOrder: document.getElementById('cfg-backup-order').value,
@@ -2218,7 +2224,7 @@ async function saveParams() {
 function collectProviderOverrides(provider) {
   if (provider === 'agy' || provider === 'pi') {
     return {
-      model: document.getElementById('cfg-model')?.value?.trim() || '',
+      model: document.getElementById(provider === 'pi' ? 'pi-model' : 'cfg-model')?.value?.trim() || '',
       effort: document.getElementById('cfg-effort')?.value?.trim() || '',
     };
   }

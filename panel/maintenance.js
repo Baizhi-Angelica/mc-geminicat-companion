@@ -131,6 +131,12 @@ async function verifyVenv(base, files) {
   for (const name of allowed) for (const dep of deps.get(name) || []) allowed.add(dep);
   for (const name of installed) requireSafe(allowed.has(name));
   for (const [file, item] of files) {
+    if (file === '.gitignore') {
+      // Python 3.13+ creates this exact ignore file inside fresh venvs.
+      const text = await fs.readFile(item.path, 'utf8');
+      requireSafe(text.replaceAll('\r','').trim() === '# Created by venv; see https://docs.python.org/3/library/venv.html\n*');
+      continue;
+    }
     if (/^(pyvenv\.cfg|Scripts\/(pythonw?\.exe|activate(\.bat|\.ps1)?|deactivate\.bat))$/i.test(file)) continue;
     if (/\.dist-info\/REQUESTED$/.test(file) && !item.stat.size) continue;
     const source = file.replace(/__pycache__\/([^/]+)\.cpython-\d+(\.opt-\d+)?\.pyc$/, '$1.py');
@@ -152,7 +158,10 @@ export async function inspectComponent(root, id, confirmation, isIdle = idle) {
       const stat = await checked(file);
       if (stat.isDirectory()) {
         requireSafe(id === 'venv');
-        for (const child of await fs.readdir(file)) await visit(path.join(file, child));
+        const children = await fs.readdir(file);
+        // Empty personal folders have no package inventory to verify.
+        if (!children.length) requireSafe(path.relative(base, file) === 'Include');
+        for (const child of children) await visit(path.join(file, child));
         directories.push(file);
       } else {
         result.bytes += stat.size;

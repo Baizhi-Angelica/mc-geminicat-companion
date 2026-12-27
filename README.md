@@ -58,12 +58,12 @@
 
 ## 自动安装与一键更新
 
-### 自动安装：让 AI Agent 一句话全自动部署（推荐）
+### 推荐 · AI Agent 自动安装
 
 本项目内置了完整的全自动部署手册 **[AGENTS.md](AGENTS.md)**。如果你正在使用 **Antigravity / Claude Code / Codex / Cursor** 等 AI Coding Agent，不需要自己手动折腾 Java 21、Paper 私服、Mod、光影、皮肤或启动器——**直接把下面这句话发给你的 Agent 即可**：
 
 > **复制给你的 AI Agent：**
-> `请帮我克隆 https://github.com/Baizhi-Angelica/mc-geminicat-companion 并严格按照仓库里的 AGENTS.md 全自动部署：配好本地 Paper 1.21.11 私服（含便携 Java 21 与服务端插件）、HMCL 启动器与 8 个 Fabric 1.21.11 Mod（含 Iris 光影引擎）、Complementary Unbound 流畅光影预设（+ BSL 备用）、千年村庄资源包、紫发猫娘皮肤、GeminiCat Bot 和 3D 控制面板，并在本地生成「开玩点这里」一键启动文件夹，跑通实机验收后告诉我怎么开玩！`
+> `请帮我克隆 https://github.com/Baizhi-Angelica/mc-geminicat-companion，先确认 Minecraft EULA、游戏 ID、主脑和代理，再严格按照仓库里的 AGENTS.md 全自动部署：配好本地 Paper 1.21.11 私服（含便携 Java 21 与服务端插件）、HMCL 启动器与 8 个 Fabric 1.21.11 Mod（含 Iris 光影引擎）、Complementary Unbound 流畅光影预设（+ BSL 备用）、千年村庄资源包、紫发猫娘皮肤、GeminiCat Bot 和 3D 控制面板，并在本地生成「开玩点这里」一键启动文件夹，跑通实机验收后告诉我怎么开玩！`
 
 部署完成后，以后每次开玩只需打开 **`开玩点这里/`**（仓库根目录也自带 `0_GeminiCat控制面板.bat`）按编号双击：
 - **`0_GeminiCat控制面板.bat`** — 打开独立桌面窗口查看 3D 猫娘、背包/计划、切换皮肤/模型/TTS、检查更新或一键暂停回基地
@@ -71,6 +71,22 @@
 - **`2_HMCL-3.x.exe`** — 直接进游戏，多人列表已预设好 `127.0.0.1` 私服、全套 Mod 与开箱光影（游戏内按 `K` 随时开关光影）
 - **`3_一键关闭全部.bat`** — 通过 RCON 自动 `save-all` + `stop` 安全存档并关闭全部后台服务
 - **`4_一键更新.bat`** — 安全停服并更新到最新版本
+
+### 可选 · Windows 轻量引导 ZIP
+
+已有 Minecraft 1.21.11 客户端、想自行部署的玩家，可从 [Releases](https://github.com/Baizhi-Angelica/mc-geminicat-companion/releases) 下载对应版本的 **GeminiCat-Windows-…zip** 附件。GitHub 自动打包的 Source code 缺少 Git 工作目录，无法直接一键更新。
+
+1. 准备 Windows 10/11、Git for Windows、Node.js 22.19+（推荐 24）及完整 JDK 21。确保 `git`、`node`、`npm`、`java`、`javac`、`jar` 可从命令行调用。将整个 ZIP 解压到独立短路径，双击 **第一次使用请点我.bat**。阅读并同意 [Minecraft EULA](https://aka.ms/MinecraftEULA) 后输入 YES。
+2. 安装器克隆仓库并检出该版本的固定提交，在线下载和校验 Paper、原版服务端缓存和插件，编译权杖，安装 Bot 与面板，生成「开玩点这里」。网络中断时保留目录重试。客户端、HMCL、Fabric Mod、光影、资源包和皮肤绑定请按 [AGENTS.md](AGENTS.md) 另行配置。
+3. 在 `mc-gemini-companion/.env` 填写 `OWNER_USERNAME`，登录本机 agy 或配置自己的 API。用 0 打开面板、1 启动，进入 `127.0.0.1`。首次开服需要下载插件依赖。用 3 存档停服，保留整个目录及隐藏的 `.git`。以后用 4 更新会跟随 **main**，可能包含预发布版以后的提交。
+
+### 主脑模型选择
+
+在「模型配置与备用 API」中选择 agy 或 auto，点击「刷新本机模型」。[官方 agy models](https://antigravity.google/docs/cli/headless/) 只列举模型，列表不表示还剩多少额度。agy 内最多尝试 3 次，共用一次超时预算。全链路最多等待两份预算，随后走本地兜底。可手填 ID；读取失败仍保留当前值。点击「测试 agy 主通道」会单独发一次测试请求，保存后生效。
+
+- 新装 agy 默认 `gemini-helium-low`。升级保留现有 `PLANNER_MODEL`。pi 可用 `PI_MODEL` 单独选择，旧配置未指定时沿用原共享值。带强度的 ID 优先，选择强度时面板同步后缀。无后缀时使用 `PLANNER_EFFORT`。
+- `AGY_FALLBACK_MODELS=auto` 在首选模型失效或受限时尝试列表中的其他 Gemini Low。可填逗号分隔的备用 ID，也可用 `off` 仅关闭 agy 内部切换。每轮最多 3 次 agy 推理，共用 `PLANNER_TIMEOUT_MS`。短暂故障冷却 15 秒，模型不可用或限额冷却 2 分钟，冷却后下一次规划重试首选。临时切换不改配置。
+- CLI 缺失、未登录或检测到账户整体限额时跳过内部重试。随后 auto 才尝试 pi，再按原配置使用备用 API 或本地规则。面板显示最近使用的模型和切换原因。需要指定 CLI 时可在 `.env` 填写 `AGY_BIN` 的绝对路径。
 
 ---
 
@@ -82,7 +98,11 @@
 
 脚本会先让运行中的私服安全存档并停服，关闭 Bot 和面板，再快进拉取 `main`，刷新三套 3D 皮肤的 `.b64` 覆写文件，按需重编插件和更新依赖。停服未确认就会中止。更新脚本不会改动游戏存档、`data/` 或 `.env`，只提示缺少的配置项名。看到绿色汇总后，按平时的方式重新开玩。
 
-从旧版直接使用原有 `4_一键更新.bat` 即可。拉取后仍在执行的旧脚本可能在汇总中显示 Gatekeeper 无需更新。原路径 `gatekeeper/requirements.txt` 仅用于兼容这次拉取，新版不启动该服务，也不清理既有虚拟环境、模型或配置。
+从旧版直接使用原有 `4_一键更新.bat` 即可。拉取后仍在执行的旧脚本可能在汇总中显示 Gatekeeper 无需更新。旧服务已退役。保留 `gatekeeper/requirements.txt` 仅供跨版本直升，新版无需安装这些依赖。
+
+本版及以后发起更新时会用新进程执行刚拉取的部署逻辑。失败后排除报错，重新点击 4，更新器根据保留的原始基线补做未完成的迁移。不要手动删除 `companion-update-pending`。首次从旧版直升仍执行加载中的旧脚本，更新公告可在新版面板查看。
+
+面板顶部的版本按钮可查看六行公告、标为已读或检查旧门控占用。清理前请关闭旧服务，确认路径和大小，并确认没有其他项目共用。仅支持识别出的私有 Windows venv 与原版模型，未知文件、链接、占用或归属不明时保留。清理可跳过，不影响开玩。
 
 想先预览可运行 `.\update.ps1 -DryRun`。需要强制重编插件时用 `.\update.ps1 -ForceRebuild`。
 
@@ -204,8 +224,8 @@ flowchart TD
     Server <--> Bot["GeminiCat Bot (Mineflayer 4.39 / Node.js)"]
     Bot --> Fast["0ms 快捷指令 & 安全自卫反射"]
     Bot -->|复杂规划 / 聊天 / 4min 自主巡检 / 15min 科普| Planner["慢规划层 (plannerBridge.js)"]
-    Planner --> Primary["主引擎: agy CLI (gemini-4-hydrogen-low) / pi-agy-acp"]
-    Primary -.->|5h 额度耗尽 / 429 自动回退| Backup["备用链: DeepSeek -> 智谱 GLM -> Gemini API -> MiMo -> 自定义 OpenAI -> 本地规则"]
+    Planner --> Primary["主引擎: agy CLI (gemini-helium-low) / pi-agy-acp"]
+    Primary -.->|agy 内部回退后仍不可用| Backup["备用链: DeepSeek -> 智谱 GLM -> Gemini API -> MiMo -> 自定义 OpenAI -> 本地规则"]
     Bot <-->|127.0.0.1:8766 热控制| Panel["GeminiCat 桌面控制面板 (127.0.0.1:8780)<br/>3D 皮肤渲染 / 背包规划 / 备用 API / 版本检测 / 一键关服"]
 ```
 
