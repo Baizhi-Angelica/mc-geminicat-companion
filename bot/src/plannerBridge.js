@@ -348,6 +348,7 @@ export function parsePlannerOutput(rawText) {
     return null;
   }
 
+  const emote = ['happy', 'shy', 'question', 'peek'].includes(obj.emote) ? obj.emote : '';
   const rawSay = typeof obj.say === 'string' ? obj.say.replace(/[\r\n]+/g, ' ').trim().slice(0, 220) : '';
   let steps = [];
   if (Array.isArray(obj.steps) && obj.steps.length > 0) {
@@ -360,7 +361,7 @@ export function parsePlannerOutput(rawText) {
   const planMode = ['continue', 'append', 'replace', 'idle'].includes(obj.planMode) ? obj.planMode : null;
   if (!steps.length && (planMode === 'continue' || planMode === 'idle')) steps = [{ action: 'idle', args: {} }];
   if (!steps.length) {
-    if (!rawSay) {
+    if (!rawSay && !emote) {
       return null;
     }
     steps = [{ action: 'chat', args: {} }];
@@ -398,6 +399,7 @@ export function parsePlannerOutput(rawText) {
     tipId,
     landmark,
     mood,
+    emote,
   };
 }
 
@@ -447,50 +449,53 @@ export function buildFallbackDecision(triggerEvent, snapshot = {}) {
   }
 
   if (triggerEvent.type === 'chat') {
-    const msg = String(triggerEvent.message || '');
-    if (/砍树|木头|原木/.test(msg)) {
+    // 主脑不可用时只承接完整的简单祈使句，不凭话题、回忆或多步请求中的词猜动作。
+    const msg = String(triggerEvent.message || '').trim()
+      .replace(/^(?:猫猫[，, ]*)?(?:请)?(?:帮我|给我)?(?:去)?/, '')
+      .replace(/吧?[！!。.~～]*$/, '');
+    if (/^(?:砍树|砍木头|砍原木)$/i.test(msg)) {
       return { goal: '砍树囤一组木头', action: 'mine', args: { target: 'log', count: 64 }, steps: [{ action: 'mine', args: { target: 'log', count: 64 } }], say: '好哒，我去附近砍木头，砍够一组就回家整理喵~', memory: '', tipId: '', fallback: true };
     }
-    if (/挖煤|煤矿/.test(msg)) {
+    if (/^(?:挖煤|挖煤矿)$/i.test(msg)) {
       return { goal: '挖煤', action: 'mine', args: { target: 'coal', count: 4 }, steps: [{ action: 'mine', args: { target: 'coal', count: 4 } }], say: '收到，我去挖点煤矿！', memory: '', tipId: '', fallback: true };
     }
-    if (/挖铁|铁矿/.test(msg)) {
+    if (/^(?:挖铁|挖铁矿)$/i.test(msg)) {
       return { goal: '挖铁矿', action: 'mine', args: { target: 'iron', count: 4 }, steps: [{ action: 'mine', args: { target: 'iron', count: 4 } }], say: '我去附近找找铁矿~', memory: '', tipId: '', fallback: true };
     }
-    if (/挖石|圆石/.test(msg)) {
+    if (/^(?:挖石|挖圆石|挖石头)$/i.test(msg)) {
       return { goal: '挖圆石', action: 'mine', args: { target: 'stone', count: 6 }, steps: [{ action: 'mine', args: { target: 'stone', count: 6 } }], say: '这就去敲点圆石回来~', memory: '', tipId: '', fallback: true };
     }
-    if (/种田|收菜|小麦|农田/.test(msg)) {
+    if (/^(?:种田|收菜|种小麦|收小麦|打理农田)$/i.test(msg)) {
       return { goal: '种田收菜', action: 'farm', args: { radius: 24 }, steps: [{ action: 'farm', args: { radius: 24 } }], say: '交给我，我去巡检农田收割补种！', memory: '', tipId: '', fallback: true };
     }
-    if (/整地|平地/.test(msg)) {
+    if (/^(?:整地|平地)$/i.test(msg)) {
       return { goal: '安全整地', action: 'flatten', args: { radius: 4 }, steps: [{ action: 'flatten', args: { radius: 4 } }], say: '明白，我小心清理附近凸起的土石，不会碰你的建筑~', memory: '', tipId: '', fallback: true };
     }
-    if (/钓鱼|fish/i.test(msg)) {
+    if (/^(?:钓鱼|fish)$/i.test(msg)) {
       return { goal: '去水边钓鱼', action: 'fish', args: { maxCasts: 5 }, steps: [{ action: 'fish', args: { maxCasts: 5 } }], say: '好耶，去水边甩几杆试试手气！', memory: '', tipId: '', fallback: true };
     }
-    if (/烧矿|熔炼|烤肉|烤鱼/.test(msg)) {
+    if (/^(?:烧矿|熔炼|烤肉|烤鱼)$/i.test(msg)) {
       return { goal: '熔炼矿石/烤食物', action: 'smelt', args: { count: 4 }, steps: [{ action: 'smelt', args: { count: 4 } }], say: '好哒，我去找熔炉帮忙烧一下~', memory: '', tipId: '', fallback: true };
     }
-    if (/存箱子|放箱子|存东西|整理背包/.test(msg)) {
+    if (/^(?:存箱子|放箱子|存东西|整理背包)$/i.test(msg)) {
       return { goal: '整理存箱子', action: 'store', args: { radius: 24 }, steps: [{ action: 'store', args: { radius: 24 } }], say: '明白，我去把多余物资存进箱子~', memory: '', tipId: '', fallback: true };
     }
-    if (/火把|点亮/.test(msg)) {
+    if (/^(?:插火把|点亮)$/i.test(msg)) {
       return { goal: '插火把照明', action: 'torch', args: {}, steps: [{ action: 'torch', args: {} }], say: '这就插根火把亮堂一下~', memory: '', tipId: '', fallback: true };
     }
-    if (/睡觉|上床/.test(msg)) {
+    if (/^(?:睡觉|上床)$/i.test(msg)) {
       return { goal: '找床睡觉', action: 'sleep', args: {}, steps: [{ action: 'sleep', args: {} }], say: '好呀，我去找张床眯一会儿~', memory: '', tipId: '', fallback: true };
     }
-    if (/打怪|护卫|保护我|清怪/.test(msg)) {
+    if (/^(?:打怪|护卫|保护我|清怪)$/i.test(msg)) {
       return { goal: '清理附近怪物', action: 'defend', args: { maxRange: 10 }, steps: [{ action: 'defend', args: { maxRange: 10 } }], say: '交给我，看招喵！', memory: '', tipId: '', fallback: true };
     }
-    if (/设家|定家|sethome/i.test(msg)) {
+    if (/^(?:设家|定家|sethome)$/i.test(msg)) {
       return { goal: '设置基地家', action: 'sethome', args: {}, steps: [{ action: 'sethome', args: {} }], say: '好哒，把这里设为咱们的家咯~', memory: '', tipId: '', fallback: true };
     }
-    if (/回家|回基地/.test(msg)) {
+    if (/^(?:回家|回基地)$/i.test(msg)) {
       return { goal: '回基地看家', action: 'home', args: {}, steps: [{ action: 'home', args: {} }], say: '收到，我先 /home 回基地看家干活去啦~', memory: '', tipId: '', fallback: true };
     }
-    if (/收纳袋|bundle/i.test(msg)) {
+    if (/^(?:(?:做|合成|送)(?:个|一个)?收纳袋|bundle)$/i.test(msg)) {
       return {
         goal: '合成并赠送1.21收纳袋',
         action: 'craft',

@@ -6,7 +6,7 @@
 data/
 *.log
 
-# Large Models (downloaded via setup.ps1)
+# Legacy local models (preserve existing installs)
 models/
 
 # Dependencies & Virtual Environments

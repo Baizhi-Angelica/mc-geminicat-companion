@@ -90,8 +90,8 @@ export function normalizeEchoText(text) {
 
 export function isNoiseTranscript(text) {
   const norm = normalizeEchoText(text);
-  return norm.length < 2 ||
-    /^(?:[啊嗯呃额唔哦喔噢哎呀哈喵]+|雨声|水声|风声|杂音|噪音|噪声|背景音乐|音乐|掌声|静音|无语音|听不清|noise|silence|music|inaudible|backgroundnoise|nospeech)$/.test(norm) ||
+  return !norm ||
+    /^(?:雨声|水声|风声|杂音|噪音|噪声|背景音乐|音乐|掌声|静音|无语音|听不清|noise|silence|music|inaudible|backgroundnoise|nospeech)$/.test(norm) ||
     /^(?:谢谢|感谢)(?:大家)?(?:观看|收看|收听)|^字幕(?:由|组)|^(?:请勿模仿|请不吝点赞.*|thanks?forwatching)$/.test(norm);
 }
 
@@ -109,7 +109,7 @@ export function isLikelyEchoTranscript(transcript, recentSpoken, nowMs = Date.no
   if (!Array.isArray(recentSpoken) || recentSpoken.length === 0) return false;
 
   const normBigrams = norm.length >= 2 ? buildCharBigrams(norm) : null;
-  const normChars = norm.length <= 6 ? new Set(norm) : null;
+  const normChars = norm.length >= 4 && norm.length <= 6 ? new Set(norm) : null;
 
   for (const entry of recentSpoken) {
     if (!entry) continue;
@@ -119,6 +119,11 @@ export function isLikelyEchoTranscript(transcript, recentSpoken, nowMs = Date.no
     const spokenNorm = entry.norm ? String(entry.norm) : normalizeEchoText(entry.text);
     if (!spokenNorm) continue;
 
+    // 短词命中率太高。“来”和“回来啦”不是同一句，喊停也不能靠字面包含拦截。
+    if (norm.length <= 3 || spokenNorm.length <= 3) {
+      if (norm === spokenNorm && nowMs - ts <= 1400) return true;
+      continue;
+    }
     if (norm === spokenNorm) return true;
     if (norm.length >= 2 && spokenNorm.length >= 2) {
       if (spokenNorm.includes(norm) || norm.includes(spokenNorm)) {
@@ -167,31 +172,72 @@ export function isDuplicateTranscript(transcript, recentAccepted, nowMs = Date.n
     const ts = Number(entry.ts);
     if (!Number.isFinite(ts) || nowMs - ts > effectiveWindow) continue;
     const prevNorm = entry.norm ? String(entry.norm) : normalizeEchoText(entry.text);
-    if (prevNorm && prevNorm === norm) return true;
+    // “钓鱼？”紧接着“钓鱼！”是询问后确认，不能因去标点被当成同一次转写。
+    if (prevNorm && prevNorm === norm && /[?？]/.test(entry.text) === /[?？]/.test(transcript)) return true;
   }
   return false;
 }
 
-// 普通转写只保留最新一条待办。停止、回家无需等待当前处理器。
+// 只保存每 5ms 的音量轮廓，避免持有整段音频。用归一化相关性识别增益变化、
+// Opus 编解码延时下的回放，尤其是不能依靠文字相似度的 Mori 动物语。
+function envelope(samples) {
+  const step = SAMPLE_RATE / 200;
+  const levels = new Float32Array(Math.floor(samples.length / step));
+  for (let i = 0; i < levels.length; i++) {
+    let sum = 0;
+    for (let j = i * step; j < (i + 1) * step; j++) sum += samples[j] ** 2;
+    levels[i] = Math.sqrt(sum / step);
+  }
+  return levels;
+}
+
+export function matchesPlayback(samples, playback) {
+  if (!playback?.length) return false;
+  const signal = envelope(samples);
+  // 略过首尾各 10ms 的编解码填充，短句仍需至少 160ms 可比较。
+  let start = 2, end = signal.length - 2;
+  while (end > start && signal[end - 1] < 100) end--;
+  const n = end - start;
+  if (n < 32 || n > playback.length) return false;
+  let sum = 0, energy = 0;
+  for (let i = start; i < end; i++) {
+    sum += signal[i];
+    energy += signal[i] ** 2;
+  }
+  const variance = energy - sum * sum / n;
+  if (variance <= 0) return false;
+  for (let offset = 0; offset + n <= playback.length; offset++) {
+    let total = 0, square = 0, product = 0;
+    for (let j = 0; j < n; j++) {
+      const value = playback[offset + j];
+      total += value;
+      square += value * value;
+      product += value * signal[start + j];
+    }
+    const other = square - total * total / n;
+    if (other > 0 && product - sum * total / n > 0.85 * Math.sqrt(variance * other)) return true;
+  }
+  return false;
+}
+
+// 普通转写按发言顺序排队，聊天不能覆盖还没交给主脑的动作。紧急口令直接抢占。
 export function createTranscriptDispatcher(handle) {
   let running = false;
-  let pending = null;
+  const pending = [];
   async function dispatch(item) {
     if (item.meta.priority) return handle(item);
-    pending = item;
+    pending.push(item);
     if (running) return;
     running = true;
     try {
-      while (pending) {
-        const current = pending;
-        pending = null;
-        await handle(current);
+      while (pending.length) {
+        await handle(pending.shift());
       }
     } finally {
       running = false;
     }
   }
-  return { dispatch, clear: () => { pending = null; } };
+  return { dispatch, clear: () => { pending.length = 0; } };
 }
 
 function parseSecretPacket(buf) {
@@ -385,6 +431,7 @@ export function attachVoiceChatClient(
   let lastSpokenAt = null;
   let lastSpeechEndedAt = 0;
   let moriPlayback = false;
+  let playback = null;
   const minSpeechRms = Number(process.env.VOICE_MIN_SPEECH_RMS || 480);
   const echoTailMs = Math.max(0, Number(process.env.VOICE_ECHO_TAIL_MS || 1400));
   const recentTranscripts = [];
@@ -514,7 +561,7 @@ export function attachVoiceChatClient(
     stream.quietSamples = 0;
     stream.peakRms = 0;
     stream.minActiveRms = Infinity;
-    stream.bargeInActiveMs = 0;
+    stream.playback = null;
     if (stream.silenceFlushTimer) {
       clearTimeout(stream.silenceFlushTimer);
       stream.silenceFlushTimer = null;
@@ -537,10 +584,6 @@ export function attachVoiceChatClient(
     return entry;
   }
 
-  function recordBotOutput(text, ts = Date.now()) {
-    return recordSpokenText(text, ts);
-  }
-
   function invalidatePendingTranscripts(reason = 'invalidated') {
     voiceSessionEpoch += 1;
     resetAllSpeakers();
@@ -561,17 +604,16 @@ export function attachVoiceChatClient(
       clearTimeout(stream.silenceFlushTimer);
       stream.silenceFlushTimer = null;
     }
-    stream.bargeInActiveMs = 0;
 
     if (stopped || (typeof isAcceptingInput === 'function' && !isAcceptingInput())) {
       resetUtteranceBuffer(stream);
       return;
     }
 
-    // 至少 320 ms，含 200 ms 有效语音和 80 ms 连续发声，排除按键和稳态底噪。
+    // 单字短句至少 200 ms，含 160 ms 有效语音和 80 ms 连续发声，排除按键和稳态底噪。
     if (
-      stream.utteranceSampleCount < SAMPLE_RATE * 0.32 ||
-      stream.speechSamples < SAMPLE_RATE * 0.2 ||
+      stream.utteranceSampleCount < SAMPLE_RATE * 0.2 ||
+      stream.speechSamples < SAMPLE_RATE * 0.16 ||
       stream.longestRun < SAMPLE_RATE * 0.08 ||
       stream.speechSamples < stream.utteranceSampleCount * 0.45 ||
       stream.peakRms < 1.35 * stream.minActiveRms
@@ -593,6 +635,11 @@ export function attachVoiceChatClient(
     for (const f of stream.utteranceFrames) {
       combined.set(f, writePos);
       writePos += f.length;
+    }
+    const overlap = stream.playback;
+    if (matchesPlayback(combined, overlap)) {
+      resetUtteranceBuffer(stream);
+      return;
     }
     const speakerName = stream.username;
     const speakerDist = stream.lastHeardDist;
@@ -621,9 +668,8 @@ export function attachVoiceChatClient(
     const nowMs = Date.now();
     const priority = isPriorityTranscript(text);
     if (!priority && isNoiseTranscript(text)) return;
-    if (priority && speaking) interruptSpeech('player_barge_in');
     if (
-      !priority && process.env.VOICE_ECHO_GUARD_ENABLED !== 'false' &&
+      !priority && (overlap || process.env.VOICE_ECHO_GUARD_ENABLED !== 'false') &&
       isLikelyEchoTranscript(text, recentSpoken, nowMs, echoWindowMs)
     ) {
       console.log(`[VoiceChat] 忽略回声/重复播报内容: "${text}"`);
@@ -633,6 +679,11 @@ export function attachVoiceChatClient(
     if (!priority && isDuplicateTranscript(text, stream.recentAcceptedTranscripts, nowMs, duplicateWindowMs)) {
       console.log(`[VoiceChat] 忽略重复语音转写: "${text}"`);
       return;
+    }
+
+    // 不按音量打断。确认不是噪声或回放后才允许打断，普通抢话开关只控制是否掐断播报。
+    if (speaking && (priority || (overlap === playback && process.env.VOICE_BARGE_IN_ENABLED === 'true'))) {
+      interruptSpeech('player_barge_in');
     }
 
     stream.recentAcceptedTranscripts.push({
@@ -680,12 +731,9 @@ export function attachVoiceChatClient(
     const selfPlayerHex = playerUUID ? playerUUID.toString('hex').toLowerCase() : '';
     if (senderHex === selfPlayerHex) return;
 
-    // Mori 不允许靠音量抢话。持续工作、试听和中途打断都要覆盖实际播放及尾音。
+    // 不在解码前一刀切丢掉说话/尾音期间的整包，否则连“停”也听不见。
     const echoGuard = moriPlayback || process.env.VOICE_ECHO_GUARD_ENABLED !== 'false';
-    const allowBargeIn = !moriPlayback && process.env.VOICE_BARGE_IN_ENABLED === 'true';
-    if (echoGuard && speaking && !allowBargeIn) return;
     const tail = moriPlayback ? echoTailMs || 1400 : echoTailMs;
-    if (echoGuard && !speaking && lastSpeechEndedAt && Date.now() - lastSpeechEndedAt < tail) return;
 
     const matched = resolveVoiceSpeaker(bot, senderHex);
     if (!matched) return;
@@ -737,13 +785,7 @@ export function attachVoiceChatClient(
     const frameCopy = new Int16Array(samples);
     const rms = speechFrameRms(frameCopy);
 
-    if (speaking) {
-      const threshold = echoGuard ? Number(process.env.VOICE_BARGE_IN_RMS || 2800) : 280;
-      const duration = echoGuard ? Number(process.env.VOICE_BARGE_IN_MS || 480) : 240;
-      stream.bargeInActiveMs = rms >= threshold ? stream.bargeInActiveMs + 20 : 0;
-      if (stream.bargeInActiveMs >= duration) interruptSpeech('player_barge_in');
-      if (echoGuard) return;
-    }
+    if (echoGuard && (speaking || Date.now() - lastSpeechEndedAt < tail)) stream.playback = playback;
 
     if (stream.utteranceSampleCount >= SAMPLE_RATE * 12) return;
     if (rms >= minSpeechRms) {
@@ -987,12 +1029,8 @@ export function attachVoiceChatClient(
     activeSpeechToken += 1;
     if (speaking) {
       speaking = false;
-      if (moriPlayback || reason !== 'player_barge_in') {
-        lastSpeechEndedAt = Date.now();
-        if (recentSpoken.length > 0) {
-          recentSpoken[recentSpoken.length - 1].ts = lastSpeechEndedAt;
-        }
-      }
+      lastSpeechEndedAt = Date.now();
+      if (recentSpoken.length) recentSpoken.at(-1).ts = lastSpeechEndedAt;
       if (connected) {
         // 发送空 MicPacket 结束当前话音流
         const endPayload = Buffer.concat([
@@ -1078,9 +1116,7 @@ export function attachVoiceChatClient(
       lastSpeechError = null;
       moriPlayback = ttsRes.provider === 'mori_animalese';
       speaking = true;
-      resetAllSpeakers();
-      spokenEntry = recordSpokenText(clean);
-      lastSpokenAt = new Date().toISOString();
+      // 播报开始不能清空玩家已经说到一半的话。
       emitState();
 
       const frameBytes = Buffer.allocUnsafe(FRAME_SIZE * 2);
@@ -1112,6 +1148,12 @@ export function attachVoiceChatClient(
           Buffer.from([0x00]),
         ]);
         if (!await sendUdpPacket(PKT_MIC, micPayload)) return speechFailure('udp_send_failed');
+        if (!frames) {
+          // 纯文字、合成失败和首包发送失败都不写入播报历史。
+          playback = envelope(pcm);
+          spokenEntry = recordSpokenText(clean);
+          lastSpokenAt = new Date().toISOString();
+        }
         frames++;
 
         nextFrameAt += 20;
@@ -1197,7 +1239,6 @@ export function attachVoiceChatClient(
     getStatus,
     speakText,
     interruptSpeech,
-    recordBotOutput,
     invalidatePendingTranscripts,
     getSessionEpoch: () => voiceSessionEpoch,
     stop,

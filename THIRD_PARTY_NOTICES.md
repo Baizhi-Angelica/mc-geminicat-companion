@@ -1,6 +1,6 @@
 # 第三方版权声明与致谢（Third-Party Notices & Attributions）
 
-本项目根目录的 [MIT License](LICENSE) **仅适用于本项目原创编写的源代码、脚本、配置模板及原创蓝图**（包括 `bot/src/`、`gatekeeper/`、`panel/`、`paper_plugin_wand/src/main/java/`、各类 PowerShell/Python 脚本以及原创建筑 `geminicat_warehouse`）。
+本项目根目录的 [MIT License](LICENSE) **仅适用于本项目原创编写的源代码、脚本、配置模板及原创蓝图**（包括 `bot/src/`、`panel/`、`paper_plugin_wand/src/main/java/`、各类 PowerShell/Python 脚本以及原创建筑 `geminicat_warehouse`）。
 
 仓库内包含或运行时引用的以下第三方资产与衍生数据**不在本项目 MIT 授权范围内**，其知识产权与最终版权完全归原作者所有：
 
