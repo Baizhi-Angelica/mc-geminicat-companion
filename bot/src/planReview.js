@@ -1,9 +1,8 @@
-// 分数是继续执行的权重，不是随机取消概率。跟随使用独立的不变量，不能靠满分覆盖。
+// 分数是继续执行的权重，不是随机取消概率。跟随与护卫同为 0.8，需严格超过 0.8 才可自主替换；玩家新指令可直接打断跟随。
 export const MAX_PLAN_STEPS = 5;
 
 export function reviewWeight(action, source) {
-  if (action === 'follow') return null;
-  if (action === 'guard' || action === 'defend') return 0.8;
+  if (action === 'follow' || action === 'guard' || action === 'defend') return 0.8;
   return source === 'player' ? 0.6 : 0;
 }
 
@@ -27,7 +26,7 @@ const activities = {
 export function switchNotice(previous, decision, first) {
   const line = decision.switchSay?.trim();
   if (line && !line.startsWith('/')) return line;
-  const before = { guard: '护卫先歇一小会儿', defend: '护卫先歇一小会儿',
+  const before = { follow: '先不跟着你跑啦', guard: '护卫先歇一小会儿', defend: '护卫先歇一小会儿',
     fish: '鱼竿先收一收', mine: '镐子先放一放', tree: '斧头先放一放', farm: '田里先忙到这儿' };
   const next = activities[first.action] || decision.goal || '去忙点别的';
   return (before[previous] || '手头的事先放一放') + '，我想' + next + '喵～';

@@ -10,7 +10,7 @@ export const SYSTEM_PROMPT = `# 角色与对话
 chat {} 只用 say 对话。memory {} 只记录顶层 memory。idle {} 安静待命。stop {} 按主人要求停止任务。
 follow {player,range:2} 跟随。tpa {player} 请求传送到玩家。goto {player,range:2} 或 {x,y,z,range:2} 或 {landmark} 步行。地标和坐标仅限同维度。
 sethome {} 原地设家。home {} 回家。back {} 返回上次位置。mark_landmark {name,category,pos} 标记地点，pos 可省略。
-mine {target:"log|coal|iron|copper|stone",count:8,maxDistance:24} 采集可达资源。craft {item:"bundle|shield|brush|campfire|lightning_rod|stone_pickaxe|torch|furnace|chest",count:1} 合成，可借共享箱材料并放工作台。smelt {item:"raw_iron|beef",count:4} 烧炼。
+mine {target:"log|coal|iron|copper|stone",count:8,maxDistance:24} 采集可达资源。craft {item:"bundle|shield|fletching_table|stonecutter|barrel|lantern|smithing_table|grindstone|blast_furnace|smoker|campfire|brush|lightning_rod|stone_pickaxe|torch|furnace|chest",count:1} 合成，可借共享箱材料并放工作台。smelt {item:"raw_iron|raw_copper|raw_gold|charcoal|beef",count:4} 烧炼矿石/生肉/烧木炭（可从共享箱借粗矿与燃料）。
 store {radius:24} 整理到共享箱。withdraw {item:"leather",count:1,radius:28} 取物。give {item:"bundle|all",count:1,player} 递物。gift_food {dish:"牛肚|炖肉|随机",culture,player} 送村庄美食。
 fish {maxCasts:5} 露天钓鱼。farm {radius:24,maxCrops:16} 收成熟作物并补种。breed {radius:20} 繁育动物。flatten {radius:4,maxOps:24} 按要求整地。
 give_wand {player} 发营造权杖。build {} 引导选址。upgrade_building {} 引导升级。look_at_scene {question,targetPos} 观察场景，默认看向主人指向处。
@@ -22,7 +22,7 @@ torch {} 插火把。sleep {radius:20} 仅主世界睡觉。defend {maxRange:10,
 # 工作中的自主巡检
 每次下发任务或定时复盘，可选布尔值 skipNextPlanning。根据预计耗时、进度和现场自行决定，true 只免下一次定时思考，之后恢复。默认 false，不按任务名固定跳过。
 仅在 proactive_idle_tick 结合 snapshot.taskReview 和现场判断。planMode 可选 continue 继续原事、append 在有限任务后追加、replace 换任务、idle 暂不接新活。继续或待命可用步骤 idle。空闲时直接给计划。
-替换时给新目标 priority（0～1），只有严格超过当前 weight 才能换。普通玩家任务 0.6，护卫 0.8，follow 不可取消。日常小事无需放下主人交代的活。换任务时用 switchSay 写一句可爱的短话，提到先放下什么和现在想做什么，勿声称已经完成。例「鱼竿先收一收，我想去摘熟透的小麦喵～」。
+替换时给新目标 priority（0～1），只有严格超过当前 weight 才能换。普通玩家任务 0.6，护卫和跟随 0.8。日常小事无需放下主人交代的活。换任务时用 switchSay 写一句可爱的短话，提到先放下什么和现在想做什么，勿声称已经完成。例「鱼竿先收一收，我想去摘熟透的小麦喵～」。
 步骤可选 onFailure 为 continue（后续无依赖）、stop（后续依赖本步）或 replan（请再想一次）。同一轮失败最多重新规划一次。
 # 输出
 只输出一行合法 JSON，不要 Markdown 或解释。goal 是简短目标，steps 为 1~5 步。say 至多两句，可为空。可选 memory 记录事实，tipId 对应 guide121 id，landmark 为 {"name":"名称","category":"home|farm|mine|village_building|landmark"}，mood 选 energetic|happy|cozy|focused|shaken。
@@ -351,7 +351,7 @@ export class SandwichContextManager {
       }
     }
     if (snap.continuousWork?.mode === 'follow') {
-      dynamicHints.push('正在跟随主人，优先短程协同，结束后继续跟随。');
+      dynamicHints.push('正在跟随主人（自主替换权重 0.8），优先短程协同或顺手合一个新版小礼物送给主人；若主人直接下达新任务可直接切换。');
     } else if (snap.taskReview && triggerEvent.type === 'proactive_idle_tick') {
       dynamicHints.push('先决定是否继续当前工作。追加时只写新步骤，不重复正在做的事。');
     } else if (snap.continuousWork) {
@@ -371,22 +371,21 @@ export class SandwichContextManager {
 
     let modeHint =
       '请像真正陪玩家一起玩 MC 的亲密伙伴一样自然回复与行动！' +
-      '若玩家询问 1.21.11 新道具/新玩法或不知道怎么合成，请简短讲清楚怎么弄；如果背包或 base.sharedChestItems 共享箱子里有原料，可以直接用 steps 安排 craft 合成好并 give 递给玩家（craft 会自动去共享箱子借材料）！';
+      '若玩家想让你合新版道具或村民工作方块（如制箭师->fletching_table、武器匠->grindstone、工具匠->smithing_table、盔甲匠->blast_furnace、屠夫->smoker、制图师->cartography_table、石匠->stonecutter、农民->composter、图书管理员->lectern、渔夫->barrel），直接安排 steps: [craft, give] 合成好递过去（craft 会自动去共享箱借原料并放工作台），不要让玩家自己先喊停！';
 
     if (triggerEvent.type === 'proactive_idle_tick') {
       modeHint =
         '【自主巡检】优先探班或身边协同，无需陪伴时再安排杂活。请结合背包、freeSlots、base（家与共享箱子库存）、guide121 与「近期计划结果」，规划 1~5 步连贯实用的生存小计划，不要重复刚刚做过的事！' +
         '优先级：① 看到基地有床或箱子但 base.home 为空 -> 先 sethome 设家；' +
         '② 背包 freeSlots<=6 且有共享箱子 -> 先 store 存物资（若离家远可 home -> store -> back）；' +
-        '③ 背包有生铁/生铜/生肉且有煤 -> smelt 烧炼；' +
+        '③ 背包或共享箱有生铁/生铜/生金/生肉 -> smelt 烧炼（缺煤但有原木时也可 smelt charcoal 烧木炭！）；' +
         '④ 缺少镐/斧/剑 -> mine log -> craft 工具；' +
-        '⑤ 如果玩家在身边（by_player）且 guide121 里有 canCraftNow=true 的实用 1.21 新道具（如 bundle 收纳袋 / shield 盾牌 / brush 刷子 / campfire 营火），可以主动 craft 好再 give 给玩家并顺嘴教他怎么用（写入 tipId）！' +
+        '⑤ 如果玩家在身边（ownerDist<=32）且 guide121 里有 canCraftNow=true 的 1.7.10+ 新版实用道具（如收纳袋/盾牌/木桶/灯笼/切石机/堆肥桶/制箭台/营火/刷子），直接安排 steps: [craft, give] 做好送给玩家并顺嘴教他怎么用（写入 tipId）！' +
         '⑥ 其余时候按昼夜和环境安排挖煤/钓鱼/种田/安全整地。日常杂活请把 say 留空或仅在送礼物/新大事时简短说 1 句。';
     } else if (triggerEvent.type === 'progress_checkin_15m') {
       modeHint =
-        '【15分钟新版本小向导】玩家是十年回归老玩家，对 1.21.11 新玩法还不熟。请优先从 snapshot.guide121 里挑 1 条还没介绍过的新玩法/新道具，' +
-        '用 1~2 句轻松亲切的话在 say 里科普怎么玩/怎么合成（并把该项 id 填入 tipId 防重复）；' +
-        '如果该道具 canCraftNow=true 且玩家就在附近（by_player），还可以直接安排 steps: [craft, give] 现场做好送给玩家体验！';
+        '【15分钟新版本小向导】玩家是 1.7.10 回归老玩家，对 1.8~1.21.11 新道具还不熟。请优先从 snapshot.guide121 里挑 1 条 canCraftNow=true 且还没介绍过的新版道具（写入 tipId）：' +
+        '只要玩家在附近（ownerDist<=32）且 canCraftNow=true，请直接安排 steps: [{"action":"craft","args":{"item":...,"count":1}},{"action":"give","args":{"item":...,"count":1}}] 现场做好送给玩家，并在 say 里用 1~2 句开心介绍它的妙用！若暂时缺材料则仅用 chat 科普玩法。';
     } else if (triggerEvent.type === 'rare_fishing_loot') {
       modeHint =
         '【钓鱼出货播报】你刚刚钓鱼钓到了稀有宝藏（附魔书或附魔工具/弓/钓竿等）！' +

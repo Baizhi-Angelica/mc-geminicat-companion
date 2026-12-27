@@ -976,6 +976,14 @@ function startBotSession() {
     return '';
   }
 
+  function canPreemptFollowByPlayer(actor) {
+    if (continuousWork?.mode !== 'follow' || !actor) return false;
+    const sender = String(actor).toLowerCase();
+    const followTarget = String(continuousWork.actor || '').toLowerCase();
+    const owner = OWNER_USERNAME && OWNER_USERNAME !== 'YourMainMCName' && isOwner(actor);
+    return Boolean(owner || (followTarget && sender === followTarget));
+  }
+
   const lastBusyReply = new Map();
   function explainBusy(activity, actor, requestedFollow = null) {
     const sender = actor.toLowerCase();
@@ -985,10 +993,10 @@ function startBotSession() {
     if (followTarget && sender === followTarget && String(requestedFollow || '').toLowerCase() === followTarget) {
       return { ok: true, mode: 'follow', alreadyFollowing: true };
     }
-    // 主人或被跟随/保护对象换任务时保留当前模式，不对本人说“等我忙完”。
+    // 明确告知当前在做什么，避免让玩家困惑“要停下什么”
     const owner = OWNER_USERNAME && OWNER_USERNAME !== 'YourMainMCName' && isOwner(actor);
     const message = openEndedTarget && (sender === openEndedTarget || owner)
-      ? '想换任务的话，先叫我「停下」喵~'
+      ? `我正在${activity}，想换任务的话先叫我「停下」喵~`
       : `我正在${activity}，等我忙完再叫我一起去吧喵~`;
     const now = Date.now();
     if (now - (lastBusyReply.get(sender) ?? -Infinity) >= 15000) {
@@ -1852,13 +1860,15 @@ function startBotSession() {
 
   function isAutonomousExecutionBlocked(triggerEvent) {
     const reviewing = triggerEvent?.type === 'proactive_idle_tick' && reviewTask();
+    const checkinFollow = triggerEvent?.type === 'progress_checkin_15m' && continuousWork?.mode === 'follow' &&
+      !guardMode && !activePlan && !isBusy;
     return (
       !isSessionActive() || !proactiveEnabled || nightHomeStandby || pausedAtHome ||
       Boolean(bot.isSleeping) || inTacticalCombat(bot) || Boolean(bot.pvp?.target) ||
       Boolean(foodGifter?.isGifting?.() || elytraFlight?.getStatus?.()?.isFlying) ||
       Boolean(interruptedWork || deathRecoveryPromise || millenaireBuilder?.getStatus?.()?.building) ||
       (isBusy && activeTaskSource === 'system') || activeTaskLabel === 'guard_equip' ||
-      (!reviewing && Boolean(guardMode || continuousWork || activePlan || isBusy || bot.pathfinder?.isMoving?.()))
+      (!reviewing && !checkinFollow && Boolean(guardMode || continuousWork || activePlan || isBusy || bot.pathfinder?.isMoving?.()))
     );
   }
 
@@ -1876,14 +1886,22 @@ function startBotSession() {
     if (isAutonomousTick && isAutonomousExecutionBlocked(triggerEvent)) return;
 
     const review = isIdleTick && reviewTask();
-    const following = isIdleTick && continuousWork?.mode === 'follow' ? continuousWork : null;
-    // 旧格式和本地兜底没有替换授权。跟随只沿用原来的轻协助/探班并自动归队。
+    const following = isAutonomousTick && continuousWork?.mode === 'follow' ? continuousWork : null;
+    // 旧格式和本地兜底没有替换授权。follow 自主替换权重为 0.8（严格 >0.8 可替换）；不替换时仍允许短程协助与顺手送礼并自动归队。
     if (isIdleTick && (decision.planMode === 'continue' || decision.planMode === 'idle')) {
       rememberSkip(decision);
       return;
     }
-    if (review && (decision.fallback || (following && (decision.planMode || activePlan || isBusy)))) return;
-    if (review && !following && decision.planMode !== 'append' && !canReplace(decision, review.info.weight)) return;
+    if (review && decision.fallback) return;
+    if (review && following) {
+      if (decision.planMode === 'replace') {
+        if (!canReplace(decision, review.info.weight)) return;
+      } else if (decision.planMode || activePlan || isBusy) {
+        return;
+      }
+    } else if (review && decision.planMode !== 'append' && !canReplace(decision, review.info.weight)) {
+      return;
+    }
 
     if (decision.mood) {
       structuredMemory.setMood(decision.mood, decision.goal || decision.say || '');
@@ -1922,8 +1940,14 @@ function startBotSession() {
     }
     const visiting = isAutonomousTick && actionable.some(s => s.action === 'tpa');
     const actor = following?.actor || defaultSender;
-    const nearby = isIdleTick && ownerDistance(actor) <= 32;
-    const helpStep = nearby && !visiting && actionable.find(s => LIGHT_ACTIONS.has(s.action));
+    const nearby = isAutonomousTick && ownerDistance(actor) <= 32;
+    const switching = Boolean(review && decision.planMode === 'replace' && canReplace(decision, review.info.weight));
+    const helpStep = isIdleTick && nearby && !visiting && !switching && actionable.find(s => LIGHT_ACTIONS.has(s.action));
+    const companionGift = Boolean(
+      following && nearby && !visiting && !switching && !helpStep && actionable.length > 0 &&
+      actionable.every(s => ['withdraw', 'craft', 'give', 'smelt', 'torch', 'follow'].includes(s.action)) &&
+      actionable.some(s => ['craft', 'give', 'smelt'].includes(s.action))
+    );
     if (visiting) {
       const onlineOwner = getOnlineOwnerName();
       const companion = followWork();
@@ -1937,11 +1961,13 @@ function startBotSession() {
       // 每轮只做一小批，但保留合成和递送等配套步骤。
       actionable = following ? [helpStep] : actionable.filter(s =>
         s === helpStep || ['follow', 'craft', 'give', 'torch'].includes(s.action));
-    } else if (following) {
-      actionable = []; // 跟随途中不接远行或回家杂活。
+    } else if (companionGift) {
+      // 跟随途中允许就近顺手合成/烧炼并送给主人，结束后自动恢复跟随
+      actionable = actionable.filter(s => s.action !== 'follow').slice(0, 3);
+    } else if (following && !switching) {
+      actionable = []; // 跟随途中不接远行或回家杂活（除非高优先级 replace）。
     }
-    const switching = review && !following && decision.planMode === 'replace';
-    if (review && !following) {
+    if (review && (!following || switching)) {
       // 先经过探班配额、就近协助与冷却判断，避免为了一个不能下发的计划中断旧工作。
       const first = actionable[0];
       if (!first || isTargetUnreachable(getStepCooldownKey(first))) return;
@@ -1979,13 +2005,21 @@ function startBotSession() {
         lastProactiveSayAt = Date.now();
       }
     } else if (isIdleTick && !following && decision.planMode === 'append') return;
-    // 收到实际工作指令后才抢占自主杂活，聊天和点餐不需要移动控制权。
+    // 收到实际工作指令后抢占自主杂活；处于 follow 且为主人/被跟随对象发来新指令时直接切换，不再要求先喊「停下」。
     const tpaCompanion = actionable.length === 1 && actionable[0].action === 'tpa' && followOrGuardActor();
     const isFollowOrGuardTpa = tpaCompanion &&
       String(actionable[0].args?.player || defaultSender).toLowerCase() === tpaCompanion.toLowerCase();
-    if (triggerEvent?.sender && activeTaskSource === 'autonomous' && !tpaCompanion &&
-        actionable.some(step => !['gift_food', 'mark_landmark'].includes(step.action))) {
-      cancelActiveTask();
+    const isDuplicateFollow = actionable.length === 1 && actionable[0].action === 'follow' &&
+      continuousWork?.mode === 'follow' &&
+      String(actionable[0].args?.player || defaultSender).toLowerCase() === String(continuousWork.actor || '').toLowerCase();
+    if (triggerEvent?.sender && isDuplicateFollow) {
+      return { ok: true, mode: 'follow', alreadyFollowing: true };
+    }
+    const wantsRealWork = actionable.some(step => !['gift_food', 'mark_landmark'].includes(step.action));
+    if (triggerEvent?.sender && wantsRealWork && !tpaCompanion) {
+      if (activeTaskSource === 'autonomous' || canPreemptFollowByPlayer(defaultSender)) {
+        cancelActiveTask();
+      }
     }
     const activity = triggerEvent?.sender && actionable.length && currentActivity({ includePlanning: false });
     if (activity && !isFollowOrGuardTpa) {
@@ -2157,7 +2191,7 @@ function startBotSession() {
       } finally {
         if (activePlan === myPlan) {
           activePlan = null;
-          if ((helpStep || visiting) && isSessionActive() && !signal.aborted && cancelEpoch === expectedEpoch) {
+          if ((helpStep || visiting || companionGift) && isSessionActive() && !signal.aborted && cancelEpoch === expectedEpoch) {
             if (following && continuousWork === following) {
               followMacro(bot, actor, 2, {
                 smoothEnabled: featureFlags.smoothFollow,
@@ -2172,7 +2206,7 @@ function startBotSession() {
       if (allOk && triggerEvent?.type === 'chat' && isSessionActive() && cancelEpoch === expectedEpoch) {
         bodyLanguage?.trigger('nod');
       }
-    }, { preserveContinuous: Boolean(following && (helpStep || visiting)), source: isAutonomousTick ? 'autonomous' : 'player' });
+    }, { preserveContinuous: Boolean(following && !switching && (helpStep || visiting || companionGift)), source: isAutonomousTick ? 'autonomous' : 'player' });
     if (retryRevision === taskRevision && cancelEpoch === expectedEpoch && !reviewTask()) {
       const retry = { type: 'proactive_idle_tick', retry: true, note: '刚才的计划失败，请结合近期结果换个做法。' };
       if (!isAutonomousExecutionBlocked(retry)) await wakeSlowPlanner(retry, { expectedEpoch });
@@ -2342,8 +2376,13 @@ function startBotSession() {
       'start_fishing', 'deposit_chest', 'place_torch', 'go_sleep', 'go_back'].includes(intent);
     const tpaCompanion = intent === 'tpa_to_player' && followOrGuardActor();
     const tpaDuringFollowOrGuard = tpaCompanion && String(actor).toLowerCase() === tpaCompanion.toLowerCase();
-    if (cooperativeTask && activeTaskSource === 'autonomous' && !tpaCompanion) {
-      // 玩家显式快捷指令/面板按钮始终优先抢占后台自主巡检杂活
+    const isDuplicateLocalFollow = intent === 'follow_player' && continuousWork?.mode === 'follow' &&
+      String(actor || '').toLowerCase() === String(continuousWork.actor || '').toLowerCase();
+    if (isDuplicateLocalFollow) {
+      return { ok: true, mode: 'follow', alreadyFollowing: true };
+    }
+    if (cooperativeTask && !tpaCompanion && (activeTaskSource === 'autonomous' || canPreemptFollowByPlayer(actor))) {
+      // 玩家显式快捷指令/面板按钮始终优先抢占后台自主巡检杂活，并允许主人/被跟随对象直接从 follow 切任务
       cancelActiveTask();
     }
     const activity = cooperativeTask && !tpaDuringFollowOrGuard && currentActivity({ includePlanning: false });
@@ -2379,6 +2418,7 @@ function startBotSession() {
     } else if (intent === 'stop_action') {
       bumpCancelEpoch();
       abortActivePlanners();
+      recentCommands.clear();
       voiceChatClient?.invalidatePendingTranscripts?.('stop_action');
       nightHomeStandby = false;
       exitGuardMode('stop_action');
@@ -3152,6 +3192,40 @@ function startBotSession() {
             });
             return;
           }
+
+          // 0ms 本地主动烧矿/烧木炭：在家且有粗矿（背包或共享箱>=4）或燃料不足（煤+木炭<8 且原木>=8）时自动开炉并入箱
+          if (quickSnap.base?.nearHome && !isTargetUnreachable('smelt')) {
+            const chestItems = isSharedChestsEnabled() ? baseState.getAggregatedChestItems() : {};
+            const pool = { ...(quickSnap.inv || {}) };
+            for (const [k, v] of Object.entries(chestItems)) pool[k] = (pool[k] || 0) + v;
+            const totalFuel = (pool.coal || 0) + (pool.charcoal || 0);
+            const totalLogs = Object.entries(pool).reduce((s, [k, v]) => s + (k.endsWith('_log') ? v : 0), 0);
+            const totalPlanks = Object.entries(pool).reduce((s, [k, v]) => s + (k.endsWith('_planks') ? v : 0), 0);
+            const oreTarget = ['raw_iron', 'raw_copper', 'raw_gold'].find((ore) => (pool[ore] || 0) >= 4);
+            const smeltItem = oreTarget && (totalFuel >= 1 || totalPlanks >= 4)
+              ? oreTarget
+              : (totalFuel < 8 && totalLogs >= 8 ? 'charcoal' : null);
+            if (smeltItem) {
+              console.log(`[Proactive:Local] 在家检测到可烧炼任务 (${smeltItem})，0ms 本地执行烧炼+入箱`);
+              await runExclusiveTask(`local_chore:smelt_${smeltItem}`, async (signal) => {
+                if (!isSessionActive() || signal.aborted) return;
+                const smeltRes = await smeltMacro(bot, { item: smeltItem, count: 8, baseState, signal });
+                if (!isSessionActive() || signal.aborted) return;
+                if (!smeltRes?.ok) {
+                  markTargetUnreachable('smelt', smeltRes?.reason || 'failed');
+                  return;
+                }
+                proactiveConsecutiveFailures = 0;
+                if (hasSharedChests && isSharedChestsEnabled() && !isTargetUnreachable('store')) {
+                  await depositMacro(bot, { radius: 24, baseState, signal }).catch(() => null);
+                }
+                if (!ownerNowOnline && isSessionActive()) {
+                  baseState.addOfflineAccomplishment(smeltItem === 'charcoal' ? '在家烧制木炭补充燃料' : `在家熔炼 ${smeltRes.output || smeltItem}`);
+                }
+              });
+              return;
+            }
+          }
         }
 
         await wakeSlowPlanner({
@@ -3171,19 +3245,21 @@ function startBotSession() {
         if (!proactiveEnabled || !featureFlags.guide121Enabled) return;
         if (nightHomeStandby || pausedAtHome || bot.isSleeping) return;
         if (!isOwnerOnline()) return;
-        if (guardMode || continuousWork) return;
+        if (guardMode || (continuousWork && continuousWork.mode !== 'follow')) return;
         if (
           activePlan ||
           isBusy ||
           activePlanningCount > 0 ||
+          inTacticalCombat(bot) ||
+          Boolean(bot.pvp?.target) ||
           millenaireBuilder?.getStatus?.()?.building ||
-          bot.pathfinder?.isMoving?.()
+          (!continuousWork && bot.pathfinder?.isMoving?.())
         ) {
           return;
         }
         await wakeSlowPlanner({
           type: 'progress_checkin_15m',
-          note: 'Share 1 fresh 1.21.11 tip from guide121 (set tipId). If canCraftNow=true and player is nearby, offer or craft+give it!',
+          note: 'Share 1 fresh 1.7.10+ new-version tip from guide121 (set tipId). If canCraftNow=true and owner is within 32 blocks, directly craft+give it!',
         });
       } catch (err) {
         console.warn('[Proactive] 进度科普定时器异常:', err.message);
