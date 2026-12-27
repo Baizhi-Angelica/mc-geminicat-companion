@@ -8191,6 +8191,187 @@ async function checkIssue154FarmlandFollowAndProactive() {
   };
 }
 
+async function checkIssue156CombatTorchAndCraft() {
+  const { THREAT_TIERS, getThreatTier, scoreThreat } = await import('../src/threatScore.js');
+  const {
+    isHostileThreatEntity,
+    isEngageableHostile,
+    markNeutralMobProvoked,
+    isMillenaireCustomNoteBlock,
+    syncStaleSharedChestsMacro,
+  } = await import('../src/macros.js');
+  const { rankThreats, decideTactics } = await import('../src/tacticalCombat.js');
+  const { buildWorldSnapshot } = await import('../src/snapshot.js');
+  const { BaseStateManager } = await import('../src/baseState.js');
+
+  // 1. 5 级危险分级与全量敌对/激怒中立生物判定
+  assert.equal(getThreatTier('warden').tier, 5);
+  assert.equal(getThreatTier('wither').tier, 5);
+  assert.equal(getThreatTier('elder_guardian').tier, 5);
+  assert.equal(getThreatTier('iron_golem').tier, 4);
+  assert.equal(getThreatTier('piglin_brute').tier, 4);
+  assert.equal(getThreatTier('creeper', { swelling: true }).tier, 4);
+  assert.equal(getThreatTier('witch').tier, 3);
+  assert.equal(getThreatTier('zombie').tier, 2);
+  assert.equal(getThreatTier('silverfish').tier, 1);
+  assert.ok(Object.keys(THREAT_TIERS).length >= 50, 'must classify all 1.21.11 hostile & provokable neutral mobs');
+  assert.ok(scoreThreat({ hp: 20, nearby: [{ type: 'iron_golem', dist: 4 }] }).score >= 2.9, 'hostile iron_golem must trigger Tier 4 bonus');
+  assert.ok(scoreThreat({ hp: 20, nearby: [{ type: 'warden', dist: 8 }] }).score >= 3.6, 'warden must trigger Tier 5 bonus');
+
+  // 和平铁傀儡 & 驯服宠物狼绝不视为敌对；激怒铁傀儡/野生狼/蜜蜂/北极熊可正确识别
+  const calmGolem = { name: 'iron_golem', position: new Vec3(4, 64, 0), metadata: { 15: 0, 16: 0 } };
+  assert.equal(isHostileThreatEntity(calmGolem), false, 'calm iron_golem must not be hostile');
+  assert.equal(isEngageableHostile(calmGolem), false);
+  const angryGolem = { name: 'iron_golem', position: new Vec3(4, 64, 0), metadata: { 15: 4, 16: 0 }, height: 2.7 };
+  assert.equal(isHostileThreatEntity(angryGolem), true, 'aggressive iron_golem must be hostile');
+  assert.equal(isEngageableHostile(angryGolem), true);
+  const provokedGolem = { name: 'iron_golem', position: new Vec3(5, 64, 0), metadata: { 15: 0, 16: 0 }, height: 2.7 };
+  assert.equal(markNeutralMobProvoked(provokedGolem, 10000), true);
+  assert.equal(isHostileThreatEntity(provokedGolem), true, 'provoked iron_golem must be hostile');
+
+  const tamedWolf = { name: 'wolf', position: new Vec3(3, 64, 0), metadata: { 15: 4, 17: 4, 18: 'owner-uuid', 21: 400 } };
+  assert.equal(markNeutralMobProvoked(tamedWolf, 10000), false, 'tamed pet wolf must never be marked provoked');
+  assert.equal(isHostileThreatEntity(tamedWolf), false, 'tamed pet wolf must never be hostile');
+  const angryWildWolf = { name: 'wolf', position: new Vec3(3, 64, 0), metadata: { 15: 0, 17: 0, 21: 200 } };
+  assert.equal(isHostileThreatEntity(angryWildWolf), true, 'angry wild wolf must be hostile');
+  assert.equal(isEngageableHostile(angryWildWolf), true);
+  const angryBee = { name: 'bee', position: new Vec3(3, 65, 0), metadata: { 15: 0, 18: 300 } };
+  assert.equal(isHostileThreatEntity(angryBee), true);
+  const standingBear = { name: 'polar_bear', position: new Vec3(4, 64, 0), metadata: { 15: 0, 17: true } };
+  assert.equal(isHostileThreatEntity(standingBear), true);
+
+  // 2. 敌对铁傀儡重装应对 + 女巫地面优先剑砍冲脸而非弓箭对射
+  const mkBot = (entities) => ({
+    entity: { position: new Vec3(0, 64, 0), eyeHeight: 1.62 },
+    entities: Object.fromEntries(entities.map((e, i) => [i + 1, { id: i + 1, ...e }])),
+    world: { raycast: () => null },
+    game: { dimension: 'minecraft:overworld' },
+    blockAt: () => ({ name: 'air', boundingBox: 'empty' }),
+  });
+  const witchMob = { name: 'witch', position: new Vec3(11, 64, 0), metadata: {}, height: 1.95 };
+  const witchThreats = rankThreats(mkBot([witchMob]), isEngageableHostile, 20);
+  assert.equal(witchThreats.length, 1);
+  assert.equal(witchThreats[0].tier, 3);
+  assert.equal(
+    decideTactics(witchThreats, { health: 20, canBuild: true, canShoot: true, elevated: false }).action,
+    'melee',
+    'ground witch must be rushed with sword instead of bow duel'
+  );
+  assert.equal(
+    decideTactics(witchThreats, { health: 20, canBuild: true, canShoot: true, elevated: false, pillarHeight: 2 }).action,
+    'melee',
+    'low-ceiling cave witch must also prefer melee rush'
+  );
+  assert.equal(
+    decideTactics(witchThreats, { health: 20, canBuild: true, canShoot: true, elevated: true }).action,
+    'bow',
+    'elevated perch may still bow witch without jumping off'
+  );
+
+  const golemThreats = rankThreats(mkBot([angryGolem]), isEngageableHostile, 20);
+  assert.equal(golemThreats.length, 1);
+  assert.equal(golemThreats[0].brute, true, 'hostile iron_golem must be treated as brute');
+  assert.equal(golemThreats[0].tier, 4);
+  assert.equal(
+    decideTactics(golemThreats, { health: 20, canBuild: true, canShoot: true, elevated: false }).action,
+    'pillar',
+    'hostile iron_golem at 4 blocks should trigger pillar safety'
+  );
+
+  // 3. 千年村庄自定义方块插火把支持（Bot 侧 + Paper 插件源码）
+  assert.equal(
+    isMillenaireCustomNoteBlock({ name: 'note_block', getProperties: () => ({ powered: 'true', instrument: 'banjo', note: 2 }) }),
+    true
+  );
+  assert.equal(
+    isMillenaireCustomNoteBlock({ name: 'note_block', getProperties: () => ({ powered: 'false', instrument: 'harp', note: 0 }) }),
+    false
+  );
+  const pluginSrc = fs.readFileSync(
+    path.join(PROJECT_ROOT, 'paper_plugin_wand', 'src', 'main', 'java', 'com', 'geminicat', 'wand', 'GeminiVillageWandPlugin.java'),
+    'utf8'
+  );
+  assert.ok(pluginSrc.includes('event.setUseItemInHand(Event.Result.ALLOW)'), 'plugin must allow item placement on Millenaire custom blocks');
+  assert.ok(pluginSrc.includes('event.getBlockAgainst()'), 'onBlockPlace must preserve adjacent Millenaire custom note_blocks');
+
+  // 4. 共享箱子快照原料优先级 + 过期箱子同步宏
+  const tmpBasePath = path.join(tempRoot, 'issue156_base_state.json');
+  const bs = new BaseStateManager(tmpBasePath);
+  const crowdedItems = {};
+  for (let i = 0; i < 18; i++) crowdedItems[`junk_block_${i}`] = 500 - i;
+  crowdedItems.iron_ingot = 6;
+  crowdedItems.leather = 2;
+  crowdedItems.flint = 3;
+  crowdedItems.copper_ingot = 4;
+  bs.upsertSharedChest(new Vec3(2, 64, 0), crowdedItems);
+  const snapBot = {
+    entity: { position: new Vec3(0, 64, 0) },
+    game: { dimension: 'minecraft:overworld' },
+    health: 20,
+    food: 20,
+    time: { isDay: true },
+    inventory: { items: () => [], emptySlotCount: () => 36 },
+    entities: {},
+    players: {},
+    registry: { blocksByName: {} },
+    findBlocks: () => [],
+    findBlock: () => null,
+    blockAt: () => ({ name: 'air', boundingBox: 'empty' }),
+  };
+  const snap = buildWorldSnapshot(snapBot, { includeEnv: true, baseState: bs, ownerUsername: 'Alice' });
+  assert.equal(snap.base.sharedChestItems.iron_ingot, 6, 'iron_ingot must not be truncated out of sharedChestItems');
+  assert.equal(snap.base.sharedChestItems.leather, 2, 'leather must not be truncated out of sharedChestItems');
+  assert.equal(snap.base.sharedChestItems.flint, 3, 'flint must not be truncated out of sharedChestItems');
+  assert.equal(snap.base.sharedChestItems.copper_ingot, 4, 'copper_ingot must not be truncated out of sharedChestItems');
+
+  // 未同步的新箱子经 syncStaleSharedChestsMacro 自动巡检后写入 baseState
+  const bs2 = new BaseStateManager(path.join(tempRoot, 'issue156_sync_state.json'));
+  const chestPos = new Vec3(1, 64, 0);
+  bs2.touchSharedChestDiscovery(chestPos);
+  assert.deepEqual(bs2.getAggregatedChestItems(), {});
+  const mcData = minecraftData('1.21.11');
+  const chestBlock = {
+    name: 'chest',
+    type: mcData.blocksByName.chest.id,
+    position: chestPos,
+    boundingBox: 'block',
+    getProperties: () => ({ type: 'single', facing: 'north' }),
+  };
+  const syncBot = {
+    entity: { position: new Vec3(0.5, 64, 0.5), eyeHeight: 1.62 },
+    game: { dimension: 'minecraft:overworld', worldName: 'world' },
+    registry: mcData,
+    world: { raycast: () => null },
+    inventory: { items: () => [], slots: [] },
+    findBlocks: () => [chestPos],
+    blockAt: (p) => {
+      if (p.equals(chestPos)) return chestBlock;
+      if (p.y < 64) return { name: 'stone', boundingBox: 'block', position: p };
+      return { name: 'air', boundingBox: 'empty', position: p };
+    },
+    pathfinder: { setGoal: () => {}, setMovements: () => {} },
+    lookAt: async () => {},
+    openContainer: async () => ({
+      containerItems: () => [{ name: 'iron_ingot', count: 14 }, { name: 'flint', count: 4 }],
+      close: () => {},
+    }),
+  };
+  const syncRes = await syncStaleSharedChestsMacro(syncBot, { baseState: bs2, maxChests: 2, radius: 16 });
+  assert.equal(syncRes.ok, true);
+  assert.equal(syncRes.syncedCount, 1);
+  assert.equal(bs2.getAggregatedChestItems().iron_ingot, 14);
+  assert.equal(bs2.getAggregatedChestItems().flint, 4);
+
+  return {
+    threatTiersCount: Object.keys(THREAT_TIERS).length,
+    ironGolemBruteAndPillar: true,
+    tamedWolfProtected: true,
+    witchGroundMelee: true,
+    millCustomBlockTorchAllowed: true,
+    sharedChestPriorityAndSync: true,
+  };
+}
+
 async function main() {
   const report = { ok: true, isolated: true, dataDir, checks: {} };
   try {
@@ -8204,6 +8385,7 @@ async function main() {
     report.checks.blueprintsAndRotation = await checkBlueprintsAndRotation();
     report.checks.pantheonLoneBuilding = checkPantheonLoneBuilding();
     report.checks.issue154FarmlandFollowProactive = await checkIssue154FarmlandFollowAndProactive();
+    report.checks.issue156CombatTorchAndCraft = await checkIssue156CombatTorchAndCraft();
     report.checks.builderAuthorityAndPersistence = await checkBuilderAuthorityAndPersistence();
     report.checks.warehousePriority = await checkWarehousePriority();
     report.checks.issue104Chores = await checkIssue104Chores();

@@ -561,9 +561,16 @@ export function buildWorldSnapshot(
         home && pos && homeDimOk && Math.hypot(pos.x - home.x, pos.z - home.z) <= 40
       );
       const chestItems = sharedChestsEnabled ? baseState.getAggregatedChestItems() : {};
-      // 只给模型最关键的前 12 类共享箱子库存，保持上下文精简
+      // 优先保留核心合成/烧炼原料（防止圆石/泥土把铁锭、皮革、燧石、铜锭挤出快照），最多给主脑 24 类
+      const chestCraftPriority = (name) => {
+        if (/^(?:diamond|netherite_ingot|iron_ingot|gold_ingot|copper_ingot|raw_iron|raw_gold|raw_copper|coal|charcoal|redstone|lapis_lazuli|emerald|amethyst_shard)$/.test(name)) return 3;
+        if (/^(?:leather|string|flint|feather|paper|bookshelf|smooth_stone|stone|cobblestone|stick|glass|clay_ball|wheat|sugar_cane)$/.test(name) || name.endsWith('_log') || name.endsWith('_planks')) return 2;
+        return 1;
+      };
       const topChestItems = Object.fromEntries(
-        Object.entries(chestItems).sort((a, b) => b[1] - a[1]).slice(0, 12)
+        Object.entries(chestItems)
+          .sort((a, b) => (chestCraftPriority(b[0]) - chestCraftPriority(a[0])) || (b[1] - a[1]))
+          .slice(0, 24)
       );
       snap.base = {
         home: home ? [home.x, home.y, home.z] : null,

@@ -5,7 +5,7 @@
  */
 import minecraftData from 'minecraft-data';
 import { CHEST_CONTENT_STALE_MS } from './baseState.js';
-import { withdrawMacro, ensureCraftingTable, isSharedChestsEnabled, canDirectlySeeBlock } from './macros.js';
+import { withdrawMacro, syncStaleSharedChestsMacro, ensureCraftingTable, isSharedChestsEnabled, canDirectlySeeBlock } from './macros.js';
 
 function checkAborted(signal) {
   if (signal?.aborted) {
@@ -366,23 +366,39 @@ export async function recursiveCraft(
       });
     };
     if (hasStaleNearbyChest()) {
-      const candidateNames = collectCandidateLeafIngredients(bot, mcData, targetDef.id, 0, Math.min(2, maxDepth));
-      for (const cand of candidateNames) {
-        checkAborted(signal);
-        const have = bot.inventory.items()
-          .filter((i) => i.name === cand)
-          .reduce((acc, i) => acc + i.count, 0);
-        if (have < 16) {
-          try {
-            const result = await withdrawMacro(bot, { item: cand, count: 16 - have, radius: 24, baseState, signal });
-            // 未取足说明已遍历所有可达箱，后续原料交给更新后的库存计划按需取。
-            if (result.withdrawn < 16 - have || !hasStaleNearbyChest()) break;
-          } catch (err) {
-            if (err.name === 'AbortError') throw err;
+      // 优先只看箱子同步精确库存，避免盲取无关原料；若环境不支持直接同步则沿用候选叶原料试探回退
+      const syncRes = await syncStaleSharedChestsMacro(bot, {
+        baseState,
+        maxChests: 4,
+        radius: 24,
+        staleThresholdMs: CHEST_CONTENT_STALE_MS,
+        signal,
+      }).catch((err) => {
+        if (err?.name === 'AbortError' || signal?.aborted) throw err;
+        return { ok: false, syncedCount: 0 };
+      });
+      if (syncRes?.syncedCount > 0) {
+        ({ res, withdrawNeeds, flags } = tryBuildPlan());
+      }
+      if (!res.ok && hasStaleNearbyChest()) {
+        const candidateNames = collectCandidateLeafIngredients(bot, mcData, targetDef.id, 0, maxDepth);
+        for (const cand of candidateNames) {
+          checkAborted(signal);
+          const have = bot.inventory.items()
+            .filter((i) => i.name === cand)
+            .reduce((acc, i) => acc + i.count, 0);
+          if (have < 16) {
+            try {
+              const result = await withdrawMacro(bot, { item: cand, count: 16 - have, radius: 24, baseState, signal });
+              // 未取足说明已遍历所有可达箱，后续原料交给更新后的库存计划按需取。
+              if (result.withdrawn < 16 - have || !hasStaleNearbyChest()) break;
+            } catch (err) {
+              if (err.name === 'AbortError') throw err;
+            }
           }
         }
+        ({ res, withdrawNeeds, flags } = tryBuildPlan());
       }
-      ({ res, withdrawNeeds, flags } = tryBuildPlan());
     }
   }
 

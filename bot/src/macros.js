@@ -258,10 +258,51 @@ const HOSTILE_THREAT_MOBS = new Set([
   'guardian',
   'elder_guardian',
   'shulker',
+  'giant',
   'wither',
   'ender_dragon',
   'end_crystal',
 ]);
+
+/** 可由中立转为敌对的生物集合（仅在激怒/主动攻击时才视为敌对，避免误伤和平铁傀儡或宠物狼） */
+export const PROVOCABLE_NEUTRAL_MOBS = new Set([
+  'iron_golem',
+  'wolf',
+  'polar_bear',
+  'bee',
+  'llama',
+  'trader_llama',
+  'panda',
+  'goat',
+  'dolphin',
+]);
+
+const provokedNeutralUntil = new WeakMap();
+
+export function markNeutralMobProvoked(entity, ttlMs = 30000) {
+  if (!entity || typeof entity !== 'object') return false;
+  const name = String(entity.name || '').toLowerCase();
+  if (!PROVOCABLE_NEUTRAL_MOBS.has(name) && name !== 'piglin' && name !== 'zombified_piglin' && name !== 'enderman') {
+    return false;
+  }
+  // 绝不把驯服宠物狼标成敌对
+  if (name === 'wolf' && (((entity.metadata?.[17] ?? 0) & 4) !== 0 || Boolean(entity.metadata?.[18]))) {
+    return false;
+  }
+  provokedNeutralUntil.set(entity, Date.now() + Math.max(1000, Number(ttlMs) || 30000));
+  return true;
+}
+
+export function isNeutralMobProvoked(entity) {
+  if (!entity || typeof entity !== 'object') return false;
+  const until = provokedNeutralUntil.get(entity);
+  if (!until) return false;
+  if (Date.now() > until) {
+    provokedNeutralUntil.delete(entity);
+    return false;
+  }
+  return true;
+}
 
 const UNDEAD_SUN_BURNERS = new Set([
   'zombie',
@@ -278,20 +319,35 @@ export function isHostileThreatEntity(entity) {
   if (entity.type === 'player' || entity.username) return false;
   const name = String(entity.name || '').toLowerCase();
   if (!name || name === 'item' || name === 'experience_orb' || name === 'xp_orb') return false;
+  const mobAggressive = Boolean((entity.metadata?.[15] & 4) || entity.isAggressive || entity.isAngry || isNeutralMobProvoked(entity));
   // 1.21.11 Mob.DATA_MOB_FLAGS_ID bit 2 means aggressive. A held
   // crossbow alone is not evidence of hostility toward a gold-clad player.
   if (['camel_husk', 'zombie_nautilus', 'zombie_horse'].includes(name)) {
-    return Boolean(entity.isAggressive || (entity.metadata?.[15] & 4) ||
+    return Boolean(mobAggressive ||
       entity.passengers?.some(rider => HOSTILE_THREAT_MOBS.has(rider?.name)));
   }
   if (name === 'piglin' || name === 'zombified_piglin') {
-    return Boolean((entity.metadata?.[15] & 4) || entity.isAggressive || entity.isAngry ||
-      (name === 'piglin' && entity.metadata?.[18]));
+    return Boolean(mobAggressive || (name === 'piglin' && entity.metadata?.[18]));
   }
   if (name === 'enderman') {
-    // 1.21.11 slot 16 is the carried block. Only creepy/aggressive flags indicate hostility.
-    return Boolean(entity.metadata?.[17] || (entity.metadata?.[15] & 4) ||
-      entity.metadata?.[16] === true || entity.isAggressive || entity.isAngry);
+    // 1.21.11 slot 16 is the carried block. Only creepy/stared_at/aggressive flags indicate hostility.
+    return Boolean(entity.metadata?.[17] || entity.metadata?.[18] ||
+      entity.metadata?.[16] === true || mobAggressive);
+  }
+  if (name === 'wolf') {
+    // 驯服的宠物狼绝不视为敌对
+    if (((entity.metadata?.[17] ?? 0) & 4) !== 0 || Boolean(entity.metadata?.[18])) return false;
+    return Boolean(mobAggressive || Number(entity.metadata?.[21] ?? 0) > 0);
+  }
+  if (name === 'bee') {
+    return Boolean(mobAggressive || Number(entity.metadata?.[18] ?? 0) > 0);
+  }
+  if (name === 'polar_bear') {
+    return Boolean(mobAggressive || Boolean(entity.metadata?.[17]));
+  }
+  if (PROVOCABLE_NEUTRAL_MOBS.has(name)) {
+    // 敌对铁傀儡 / 羊驼 / 熊猫 / 山羊 / 海豚：仅当显式进入攻击态或刚攻击过己方时才视为敌对
+    return mobAggressive;
   }
   return HOSTILE_THREAT_MOBS.has(name);
 }
@@ -545,7 +601,7 @@ const FOOD_ITEMS = new Set([
   'golden_carrot', 'carrot', 'sweet_berries', 'melon_slice', 'pumpkin_pie', 'cookie',
 ]);
 
-const COMBAT_HOSTILES = new Set([...HOSTILE_THREAT_MOBS, 'piglin', 'zombified_piglin', 'enderman',
+const COMBAT_HOSTILES = new Set([...HOSTILE_THREAT_MOBS, ...PROVOCABLE_NEUTRAL_MOBS, 'piglin', 'zombified_piglin', 'enderman',
   'camel_husk', 'zombie_nautilus', 'zombie_horse']);
 
 export const NON_ENGAGEABLE_HOSTILES = new Set(['creeper']);
@@ -2348,12 +2404,23 @@ async function ensureSticks(bot, mcData, minCount) {
   return countInventoryItems(bot, (i) => i.name === 'stick') >= minCount;
 }
 
+const MILLENAIRE_CUSTOM_INSTRUMENTS = new Set(['banjo', 'didgeridoo', 'cow_bell', 'iron_xylophone']);
+
+export function isMillenaireCustomNoteBlock(block) {
+  if (!block || String(block.name || '') !== 'note_block') return false;
+  const props = typeof block.getProperties === 'function' ? block.getProperties() : block._properties;
+  return (
+    String(props?.powered) === 'true' &&
+    MILLENAIRE_CUSTOM_INSTRUMENTS.has(String(props?.instrument || '').toLowerCase())
+  );
+}
+
 const INTERACTABLE_PLACE_BASE_RE = /(?:^|_)(?:chest|barrel|furnace|smoker|crafting_table|bed|door|trapdoor|gate|anvil|hopper|shulker_box|button|lever|lectern|enchanting_table|grindstone|loom|smithing_table|stonecutter|cartography_table|crafter|composter|cauldron|bell|dropper|dispenser|brewing_stand|jukebox|note_block|beacon)$/;
 
 function isValidUtilitySupportBlock(below, itemName) {
   if (!below || below.boundingBox !== 'block') return false;
   const name = String(below.name || '');
-  if (INTERACTABLE_PLACE_BASE_RE.test(name)) return false;
+  if (INTERACTABLE_PLACE_BASE_RE.test(name) && !isMillenaireCustomNoteBlock(below)) return false;
   if (itemName === 'torch' || itemName === 'soul_torch') {
     if (/(?:_leaves|_fence|_wall|_stairs)$/.test(name) || name === 'farmland' || name === 'dirt_path') return false;
     if (name.endsWith('_slab') && below.getProperties?.()?.type === 'bottom') return false;
@@ -2605,13 +2672,28 @@ export async function ensureCraftingTable(bot, mcData, signal) {
 const SHARED_CHEST_RECIPE_NEEDS = {
   bundle: { leather: 1, string: 1 },
   shield: { iron_ingot: 1, planks: 6 },
+  barrel: { planks: 8 },
+  composter: { planks: 4 },
+  fletching_table: { planks: 4, flint: 2 },
   campfire: { stick: 3, coal: 1, log: 3 },
+  lantern: { iron_ingot: 1, coal: 1, stick: 1 },
+  stonecutter: { iron_ingot: 1, stone: 3 },
   smoker: { furnace: 1, log: 4 },
+  smithing_table: { planks: 4, iron_ingot: 2 },
+  grindstone: { planks: 2, stick: 2, stone: 1 },
+  blast_furnace: { iron_ingot: 5, smooth_stone: 3, furnace: 1 },
+  cartography_table: { planks: 4, paper: 2 },
+  lectern: { planks: 4, bookshelf: 1 },
+  loom: { planks: 2, string: 2 },
   lightning_rod: { copper_ingot: 3 },
   brush: { feather: 1, copper_ingot: 1, stick: 1 },
   spyglass: { amethyst_shard: 1, copper_ingot: 2 },
   crafter: { iron_ingot: 5, crafting_table: 1, redstone: 2, dropper: 1 },
   fishing_rod: { stick: 3, string: 2 },
+  bucket: { iron_ingot: 3 },
+  shears: { iron_ingot: 2 },
+  bow: { stick: 3, string: 3 },
+  arrow: { flint: 1, stick: 1, feather: 1 },
   wooden_pickaxe: { planks: 3, stick: 2 },
   stone_pickaxe: { cobblestone: 3, stick: 2 },
   iron_pickaxe: { iron_ingot: 3, stick: 2 },
@@ -3069,6 +3151,80 @@ export function isSharedChestsEnabled(baseState, bot = null) {
     return false;
   }
   return true;
+}
+
+/** 轻量巡检并同步附近未读或过期的共享箱子库存（只看不取，让主脑与本地烧矿/合成准确掌握箱内原料） */
+export async function syncStaleSharedChestsMacro(
+  bot,
+  { baseState, maxChests = 2, radius = 16, staleThresholdMs = 90_000, signal } = {}
+) {
+  checkAborted(signal);
+  if (!baseState || !isSharedChestsEnabled(baseState, bot)) {
+    return { ok: false, reason: 'shared_chests_disabled', syncedCount: 0 };
+  }
+  if (typeof bot?.openContainer !== 'function') {
+    return { ok: false, reason: 'no_container_api', syncedCount: 0 };
+  }
+  const chests = sharedChestGroups(bot, baseState, radius).flat();
+  if (!chests.length) {
+    return { ok: false, reason: 'no_chest', syncedCount: 0 };
+  }
+
+  const known = baseState.getSharedChests?.() || [];
+  const now = Date.now();
+  const staleTargets = chests.filter((c) => {
+    const pos = c?.position;
+    if (!pos) return false;
+    const rec = known.find(
+      (k) =>
+        (k.x === pos.x && k.y === pos.y && k.z === pos.z) ||
+        (k.secondary && k.secondary.x === pos.x && k.secondary.y === pos.y && k.secondary.z === pos.z)
+    );
+    const synced = rec?.contentSyncedAt || rec?.lastSyncedAt;
+    const ms = typeof synced === 'number' ? synced : Date.parse(synced || '');
+    return !ms || now - ms > staleThresholdMs;
+  });
+
+  if (!staleTargets.length) {
+    return { ok: true, syncedCount: 0, alreadyFresh: true };
+  }
+
+  const limit = Math.max(1, Math.min(8, Number(maxChests) || 2));
+  let syncedCount = 0;
+  for (const chestBlock of staleTargets) {
+    checkAborted(signal);
+    if (syncedCount >= limit) break;
+    if (isChestLidBlocked(bot, chestBlock)) continue;
+
+    const nav = await approachSharedChest(bot, chestBlock, signal, baseState);
+    if (!nav.ok) continue;
+    const targetChest = nav.block || chestBlock;
+    if (isChestLidBlocked(bot, targetChest) || !canDirectlySeeBlock(bot, targetChest)) continue;
+
+    const { container } = await openContainerWithTimeout(bot, targetChest, {
+      timeoutMs: 6000,
+      opener: 'openContainer',
+      signal,
+    });
+    if (!container) continue;
+    try {
+      const summary = summarizeContainer(container);
+      baseState.upsertSharedChest(targetChest.position, summary, extractChestBlockOpts(targetChest));
+      syncedCount += 1;
+    } catch (err) {
+      if (err?.name === 'AbortError' || signal?.aborted) throw err;
+    } finally {
+      try {
+        await cleanupContainerCursor(bot, container);
+        await sleep(120);
+        container.close();
+        await sleep(120);
+      } catch {
+        // ignore
+      }
+    }
+  }
+  return { ok: syncedCount > 0, syncedCount };
 }
 
 /** 若背包缺少合成材料，自动去附近共享箱子借取缺失的原料 */

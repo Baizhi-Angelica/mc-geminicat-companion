@@ -49,6 +49,8 @@ import {
   isEntityReachableForCombat,
   isHostileThreatEntity,
   isEngageableHostile,
+  PROVOCABLE_NEUTRAL_MOBS,
+  markNeutralMobProvoked,
   isUndeadBurningInDaylight,
   detectImmediateHazard,
   isTreeMineTarget,
@@ -58,6 +60,7 @@ import {
   smeltMacro,
   depositMacro,
   withdrawMacro,
+  syncStaleSharedChestsMacro,
   sethomeMacro,
   goHomeMacro,
   goBackMacro,
@@ -3193,6 +3196,20 @@ function startBotSession() {
             return;
           }
 
+          // 若家附近有从未同步或已过期的共享箱子，先轻量看一眼刷新库存摘要，再判断烧矿/自维护合成
+          if (quickSnap.base?.nearHome && hasSharedChests && isSharedChestsEnabled()) {
+            const staleChest = baseState.pickStaleSharedChest?.({
+              botPos: bot.entity?.position || null,
+              maxDistance: 16,
+            });
+            if (staleChest) {
+              await runExclusiveTask('local_chore:sync_shared_chests', async (signal) => {
+                if (!isSessionActive() || signal.aborted) return;
+                await syncStaleSharedChestsMacro(bot, { baseState, maxChests: 2, radius: 16, signal });
+              }).catch(() => {});
+            }
+          }
+
           // 0ms 本地主动烧矿/烧木炭：在家且有粗矿（背包或共享箱>=4）或燃料不足（煤+木炭<8 且原木>=8）时自动开炉并入箱
           if (quickSnap.base?.nearHome && !isTargetUnreachable('smelt')) {
             const chestItems = isSharedChestsEnabled() ? baseState.getAggregatedChestItems() : {};
@@ -3221,6 +3238,56 @@ function startBotSession() {
                 }
                 if (!ownerNowOnline && isSessionActive()) {
                   baseState.addOfflineAccomplishment(smeltItem === 'charcoal' ? '在家烧制木炭补充燃料' : `在家熔炼 ${smeltRes.output || smeltItem}`);
+                }
+              });
+              return;
+            }
+          }
+
+          // 0ms 本地自维护合成：在家若缺少基础随身工具或火把偏少且共享箱+背包原料充裕（绝不消耗钻石/下界合金），自动借料补齐
+          if (quickSnap.base?.nearHome && !isTargetUnreachable('craft')) {
+            const chestItems = isSharedChestsEnabled() ? baseState.getAggregatedChestItems() : {};
+            const invObj = quickSnap.inv || {};
+            const pool = { ...invObj };
+            for (const [k, v] of Object.entries(chestItems)) pool[k] = (pool[k] || 0) + v;
+            const totalLogs = Object.entries(pool).reduce((s, [k, v]) => s + (k.endsWith('_log') ? v : 0), 0);
+            const totalPlanks = Object.entries(pool).reduce((s, [k, v]) => s + (k.endsWith('_planks') ? v : 0), 0) + totalLogs * 4;
+            const totalSticks = (pool.stick || 0) + Math.floor(totalPlanks / 2) * 4;
+            const totalIron = pool.iron_ingot || 0;
+            const totalCobble = (pool.cobblestone || 0) + (pool.cobbled_deepslate || 0);
+            const totalFuel = (pool.coal || 0) + (pool.charcoal || 0);
+            const hasPick = Object.keys(invObj).some((k) => k.endsWith('_pickaxe'));
+            const hasSword = Object.keys(invObj).some((k) => k.endsWith('_sword'));
+            const hasAxe = Object.keys(invObj).some((k) => k.endsWith('_axe'));
+            const botTorches = invObj.torch || 0;
+
+            let autoCraft = null;
+            if (!hasPick && totalSticks >= 2) {
+              if (totalIron >= 12) autoCraft = { item: 'iron_pickaxe', count: 1 };
+              else if (totalCobble >= 6) autoCraft = { item: 'stone_pickaxe', count: 1 };
+            } else if (!hasSword && totalSticks >= 1) {
+              if (totalIron >= 12) autoCraft = { item: 'iron_sword', count: 1 };
+              else if (totalCobble >= 4) autoCraft = { item: 'stone_sword', count: 1 };
+            } else if (!hasAxe && totalSticks >= 2) {
+              if (totalIron >= 12) autoCraft = { item: 'iron_axe', count: 1 };
+              else if (totalCobble >= 6) autoCraft = { item: 'stone_axe', count: 1 };
+            } else if (botTorches < 8 && totalFuel >= 4 && totalSticks >= 2) {
+              autoCraft = { item: 'torch', count: 8 };
+            }
+
+            if (autoCraft) {
+              console.log(`[Proactive:Local] 在家自维护补齐 ${autoCraft.item} x${autoCraft.count}（可借共享箱原料）`);
+              await runExclusiveTask(`local_chore:craft_${autoCraft.item}`, async (signal) => {
+                if (!isSessionActive() || signal.aborted) return;
+                const cRes = await craftMacro(bot, { ...autoCraft, baseState, signal });
+                if (!isSessionActive() || signal.aborted) return;
+                if (!cRes?.ok) {
+                  markTargetUnreachable('craft', cRes?.reason || 'failed');
+                  return;
+                }
+                proactiveConsecutiveFailures = 0;
+                if (!ownerNowOnline && isSessionActive()) {
+                  baseState.addOfflineAccomplishment(`从共享箱取料补充 ${autoCraft.item} x${autoCraft.count}`);
                 }
               });
               return;
@@ -4222,8 +4289,49 @@ function startBotSession() {
     }, 300);
   });
 
+  const recentNeutralSwings = new Map();
+  bot._client?.on?.('entity_status', (pkt) => {
+    if (!isSessionActive() || pkt?.entityStatus !== 4) return;
+    const attacker = bot.entities?.[pkt.entityId];
+    const name = String(attacker?.name || '').toLowerCase();
+    if (!attacker || !PROVOCABLE_NEUTRAL_MOBS.has(name)) return;
+    recentNeutralSwings.set(pkt.entityId, Date.now());
+  });
+
   bot.on('entityHurt', (entity) => {
     if (!isSessionActive()) return;
+    const ownerEntity = resolvePlayerTarget(bot, getActiveOwnerUsername())?.entity || null;
+    if (entity === bot.entity || (ownerEntity && entity === ownerEntity)) {
+      const victimPos = entity.position;
+      if (victimPos) {
+        const nowMs = Date.now();
+        const entities = Object.values(bot.entities ?? {});
+        const regularHostileNear = entities.some(
+          (e) =>
+            e && e !== bot.entity && e !== entity && e.position &&
+            !PROVOCABLE_NEUTRAL_MOBS.has(String(e.name || '').toLowerCase()) &&
+            isHostileThreatEntity(e) &&
+            e.position.distanceTo(victimPos) <= 5.5
+        );
+        for (const mob of entities) {
+          if (!mob || mob === bot.entity || mob === entity || !mob.position || mob.isValid === false) continue;
+          const name = String(mob.name || '').toLowerCase();
+          if (!PROVOCABLE_NEUTRAL_MOBS.has(name)) continue;
+          const dist = mob.position.distanceTo(victimPos);
+          const swungRecently = nowMs - (recentNeutralSwings.get(mob.id) || 0) <= 1800;
+          const maxRange = (name === 'llama' || name === 'trader_llama') ? 10.5 : 4.8;
+          if (dist > maxRange) continue;
+          // 铁傀儡优先确认近期有挥臂动作或周围没有普通怪误判（避免误伤帮忙清僵尸的和平村庄铁傀儡）
+          if (name === 'iron_golem') {
+            if (swungRecently || !regularHostileNear) {
+              markNeutralMobProvoked(mob, 30000);
+            }
+          } else if (swungRecently || !regularHostileNear || dist <= 3.2) {
+            markNeutralMobProvoked(mob, 30000);
+          }
+        }
+      }
+    }
     if (entity === bot.entity) {
       const nowHurt = Date.now();
       const prevHurt = lastHurtAt;

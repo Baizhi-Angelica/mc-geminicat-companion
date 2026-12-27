@@ -8,6 +8,7 @@ import com.google.gson.JsonObject;
 import com.destroystokyo.paper.event.player.PlayerArmorChangeEvent;
 import com.google.gson.JsonParser;
 import io.papermc.paper.event.player.PlayerTrackEntityEvent;
+import org.bukkit.Axis;
 import org.bukkit.Bukkit;
 import org.bukkit.Color;
 import org.bukkit.Instrument;
@@ -18,6 +19,7 @@ import org.bukkit.Note;
 import org.bukkit.Particle;
 import org.bukkit.Registry;
 import org.bukkit.Sound;
+import org.bukkit.SoundCategory;
 import org.bukkit.World;
 import org.bukkit.attribute.Attribute;
 import org.bukkit.attribute.AttributeInstance;
@@ -26,6 +28,13 @@ import org.bukkit.block.BlockFace;
 import org.bukkit.block.BlockState;
 import org.bukkit.block.Container;
 import org.bukkit.block.data.BlockData;
+import org.bukkit.block.data.Directional;
+import org.bukkit.block.data.FaceAttachable;
+import org.bukkit.block.data.Orientable;
+import org.bukkit.block.data.Rotatable;
+import org.bukkit.block.data.type.Bed;
+import org.bukkit.block.data.type.Door;
+import org.bukkit.block.data.type.Lantern;
 import org.bukkit.block.data.type.NoteBlock;
 import org.bukkit.command.Command;
 import org.bukkit.command.CommandSender;
@@ -39,6 +48,7 @@ import org.bukkit.entity.Enderman;
 import org.bukkit.entity.Enemy;
 import org.bukkit.entity.Entity;
 import org.bukkit.entity.Item;
+import org.bukkit.entity.LivingEntity;
 import org.bukkit.entity.Player;
 import org.bukkit.entity.TextDisplay;
 import org.bukkit.entity.Wither;
@@ -1121,6 +1131,45 @@ public final class GeminiVillageWandPlugin extends JavaPlugin implements Listene
 
     @EventHandler(priority = EventPriority.HIGHEST, ignoreCancelled = true)
     public void onBlockPlace(BlockPlaceEvent event) {
+        Block placed = event.getBlockPlaced();
+        // 保护相邻千年村庄自定义方块（含被依附方块与上下邻块），防止插火把或盖相邻方块时被 NoteBlock#updateShape 改坏外观
+        List<Map.Entry<Block, BlockData>> savedNeighbors = null;
+        Block against = event.getBlockAgainst();
+        Block[] toCheck = new Block[] {
+                placed.getRelative(BlockFace.UP),
+                placed.getRelative(BlockFace.DOWN),
+                against
+        };
+        for (Block neighbor : toCheck) {
+            if (neighbor == null || neighbor.equals(placed) || !isMillenaireCustomBlock(neighbor)) {
+                continue;
+            }
+            if (savedNeighbors == null) {
+                savedNeighbors = new ArrayList<>(3);
+            }
+            boolean alreadySaved = false;
+            for (Map.Entry<Block, BlockData> entry : savedNeighbors) {
+                if (entry.getKey().equals(neighbor)) {
+                    alreadySaved = true;
+                    break;
+                }
+            }
+            if (!alreadySaved) {
+                savedNeighbors.add(Map.entry(neighbor, neighbor.getBlockData().clone()));
+            }
+        }
+        if (savedNeighbors != null) {
+            final List<Map.Entry<Block, BlockData>> toRestore = savedNeighbors;
+            Bukkit.getScheduler().runTask(this, () -> {
+                for (Map.Entry<Block, BlockData> entry : toRestore) {
+                    Block nb = entry.getKey();
+                    if (nb.getType() == Material.NOTE_BLOCK && !nb.getBlockData().equals(entry.getValue())) {
+                        nb.setBlockData(entry.getValue(), false);
+                    }
+                }
+            });
+        }
+
         ItemStack item = event.getItemInHand();
         if (item == null || !item.hasItemMeta()) {
             return;
@@ -1140,7 +1189,6 @@ public final class GeminiVillageWandPlugin extends JavaPlugin implements Listene
         try {
             Instrument instrument = Instrument.valueOf(parts[0].trim().toUpperCase(Locale.ROOT));
             int noteVal = Math.max(0, Math.min(24, Integer.parseInt(parts[1].trim())));
-            Block placed = event.getBlockPlaced();
             NoteBlock nb = (NoteBlock) Material.NOTE_BLOCK.createBlockData();
             nb.setInstrument(instrument);
             nb.setNote(new Note(noteVal));
@@ -1859,14 +1907,276 @@ public final class GeminiVillageWandPlugin extends JavaPlugin implements Listene
         }
     }
 
+    private BlockData resolveMillAdjacentBlockData(ItemStack item, BlockFace clickedFace, Player player) {
+        if (item == null || item.getType().isAir() || !item.getType().isBlock()) {
+            return null;
+        }
+        Material type = item.getType();
+        String name = type.name();
+
+        // 1. 千年村庄自定义方块物品
+        if (type == Material.NOTE_BLOCK && item.hasItemMeta()) {
+            ItemMeta meta = item.getItemMeta();
+            String spec = meta != null
+                    ? meta.getPersistentDataContainer().get(millBlockSpecKey, PersistentDataType.STRING)
+                    : null;
+            if (spec != null && !spec.isBlank()) {
+                String[] parts = spec.split(",", 2);
+                if (parts.length == 2) {
+                    try {
+                        Instrument instrument = Instrument.valueOf(parts[0].trim().toUpperCase(Locale.ROOT));
+                        int noteVal = Math.max(0, Math.min(24, Integer.parseInt(parts[1].trim())));
+                        NoteBlock nb = (NoteBlock) Material.NOTE_BLOCK.createBlockData();
+                        nb.setInstrument(instrument);
+                        nb.setNote(new Note(noteVal));
+                        nb.setPowered(true);
+                        return nb;
+                    } catch (Exception ignored) {
+                        // fallback below
+                    }
+                }
+            }
+        }
+
+        boolean isHorizontal = clickedFace == BlockFace.NORTH
+                || clickedFace == BlockFace.SOUTH
+                || clickedFace == BlockFace.EAST
+                || clickedFace == BlockFace.WEST;
+
+        // 2. 各类火把（TORCH / SOUL_TORCH / REDSTONE_TORCH / COPPER_TORCH 等）
+        if (type == Material.TORCH || name.endsWith("_TORCH")) {
+            if (clickedFace == BlockFace.DOWN) {
+                return null;
+            }
+            if (isHorizontal) {
+                String wallName = type == Material.TORCH
+                        ? "WALL_TORCH"
+                        : name.substring(0, name.length() - "_TORCH".length()) + "_WALL_TORCH";
+                Material wallMat = Material.matchMaterial(wallName);
+                if (wallMat == null || !wallMat.isBlock()) {
+                    return null;
+                }
+                BlockData wallData = wallMat.createBlockData();
+                if (wallData instanceof Directional dir && dir.getFaces().contains(clickedFace)) {
+                    dir.setFacing(clickedFace);
+                }
+                return wallData;
+            }
+            return type.createBlockData();
+        }
+
+        // 3. 告示牌 / 旗帜侧贴转换
+        if (isHorizontal && name.endsWith("_SIGN") && !name.contains("WALL_") && !name.contains("HANGING_")) {
+            Material wallSign = Material.matchMaterial(name.substring(0, name.length() - "_SIGN".length()) + "_WALL_SIGN");
+            if (wallSign != null && wallSign.isBlock()) {
+                BlockData wallData = wallSign.createBlockData();
+                if (wallData instanceof Directional dir && dir.getFaces().contains(clickedFace)) {
+                    dir.setFacing(clickedFace);
+                }
+                return wallData;
+            }
+        }
+        if (isHorizontal && name.endsWith("_BANNER") && !name.contains("WALL_")) {
+            Material wallBanner = Material.matchMaterial(name.substring(0, name.length() - "_BANNER".length()) + "_WALL_BANNER");
+            if (wallBanner != null && wallBanner.isBlock()) {
+                BlockData wallData = wallBanner.createBlockData();
+                if (wallData instanceof Directional dir && dir.getFaces().contains(clickedFace)) {
+                    dir.setFacing(clickedFace);
+                }
+                return wallData;
+            }
+        }
+
+        BlockData data = type.createBlockData();
+        // 双格门/床在非潜行模式下不强行半格落块（潜行放置走原版完整逻辑）
+        if (data instanceof Door || data instanceof Bed) {
+            return null;
+        }
+
+        // 4. 灯笼（站立/悬挂）
+        if (data instanceof Lantern lantern) {
+            if (clickedFace == BlockFace.DOWN) {
+                lantern.setHanging(true);
+                return lantern;
+            }
+            if (clickedFace == BlockFace.UP) {
+                lantern.setHanging(false);
+                return lantern;
+            }
+            return null;
+        }
+
+        // 5. 按钮/拉杆等 FaceAttachable
+        if (data instanceof FaceAttachable attachable) {
+            if (clickedFace == BlockFace.UP) {
+                attachable.setAttachedFace(FaceAttachable.AttachedFace.FLOOR);
+                if (data instanceof Directional dir && dir.getFaces().contains(player.getFacing())) {
+                    dir.setFacing(player.getFacing());
+                }
+            } else if (clickedFace == BlockFace.DOWN) {
+                attachable.setAttachedFace(FaceAttachable.AttachedFace.CEILING);
+                if (data instanceof Directional dir && dir.getFaces().contains(player.getFacing())) {
+                    dir.setFacing(player.getFacing());
+                }
+            } else {
+                attachable.setAttachedFace(FaceAttachable.AttachedFace.WALL);
+                if (data instanceof Directional dir && dir.getFaces().contains(clickedFace)) {
+                    dir.setFacing(clickedFace);
+                }
+            }
+            return data;
+        }
+
+        // 6. 梯子 / 绊线钩 / 漏斗 / 普通朝向方块
+        if (data instanceof Directional dir) {
+            if (type == Material.LADDER || type == Material.TRIPWIRE_HOOK || name.endsWith("_WALL_HEAD") || name.endsWith("_WALL_SKULL")) {
+                if (!isHorizontal || !dir.getFaces().contains(clickedFace)) {
+                    return null;
+                }
+                dir.setFacing(clickedFace);
+            } else {
+                BlockFace opp = player.getFacing().getOppositeFace();
+                if (dir.getFaces().contains(opp)) {
+                    dir.setFacing(opp);
+                } else if (dir.getFaces().contains(clickedFace)) {
+                    dir.setFacing(clickedFace);
+                }
+            }
+        } else if (data instanceof Orientable orientable) {
+            Axis axis = switch (clickedFace) {
+                case EAST, WEST -> Axis.X;
+                case NORTH, SOUTH -> Axis.Z;
+                default -> Axis.Y;
+            };
+            if (orientable.getAxes().contains(axis)) {
+                orientable.setAxis(axis);
+            }
+        } else if (data instanceof Rotatable rotatable) {
+            rotatable.setRotation(player.getFacing().getOppositeFace());
+        }
+        return data;
+    }
+
+    private boolean tryPlaceBlockAgainstMillBlock(PlayerInteractEvent event, Player player, Block clickedBlock, ItemStack item) {
+        if (player.getGameMode() == GameMode.ADVENTURE || player.getGameMode() == GameMode.SPECTATOR) {
+            return false;
+        }
+        BlockFace face = event.getBlockFace();
+        if (face == null || face == BlockFace.SELF) {
+            return false;
+        }
+        Block target = clickedBlock.getRelative(face);
+        if (!target.isReplaceable()) {
+            return false;
+        }
+        BlockData placeData = resolveMillAdjacentBlockData(item, face, player);
+        if (placeData == null || !target.canPlace(placeData)) {
+            return false;
+        }
+        // 实心阻挡方块不压在生物碰撞箱里；火把/梯子/灯笼/按钮/告示牌等非阻挡方块可直接贴墙放置
+        Material mat = placeData.getMaterial();
+        String matName = mat.name();
+        boolean nonBlocking = matName.contains("TORCH") || matName.contains("SIGN") || matName.contains("BANNER")
+                || matName.contains("BUTTON") || mat == Material.LEVER || mat == Material.LADDER
+                || matName.contains("CARPET") || matName.contains("PRESSURE_PLATE") || !mat.isOccluding();
+        if (!nonBlocking && mat.isSolid()) {
+            BoundingBox box = BoundingBox.of(target);
+            if (!target.getWorld().getNearbyEntities(box, e -> e instanceof LivingEntity).isEmpty()) {
+                return false;
+            }
+        }
+
+        BlockState replacedState = target.getState();
+        BlockData savedClicked = clickedBlock.getBlockData().clone();
+        List<Map.Entry<Block, BlockData>> savedCustomNeighbors = new ArrayList<>(3);
+        savedCustomNeighbors.add(Map.entry(clickedBlock, savedClicked));
+        for (BlockFace vf : new BlockFace[] { BlockFace.UP, BlockFace.DOWN }) {
+            Block nb = target.getRelative(vf);
+            if (!nb.equals(clickedBlock) && isMillenaireCustomBlock(nb)) {
+                savedCustomNeighbors.add(Map.entry(nb, nb.getBlockData().clone()));
+            }
+        }
+
+        target.setBlockData(placeData, true);
+        EquipmentSlot hand = event.getHand() != null ? event.getHand() : EquipmentSlot.HAND;
+        BlockPlaceEvent placeEvent = new BlockPlaceEvent(target, replacedState, clickedBlock, item, player, true, hand);
+        Bukkit.getPluginManager().callEvent(placeEvent);
+        if (placeEvent.isCancelled() || !placeEvent.canBuild()) {
+            replacedState.update(true, false);
+            return false;
+        }
+
+        for (Map.Entry<Block, BlockData> entry : savedCustomNeighbors) {
+            Block nb = entry.getKey();
+            if (nb.getType() == Material.NOTE_BLOCK && !nb.getBlockData().equals(entry.getValue())) {
+                nb.setBlockData(entry.getValue(), false);
+            }
+        }
+        Bukkit.getScheduler().runTask(this, () -> {
+            for (Map.Entry<Block, BlockData> entry : savedCustomNeighbors) {
+                Block nb = entry.getKey();
+                if (nb.getType() == Material.NOTE_BLOCK && !nb.getBlockData().equals(entry.getValue())) {
+                    nb.setBlockData(entry.getValue(), false);
+                }
+            }
+        });
+
+        if (player.getGameMode() != GameMode.CREATIVE) {
+            int nextAmount = item.getAmount() - 1;
+            if (nextAmount <= 0) {
+                if (hand == EquipmentSlot.OFF_HAND) {
+                    player.getInventory().setItemInOffHand(null);
+                } else {
+                    player.getInventory().setItemInMainHand(null);
+                }
+            } else {
+                item.setAmount(nextAmount);
+            }
+        }
+        player.swingHand(hand);
+        target.getWorld().playSound(
+                target.getLocation().add(0.5, 0.5, 0.5),
+                placeData.getSoundGroup().getPlaceSound(),
+                SoundCategory.BLOCKS,
+                (placeData.getSoundGroup().getVolume() + 1.0f) / 2.0f,
+                placeData.getSoundGroup().getPitch() * 0.8f
+        );
+        return true;
+    }
+
     @EventHandler
     public void onPlayerInteract(PlayerInteractEvent event) {
         ItemStack item = event.getItem();
+        Block clickedBlock = event.getClickedBlock();
         if (event.getAction() == Action.RIGHT_CLICK_BLOCK
-                && isMillenaireCustomBlock(event.getClickedBlock())
+                && isMillenaireCustomBlock(clickedBlock)
                 && !isVillageWand(item)
                 && !isNotreDameWand(item)) {
+            Player interactPlayer = event.getPlayer();
+            boolean hasItem = item != null && !item.getType().isAir();
+            if (interactPlayer.isSneaking() && hasItem) {
+                // 潜行手持物品时原版不会触发音符盒调音，直接走 Paper 原生放置逻辑（完整支持半砖/楼梯/展示框/告示牌等）
+                return;
+            }
+            // 非潜行右键千年自定义方块：禁止音符盒调音/发声；若手持火把/方块则直接贴面放置（无需按潜行）
             event.setUseInteractedBlock(Event.Result.DENY);
+            if (hasItem && item.getType().isBlock()) {
+                tryPlaceBlockAgainstMillBlock(event, interactPlayer, clickedBlock, item);
+                event.setUseItemInHand(Event.Result.DENY);
+            } else if (hasItem) {
+                event.setUseItemInHand(Event.Result.ALLOW);
+            }
+            final Block targetBlock = clickedBlock;
+            final BlockData expectedData = clickedBlock.getBlockData().clone();
+            Bukkit.getScheduler().runTask(this, () -> {
+                if (targetBlock.getType() == Material.NOTE_BLOCK
+                        && targetBlock.getBlockData().equals(expectedData)
+                        && interactPlayer.isOnline()
+                        && interactPlayer.getWorld().equals(targetBlock.getWorld())) {
+                    interactPlayer.sendBlockChange(targetBlock.getLocation(), expectedData);
+                }
+            });
+            return;
         }
         if (event.getHand() != EquipmentSlot.HAND) {
             return;

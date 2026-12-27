@@ -6,6 +6,7 @@ import { isSpawner, protectSpawners, outsideOwnerFence, requestReunion, placeSur
 import {
   isFollowActive, stopFollowMacro, nearbyThreats, defendNearbyHostiles, gotoWithAbort,
   selectBestToolForBlock, isExposedToAir, hasAdjacentHazard, sleepWithAbort,
+  isMillenaireCustomNoteBlock,
 } from './macros.js';
 
 const { goals } = pathfinder;
@@ -21,8 +22,11 @@ const TORCH_BLOCK_NAMES = new Set([
 
 const AIR_LIKE = new Set(['air', 'cave_air', 'void_air', 'short_grass', 'tall_grass', 'fern']);
 
-function isInteractiveSupportBlock(name) {
-  const n = String(name || '').toLowerCase();
+function isInteractiveSupportBlock(blockOrName) {
+  if (blockOrName && typeof blockOrName === 'object' && isMillenaireCustomNoteBlock(blockOrName)) {
+    return false;
+  }
+  const n = String(typeof blockOrName === 'object' ? blockOrName?.name : blockOrName || '').toLowerCase();
   if (!n) return true;
   if (
     n.includes('chest') ||
@@ -94,7 +98,7 @@ function findTorchPlacementSpot(bot, feet) {
       below &&
       below.boundingBox === 'block' &&
       !TORCH_BLOCK_NAMES.has(below.name) &&
-      !isInteractiveSupportBlock(below.name)
+      !isInteractiveSupportBlock(below)
     ) {
       return { support: below, face: new Vec3(0, 1, 0) };
     }
@@ -110,7 +114,7 @@ function findTorchPlacementSpot(bot, feet) {
   for (const [dx, dy, dz] of wallDirs) {
     const space = bot.blockAt(feet.offset(0, 1, 0));
     const wall = bot.blockAt(feet.offset(dx, 1 + dy, dz));
-    if (space && AIR_LIKE.has(space.name) && wall && wall.boundingBox === 'block' && !isInteractiveSupportBlock(wall.name)) {
+    if (space && AIR_LIKE.has(space.name) && wall && wall.boundingBox === 'block' && !isInteractiveSupportBlock(wall)) {
       return { support: wall, face: new Vec3(-dx, 0, -dz) };
     }
   }
