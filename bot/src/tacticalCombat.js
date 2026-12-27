@@ -7,6 +7,7 @@ import { equipBestArmor, scoreMeleeWeapon, selectBestBow, normalizeItemEnchants,
 import { activeEffect, combatPotion, ensurePersonalToolForSuffix, hasBuildTag, isPersonalOpTagged, supplyCombatItems } from './opKitManager.js';
 import { outsideOwnerFence, requestReunion, placeSurvivalBlock } from './companionSafety.js';
 import { ensureFireResistance, getBotDimension, hasFireResistanceEffect, isInNether, needsLavaEscape } from './netherSurvival.js';
+import { getThreatTier } from './threatScore.js';
 
 const BLOCKS = ['netherrack', 'cobblestone', 'cobbled_deepslate', 'dirt', 'coarse_dirt',
   'planks', 'stone', 'deepslate', 'blackstone', 'basalt', 'andesite', 'diorite', 'granite',
@@ -80,10 +81,12 @@ function loadedCrossbow(item) {
   return item?.name === 'crossbow' && (payload?.projectiles ?? payload?.items ?? payload)?.length > 0;
 }
 
-const RANGED = new Set(['skeleton', 'bogged', 'stray', 'parched', 'pillager', 'evoker', 'illusioner', 'witch', 'breeze', 'blaze', 'ghast', 'wither', 'ender_dragon']);
+const RANGED = new Set(['skeleton', 'bogged', 'stray', 'parched', 'pillager', 'evoker', 'illusioner', 'witch', 'breeze', 'blaze', 'ghast', 'wither', 'ender_dragon', 'shulker', 'guardian', 'elder_guardian', 'llama', 'trader_llama']);
 const AIR_RANGE = new Map([['ghast', 128], ['blaze', 64], ['phantom', 64], ['wither', 64], ['ender_dragon', 128], ['end_crystal', 128]]);
 const ARROW_IMMUNE = new Set(['breeze', 'enderman']);
+const MELEE_PREFERRED = new Set(['witch']);
 const canArrow = t => Boolean(t?.entity && !ARROW_IMMUNE.has(t.entity.name));
+const preferMeleeTarget = (t, elevated = false) => Boolean(t?.entity && MELEE_PREFERRED.has(t.entity.name) && !elevated);
 export const combatRange = (name, range) => Math.max(range, AIR_RANGE.get(name) ?? 0);
 const isRanged = entity => RANGED.has(entity.name) || (entity.name === 'piglin' &&
   Boolean(entity.metadata?.[18] || ['crossbow', 'bow'].includes(entity.heldItem?.name ?? entity.equipment?.[0]?.name)));
@@ -159,7 +162,7 @@ export function rankThreats(bot, isHostile, range, owner, previous = new Map()) 
     const limit = combatRange(entity.name, netherRaid ? Math.max(36, search) : search);
     if (d > limit && (ownerDist > 8 || d > limit + 6)) continue;
     const spider = entity.name === 'spider' || entity.name === 'cave_spider';
-    const brute = entity.name === 'piglin_brute';
+    const brute = entity.name === 'piglin_brute' || entity.name === 'iron_golem';
     const ranged = isRanged(entity);
     const creeper = entity.name === 'creeper';
     const swelling = creeper && (entity.metadata?.[16] === 1 || Boolean(entity.metadata?.[18]));
@@ -206,15 +209,17 @@ export function rankThreats(bot, isHostile, range, owner, previous = new Map()) 
       const thin = span <= 2.5 && (dy <= 12 || highView || state?.ledger?.targets.has(entity));
       if (pursuing ? !(nearSurface || thin || ownBlock(bot, front)) : span > 1) continue;
     }
-    const heavyMelee = entity.name === 'ravager' || entity.name === 'vindicator';
+    const { tier, label: tierLabel } = getThreatTier(entity.name, { swelling, danger });
+    const heavyMelee = entity.name === 'ravager' || entity.name === 'vindicator' || entity.name === 'iron_golem' || entity.name === 'hoglin' || entity.name === 'zoglin';
     const urgent = entity.name === 'vex' && d < 4 ? 1400 : entity.name === 'evoker' ? 1200 :
-      danger || brute ? 1000 : (entity.name === 'ghast' && d < 25) ? 920 :
+      tier >= 5 ? 1150 : danger || brute ? 1000 : (entity.name === 'ghast' && d < 25) ? 920 :
       heavyMelee && d < 6 ? 880 : spider && d < 4.5 ? 850 : d < 3.1 ? 800 :
-      creeper && (swelling || ownerDist < 4) ? 750 : entity.name === 'witch' && d < 16 ? 720 : d < 5 ? 650 :
-      creeper ? 560 : ranged ? 520 : spider ? 450 : 300;
+      creeper && (swelling || ownerDist < 4) ? 750 : entity.name === 'witch' && d < 16 ? 720 :
+      tier >= 3 && d < 8 ? 680 : d < 5 ? 650 :
+      creeper ? 560 : ranged ? 520 : spider ? 450 : tier >= 3 ? 420 : tier === 1 ? 220 : 300;
     const score = (blocked ? 0 : urgent) + (swelling ? 25 : 0) + (ownerDist < 3 ? 20 : 0) - d;
-    threats.push({ entity, d, horizontal: horizontal(pos, entity.position), dy: pos.y - entity.position.y, brute, reachable: !blocked && meleeReach(bot, entity),
-      belowPerch: pos.y - entity.position.y >= (brute || entity.name === 'ravager' ? 3 : 2),
+    threats.push({ entity, d, horizontal: horizontal(pos, entity.position), dy: pos.y - entity.position.y, brute, tier, tierLabel, reachable: !blocked && meleeReach(bot, entity),
+      belowPerch: pos.y - entity.position.y >= (brute || entity.name === 'ravager' || entity.name === 'warden' ? 3 : 2),
       danger, swelling, creeper, spider, ranged, score, blocked, leaf, strike });
   }
   return threats.sort((a, b) => b.score - a.score);
@@ -363,7 +368,7 @@ export function decideTactics(threats, { health, canBuild, canShoot, canEat, ele
     const target = bomb ?? pressure ?? shooter ?? visible[0] ?? first;
     if (target.entity.name === 'ghast' && target.d > 45) return { action: 'approach', target };
     if (target.blocked) return { action: 'flank', target };
-    if (canShoot && canArrow(target) && (!pressure || target.creeper || target.ranged)) return { action: 'bow', target };
+    if (canShoot && canArrow(target) && !preferMeleeTarget(target, elevated) && (!pressure || target.creeper || target.ranged)) return { action: 'bow', target };
     return { action: target.creeper || target.entity.name === 'ghast' ? 'sprint' : 'melee', target };
   }
   if (first.blocked) return { action: elevated ? 'peek' : 'flank', target: first };
@@ -390,8 +395,17 @@ export function decideTactics(threats, { health, canBuild, canShoot, canEat, ele
   if (low && !elevated && near.length >= 2 && first.d > 3) return { action: 'sprint', target: first };
   // Wait for natural regeneration only while out of reach. Keep watching for climbers.
   if (safe && elevated && canRecover && health < 14) return { action: 'recover' };
-  const shot = elevated ? threats.find(t => !t.blocked && canArrow(t) && (t.ranged || t.creeper || t.spider || t.entity.name === 'phantom')) ?? threats.find(t => !t.blocked && canArrow(t)) : (canArrow(first) ? first : threats.find(t => !t.blocked && canArrow(t) && t.d >= 6));
-  if (canShoot && shot && canArrow(shot) && (shot.entity?.name === 'ghast' || shot.entity?.name === 'phantom' || shot.creeper || shot.d >= 5 || (elevated && (shot.ranged || shot.d > 3.5)))) {
+  // 女巫具备治疗药水与高魔抗，地面战优先冲脸剑砍压死，避免远距离弓箭对射消耗
+  const groundWitch = !elevated && !first.creeper && !first.brute && !bomb && !low &&
+    threats.find(t => t.entity.name === 'witch' && !t.blocked && t.d <= 16);
+  if (groundWitch && !near.some(t => t.d <= 3.5)) {
+    return { action: 'melee', target: groundWitch };
+  }
+  const canBowTarget = t => canArrow(t) && !preferMeleeTarget(t, elevated);
+  const shot = elevated
+    ? threats.find(t => !t.blocked && canArrow(t) && (t.ranged || t.creeper || t.spider || t.entity.name === 'phantom')) ?? threats.find(t => !t.blocked && canArrow(t))
+    : (canBowTarget(first) ? first : threats.find(t => !t.blocked && canBowTarget(t) && t.d >= 6));
+  if (canShoot && shot && canBowTarget(shot) && (shot.entity?.name === 'ghast' || shot.entity?.name === 'phantom' || shot.creeper || shot.d >= 5 || (elevated && (shot.ranged || shot.d > 3.5)))) {
     return { action: 'bow', target: shot };
   }
   const melee = threats.find(t => !t.creeper && t.entity?.name !== 'ghast' && !(t.entity?.name === 'phantom' && t.dy < -3));
@@ -804,7 +818,7 @@ function wallPressure(bot, feet) {
   const center = feet.offset(0.5, 0, 0.5);
   const melee = perBot.get(bot).enemies().filter(e =>
     !isRanged(e) && e.name !== 'end_crystal' && e.position.distanceTo(center) <= 4.5);
-  const brute = melee.find(e => e.name === 'piglin_brute');
+  const brute = melee.find(e => e.name === 'piglin_brute' || e.name === 'iron_golem');
   return brute ?? (melee.length > 1 ? melee[0] : null);
 }
 
@@ -1331,7 +1345,7 @@ export function combatConsumable(bot, threats, ledger, now = Date.now()) {
     if (strength) return strength;
   }
   if (apple && (warden || (wither && bossPhase(wither.entity) !== 'charging'))) return apple;
-  const hard = boss || threats.length >= 4 || threats.some(t => t.brute || ['evoker', 'ravager'].includes(t.entity.name));
+  const hard = boss || threats.length >= 4 || threats.some(t => t.brute || (t.tier ?? 0) >= 4 || ['evoker', 'ravager'].includes(t.entity.name));
   if (bot.health <= 15 && need('Regeneration', 9)) {
     const regen = pot('strong_regeneration', 'long_regeneration', 'regeneration');
     if (regen) return regen;
