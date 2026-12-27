@@ -54,7 +54,8 @@ export function modelCatalog(read) {
 // CLI-wide failures cannot be fixed by changing models. A catalog entry alone
 // does not prove that this account still has quota for it.
 export function modelFailure(message) {
-  if (/ENOENT|EACCES|sign in|login|unauthenticated|invalid credentials|not logged|network|ECONN|ENOTFOUND|fetch failed|(?:account|global|project|user|shared|overall|all models|5.hour).*?(?:limit|quota|exhaust|credit)|(?:quota|limit).*?(?:account|project|all models|5.hour)|out of credits/i.test(message)) return '';
+  if (/ENOENT|EACCES|sign in|login|unauthenticated|invalid credentials|not logged|network|ECONN|ENOTFOUND|fetch failed/i.test(message)) return '';
+  if (/(?:account|global|project|user|shared|overall|all models|5.hour).*?(?:limit|quota|exhaust|credit)|(?:quota|limit).*?(?:account|project|all models|5.hour)|out of credits/i.test(message)) return '';
   if (/invalid model selection|unknown model|no such model|model.*(?:not (?:found|recognized|available|supported|enabled|allowed)|unavailable|disabled|denied|access|permission|deprecated|removed|does not exist|retired)|(?:access|permission|denied|not allowed).*model/i.test(message)) return '模型不可用';
   if (/quota|rate.?limit|429|resource.exhausted|too many requests/i.test(message)) return '模型限额';
   if (/capacity|overloaded|503|temporarily unavailable|invalid or empty JSON/i.test(message)) return '暂时不可用';
@@ -76,8 +77,8 @@ export function alternatives(primary, models, preference) {
   });
 }
 
-const cooling = new Map();
-export async function runAgy({ model, preference, timeoutMs, check, signal, list, invoke }) {
+const cooldowns = new Map();
+export async function runAgy({ model, preference, timeoutMs, check, signal, list, invoke, cooling = cooldowns }) {
   const deadline = Date.now() + timeoutMs;
   const enabled = preference !== 'off';
   const queue = [model];

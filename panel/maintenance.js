@@ -45,7 +45,11 @@ export async function notices(root, acknowledge) {
           ? JSON.parse(await git('show', base + ':' + file)) : [];
       }
     }
-    if (!previous.some(old => old.id === entry.id)) unread.push(entry.id);
+    if (!previous.some(old => old.id === entry.id)) {
+      unread.push(entry.id);
+      await fs.mkdir(state, { recursive: true });
+      await fs.writeFile(name + '.new', 'legacy');
+    }
   }
   return { entries, unread };
 }
@@ -70,8 +74,7 @@ async function idle(root) {
     $matchesRoot=Get-CimInstance Win32_Process | Where-Object {
       $_.ExecutablePath -like '*python*.exe' -or $_.Name -like 'python*.exe'
     } | Where-Object {
-      !$_.CommandLine -or $_.CommandLine.Contains('gatekeeper') -or
-      $_.CommandLine.Contains('embeddinggemma-2-text-270m') -or
+      !$_.CommandLine -or $_.CommandLine -match 'gatekeeper|embeddinggemma-2-text-270m' -or
       ($_.ExecutablePath -and $_.ExecutablePath.StartsWith($root,[StringComparison]::OrdinalIgnoreCase))
     }
     if ($matchesRoot) { 'busy' } else { 'idle' }`;
@@ -104,7 +107,7 @@ async function verifyVenv(base, files) {
   for (const file of files.keys()) {
     const dist = file.match(/^Lib\/site-packages\/([\w.]+)-[^/]+\.dist-info\/RECORD$/);
     if (!dist) continue;
-    installed.add(dist[1].toLowerCase());
+    installed.add(dist[1].toLowerCase().replaceAll('.', '_'));
     known.set(file, null);
     const records = await fs.readFile(path.join(base, file), 'utf8');
     for (const line of records.split(/\r?\n/)) {
@@ -113,8 +116,23 @@ async function verifyVenv(base, files) {
     }
   }
   for (const name of ['mediapipe', 'uvicorn', 'fastapi', 'huggingface_hub']) requireSafe(installed.has(name));
+  // Another project's extra distributions indicate a reused environment,
+  // even if its wheel records and all hashes are valid.
+  const normalized = name => name.toLowerCase().replace(/[-_.]+/g, '_');
+  const allowed = new Set(['pip','setuptools','wheel','mediapipe','fastapi','uvicorn','huggingface_hub','pydantic','python_dotenv']);
+  const deps = new Map();
+  for (const [file, item] of files) {
+    const meta = file.match(/^Lib\/site-packages\/([\w.]+)-[^/]+\.dist-info\/METADATA$/);
+    if (!meta) continue;
+    const text = await fs.readFile(item.path, 'utf8');
+    const imports = [...text.matchAll(/^Requires-Dist:\s*([a-z0-9._-]+)/gim)];
+    deps.set(normalized(meta[1]), imports.map(m => normalized(m[1])));
+  }
+  for (const name of allowed) for (const dep of deps.get(name) || []) allowed.add(dep);
+  for (const name of installed) requireSafe(allowed.has(name));
   for (const [file, item] of files) {
     if (/^(pyvenv\.cfg|Scripts\/(pythonw?\.exe|activate(\.bat|\.ps1)?|deactivate\.bat))$/i.test(file)) continue;
+    if (/\.dist-info\/REQUESTED$/.test(file) && !item.stat.size) continue;
     const source = file.replace(/__pycache__\/([^/]+)\.cpython-\d+(\.opt-\d+)?\.pyc$/, '$1.py');
     requireSafe(known.has(source));
     if (source === file && known.get(file)) requireSafe(await digest(item.path, 'base64url') === known.get(file));

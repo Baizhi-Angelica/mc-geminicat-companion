@@ -444,7 +444,7 @@
   </div>
 
   <div class="top-actions">
-    <button class="btn" id="news-badge" hidden onclick="openUpdateModal()"></button>
+    <button class="btn" id="news-badge" style="display:none" hidden onclick="openUpdateModal()"></button>
     <button class="btn" id="btn-version-update" onclick="openUpdateModal()" title="检查 GitHub 最新版本并生成 AI Agent 一键更新提示词">🔄 检查版本中...</button>
     <button class="btn primary" onclick="sendControl({action:'start_stack'})">▶ 一键启动全部</button>
     <button class="btn pause" id="btn-pause-toggle" onclick="togglePauseAtHome()">🏠 暂时停止（回基地挂机）</button>
@@ -902,6 +902,8 @@
         <div style="margin-top:10px;display:flex;gap:8px;flex-wrap:wrap">
           <button class="btn sm" onclick="testProvider('agy')">🧪 测试 agy 主通道</button>
           <button class="btn sm" onclick="testProvider('pi')">🧪 测试 pi-agy-acp</button>
+          <small id="test-res-agy" aria-live="polite"></small>
+          <small id="test-res-pi" aria-live="polite"></small>
         </div>
       </div>
 
@@ -2455,7 +2457,7 @@ async function loadNotices(id) {
         news.append(button);
       }
     }
-    if (!id && unread.length) showToast(badge.textContent + ' · 旧版可直升，请查看公告', 6000);
+    if (!id && unread.length) showToast(badge.textContent + ' · ' + entries.findLast(e => unread.includes(e.id)).lines[0], 6000);
   } catch { engineField('news').textContent = '公告暂时不可用'; }
 }
 
