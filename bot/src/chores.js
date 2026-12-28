@@ -54,7 +54,7 @@ const NATURAL_ADJACENT_SAFE = new Set([
 ]);
 
 // 农作物成熟阶段与对应种子映射
-const CROP_CONFIG = {
+export const CROP_CONFIG = {
   wheat: { maxAge: 7, seed: 'wheat_seeds' },
   carrots: { maxAge: 7, seed: 'carrot' },
   potatoes: { maxAge: 7, seed: 'potato' },
@@ -479,7 +479,7 @@ export async function runFishingChore(bot, { maxCasts = 5, onRareLoot, onProgres
   return { ...result, ok: result.casts > 0 || storage.yieldBatch, deposited: storage.deposited };
 }
 
-function getCropAge(block) {
+export function getCropAge(block) {
   if (!block) return -1;
   if (typeof block.getProperties === 'function') {
     const props = block.getProperties();

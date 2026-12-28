@@ -3,7 +3,8 @@ import { Vec3 } from 'vec3';
 import { resolvePlayerTarget } from './playerTarget.js';
 import { selectRelevant121Suggestions } from './guide121.js';
 import { isExposedToAir, isHostileThreatEntity } from './macros.js';
-import { extractChestBlockOpts } from './baseState.js';
+import { CROP_CONFIG, getCropAge } from './chores.js';
+import { extractChestBlockOpts, sharedContainerIds } from './baseState.js';
 
 const require = createRequire(import.meta.url);
 let RaycastIterator = null, OctahedronIterator = null;
@@ -161,7 +162,7 @@ function scanEnvironment(bot, force = false, baseState = null, millenaireBuilder
     if (!reg) return cachedEnv;
 
     const logIds = LOG_NAMES.map((n) => reg[n]?.id).filter((id) => id !== undefined);
-    const chestIds = ['chest', 'trapped_chest', 'barrel'].map((n) => reg[n]?.id).filter((id) => id !== undefined);
+    const chestIds = sharedContainerIds(bot);
     const furnaceIds = ['furnace', 'blast_furnace', 'smoker'].map((n) => reg[n]?.id).filter((id) => id !== undefined);
 
     const woodRadius = Math.max(24, Math.min(256, Number(process.env.WOOD_SEARCH_RADIUS || 128) || 128));
@@ -215,23 +216,17 @@ function scanEnvironment(bot, force = false, baseState = null, millenaireBuilder
     }
 
     // 统计 24 格内成熟农作物数量（与 runFarmingChore 判定一致），避免无成熟作物时反复规划 farm
-    const matureCropRules = [
-      { name: 'wheat', maxAge: 7 },
-      { name: 'carrots', maxAge: 7 },
-      { name: 'potatoes', maxAge: 7 },
-      { name: 'beetroots', maxAge: 3 },
-    ];
     let matureCropCount = 0;
     let totalCropCount = 0;
-    for (const rule of matureCropRules) {
-      const cid = reg[rule.name]?.id;
+    // 逐类保留原有 32 株上限，种类与成熟阶段由收获逻辑统一维护（含地狱疣）。
+    for (const [name, rule] of Object.entries(CROP_CONFIG)) {
+      const cid = reg[name]?.id;
       if (cid === undefined) continue;
       const cropPositions = findEnvironmentBlocks(bot, { matching: cid, maxDistance: 24, count: 32 });
       totalCropCount += cropPositions.length;
       for (const cp of cropPositions) {
         const blk = bot.blockAt(cp);
-        const age = Number(blk?.getProperties?.()?.age ?? blk?.metadata ?? 0);
-        if (age >= rule.maxAge) matureCropCount += 1;
+        if (getCropAge(blk) >= rule.maxAge) matureCropCount += 1;
       }
     }
 
@@ -247,7 +242,7 @@ function scanEnvironment(bot, force = false, baseState = null, millenaireBuilder
     if (baseState && chestPositions.length && sharedChestsEnabled) {
       for (const cp of chestPositions) {
         if (millenaireBuilder?.isTempChestPos?.(cp)) continue;
-        baseState.upsertSharedChest(cp, null, extractChestBlockOpts(bot.blockAt?.(cp)));
+        baseState.upsertSharedChest(cp, null, extractChestBlockOpts(bot.blockAt?.(cp), curDim));
       }
     }
 

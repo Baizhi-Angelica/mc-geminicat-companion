@@ -13,12 +13,12 @@ import { loader as autoEat } from 'mineflayer-auto-eat';
 import { buildWorldSnapshot } from './snapshot.js';
 import { resolvePlayerTarget, groundPlayerReply } from './playerTarget.js';
 import { SandwichContextManager } from './contextManager.js';
-import { BaseStateManager, CHEST_CONTENT_STALE_MS, CHEST_CATEGORIES, normalizeChestCategory, extractChestBlockOpts } from './baseState.js';
+import { BaseStateManager, CHEST_CONTENT_STALE_MS, CHEST_CATEGORIES, normalizeChestCategory, extractChestBlockOpts, sharedContainerIds } from './baseState.js';
 import { selectRelevant121Suggestions } from './guide121.js';
 import { runFishingChore, runFarmingChore, runFlattenChore, breedAnimalsMacro, extractItemEnchants } from './chores.js';
 import { attachBodyLanguage } from './bodyLanguage.js';
 import { attachEventChatter } from './eventChatter.js';
-import { createMillenaireBuilder, computeGroundYOffset } from './millenaireBuilder.js';
+import { createMillenaireBuilder } from './millenaireBuilder.js';
 import { attachFoodGifter, giftMillenaireFood, claimActiveFoodOffer, getActiveFoodOffer } from './millenaireFoods.js';
 import { giftMillenaireGear, matchGearByQuery } from './millenaireGear.js';
 import {
@@ -27,7 +27,6 @@ import {
   isOpSelfKitEnabled,
   computeWarehouseIronCount,
   getIronUpgradeThreshold,
-  ensureCommandFeedbackDisabled,
 } from './opKitManager.js';
 import { outsideOwnerFence, protectSpawners } from './companionSafety.js';
 import { equipNormanArmor, inTacticalCombat } from './tacticalCombat.js';
@@ -1542,7 +1541,7 @@ function startBotSession() {
       }
 
       case 'back':
-        return await goBackMacro(bot);
+        return await goBackMacro(bot, { signal });
 
       case 'flee':
         fleeMacro(bot, clampIntArg(args.distance, 12, 4, 48));
@@ -2474,9 +2473,11 @@ function startBotSession() {
       nightHomeStandby = false;
       dangerPausedEpoch = -1;
       cancelActiveTask();
-      await goBackMacro(bot);
-      safeChat('已经 /back 回到上一个位置啦~');
-      return { ok: true };
+      const revision = taskRevision;
+      const result = await goBackMacro(bot);
+      if (!isSessionActive() || revision !== taskRevision) return { ok: false, reason: 'interrupted' };
+      safeChat(result.ok ? '已经 /back 回到上一个位置啦~' : '发了 /back，可我还没确认传过去喵。可能还没有上一个位置。');
+      return result;
     } else if (intent === 'pause_proactive') {
       bumpCancelEpoch();
       abortActivePlanners();
@@ -2707,8 +2708,7 @@ function startBotSession() {
         return { ok: false, reason: 'invalid_landmark_name', message: msg };
       }
     } else if (intent === 'tag_chest') {
-      const reg = bot.registry?.blocksByName;
-      const chestIds = reg ? ['chest', 'barrel', 'trapped_chest'].map((n) => reg[n]?.id).filter((id) => id !== undefined) : [];
+      const chestIds = sharedContainerIds(bot);
       const nearestChest = chestIds.length ? bot.findBlock({ matching: chestIds, maxDistance: 12 }) : null;
       if (!nearestChest?.position) {
         const msg = '附近 12 格内没找到箱子或木桶呀，站到箱子旁边再叫我标记喵~';
@@ -3055,22 +3055,18 @@ function startBotSession() {
       if (!reg) return;
       const needAutoSethome = Boolean(featureFlags.autoSethome && !baseState.getHome());
       const sharedChestsActive = isSharedChestsEnabled();
-      const chestIds = (sharedChestsActive || needAutoSethome)
-        ? ['chest', 'trapped_chest', 'barrel'].map((n) => reg[n]?.id).filter((id) => id !== undefined)
-        : [];
+      const chestIds = (sharedChestsActive || needAutoSethome) ? sharedContainerIds(bot) : [];
       const chests = chestIds.length
         ? bot.findBlocks({ matching: chestIds, maxDistance: 18, count: 6 })
         : [];
 
       if (sharedChestsActive) {
+        baseState.reconcileNearbyChests(bot);
         let foundBrandNewChest = false;
         for (const cp of chests) {
           if (millenaireBuilder?.isTempChestPos?.(cp)) continue;
-          const chestOpts = extractChestBlockOpts(bot.blockAt?.(cp));
-          const isNew =
-            typeof baseState.touchSharedChestDiscovery === 'function'
-              ? baseState.touchSharedChestDiscovery(cp, chestOpts)
-              : baseState.upsertSharedChest(cp, null, { ...chestOpts, preserveSyncAt: true });
+          const chestOpts = extractChestBlockOpts(bot.blockAt?.(cp), bot.game?.dimension);
+          const isNew = baseState.touchSharedChestDiscovery(cp, chestOpts);
           if (isNew) {
             foundBrandNewChest = true;
           }
@@ -3767,8 +3763,14 @@ function startBotSession() {
       bot.autoEat.setOpts({
         priority: 'foodPoints',
         minHunger: 16,
-        minHealth: 15,
+        minHealth: bot.food >= 20 ? 0 : 15,
         bannedFood: [...new Set([...(bot.autoEat.opts?.bannedFood ?? []), ...RATION_EXCLUSIONS])],
+      });
+      // auto-eat 把低血量和饥饿作“或”判断。满饱食时普通食物吃不下，
+      // 会反复抢走手中工具直到超时。复用生命/饱食更新，能吃时立即恢复低血量补食。
+      bot.on('health', () => {
+        const minHealth = bot.food >= 20 ? 0 : 15;
+        if (bot.autoEat.opts?.minHealth !== minHealth) bot.autoEat.setOpts({ minHealth });
       });
       bot.autoEat.enableAuto();
     } catch (err) {

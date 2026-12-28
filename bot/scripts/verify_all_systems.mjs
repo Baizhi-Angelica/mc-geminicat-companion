@@ -35,6 +35,7 @@ import {
 } from '../src/millenaireBuilder.js';
 import {
   depositMacro,
+  goBackMacro,
   RATION_EXCLUSIONS,
   pickNearbySupply,
   inspectNearbySupply,
@@ -55,6 +56,7 @@ import {
 } from '../src/macros.js';
 import {
   BaseStateManager,
+  extractChestBlockOpts, chestSyncTime,
   classifyItemCategory,
   inferChestCategory,
 } from '../src/baseState.js';
@@ -4398,7 +4400,7 @@ async function checkGiftTeleportAndBack() {
   {
     const events = [];
     const diamondItem = { name: 'diamond', type: mcData.itemsByName.diamond.id, count: 3, slot: 9 };
-    const bot = {
+    const bot = Object.assign(new EventEmitter(), {
       username: 'GeminiCat',
       registry: mcData,
       entity: { position: new Vec3(0, 64, 0) },
@@ -4416,6 +4418,7 @@ async function checkGiftTeleportAndBack() {
           bot.entity.position = new Vec3(38, 64, 0);
         } else if (msg === '/back') {
           bot.entity.position = new Vec3(0, 64, 0);
+          bot.emit('forcedMove');
         }
       },
       async lookAt() {
@@ -4429,7 +4432,7 @@ async function checkGiftTeleportAndBack() {
           dist: bot.entity.position.distanceTo(bot.players.OwnerPlayer.entity.position),
         });
       },
-    };
+    });
 
     const res = await giveMacro(bot, {
       item: 'diamond',
@@ -4450,6 +4453,16 @@ async function checkGiftTeleportAndBack() {
     assert.ok(backIdx > tossIdx, 'Expected /back AFTER toss');
     assert.ok(events[tossIdx].dist <= 6, 'Expected toss within 6 blocks');
     assert.equal(bot.entity.position.x, 0, 'Expected bot returned to start X after /back');
+
+    // 送达与回程是两件事。没看到回程位移时不能再补发 /back，也不能重送物品。
+    events.length = 0;
+    const chat = bot.chat;
+    bot.chat = msg => msg === '/back' ? events.push({ kind: 'chat', msg }) : chat(msg);
+    const unsure = await giveMacro(bot, { item: 'diamond', count: 1, player: 'OwnerPlayer', waitAfterGiftMs: 20 });
+    assert.equal(unsure.ok, true);
+    assert.equal(unsure.returnedBack, false);
+    assert.equal(events.filter(e => e.msg === '/back').length, 1);
+    assert.equal(events.filter(e => e.kind === 'toss').length, 1);
   }
 
   // 2) giveMacro when player is already 2 blocks away -> NO /tpa, NO /back
@@ -4530,7 +4543,7 @@ async function checkGiftTeleportAndBack() {
   {
     const events = [];
     const invItems = [];
-    const bot = {
+    const bot = Object.assign(new EventEmitter(), {
       username: 'GeminiCat',
       registry: mcData,
       entity: { position: new Vec3(0, 64, 0) },
@@ -4557,6 +4570,7 @@ async function checkGiftTeleportAndBack() {
           bot.entity.position = new Vec3(98, 64, 0);
         } else if (msg === '/back') {
           bot.entity.position = new Vec3(0, 64, 0);
+          bot.emit('forcedMove');
         }
       },
       async equip() {},
@@ -4564,7 +4578,7 @@ async function checkGiftTeleportAndBack() {
       async tossStack(item) {
         events.push({ kind: 'tossStack', itemName: item.name, count: item.count });
       },
-    };
+    });
 
     const foodRes = await giftMillenaireFood(bot, {
       query: 'tripes',
@@ -5645,7 +5659,7 @@ async function continuousWorkProbe() {
   const bot = Object.assign(new EventEmitter(), {
     username: 'GeminiCat', _client: new EventEmitter(), entity: {}, players: { Alice: { username: 'Alice' } },
     loadPlugin() {}, chat() {}, inventory: { items: () => [] },
-    autoEat: { setOpts() {}, enableAuto() {} },
+    autoEat: { setOpts(opts) { this.opts = { ...this.opts, ...opts }; }, enableAuto() {} },
   });
   mineflayer.createBot = () => bot;
   const tick = () => new Promise(resolve => setImmediate(resolve));
@@ -5717,6 +5731,14 @@ async function continuousWorkProbe() {
   await import('./src/index.js');
   await new Promise(resolve => setImmediate(resolve));
   bot.emit('spawn');
+  // auto-eat 的两个阈值任一命中都会触发。只在确实吃不下时屏蔽低血量触发。
+  for (const [food, minHealth] of [[20, 0], [19, 15], [15, 15], [20, 0]]) {
+    bot.food = food;
+    bot.emit('health');
+    assert.equal(bot.autoEat.opts.minHealth, minHealth);
+    assert.equal(bot.autoEat.opts.minHunger, 16);
+  }
+  delete bot.food;
   // 真实 index.js 的受伤监听器。顺劈动物、自己被误伤和无来源伤害不能给和平铁傀儡拉仇恨。
   {
     const { isNeutralMobProvoked } = await import('./src/macros.js');
@@ -6716,6 +6738,86 @@ async function checkCoopMealsAndOutfits() {
   const rejected = await equipRequestedGear(bot, matchGearByQuery('norman_helmet'));
   assert.deepEqual(rejected.missing, ['norman_helmet']);
   return { initiatorFirst: true, ownerFallback: true, armorSets: sets.length, slotVerification: true };
+}
+
+async function checkDailyPlay() {
+  const bot = Object.assign(new EventEmitter(), {
+    entity: { position: new Vec3(0, 64, 0) }, game: { dimension: 'overworld' },
+    chat() {}, players: {}, entities: {}, inventory: { items: () => [], emptySlotCount: () => 36 },
+  });
+  const back = () => goBackMacro(bot, { waitMs: 0 });
+  assert.equal((await back()).reason, 'back_unconfirmed');
+  bot.chat = () => { bot.entity.position.x++; };
+  assert.equal((await back()).ok, false, '走动不算传送');
+  bot.chat = () => bot.emit('forcedMove');
+  assert.equal((await back()).ok, false, '原位同步不算返回');
+  bot.chat = () => { bot.entity.position.x++; bot.emit('forcedMove'); };
+  assert.equal((await back()).ok, true);
+  bot.chat = () => { bot.game.dimension = 'the_nether'; };
+  assert.equal((await back()).ok, true);
+  const ac = new AbortController();
+  let sent = 0;
+  bot.chat = () => { sent++; };
+  const pending = goBackMacro(bot, { signal: ac.signal });
+  ac.abort();
+  await assert.rejects(pending, { name: 'AbortError' });
+  await assert.rejects(goBackMacro(bot, { signal: ac.signal }), { name: 'AbortError' });
+  assert.equal(sent, 1);
+  assert.equal(bot.listenerCount('forcedMove'), 0);
+
+  const file = path.join(tempRoot, 'daily-chests.json');
+  const bs = new BaseStateManager(file);
+  const a = new Vec3(4, 64, 0), b = a.offset(1, 0, 0);
+  const barrel = extractChestBlockOpts({ name: 'barrel' }, 'minecraft:overworld');
+  // 老存档没有维度。没复见之前，不能仅凭同坐标的空气就删掉记录。
+  bs.upsertSharedChest(a, { emerald: 17 });
+  bot.blockAt = () => ({ name: 'air' });
+  bs.reconcileNearbyChests(bot);
+  assert.equal(bs.getSharedChests().length, 1);
+  bs.touchSharedChestDiscovery(a, barrel);
+  bs.reconcileNearbyChests(bot); // 下界同坐标
+  assert.equal(bs.getSharedChests().length, 1);
+  bot.game.dimension = 'overworld';
+  bs.setSharedChestsEnabled(false);
+  bs.reconcileNearbyChests(bot);
+  bs.setSharedChestsEnabled(true);
+  bs.reconcileNearbyChests(bot, 1); // 超出核对半径
+  bot.isTempChestPos = () => true;
+  bs.reconcileNearbyChests(bot);
+  bot.isTempChestPos = () => false;
+  bot.blockAt = () => null; // 未加载
+  bs.reconcileNearbyChests(bot);
+  assert.equal(bs.getSharedChests()[0].items.emerald, 17);
+  bot.blockAt = () => ({ name: 'air' });
+  bs.reconcileNearbyChests(bot);
+  assert.equal(new BaseStateManager(file).getSharedChests().length, 0);
+
+  bs.upsertSharedChest(a, { diamond: 7, emerald: 9 }, { dimension: 'overworld', type: 'left', facing: 'north' });
+  bs.setChestCategory(b, '矿石');
+  assert.equal(bs.getChestEffectiveCategory(a), 'ores');
+  assert.equal(bs.getChestEffectiveCategory(a.offset(-1, 0, 0)), 'misc');
+  bot.blockAt = pos => ({ name: pos.x === b.x ? 'chest' : 'air' });
+  bs.reconcileNearbyChests(bot);
+  const [single] = new BaseStateManager(file).getSharedChests();
+  assert.equal(single.x, b.x);
+  assert.equal(single.category, 'ores');
+  assert.ok(!single.secondary);
+  assert.deepEqual(single.items, {});
+  assert.equal(chestSyncTime(single), 0);
+  bs.upsertSharedChest(b, { emerald: 9 }, { type: 'single' });
+  assert.deepEqual(bs.getSharedChests()[0].items, { emerald: 9 });
+  assert.equal(chestSyncTime({ lastSeenAt: 1234 }), 1234);
+
+  // 一株成熟地狱疣、一株幼苗、一株成熟小麦。按真实主脑入口检查，避免只测常量。
+  bot.registry = { blocksByName: { nether_wart: { id: 1 }, wheat: { id: 2 } } };
+  bot.findBlock = () => null;
+  bot.findBlocks = ({ matching }) => matching === 1 ? [a, b] : matching === 2 ? [a.offset(2, 0, 0)] : [];
+  bot.blockAt = pos => ({ name: pos.x === 6 ? 'wheat' : 'nether_wart',
+    getProperties: () => ({ age: pos.x === 6 ? 7 : pos.x === 4 ? 3 : 1 }) });
+  const { env } = buildWorldSnapshot(bot, { includeEnv: true });
+  assert.equal(env.totalCropCount, 3);
+  assert.equal(env.matureCropCount, 2);
+  return { backConfirmed: true, nearbyChestLifecycle: true, cropCounts: true };
 }
 
 function checkSwordFollow() {
@@ -8619,6 +8721,7 @@ async function main() {
     report.checks.issue154FarmlandFollowProactive = await checkIssue154FarmlandFollowAndProactive();
     report.checks.issue156CombatTorchAndCraft = await checkIssue156CombatTorchAndCraft();
     report.checks.builderAuthorityAndPersistence = await checkBuilderAuthorityAndPersistence();
+    report.checks.dailyPlay = await checkDailyPlay();
     report.checks.swordFollow = checkSwordFollow();
     report.checks.nearbySupply = await checkNearbySupply();
     report.checks.rationRequests = await checkRationRequests();
