@@ -12,7 +12,18 @@ export function outsideOwnerFence(bot, name, owner = name && resolvePlayerTarget
     bot.entity.position.distanceTo(owner.position) > 128;
 }
 
-export function requestReunion(bot, name, now = Date.now()) {
+// A visible player may still be flying across the gap or standing in fire.
+export function safeReunionTarget(bot, owner) {
+  if (!owner?.position || owner.isValid === false || owner.onGround === false ||
+      owner.elytraFlying || owner.isInLava || owner.onFire || (owner.metadata?.[0] & 0x81)) return false;
+  const feet = owner.position.offset(0, 0.15, 0).floored();
+  const surface = bot.blockAt(feet);
+  const floor = surface?.boundingBox === 'block' ? surface : bot.blockAt(feet.offset(0, -1, 0));
+  return floor?.boundingBox === 'block' && !/magma|fire|lava|cactus|powder_snow/.test(floor.name) &&
+    !/fire|lava/.test(surface?.name);
+}
+
+export function requestReunion(bot, name, now = Date.now(), emergency = false) {
   if (!name) return false;
   const hasPlayersMap = Boolean(bot.players && Object.keys(bot.players).length > 0);
   const resolved = resolvePlayerTarget(bot, name);
@@ -20,8 +31,9 @@ export function requestReunion(bot, name, now = Date.now()) {
   const canonical = resolved.name || name;
   const key = canonical.toLowerCase();
   const last = lastRequests.get(bot);
-  if (last?.key === key && now - last.time < 15000) return false;
-  lastRequests.set(bot, { name: canonical, key, time: now });
+  // A recent gateway request must not suppress the first actual void rescue.
+  if (last?.key === key && now - last.time < (emergency ? (last.emergency ? 1500 : 0) : 15000)) return false;
+  lastRequests.set(bot, { key, time: now, emergency });
   bot.chat(`/tpa ${canonical}`);
   return true;
 }

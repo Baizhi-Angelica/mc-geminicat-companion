@@ -29,7 +29,8 @@ import {
   getIronUpgradeThreshold,
 } from './opKitManager.js';
 import { outsideOwnerFence, protectSpawners } from './companionSafety.js';
-import { equipNormanArmor, inTacticalCombat } from './tacticalCombat.js';
+import { attachEndExploration } from './endExploration.js';
+import { equipNormanArmor, inTacticalCombat, nearestShore } from './tacticalCombat.js';
 import { attachMiningPartner, createHazardCooldown } from './miningPartner.js';
 import { attachNetherSurvival, isNonOverworldDimension } from './netherSurvival.js';
 import { createElytraFlightController } from './elytraFlight.js';
@@ -571,6 +572,8 @@ function startBotSession() {
   let miningPartner = null;
   let voiceChatClient = null;
   let netherSurvival = null;
+  let exploration = null;
+  const isRescuing = () => exploration?.isRescuing() || netherSurvival?.isRescuing?.();
   let elytraFlight = null;
   let kitSyncTimerId = null;
   let sessionEnded = false;
@@ -847,6 +850,8 @@ function startBotSession() {
     miningPartner = null;
     voiceChatClient?.stop();
     voiceChatClient = null;
+    exploration?.stop();
+    exploration = null;
     netherSurvival?.stop();
     netherSurvival = null;
     elytraFlight?.stop().catch(() => {});
@@ -1084,7 +1089,7 @@ function startBotSession() {
   function followCompanion(actor, work) {
     const guard = work?.mode === 'guard';
     return followMacro(bot, actor, guard ? 3 : work?.range ?? 2, {
-      guard, smoothEnabled: featureFlags.smoothFollow,
+      guard, isRescuing, smoothEnabled: featureFlags.smoothFollow,
       isSmoothEnabled: () => featureFlags.smoothFollow,
     });
   }
@@ -3893,7 +3898,7 @@ function startBotSession() {
       allowHazardWarning,
       isEnabled: () => featureFlags.miningPartner,
       getWork: followWork,
-      isAvailable: () => isSessionActive() && !isBusy && !nightHomeStandby && !elytraFlight?.getStatus?.()?.isFlying,
+      isAvailable: () => isSessionActive() && !isBusy && !isRescuing() && !nightHomeStandby && !elytraFlight?.getStatus?.()?.isFlying,
       runTask: (label, fn) => runExclusiveTask(label, fn, { preserveContinuous: true, source: 'player' }),
       resumeFollow: work => followCompanion(work.actor, work),
       say: msg => safeChat(msg),
@@ -3901,6 +3906,8 @@ function startBotSession() {
 
     netherSurvival?.stop();
     netherSurvival = attachNetherSurvival(bot, {
+      getOwner: followOrGuardActor,
+      findShore: nearestShore,
       structuredMemory,
       say: safeChat,
       isOpKitEnabled: () => featureFlags.opSelfKit && isOpSelfKitEnabled(),
@@ -3909,6 +3916,11 @@ function startBotSession() {
     });
 
     elytraFlight?.stop().catch(() => {});
+    exploration?.stop();
+    exploration = attachEndExploration(bot, {
+      structuredMemory, say: safeChat, getOwner: followOrGuardActor,
+      isBusy: () => inTacticalCombat(bot) || netherSurvival?.isRescuing?.() || elytraFlight?.getStatus?.()?.isFlying,
+    });
     elytraFlight = createElytraFlightController(bot, {
       say: safeChat,
       isOpKitEnabled: () => featureFlags.opSelfKit && isOpSelfKitEnabled(),
@@ -4017,8 +4029,11 @@ function startBotSession() {
         if (interruptedWork && Date.now() >= interruptedWork.expires) {
           dropRetreat('避险后等了一分钟还没法继续');
         }
+        if (isRescuing()) return;
         const hazard = detectImmediateHazard(bot);
-        if (hazard) {
+        // Adjacent lava is normal on a narrow Nether bridge. The follow lane
+        // check and fire monitor handle it without cancelling the player's mode.
+        if (hazard && !(hazard.kind === 'lava' && followWork() && featureFlags.netherSurvival)) {
           await executeLocalIntent('flee_danger', '', { reason: hazard.reason });
           return;
         }

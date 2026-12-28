@@ -81,7 +81,7 @@ function loadedCrossbow(item) {
   return item?.name === 'crossbow' && (payload?.projectiles ?? payload?.items ?? payload)?.length > 0;
 }
 
-const RANGED = new Set(['skeleton', 'bogged', 'stray', 'parched', 'pillager', 'evoker', 'illusioner', 'witch', 'breeze', 'blaze', 'ghast', 'wither', 'ender_dragon', 'shulker', 'guardian', 'elder_guardian', 'llama', 'trader_llama']);
+const RANGED = new Set(['skeleton', 'bogged', 'stray', 'parched', 'pillager', 'evoker', 'illusioner', 'witch', 'breeze', 'blaze', 'ghast', 'wither', 'ender_dragon', 'guardian', 'elder_guardian', 'llama', 'trader_llama']);
 const AIR_RANGE = new Map([['ghast', 128], ['blaze', 64], ['phantom', 64], ['wither', 64], ['ender_dragon', 128], ['end_crystal', 128]]);
 const ARROW_IMMUNE = new Set(['breeze', 'enderman']);
 const MELEE_PREFERRED = new Set(['witch']);
@@ -679,7 +679,7 @@ function free(bot, p) {
 }
 
 // Search outward from the swimmer, rejecting shores behind solid walls.
-function nearestShore(bot) {
+export function nearestShore(bot) {
   const pos = bot.entity.position;
   const feet = pos.floored();
   let best, distance = Infinity;
