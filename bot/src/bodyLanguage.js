@@ -49,6 +49,14 @@ const SUPPORTED_EVENTS = new Set([
   ...Object.keys(EMOTE_PRESETS),
 ]);
 
+const RATION_REQUESTS = [
+  '主人，猫猫的小饭袋空啦！刚从箱子里拿了一份，能再帮我装满嘛？',
+  '喵呜，随身的口粮吃光光了……主人再投喂几口好不好呀？',
+  '主人，伸爪爪讨饭啦～包里最后一口也吃完了，再分我一点嘛！',
+  '猫猫把口袋翻了个底朝天，只剩面包屑啦。主人给我添点饭好不好喵？',
+  '咕噜噜……主人听见了吗？猫猫的饭吃完啦，想要一大份加餐喵！',
+];
+
 export function attachBodyLanguage(bot, opts = {}) {
   const {
     ownerUsername = '',
@@ -74,6 +82,24 @@ export function attachBodyLanguage(bot, opts = {}) {
   let lastCrouchReplyAt = 0;
   let lastEmoteCmdAt = 0;
   let lastAutoBegAt = 0;
+  let askedForRations = false;
+  let previousRequest = '';
+  let remainingRequests = [];
+
+  function requestRations(say) {
+    if (stopped || askedForRations) return false;
+    // 每五句随机不放回，换轮也不连说同一句。身体动作关闭时仍然能用文字讨饭。
+    if (!remainingRequests.length) remainingRequests = [...RATION_REQUESTS];
+    const choices = remainingRequests.filter(line => line !== previousRequest);
+    const line = choices[Math.floor(Math.random() * choices.length)];
+    if (!say(line)) return false;
+    remainingRequests.splice(remainingRequests.indexOf(line), 1);
+    previousRequest = line;
+    askedForRations = true;
+    lastAutoBegAt = Date.now();
+    trigger('beg', { force: true });
+    return true;
+  }
   let lastNightSleepyAt = 0;
   let nextIdleCuteAt = Date.now() + randRange(35000, 70000);
   let lastJoinAt = 0;
@@ -490,6 +516,8 @@ export function attachBodyLanguage(bot, opts = {}) {
 
   const tickTimer = setInterval(() => {
     if (stopped) return;
+    // 海带等小份口粮可能要连吃几次，恢复饱食后才允许下一轮提醒。
+    if (bot.food >= (bot.autoEat?.opts?.minHunger ?? 16)) askedForRations = false;
     if (!isEnabled()) {
       pendingTrigger = null;
       resetControls();
@@ -625,6 +653,7 @@ export function attachBodyLanguage(bot, opts = {}) {
   return {
     stop,
     trigger,
+    requestRations,
     closeFoodOffer,
   };
 }

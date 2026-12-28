@@ -35,6 +35,7 @@ import {
 } from '../src/millenaireBuilder.js';
 import {
   depositMacro,
+  RATION_EXCLUSIONS,
   pickNearbySupply,
   inspectNearbySupply,
   openContainerWithTimeout,
@@ -6766,6 +6767,37 @@ function checkSwordFollow() {
   return { sword: true, approach: true, swap: true, pathfinder: true, guard: true };
 }
 
+async function checkRationRequests() {
+  const lines = [], emotes = [];
+  const actor = Object.assign(new EventEmitter(), {
+    username: 'GeminiCat', food: 13, health: 20, entity: { position: new Vec3(0,64,0) },
+    chat: line => emotes.push(line),
+  });
+  let enabled = true;
+  // 模拟站定跟随。允许气泡和表情，移动键仍由跟随掌管。
+  const body = attachBodyLanguage(actor, { isEnabled: () => enabled, isBusy: () => true });
+  const say = text => Boolean(lines.push(text));
+  try {
+    assert.equal(body.requestRations(() => false), false);
+    for (let i = 0; i < 6; i++) {
+      enabled = i !== 5;
+      actor.food = 13;
+      assert.ok(body.requestRations(say));
+      assert.equal(body.requestRations(say), false, '连续吃小份不刷屏');
+      actor.food = 16;
+      await new Promise(resolve => setTimeout(resolve, 390));
+    }
+    assert.equal(new Set(lines.slice(0,5)).size, 5);
+    assert.notEqual(lines[4], lines[5]);
+    assert.equal(emotes.length, 5, '关闭肢体语言后仍然有文字');
+    assert.ok(emotes.every(text => text === '/geminicat_emote GeminiCat beg 50'));
+  } finally {
+    body.stop();
+  }
+  assert.equal(body.requestRations(say), false);
+  return { fiveLines: true, beg: true, noSpam: true };
+}
+
 async function checkNearbySupply() {
   const state = new BaseStateManager(path.join(tempRoot, 'supply.json'));
   const pos = new Vec3(2,64,0), origin = new Vec3(0,64,0);
@@ -6773,14 +6805,15 @@ async function checkNearbySupply() {
   const bread = { name: 'bread', type: 5, count: 8 };
   let items = [bread], bag = [], closed = 0, free = 1, enabled = true, allow = true;
   const bot = {
-    entity: { position: origin }, food: 13,
+    entity: { position: origin }, food: 13, registry: minecraftData('1.21.11'),
     inventory: { emptySlotCount: () => free }, util: { inv: { getAllItems: () => bag } },
-    autoEat: { enabled: true, opts: { minHunger: 16, bannedFood: [] }, findBestChoices: inv => inv },
+    autoEat: { enabled: true, opts: { minHunger: 16, bannedFood: [...RATION_EXCLUSIONS] },
+      findBestChoices(inv) { return inv.filter(i => !this.opts.bannedFood.includes(i.name)); } },
     _isSharedChestsEnabled: () => enabled,
     blockAt: position => ({ position, name: 'barrel' }), canSeeBlock: () => true,
     async openContainer() {
       return { containerItems: () => items, close() { closed++; },
-        async withdraw(type, meta, n) { assert.deepEqual([type, n], [bread.type, 1]); bread.count -= n; } };
+        async withdraw(type, meta, n) { assert.deepEqual([type, n], [items[0].type, 1]); items[0].count -= n; } };
     },
   };
   const pick = (canWalk = false) => pickNearbySupply(bot, state, { forFood: true, canWalk });
@@ -6805,9 +6838,12 @@ async function checkNearbySupply() {
   state.setWarehouses([]);
   assert.ok(await use(pick()));
   assert.equal(state.getAggregatedChestItems().bread, 7);
-  items = [{ ...bread, components: [{ type: 'custom_name' }] }, { name: 'golden_apple', type: 8, count: 2 }];
+  const excluded = ['beef', 'porkchop', 'chicken', 'mutton', 'rabbit', 'cod', 'salmon', 'pufferfish', 'tropical_fish',
+    'salmon_bucket', 'golden_apple', 'enchanted_golden_apple', 'rotten_flesh', 'chorus_fruit', 'suspicious_stew'];
+  items = excluded.map((name, type) => ({ name, count: 2, type: type + 10 }));
   assert.equal(await use(pick()), false);
   items = [bread];
+  state.upsertSharedChest(pos, { bread: bread.count });
   const pending = use(pick());
   allow = false; // 开箱时收到新指令
   assert.equal(await pending, false);
@@ -6817,6 +6853,20 @@ async function checkNearbySupply() {
   items = [];
   assert.equal(await use(pick()), false);
   assert.equal(pick(), null, '历史有货但实际为空，刷新后不再反复打开');
+  bag = [{ name: 'salmon' }, { name: 'enchanted_golden_apple' }];
+  for (const name of excluded) {
+    state.upsertSharedChest(pos, { [name]: 1 });
+    assert.equal(pick(), null, name);
+  }
+  for (const name of ['golden_carrot', 'honey_bottle', 'beetroot_soup', 'mushroom_stew', 'rabbit_stew',
+    'dried_kelp', 'cooked_cod', 'cooked_salmon', 'cooked_rabbit', 'glow_berries', 'apple', 'potato']) {
+    state.upsertSharedChest(pos, { [name]: 1 });
+    assert.ok(pick(), name);
+  }
+  items = [{ name: 'cooked_beef', type: 7, count: 1, customName: '诺曼慢炖牛肚',
+    components: [{ type: 'custom_data', data: { PublicBukkitValues: { 'geminicat:mill_food': 'tripes' } } }] }];
+  assert.ok(await use(pick()), '有千年美食组件也可拿');
+  bag = [];
   // 使用 Mineflayer 的真实窗口实现跑点击序列。ChestSort 1.3 会把两次点击空槽当作整理。
   const windows = require('prismarine-windows')('1.21.11');
   const Item = require('prismarine-item')('1.21.11');
@@ -8571,6 +8621,7 @@ async function main() {
     report.checks.builderAuthorityAndPersistence = await checkBuilderAuthorityAndPersistence();
     report.checks.swordFollow = checkSwordFollow();
     report.checks.nearbySupply = await checkNearbySupply();
+    report.checks.rationRequests = await checkRationRequests();
     report.checks.warehousePriority = await checkWarehousePriority();
     report.checks.issue104Chores = await checkIssue104Chores();
     report.checks.jars = assetsRoot ? checkRequiredJars() : { skipped: true };

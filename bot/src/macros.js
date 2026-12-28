@@ -596,7 +596,8 @@ const FUEL_PRIORITY = [
   'pale_oak_planks', 'bamboo_planks', 'stick',
 ];
 
-const FOOD_ITEMS = new Set([
+// 整理背包、批量送物时的随身预留。农作物另有留种规则，不用这张表限制进食。
+const RESERVED_FOOD = new Set([
   'bread', 'cooked_beef', 'cooked_porkchop', 'cooked_chicken', 'cooked_mutton',
   'cooked_cod', 'cooked_salmon', 'baked_potato', 'apple', 'golden_apple',
   'golden_carrot', 'carrot', 'sweet_berries', 'melon_slice', 'pumpkin_pie', 'cookie',
@@ -719,7 +720,7 @@ export function isEssentialBotItem(itemName) {
     itemName === 'water_bucket' ||
     itemName === 'bundle' ||
     itemName === 'crafting_table' ||
-    FOOD_ITEMS.has(itemName)
+    RESERVED_FOOD.has(itemName)
   );
 }
 
@@ -3228,7 +3229,16 @@ export function isSharedChestsEnabled(baseState, bot = null) {
   return true;
 }
 
-// 吃什么仍交给 auto-eat。背包有可食物品就不动共享库存，不动金食物与定制菜品。
+// 日常进食与共享箱共用禁用项，避免背包里只有生鱼时被误判成有饭吃。
+// 1.21.11 的 foodsByName 还包括几种装鱼的桶。金苹果留给原有战斗策略。
+export const RATION_EXCLUSIONS = Object.freeze([
+  'beef', 'porkchop', 'mutton', 'chicken', 'rabbit', 'cod', 'salmon', 'tropical_fish', 'pufferfish',
+  'cod_bucket', 'salmon_bucket', 'tropical_fish_bucket', 'pufferfish_bucket',
+  'rotten_flesh', 'spider_eye', 'poisonous_potato', 'suspicious_stew', 'chorus_fruit',
+  'golden_apple', 'enchanted_golden_apple',
+]);
+
+// 背包已能进食时不动共享库存，拿到一份后仍交给 auto-eat 自己吃。
 function needsRation(bot) {
   const eat = bot.autoEat;
   if (!eat?.enabled || eat.isEating || !(bot.food < eat.opts.minHunger) || !bot.inventory.emptySlotCount()) return false;
@@ -3236,7 +3246,7 @@ function needsRation(bot) {
 }
 
 function isRation(bot, name) {
-  return FOOD_ITEMS.has(name) && !name.startsWith('golden_') && !bot.autoEat.opts.bannedFood.includes(name);
+  return Boolean(bot.registry.foodsByName[name]) && !bot.autoEat.opts.bannedFood.includes(name);
 }
 
 /** 复用基地扫描已经发现的箱子。未知库存只看伸手可及的，走动只为已知口粮。 */
@@ -3288,10 +3298,11 @@ export async function inspectNearbySupply(bot, baseState, choice, { forFood = fa
     if (!ready() || !stillOpen()) return false;
     let taken = false;
     if (forFood) {
-      // withdraw 按类型从第一组取。跳过带自定义组件的同类物品，避免拿到有名字的纪念品。
-      const items = container.containerItems();
-      const special = new Set(items.filter(i => i.customName || i.components?.length || i.nbt).map(i => i.type));
-      const food = items.find(i => isRation(bot, i.name) && !special.has(i.type));
+      // 千年美食有自定义名称和食物组件，插件以熟牛肉为载体，和普通口粮一样能吃。
+      // 优先拿更顶饿的一份，避免一边有熟肉一边连续取海带。
+      const food = container.containerItems()
+        .filter(i => isRation(bot, i.name) && !hasBuildTag(i) && !isPersonalOpTagged(i))
+        .sort((a, b) => bot.registry.foodsByName[b.name].foodPoints - bot.registry.foodsByName[a.name].foodPoints)[0];
       if (food) {
         await withdrawStack(bot, container, food, 1);
         taken = true;

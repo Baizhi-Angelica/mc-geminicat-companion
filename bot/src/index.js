@@ -59,6 +59,7 @@ import {
   depositMacro,
   withdrawMacro,
   syncStaleSharedChestsMacro,
+  RATION_EXCLUSIONS,
   pickNearbySupply,
   inspectNearbySupply,
   sethomeMacro,
@@ -3036,6 +3037,10 @@ function startBotSession() {
         forFood, signal, allowed: () => safe() && (choice.walk || stationary()),
       });
       const ok = choice.walk ? await runExclusiveTask('local_chore:food', inspect) : await inspect();
+      // 等关箱、归还移动控制权后再讨饭。只在确实拿到口粮时触发，巡检和玩家点单不发。
+      if (ok && forFood && isSessionActive() && epoch === cancelEpoch && isOwnerOnline() && !inTacticalCombat(bot)) {
+        bodyLanguage?.requestRations(safeChat);
+      }
       if (ok === false && safe()) retrySupplyAfter.set(choice.block.position.toString(), now + CHEST_CONTENT_STALE_MS);
     } finally {
       inspectingSupply = false;
@@ -3763,7 +3768,7 @@ function startBotSession() {
         priority: 'foodPoints',
         minHunger: 16,
         minHealth: 15,
-        bannedFood: [...new Set([...(bot.autoEat.opts?.bannedFood ?? []), 'golden_apple', 'enchanted_golden_apple', 'suspicious_stew'])],
+        bannedFood: [...new Set([...(bot.autoEat.opts?.bannedFood ?? []), ...RATION_EXCLUSIONS])],
       });
       bot.autoEat.enableAuto();
     } catch (err) {
