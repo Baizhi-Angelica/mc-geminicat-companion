@@ -1,7 +1,7 @@
 # AGENTS.md — AI Agent 全自动一键部署指南（MC GeminiCat Companion）
 
 > **给接手部署的 AI Coding Agent（Antigravity / Claude Code / Codex / Cursor 等）**：
-> 当用户要求你“自动部署本项目”时，你的最终交付目标**不是**只跑完 `npm install`，而是要帮用户把**本地 Paper 1.21.11 私服 + 便携 Java 21 + 服务端插件（含编译 `GeminiVillageWand.jar`）+ HMCL 启动器 + 8 个 Fabric 1.21.11 Mod（含 Iris 光影引擎）+ 预调优光影包（Complementary Unbound + BSL）+ 千年村庄资源包 + 紫发猫娘双 3D 立体皮肤（CPM：星空和服 & 设定星空裙）+ 原版 2D 皮肤回退 + 18 套互动表情 + 内置 Mori 动森默认语音（Simple Voice Chat 按 V 说话）+ 纯生存战术群战/矿洞搭档/下界/鞘翅/劳逸结合系统 + GeminiCat Bot + 3D 桌面控制面板**全部配好，并在项目目录下生成一个干净的 **`开玩点这里/`** 文件夹（`setup.ps1` 已自动生成其中的快捷 `.bat`，仓库根目录也自带 `0_GeminiCat控制面板.bat`），让用户最终只需按编号双击即可开玩！
+> 当用户要求你“自动部署本项目”时，你的最终交付目标**不是**只跑完 `npm install`，而是要帮用户把**本地 Paper 1.21.11 私服 + 便携 Java 21 + 服务端插件（含编译 `GeminiVillageWand.jar`）+ HMCL 启动器 + 8 个 Fabric 1.21.11 Mod（含 Iris 光影引擎）+ 预调优光影包（Complementary Unbound + BSL）+ 千年村庄资源包 + 紫发猫娘三套 3D 立体皮肤（CPM：冬日雪绒红斗篷 & 设定星空裙 & 星空和服）+ 原版 2D 皮肤回退 + 18 套互动表情 + 内置 Mori 动森默认语音（Simple Voice Chat 按 V 说话）+ 纯生存战术群战/矿洞搭档/下界/鞘翅/劳逸结合系统 + GeminiCat Bot + 3D 桌面控制面板**全部配好，并在项目目录下生成一个干净的 **`开玩点这里/`** 文件夹（`setup.ps1` 已自动生成其中的快捷 `.bat`，仓库根目录也自带 `0_GeminiCat控制面板.bat` 与 `4_一键更新.bat`），让用户最终只需按编号双击即可开玩！
 
 ---
 
@@ -16,7 +16,7 @@
 1. **你的 Minecraft 游戏 ID**（用于 `.env` 的 `OWNER_USERNAME`、自动 `/tpa` 汇合与 OP 权限；若用户暂不填可先留空）。
 2. **慢规划层后端偏好**：
    - 默认推荐：官方 `agy` CLI（`gemini-helium-low`，零 API 费用；需本机已登录 `agy`）；
-   - 或填写一路备用/主力 API（DeepSeek / 智谱 GLM / Google Gemini / 本地 Ollama），也可部署完再在 **控制面板** 里填写。
+   - 或填写一路备用/主力 API（DeepSeek / 智谱 GLM / Google Gemini / 小米 MiMo / 本地 Ollama / 自定义 OpenAI 兼容 API），也可部署完再在 **控制面板** 里填写。
 3. **本机是否使用 HTTP 代理**（例如 Windows 常见的 `http://127.0.0.1:7890`，用于加速下载 Paper、Java 21、资源包与 Modrinth Mod）。
 
 ---
@@ -41,10 +41,10 @@ $REPO_ROOT/
 │       ├── servers.dat               # 预设好 127.0.0.1「GeminiCat 猫猫陪伴私服」
 │       ├── mods/                     # 已校验完整的 Fabric 1.21.11 客户端 Mod（含 Sodium + Iris + 可选 CustomPlayerModels）
 │       ├── config/iris.properties    # 预激活 Complementary Unbound 光影配置
-│       ├── resourcepacks/            # Millenaire_Heritage_1.21.11.zip（35 特色方块 + 20 美食贴图）
+│       ├── resourcepacks/            # Millenaire_Heritage_1.21.11.zip（36 特色方块 + 20 美食贴图）
 │       └── shaderpacks/              # ComplementaryUnbound_*.zip（+流畅预设 .txt）与 BSL_*.zip 备用
 ├── paper_server_1.21.11/             # 本地 Paper 1.21.11 私服（与系统 Java 隔离）
-│   ├── jre21/                        # 便携版 Adoptium OpenJDK 21 JRE
+│   ├── jre21/                        # 便携版 Adoptium OpenJDK 21 JDK（含 javac/jar）
 │   ├── paper-1.21.11.jar             # Paper 1.21.11 最新 STABLE 构建
 │   ├── eula.txt                      # eula=true（请先告知用户并确认同意 Minecraft EULA）
 │   ├── server.properties             # online-mode=false, 127.0.0.1, RCON 本地关服等
@@ -81,7 +81,7 @@ $REPO_ROOT/
      ```powershell
      powershell -ExecutionPolicy Bypass -File paper_plugin_wand/build_plugin.ps1
      ```
-     自动将 `paper_plugin_wand/` 编译输出到 `paper_server_1.21.11/plugins/GeminiVillageWand.jar`。该插件除营造权杖、41 套建筑、防爆驱离苦力怕、7 文化 56 套数据驱动商铺补货及 **18 套头顶表情气泡/粒子/CPM 骨骼动画联动（`/geminicat_emote` 自动桥接 `/cpm animate`）**外，还会在**本机回环私服玩家及 `GeminiCat` 进服时自动授予 OP 与执行 `/tpauto <player> on`**（由 `autoOpLocalPlayers=true` 控制，可通过 `/millprotect autoop <on|off>` 开关），并在开服时自动执行 `minecraft:gamerule minecraft:players_sleeping_percentage 1`（同时通过 `TimeSkipEvent` 与 `setSleepingIgnored` 防止有人类玩家在线且未睡觉时被 Bot 误跳夜）。
+     自动将 `paper_plugin_wand/` 编译输出到 `paper_server_1.21.11/plugins/GeminiVillageWand.jar`。该插件除营造权杖、41 套建筑、巴黎圣母院奇观保护、野外万神殿（`/millpantheon`）、防爆驱离苦力怕、7 文化 56 套数据驱动商铺补货、**三套 CPM 皮肤热切（`/geminicat_skin`）、视觉隐藏 Bot 护甲（`/geminicat_hidearmor`）**及 **18 套头顶表情气泡/粒子/CPM 骨骼动画联动（`/geminicat_emote` 自动桥接 `/cpm animate`）**外，还会在**本机回环私服玩家及 `GeminiCat` 进服时自动授予 OP 与执行 `/tpauto <player> on`**（由 `autoOpLocalPlayers=true` 控制，可通过 `/millprotect autoop <on|off>` 开关），并在开服时自动执行 `minecraft:gamerule minecraft:players_sleeping_percentage 1`（同时通过 `TimeSkipEvent` 与 `setSleepingIgnored` 防止有人类玩家在线且未睡觉时被 Bot 误跳夜）。
    - **可选 `voicechat-bukkit-2.6.27.jar`**：如需 3D 近距离语音，从 Modrinth 下载 Simple Voice Chat Paper 服务端 `voicechat-bukkit-2.6.27.jar` 放入 `plugins/`。
 4. **写入关键服务端配置**：
    - `eula.txt`：`eula=true`
@@ -131,7 +131,7 @@ $REPO_ROOT/
      ```powershell
      python bot\scripts\build_millenaire_resourcepack.py --download --no-update-registry
      ```
-   - 脚本会自动从千年村庄官网（`https://www.millenaire.org/`）拉取官方 `millenaire-9.x.jar` 并在本地生成 ~110KB 的 `开玩点这里/.minecraft/resourcepacks/Millenaire_Heritage_1.21.11.zip`（覆盖全部 35 个特色建筑方块与 20 道村庄美食贴图，避免墙面显示原版音符盒或美食显示紫黑块）。若 HMCL 启用了版本隔离，请同步复制一份到 `.minecraft/versions/1.21.11-Fabric/resourcepacks/`，并在游戏「选项 → 资源包」中启用（或在 `options.txt` 的 `resourcePacks` 中加入 `"file/Millenaire_Heritage_1.21.11.zip"`）。
+   - 脚本会自动从千年村庄官网（`https://www.millenaire.org/`）拉取官方 `millenaire-9.x.jar` 并在本地生成 ~110KB 的 `开玩点这里/.minecraft/resourcepacks/Millenaire_Heritage_1.21.11.zip`（覆盖全部 36 个特色建筑方块与 20 道村庄美食贴图，避免墙面显示原版音符盒或美食显示紫黑块）。若 HMCL 启用了版本隔离，请同步复制一份到 `.minecraft/versions/1.21.11-Fabric/resourcepacks/`，并在游戏「选项 → 资源包」中启用（或在 `options.txt` 的 `resourcePacks` 中加入 `"file/Millenaire_Heritage_1.21.11.zip"`）。
 7. **一键下载与配置客户端光影（Iris + Complementary Unbound 实机流畅预设 + BSL 备用）**：
    - 直接运行仓库内置脚本（仅用 Python 标准库，自动查询 Modrinth 官方 API 下载并做 ZIP 完整性校验，同时自动适配 HMCL 版本隔离目录）：
      ```powershell
@@ -149,17 +149,18 @@ $REPO_ROOT/
         - `LIGHTSHAFT_QUALI_DEFINE=1`（低档丁达尔体积光柱）
         - `GENERATED_NORMALS=true`（自动法线贴图，让原版与千年村庄建筑方块拥有立体微凹凸质感）
    - 交付时告知用户快捷键：进游戏按 **`K`** 随时一键开/关光影，按 **`O`** 打开 Iris 光影菜单切换 Complementary / BSL 或微调画质。
-8. **部署双 3D 立体猫娘皮肤（CustomPlayerModels / CPM，可选但强烈推荐）**：
+8. **部署三套 3D 立体猫娘皮肤（CustomPlayerModels / CPM，可选但强烈推荐）**：
    - 运行内置脚本一键从 Modrinth 拉取 Fabric 1.21.11 客户端 CPM Mod（到 `开玩点这里/.minecraft/mods/`）与 Paper 服务端 CPM 插件（自动识别 `paper_server_1.21.11/plugins/`）：
      ```powershell
      python bot\scripts\setup_cpm.py
      ```
      （如有代理追加 `--proxy http://127.0.0.1:7890`；若 HMCL 启用了版本隔离，同步复制 CPM 客户端 Mod 到 `.minecraft/versions/1.21.11-Fabric/mods/`。）
-   - 仓库 `assets/cpm/` 已内置两套基于开源资源包 [车万女仆·狐梦伴岁 (BV1ax1XzNEHV)](https://www.bilibili.com/video/BV1ax1XzNEHV) 专业拓扑定制的 3D 模型（均含 19 组动画：待机 + 18 套移植自 FoxDream / 酒狐的互动表情，且已将左右臂轨道重映射到原版根骨骼确保手持物随动，**无需安装车万女仆 Mod**）：
-     - `assets/cpm/gemini_cat_model.cpmproject`：**3D 星空和服猫娘**（604 节点）
-     - `assets/cpm/gemini_cat_starry_dress.cpmproject`：**3D 设定星空裙猫娘**（512 节点）
-   - **⚠️ 3D 预览图渲染规范（严禁手写简易 `.cpmproject` 渲染器）**：若后续调整两套 3D 皮肤的袖口、部件或贴图，**必须**同步更新 `bot/scripts/build_cpm_catgirl_assets.py` 中的 `refine_geo_forearm_sleeves(geo)`（或对应 Bedrock `geo` 修正函数），并直接调用脚本内置的**高精度逐像素 UV Z-buffer 光栅化器**（`render_uv_view` / `render_studio_preview` / `render_starry_dress_preview`）重新生成 `gemini_cat_cpm_preview.png` 与 `gemini_cat_starry_dress_preview.png`；切勿从 `.cpmproject` 自写简陋投影脚本重绘预览图，以免出现 `mirror`/UV/透明通道错乱穿帮。
-   - 控制面板左侧卡片已支持 **3D 星空和服 / 3D 设定星空裙 / 原版 2D 皮肤** 一键三态切换（持久化到 `.env` 的 `CPM_SKIN_VARIANT`，切回原版时自动发 `/cpm setskin -r` 还原）及两套 `.cpmproject` 独立下载。
+   - 仓库 `assets/cpm/` 已内置三套基于开源资源包 [车万女仆·狐梦伴岁 (BV1ax1XzNEHV)](https://www.bilibili.com/video/BV1ax1XzNEHV) 专业拓扑定制的 3D 模型与服务端 `.b64` 资产（均含 19 组动画：待机 + 18 套移植自 FoxDream / 酒狐的互动表情，且已将左右臂轨道重映射到原版根骨骼确保手持物随动，**无需安装车万女仆 Mod**）：
+     - `assets/cpm/gemini_cat_winter_cloak.cpmproject`：**3D 冬日雪绒红斗篷猫娘**（`winter_cloak`，585 节点）
+     - `assets/cpm/gemini_cat_starry_dress.cpmproject`：**3D 设定星空裙猫娘**（`starry_dress`，502 节点）
+     - `assets/cpm/gemini_cat_model.cpmproject`：**3D 星空和服猫娘**（`kimono`，594 节点）
+   - **⚠️ 3D 预览图渲染规范（严禁手写简易 `.cpmproject` 渲染器）**：若后续调整三套 3D 皮肤的袖口、部件或贴图，**必须**通过仓库内置脚本（`bot/scripts/build_cpm_winter_cloak.py`、`bot/scripts/build_cpm_starry_dress.py`、`bot/scripts/build_cpm_catgirl_assets.py` 及公共管线 `bot/scripts/cpm_outfit.py`）和内置高精度逐像素 UV Z-buffer 光栅化器重新生成 `gemini_cat_winter_cloak_preview.png`、`gemini_cat_starry_dress_preview.png` 与 `gemini_cat_cpm_preview.png`（仅刷新三套动画可运行 `python bot/scripts/build_cpm_catgirl_assets.py --refresh-animations`）；切勿从 `.cpmproject` 自写简陋投影脚本重绘预览图，以免出现 `mirror`/UV/透明通道错乱穿帮。
+   - 控制面板左侧卡片已支持 **3D 冬日雪绒红斗篷 / 3D 设定星空裙 / 3D 星空和服 / 原版 2D 皮肤** 一键四态切换（也支持游戏内聊天换装与 `/geminicat_skin <bot> <variant>` 热切，持久化到 `.env` 的 `CPM_SKIN_VARIANT`，切回原版时自动发 `/cpm setskin -r` 还原）及三套 `.cpmproject` 独立下载。
 9. **在 `开玩点这里/` 生成 4 个一键 `.bat` 脚本与 `开玩说明.txt`**：
    - 注意：`setup.ps1` 会自动在 `开玩点这里/` 生成并刷新这 4 个 `.bat` 脚本（无 BOM UTF-8，双路径兼容 `..\` 与 `..\mc-gemini-companion\`），并调用 `bot/scripts/setup_voicechat.mjs` 为客户端默认配置按住 `V` 键说话（`J` 键语音菜单）与降噪；仓库根目录也自带 `0_GeminiCat控制面板.bat` 与 `4_一键更新.bat`：
      - `0_GeminiCat控制面板.bat`：调用 `launch_panel.ps1`
@@ -173,7 +174,7 @@ $REPO_ROOT/
 ## 3. 端到端实机验收标准（全部通过再交付用户）
 
 1. **陪伴实测**。用旧版更新入口直升后验证无需旧服务即可启动。分别用 T、V 和面板发送闲聊和明确口令，检查正在进行的工作、危险应对、紧急停止及系统回执。
-2. **控制面板实测**：`panel/server.js` 启动后，`GET http://127.0.0.1:8780/`、`GET /api/skin.png`、`GET /api/cpm_preview.png?variant=kimono`、`GET /api/cpm_preview.png?variant=starry_dress`、`GET /api/cpm_model.cpmproject?variant=starry_dress`、`GET /api/dashboard` 全部 200。
+2. **控制面板实测**：`panel/server.js` 启动后，`GET http://127.0.0.1:8780/`、`GET /api/skin.png`、`GET /api/cpm_preview.png?variant=winter_cloak`、`GET /api/cpm_preview.png?variant=starry_dress`、`GET /api/cpm_preview.png?variant=kimono`、`GET /api/cpm_model.cpmproject?variant=winter_cloak`、`GET /api/cpm_model.cpmproject?variant=starry_dress`、`GET /api/cpm_model.cpmproject?variant=kimono`、`GET /api/dashboard` 全部 200。
 3. **私服 + 猫猫冷启动实测**：
    - 服务端插件（含最新编译的 `GeminiVillageWand.jar` 及可选 CPM 插件）全部无报错启用；
    - 验证 `/geminicat_emote GeminiCat happy 45` 正常显示头顶气泡与粒子（装有 CPM 时同步触发 3D 表情动作）；
@@ -193,7 +194,7 @@ $REPO_ROOT/
 ## 4. 安全与合规红线
 
 - 严禁将 `.env`、`data/`、`models/`、`paper_server_1.21.11/`、`开玩点这里/` 提交到 Git。
-- 仅使用官方未修改的 `agy` CLI（`agy -p` / `agy acp`）或用户自填的官方 API（DeepSeek / GLM / Gemini / Ollama）；严禁抓取、提取或中转任何 OAuth Token。
+- 仅使用官方未修改的 `agy` CLI（`agy -p` / `agy acp`）或用户自填的官方 API（DeepSeek / GLM / Gemini / 小米 MiMo / Ollama / 自定义 OpenAI 兼容 API）；严禁抓取、提取或中转任何 OAuth Token。
 
 ---
 
@@ -226,4 +227,3 @@ $REPO_ROOT/
    - **`README.md` 主干只留核心信息**：主干仅保留项目定位、主线一键安装/更新入口、常用 0ms 快捷指令与高层次核心玩法概览。**严禁**每修一个小体验或新增一个小行为细节（例如持剑跟随收步距离、共享箱拆分/补给细则、内部冷却时长、底层 JSON 字段名 `planMode`/`priority`/`skipNextPlanning`、旧版迁移标记文件等）就往 `README.md` 主干新增小节或堆砌大段文字，不要把项目首页写成流水账更新日志或内部规格书。
    - **可选方案与技术实现一律收进 `<details>`**：备选安装方式、进阶参数、内部切换/迁移机制与目录结构如需留档，必须折叠进现有 `<details>` 区域，或仅记录在对应 PR / Issue 中，不得直接摊在 `README.md` 主干。
    - **README 与 GitHub Release 必须说人话**：按普通玩家视角写清楚“怎么装 / 怎么更 / 直观变化”，写明老玩家无需下载 Release 附件、直接双击 `4_一键更新.bat` 即可无损更新；禁止把内部测试夹具、隔离环境方法、40 位 commit 哈希核对流程或晦涩开发术语直接写给普通玩家（确需保留的校验信息统一收进底部 `<details>`）。
-

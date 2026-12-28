@@ -157,7 +157,7 @@ cd mc-geminicat-companion
 - **服务端插件 `GeminiVillageWand.jar`**（`paper_plugin_wand/build_plugin.ps1` 编译）：开服自动设置 `gamerule minecraft:players_sleeping_percentage 1`（人类玩家在线醒着时严防 Bot 误跳夜），本机回环私服进服自动授予 OP 与 `/tpauto on`（`autoOpLocalPlayers=true`，可用 `/millprotect autoop <on|off>` 开关），并支持视觉隐藏 Bot 护甲（`/geminicat_hidearmor <on|off>`，默认隐藏以完整展示猫娘皮肤）。
 - **EssentialsX 推荐配置**：设置 `use-bukkit-permissions: false` 与 `register-back-in-listener: true`，即可享受 `tpwo` 与猫猫送礼自动 TP → 5 秒 → `/back` 的零确认秒传体验。
 - **皮肤挂载**：`assets/skins/gemini_mc_skin_slim.png` 为内置紫发猫娘 Slim 皮肤原图，可通过 `SkinsRestorer` 挂载；安装 CustomPlayerModels (CPM) 后支持在控制面板一键切换三套 3D 立体皮肤。
-- **千年村庄资源包**：`setup.ps1` 自动从 `millenaire.org` 生成 `开玩点这里/.minecraft/resourcepacks/Millenaire_Heritage_1.21.11.zip`（含 35 种自定义古建方块与 20 种特色菜肴贴图），进入游戏在 **选项 → 资源包** 中启用即可显示真实材质（未启用时显示为原版音符盒）。
+- **千年村庄资源包**：`setup.ps1` 自动从 `millenaire.org` 生成 `开玩点这里/.minecraft/resourcepacks/Millenaire_Heritage_1.21.11.zip`（含 36 种自定义古建方块与 20 种特色菜肴贴图），进入游戏在 **选项 → 资源包** 中启用即可显示真实材质（未启用时显示为原版音符盒）。
 - **一键光影配置**：`setup.ps1` 自动调用 `bot/scripts/setup_shaders.py` 从 Modrinth 拉取 Fabric 1.21.11 的 **[Sodium](https://modrinth.com/mod/sodium)** + **[Iris Shaders](https://modrinth.com/mod/iris)**、主光影 **[Complementary Shaders - Unbound](https://modrinth.com/shader/complementary-unbound)**（8 区块阴影 `shadowDistance=128.0`、关闭高耗实体阴影 `ENTITY_SHADOW=-1`、开启自动法线贴图 `GENERATED_NORMALS=true`）与备用光影 **[BSL Shaders](https://modrinth.com/shader/bsl-shaders)**，游戏内按 **`K`** 开/关光影，按 **`O`** 切换光影或微调画质。
 
 </details>
@@ -229,7 +229,7 @@ mc-geminicat-companion/
 ├── STAGE2_COMBAT.md          # 天然矿洞、困难模式全场景/Boss 战与战斗脱困实测记录
 ├── 0_GeminiCat控制面板.bat    # 开箱即用的桌面控制面板快捷启动入口
 ├── 4_一键更新.bat             # 一键安全停服、拉取最新代码并同步皮肤/插件的快捷入口
-├── assets/cpm/               # 双 3D 立体猫娘 CPM 工程（星空和服 & 设定星空裙）、贴图与四视角预览图
+├── assets/cpm/               # 三套 3D 立体猫娘 CPM 工程（冬日雪绒红斗篷 & 设定星空裙 & 星空和服）、贴图与四视角预览图
 ├── assets/skins/             # 紫发猫娘原版 64x64 Slim 皮肤与预览图
 ├── bot/src/
 │   ├── index.js              # 主循环、4 分钟自主巡检/长任务复盘、持续工作、避险续做、聊行解耦与本地控制桥
