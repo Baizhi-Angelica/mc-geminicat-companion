@@ -6,13 +6,9 @@
  * - 所有 OP 自给个人装备均带 vanishing_curse 与 custom_data={geminicat_personal:1b}，防止死亡掉落或误交玩家/存箱
  */
 import nbt from 'prismarine-nbt';
-import { Vec3 } from 'vec3';
 import { equipBestArmor } from './macros.js';
-import { extractChestBlockOpts } from './baseState.js';
 
 const feedbackSilencedBots = new WeakSet();
-let lastChestRefreshAt = 0;
-let refreshingChest = false;
 
 function sleep(ms) {
   return new Promise((resolve) => setTimeout(resolve, ms));
@@ -304,6 +300,14 @@ export function hasVanishingCurse(item, registry = null) {
   return false;
 }
 
+// 插件给新角色发的权杖也可能出现在猫猫的快捷栏。仅检查带插件标记的物品，
+// 普通旋风棒、烈焰棒和末地烛仍可以作为材料存放。
+export function isBuildingWand(item) {
+  if (item?.name === 'end_rod') return hasCustomDataFlag(item, 'geminicat:notre_dame_wand');
+  return (item?.name === 'breeze_rod' || item?.name === 'blaze_rod') &&
+    hasCustomDataFlag(item, 'geminicat:village_wand');
+}
+
 export function hasBuildTag(item) {
   return hasCustomDataFlag(item, 'geminicat_build');
 }
@@ -356,7 +360,7 @@ const HIGHER_TIER_KIT_NAMES = new Set([
  */
 export function isProtectedPersonalGear(item, { ironKitUnlocked = false } = {}) {
   if (!item) return false;
-  if (isPersonalOpTagged(item)) return true;
+  if (isPersonalOpTagged(item) || isBuildingWand(item)) return true;
   const name = String(item.name || '').toLowerCase();
   if (!name) return false;
   if (HIGHER_TIER_KIT_NAMES.has(name)) return true;
@@ -405,88 +409,6 @@ export function computeWarehouseIronCount(baseState, bot) {
   }
 
   return total;
-}
-
-function summarizeContainerItems(container) {
-  const summary = {};
-  try {
-    for (const item of container.containerItems()) {
-      summary[item.name] = (summary[item.name] || 0) + item.count;
-    }
-  } catch {
-    // ignore
-  }
-  return summary;
-}
-
-/**
- * 空闲时静默刷新身边 4.5 格内 1 个过期（>90s 未看）的共享箱子/木桶
- * - 仅刷新已过期箱子，避免空箱子每 10 秒死循环反复开关
- * - 增加 5s 超时保护并过滤临时施工箱/已关闭共享箱开关
- */
-export async function refreshOneNearbyStaleChest(bot, baseState) {
-  if (!bot?.entity?.position || !baseState) return false;
-  if (typeof baseState.isSharedChestsEnabled === 'function' && !baseState.isSharedChestsEnabled()) return false;
-  if (refreshingChest) return false;
-  const now = Date.now();
-  if (now - lastChestRefreshAt < 10000) return false;
-
-  const chests = baseState.getSharedChests?.() || [];
-  if (!chests.length) return false;
-
-  const staleThresholdMs = 90000;
-  const botPos = bot.entity.position;
-  let candidate = null;
-
-  for (const c of chests) {
-    const pos = new Vec3(c.x, c.y, c.z);
-    if (bot.isTempChestPos?.(pos)) continue;
-    if (botPos.distanceTo(pos) > 4.5) continue;
-    const seenMs = c.lastSeenAt ? Date.parse(c.lastSeenAt) : 0;
-    const isStale = !Number.isFinite(seenMs) || seenMs <= 0 || now - seenMs > staleThresholdMs;
-    if (isStale) {
-      const blk = bot.blockAt(pos);
-      if (blk && (blk.name === 'chest' || blk.name === 'trapped_chest' || blk.name === 'barrel')) {
-        candidate = blk;
-        break;
-      }
-    }
-  }
-
-  if (!candidate) return false;
-
-  refreshingChest = true;
-  lastChestRefreshAt = now;
-  let container = null;
-  let timer = null;
-  try {
-    const openPromise = Promise.resolve(bot.openContainer(candidate));
-    openPromise.catch(() => {});
-    container = await Promise.race([
-      openPromise,
-      new Promise((_, reject) => {
-        timer = setTimeout(() => reject(new Error('chest_refresh_timeout')), 5000);
-      }),
-    ]);
-    await sleep(180);
-    const summary = summarizeContainerItems(container);
-    baseState.upsertSharedChest(candidate.position, summary, extractChestBlockOpts(candidate));
-    return true;
-  } catch {
-    return false;
-  } finally {
-    if (timer) clearTimeout(timer);
-    if (container) {
-      try {
-        await sleep(180);
-        container.close();
-        await sleep(180);
-      } catch {
-        // ignore
-      }
-    }
-    refreshingChest = false;
-  }
 }
 
 function hasAnyItem(heldItems, names) {

@@ -13,7 +13,7 @@ import { loader as autoEat } from 'mineflayer-auto-eat';
 import { buildWorldSnapshot } from './snapshot.js';
 import { resolvePlayerTarget, groundPlayerReply } from './playerTarget.js';
 import { SandwichContextManager } from './contextManager.js';
-import { BaseStateManager, CHEST_CATEGORIES, normalizeChestCategory, extractChestBlockOpts } from './baseState.js';
+import { BaseStateManager, CHEST_CONTENT_STALE_MS, CHEST_CATEGORIES, normalizeChestCategory, extractChestBlockOpts } from './baseState.js';
 import { selectRelevant121Suggestions } from './guide121.js';
 import { runFishingChore, runFarmingChore, runFlattenChore, breedAnimalsMacro, extractItemEnchants } from './chores.js';
 import { attachBodyLanguage } from './bodyLanguage.js';
@@ -23,7 +23,6 @@ import { attachFoodGifter, giftMillenaireFood, claimActiveFoodOffer, getActiveFo
 import { giftMillenaireGear, matchGearByQuery } from './millenaireGear.js';
 import {
   syncPersonalKit,
-  refreshOneNearbyStaleChest,
   isProtectedPersonalGear,
   isOpSelfKitEnabled,
   computeWarehouseIronCount,
@@ -49,7 +48,6 @@ import {
   isEntityReachableForCombat,
   isHostileThreatEntity,
   isEngageableHostile,
-  PROVOCABLE_NEUTRAL_MOBS,
   markNeutralMobProvoked,
   isUndeadBurningInDaylight,
   detectImmediateHazard,
@@ -61,6 +59,8 @@ import {
   depositMacro,
   withdrawMacro,
   syncStaleSharedChestsMacro,
+  pickNearbySupply,
+  inspectNearbySupply,
   sethomeMacro,
   goHomeMacro,
   goBackMacro,
@@ -1080,6 +1080,15 @@ function startBotSession() {
     return ['guard', 'follow'].includes(continuousWork?.mode) ? continuousWork : null;
   }
 
+  // 从协助、战斗或撤退归队时沿用同一策略和玩家明确指定的距离。
+  function followCompanion(actor, work) {
+    const guard = work?.mode === 'guard';
+    return followMacro(bot, actor, guard ? 3 : work?.range ?? 2, {
+      guard, smoothEnabled: featureFlags.smoothFollow,
+      isSmoothEnabled: () => featureFlags.smoothFollow,
+    });
+  }
+
   function followOrGuardActor() {
     return followWork()?.actor || (guardMode ? guardOwner : '');
   }
@@ -1088,10 +1097,7 @@ function startBotSession() {
     if (activeTaskSource !== 'autonomous') return;
     cancelActiveTask({ preserveContinuous: true });
     // 中断协助也会停止跟随宏，且原计划的 finally 不再负责归队。
-    followMacro(bot, actor, guardMode ? 3 : 2, {
-      smoothEnabled: featureFlags.smoothFollow,
-      isSmoothEnabled: () => featureFlags.smoothFollow,
-    });
+    followCompanion(actor, followWork());
   }
 
   function schedulePersonalKitSync(delayMs = 2500) {
@@ -1278,10 +1284,7 @@ function startBotSession() {
     // 区块同步期间继续等待。跟随真正启动后才能恢复护卫标志，避免假忙。
     if (!target.entity || outsideOwnerFence(bot, work.actor, target.entity)) return;
     const guard = work.mode === 'guard';
-    if (!followMacro(bot, work.actor, guard ? 3 : 2, {
-      smoothEnabled: featureFlags.smoothFollow,
-      isSmoothEnabled: () => featureFlags.smoothFollow,
-    })) return;
+    if (!followCompanion(work.actor, work)) return;
     interruptedWork = null;
     guardMode = guard;
     if (guard) guardOwner = work.actor;
@@ -1502,14 +1505,12 @@ function startBotSession() {
         return { ok: true };
 
       case 'follow': {
+        const range = clampIntArg(args.range, 2, 1, 16);
         const targetUser = args.player || defaultSender;
         nightHomeStandby = false;
         if (bot.isSleeping) await wakeBotSafe(bot);
-        if (targetUser && followMacro(bot, targetUser, clampIntArg(args.range, 2, 1, 16), {
-          smoothEnabled: featureFlags.smoothFollow,
-          isSmoothEnabled: () => featureFlags.smoothFollow,
-        })) {
-          continuousWork = { mode: 'follow', actor: targetUser, startedAt: Date.now() };
+        if (targetUser && followCompanion(targetUser, { range })) {
+          continuousWork = { mode: 'follow', actor: resolvePlayerTarget(bot, targetUser).name || targetUser, range, startedAt: Date.now() };
           return { ok: true };
         }
         if (triggerEvent?.type === 'chat') {
@@ -1624,7 +1625,7 @@ function startBotSession() {
           signal,
         });
         if (res && !res.ok && triggerEvent?.type === 'chat') {
-          safeChat(res.reason === 'no_chest' ? '附近 24 格没找到共享箱子或木桶呀~' : '背包里都是随身工具和食物，没多余东西要存~');
+          safeChat(res.message || '这次没存进去喵~');
           bodyLanguage?.trigger('shake');
         }
         return res;
@@ -2067,9 +2068,6 @@ function startBotSession() {
       cancelActiveTask(actionable[0].action === 'stop' ? { pauseBuildReason: 'manual_stop' } : {});
       const res = await executeSingleStep(actionable[0], defaultSender, triggerEvent, null);
       if (actionable[0].action === 'follow' && res?.ok && isSessionActive() && cancelEpoch === expectedEpoch) {
-        const rawFollowActor = actionable[0].args?.player || defaultSender;
-        const canonicalFollowActor = (rawFollowActor && resolvePlayerTarget(bot, rawFollowActor).name) || rawFollowActor;
-        continuousWork = { mode: 'follow', actor: canonicalFollowActor, startedAt: Date.now() };
         rememberSkip(decision);
       }
       return;
@@ -2196,10 +2194,7 @@ function startBotSession() {
           activePlan = null;
           if ((helpStep || visiting || companionGift) && isSessionActive() && !signal.aborted && cancelEpoch === expectedEpoch) {
             if (following && continuousWork === following) {
-              followMacro(bot, actor, 2, {
-                smoothEnabled: featureFlags.smoothFollow,
-                isSmoothEnabled: () => featureFlags.smoothFollow,
-              });
+              followCompanion(actor, following);
             } else if (helpStep && !following && !continuousWork && ownerDistance(actor) > 4 && ownerDistance(actor) <= 48) {
               await gotoMacro(bot, { player: actor, range: 3, signal });
             }
@@ -2405,10 +2400,7 @@ function startBotSession() {
       cancelActiveTask();
       if (bot.isSleeping) await wakeBotSafe(bot);
       const canonicalActor = (actor && resolvePlayerTarget(bot, actor).name) || actor;
-      if (followMacro(bot, canonicalActor, 2, {
-        smoothEnabled: featureFlags.smoothFollow,
-        isSmoothEnabled: () => featureFlags.smoothFollow,
-      })) {
+      if (followCompanion(canonicalActor)) {
         continuousWork = { mode: 'follow', actor: canonicalActor, modeToken: myModeToken, startedAt: Date.now() };
         safeChat('来啦，我会一直跟着你！（发 stop 或 home 结束跟随）');
         return { ok: true, mode: 'follow', modeToken: myModeToken };
@@ -2522,7 +2514,7 @@ function startBotSession() {
         bodyLanguage?.trigger('nod');
         return { ok: true, deposited: res.deposited };
       } else {
-        const msg = res?.reason === 'no_chest' ? '附近 24 格没找到共享箱子或木桶呀~' : '背包里没有多余东西需要存进箱子~';
+        const msg = res.message || '这次没存进去喵~';
         safeChat(msg);
         bodyLanguage?.trigger('shake');
         return { ok: false, reason: res?.reason || 'nothing_to_deposit', message: msg };
@@ -2578,10 +2570,7 @@ function startBotSession() {
         ) {
           return { ok: false, reason: 'superseded', modeToken };
         }
-        followMacro(bot, guardOwner, 3, {
-          smoothEnabled: featureFlags.smoothFollow,
-          isSmoothEnabled: () => featureFlags.smoothFollow,
-        });
+        followCompanion(guardOwner, guardWork);
         safeChat('护卫战斗模式已开启！我会跟在你旁边自动迎敌（发 stop 或 home 结束）~');
         return { ok: true, mode: 'guard', guardMode: true, modeToken: myModeToken };
       } else {
@@ -3018,6 +3007,38 @@ function startBotSession() {
       } finally {
         nightHomeBusy = false;
       }
+    }
+  }
+
+  // 15 秒基地发现和 60 秒库存巡检共用一把锁。跟随时只许原地伸手，
+  // 切勿用独占任务取消跟随。真正离开原地取食时，玩家指令能像打断其他杂活一样抢占。
+  let inspectingSupply = false;
+  const retrySupplyAfter = new Map();
+  async function tendNearbySupply(forFood = false) {
+    const epoch = cancelEpoch;
+    const safe = () => isSessionActive() && cancelEpoch === epoch && isOwnerOnline() &&
+      proactiveEnabled && !pausedAtHome && !nightHomeStandby && !bot.isSleeping && bot.health > 0 &&
+      !interruptedWork && !deathRecoveryPromise && !inTacticalCombat(bot) && !bot.pvp?.target &&
+      !foodGifter?.isGifting?.() && !bot.autoEat?.isEating && isSharedChestsEnabled();
+    const stationary = () => !isBusy && !activePlan && !bot.getControlState('forward') && !bot.pathfinder?.isMoving?.();
+    if (inspectingSupply || !safe() || !stationary() || bot.currentWindow) return;
+    const idle = !currentActivity({ includePlanning: false });
+    if (!idle && !(continuousWork?.mode === 'follow' && isFollowActive(bot))) return;
+    const now = Date.now();
+    for (const [key, until] of retrySupplyAfter) if (until <= now) retrySupplyAfter.delete(key);
+    const choice = pickNearbySupply(bot, baseState, {
+      forFood, canWalk: idle && !activePlanningCount, skip: p => retrySupplyAfter.has(p.toString()),
+    });
+    if (!choice) return;
+    inspectingSupply = true;
+    try {
+      const inspect = signal => inspectNearbySupply(bot, baseState, choice, {
+        forFood, signal, allowed: () => safe() && (choice.walk || stationary()),
+      });
+      const ok = choice.walk ? await runExclusiveTask('local_chore:food', inspect) : await inspect();
+      if (ok === false && safe()) retrySupplyAfter.set(choice.block.position.toString(), now + CHEST_CONTENT_STALE_MS);
+    } finally {
+      inspectingSupply = false;
     }
   }
 
@@ -3867,10 +3888,7 @@ function startBotSession() {
       getWork: followWork,
       isAvailable: () => isSessionActive() && !isBusy && !nightHomeStandby && !elytraFlight?.getStatus?.()?.isFlying,
       runTask: (label, fn) => runExclusiveTask(label, fn, { preserveContinuous: true, source: 'player' }),
-      resumeFollow: work => followMacro(bot, work.actor, work.mode === 'guard' ? 3 : 2, {
-        smoothEnabled: featureFlags.smoothFollow,
-        isSmoothEnabled: () => featureFlags.smoothFollow,
-      }),
+      resumeFollow: work => followCompanion(work.actor, work),
       say: msg => safeChat(msg),
     });
 
@@ -4131,6 +4149,7 @@ function startBotSession() {
         if (!hasOwnerJoinedThisSession) return;
         if (isSharedChestsEnabled() || featureFlags.autoSethome) {
           await checkBaseAndSharedChests();
+          if (isSharedChestsEnabled()) await tendNearbySupply(true);
         }
       } catch (err) {
         console.warn('[BaseScan] 异常:', err.message);
@@ -4143,7 +4162,7 @@ function startBotSession() {
       try {
         if (!isSessionActive() || isBusy || activePlan || nightHomeStandby || bot.isSleeping) return;
         if (isSharedChestsEnabled()) {
-          await refreshOneNearbyStaleChest(bot, baseState);
+          await tendNearbySupply();
         }
         if (!isSessionActive()) return;
         if (hasOwnerJoinedThisSession && isOwnerOnline() && !pausedAtHome) {
@@ -4289,48 +4308,12 @@ function startBotSession() {
     }, 300);
   });
 
-  const recentNeutralSwings = new Map();
-  bot._client?.on?.('entity_status', (pkt) => {
-    if (!isSessionActive() || pkt?.entityStatus !== 4) return;
-    const attacker = bot.entities?.[pkt.entityId];
-    const name = String(attacker?.name || '').toLowerCase();
-    if (!attacker || !PROVOCABLE_NEUTRAL_MOBS.has(name)) return;
-    recentNeutralSwings.set(pkt.entityId, Date.now());
-  });
-
-  bot.on('entityHurt', (entity) => {
-    if (!isSessionActive()) return;
-    const ownerEntity = resolvePlayerTarget(bot, getActiveOwnerUsername())?.entity || null;
-    if (entity === bot.entity || (ownerEntity && entity === ownerEntity)) {
-      const victimPos = entity.position;
-      if (victimPos) {
-        const nowMs = Date.now();
-        const entities = Object.values(bot.entities ?? {});
-        const regularHostileNear = entities.some(
-          (e) =>
-            e && e !== bot.entity && e !== entity && e.position &&
-            !PROVOCABLE_NEUTRAL_MOBS.has(String(e.name || '').toLowerCase()) &&
-            isHostileThreatEntity(e) &&
-            e.position.distanceTo(victimPos) <= 5.5
-        );
-        for (const mob of entities) {
-          if (!mob || mob === bot.entity || mob === entity || !mob.position || mob.isValid === false) continue;
-          const name = String(mob.name || '').toLowerCase();
-          if (!PROVOCABLE_NEUTRAL_MOBS.has(name)) continue;
-          const dist = mob.position.distanceTo(victimPos);
-          const swungRecently = nowMs - (recentNeutralSwings.get(mob.id) || 0) <= 1800;
-          const maxRange = (name === 'llama' || name === 'trader_llama') ? 10.5 : 4.8;
-          if (dist > maxRange) continue;
-          // 铁傀儡优先确认近期有挥臂动作或周围没有普通怪误判（避免误伤帮忙清僵尸的和平村庄铁傀儡）
-          if (name === 'iron_golem') {
-            if (swungRecently || !regularHostileNear) {
-              markNeutralMobProvoked(mob, 30000);
-            }
-          } else if (swungRecently || !regularHostileNear || dist <= 3.2) {
-            markNeutralMobProvoked(mob, 30000);
-          }
-        }
-      }
+  bot.on('entityHurt', (entity, source) => {
+    if (!isSessionActive() || !entity) return;
+    // Mineflayer 在 1.21.11 会把 damage_event 的实际致伤者作为第二个参数。
+    // 顺劈、摔伤或来源未知时不凭距离猜，避免把附近帮忙的铁傀儡当成敌人。
+    if (source && (entity === bot.entity || entity === resolvePlayerTarget(bot, OWNER_USERNAME).entity)) {
+      markNeutralMobProvoked(source);
     }
     if (entity === bot.entity) {
       const nowHurt = Date.now();
