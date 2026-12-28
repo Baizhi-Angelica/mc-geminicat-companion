@@ -6820,6 +6820,301 @@ async function checkDailyPlay() {
   return { backConfirmed: true, nearbyChestLifecycle: true, cropCounts: true };
 }
 
+async function checkIssue164Exploration() {
+  const { scoreThreat, THREAT_TIERS } = await import('../src/threatScore.js');
+  const { attachEndExploration } = await import('../src/endExploration.js');
+  const { attachNetherSurvival } = await import('../src/netherSurvival.js');
+  const { nearestShore } = await import('../src/tacticalCombat.js');
+  const registry = minecraftData('1.21.11');
+  const originalNow = Date.now;
+  let now = 100000;
+  const cleanups = [];
+  const flush = () => new Promise(resolve => setImmediate(resolve));
+
+  function fixture(dimension = 'the_end', guard = false, follow = true) {
+    const owner = { username: 'Alice', onGround: true, position: new Vec3(8.5, 64, 0.5) };
+    const entity = { id: 1, onGround: true, yaw: -Math.PI / 2, position: new Vec3(0.5, 64, 0.5),
+      velocity: new Vec3(0, 0, 0), effects: {} };
+    const keys = {}, messages = [], used = [], stock = [], marks = [], slots = [];
+    const bot = Object.assign(new EventEmitter(), {
+      username: 'GeminiCat', registry, health: 20, food: 18, entity, entities: {},
+      game: { dimension }, players: { Alice: { entity: owner } }, world: { raycast: () => null },
+      inventory: { items: () => stock, slots },
+      pathfinder: { setMovements(m) { bot.moves = m; }, setGoal(g) { bot.goal = g; } },
+      movement: { heuristic: { get: () => null }, getYaw: () => -Math.PI / 2 },
+      setControlState(k, v) { keys[k] = v; },
+      clearControlStates() { for (const k of Object.keys(keys)) keys[k] = false; },
+      async look(yaw) { entity.yaw = yaw; }, async lookAt(p) { bot.aim = p; },
+      chat: text => messages.push(text),
+      async equip(item, slot) {
+        if (slot === 'hand') bot.heldItem = item;
+        else slots[{ feet: 8, torso: 6, head: 5 }[slot]] = item;
+      },
+      activateItem() { used.push(bot.heldItem.name); },
+      async consume() { used.push(bot.heldItem.name); },
+      async elytraFly() { entity.elytraFlying = true; },
+      terrain: (x, y) => y === 63 ? 'end_stone' : 'air',
+      blockAt(pos) {
+        const p = pos.floored();
+        const name = bot.terrain(p.x, p.y, p.z);
+        const solid = !['air', 'water', 'lava', 'flowing_lava', 'fire', 'soul_fire'].includes(name);
+        return { name, type: registry.blocksByName[name]?.id, position: p, metadata: 0,
+          boundingBox: solid ? 'block' : 'empty', shapes: solid ? [[0, 0, 0, 1, 1, 1]] : [] };
+      },
+      findBlock: () => null,
+    });
+    const getOwner = () => follow ? 'Alice' : '';
+    const nether = attachNetherSurvival(bot, { getOwner, findShore: nearestShore, isBusy: () => true });
+    const end = attachEndExploration(bot, { getOwner, say: bot.chat, isBusy: nether.isRescuing,
+      structuredMemory: { getLandmarks: () => marks,
+        addLandmark: (name, pos, category, dimension) => marks.push({ name, ...pos, category, dimension }) } });
+    cleanups.push(() => {
+      stopFollowMacro(bot);
+      end.stop();
+      nether.stop();
+      assert.equal(bot.listenerCount('physicsTick'), 0);
+    });
+    if (follow) followMacro(bot, 'Alice', guard ? 3 : 2, {
+      guard, smoothEnabled: true, isRescuing: () => end.isRescuing() || nether.isRescuing(),
+    });
+    function tick(ms = 50) { now += ms; bot.emit('physicsTick'); }
+    function drop(y) { entity.onGround = false; entity.velocity.y = -0.7; entity.position.y = y; tick(); }
+    return { bot, owner, entity, keys, messages, used, stock, slots, marks, tick, drop, end };
+  }
+
+  Date.now = () => now;
+  try {
+    const { bot } = fixture();
+    const mob = (name, metadata = {}) => ({ name, metadata, position: new Vec3(3, 64, 0) });
+    const shell = mob('shulker', { 15: 4 });
+    bot.entities = { shell, calm: mob('enderman', { 16: 42 }), pig: mob('piglin'), zombie: mob('zombified_piglin') };
+    assert.equal(isHostileThreatEntity(shell), false);
+    assert.equal(isEngageableHostile(shell), false);
+    assert.equal('shulker' in THREAT_TIERS, false);
+    assert.equal(scoreThreat({ hp: 20, nearby: [{ type: 'shulker', dist: 1 }] }).hostiles, 0);
+    assert.deepEqual(nearbyThreats(bot, 16), []);
+    for (const name of ['enderman', 'piglin', 'zombified_piglin', 'piglin_brute', 'ghast', 'blaze', 'wither_skeleton']) {
+      bot.entities.enemy = mob(name, ['enderman', 'piglin', 'zombified_piglin'].includes(name) ? { 15: 4 } : {});
+      assert.deepEqual(nearbyThreats(bot, 16).map(t => t.entity.name), [name]);
+    }
+
+    for (const guard of [true, false]) {
+      for (const hazard of ['void', 'bridge', 'cliff', 'lava', 'flowing_lava', 'fire', 'soul_fire', 'magma_block']) {
+        const dim = ['void', 'bridge'].includes(hazard) ? 'the_end' : 'the_nether';
+        const f = fixture(dim, guard);
+        f.tick();
+        assert.ok(f.keys.forward && f.keys.sprint);
+        const flat = f.bot.terrain;
+        f.bot.terrain = (x, y, z) => {
+          if (x !== 1) return flat(x, y);
+          if (hazard === 'bridge') return z === 0 ? flat(x, y) : 'air';
+          if (hazard === 'void') return 'air';
+          if (hazard === 'cliff') return y === 59 ? 'stone' : 'air';
+          return y === (hazard.includes('fire') ? 64 : 63) ? hazard : flat(x, y);
+        };
+        f.entity.isCollidedHorizontally = true;
+        assert.equal(shouldJumpAhead(f.bot, f.entity.yaw), false, hazard);
+        f.tick();
+        assert.ok(!f.keys.forward && !f.keys.jump && !f.keys.sprint && f.bot.goal, hazard);
+        assert.equal(f.bot.moves.allowParkour, false);
+        assert.equal(f.bot.moves.allowSprinting, false);
+        const start = Object.assign(f.entity.position.floored(), { remainingBlocks: 0 });
+        const next = f.bot.moves.getNeighbors(start);
+        assert.equal(next.some(p => p.x === 1), hazard === 'bridge', hazard + ' safe path');
+        assert.ok(next.some(p => p.x === -1), 'can still detour away from ' + hazard);
+        assert.deepEqual(f.messages, []);
+        f.tick(4600);
+        f.tick();
+        assert.deepEqual(f.messages, ['/tpa Alice']);
+        f.bot.terrain = flat;
+        f.tick(3000);
+        assert.ok(f.keys.forward && f.keys.jump && !f.bot.goal);
+      }
+      const gate = fixture('the_end', guard);
+      gate.owner.position.x = 75;
+      gate.owner.elytraFlying = true;
+      gate.tick();
+      assert.deepEqual(gate.messages, []);
+      gate.owner.elytraFlying = false;
+      gate.tick();
+      assert.deepEqual(gate.messages, ['/tpa Alice']);
+      gate.bot.terrain = (x, y) => x > 70 && y === 63 ? 'end_stone' : 'air';
+      gate.drop(60);
+      gate.tick();
+      assert.deepEqual(gate.messages, ['/tpa Alice', '/tpa Alice'], 'void overrides normal cooldown once');
+    }
+
+    const missing = fixture();
+    missing.bot.players.Alice.entity = null;
+    missing.tick();
+    missing.tick();
+    assert.deepEqual(missing.messages, ['/tpa Alice']);
+    const short = fixture();
+    short.stock.push({ name: 'chorus_fruit' });
+    short.drop(67);
+    assert.equal(short.end.isRescuing(), false);
+    const city = fixture();
+    city.owner.position.x = 2;
+    city.bot.findBlock = ({ matching }) => ({ position: new Vec3(
+      matching.includes(registry.blocksByName.end_gateway.id) ? 12 : 2, 63, 4) });
+    city.tick();
+    city.tick(31000);
+    assert.deepEqual(city.marks.map(m => [m.dimension, m.category]), [['the_end','end_city'], ['the_end','end_gateway']]);
+    assert.equal(city.messages.length, 1);
+
+    for (const follow of [true, false]) {
+      const f = fixture('the_end', true, follow);
+      f.bot.terrain = (x, y) => x < 0 && y === 63 ? 'purpur_block' : 'air';
+      f.bot.autoEat = { enabled: true, isEating: true, cancelEat() { this.isEating = false; },
+        enableAuto() { this.enabled = true; }, disableAuto() { this.enabled = false; } };
+      f.entity.effects = { 24: { id: 24, duration: 20 } };
+      f.entity.onGround = false;
+      f.entity.position.y = 71;
+      f.tick();
+      assert.ok(f.keys.forward && !f.keys.jump && !f.keys.sprint && f.entity.yaw > 0 && !f.bot.goal);
+      assert.ok(!f.bot.autoEat.enabled && !f.bot.autoEat.isEating);
+      f.entity.effects = [{ name: 'minecraft:levitation', duration: 5 }];
+      f.tick();
+      assert.equal(f.messages.length, 1);
+      f.entity.effects = {};
+      f.entity.position.x = -1.5;
+      f.stock.push({ name: 'water_bucket' });
+      f.drop(68);
+      await flush();
+      assert.deepEqual(f.used, []);
+      f.drop(66);
+      await flush();
+      assert.deepEqual(f.used, ['water_bucket']);
+      f.stock[0] = { name: 'bucket' };
+      f.bot.terrain = (x, y) => y === 64 && x === -2 ? 'water' : y === 63 ? 'purpur_block' : 'air';
+      f.entity.isInWater = true;
+      f.entity.position.y = 64;
+      f.tick();
+      await flush();
+      assert.deepEqual(f.used, ['water_bucket', 'bucket']);
+      f.entity.isInWater = false;
+      f.entity.onGround = true;
+      f.tick();
+      assert.equal(f.end.isRescuing(), false);
+      assert.equal(f.bot.autoEat.enabled, true);
+      assert.equal(isFollowActive(f.bot), follow);
+      if (follow) assert.ok(f.keys.forward);
+    }
+
+    for (const dim of ['the_end', 'overworld', 'the_nether']) {
+      const f = fixture(dim);
+      f.stock.push({ name: 'water_bucket' });
+      f.drop(70);
+      await flush();
+      f.drop(66.5);
+      await flush();
+      assert.deepEqual(f.used, dim === 'the_nether' ? [] : ['water_bucket']);
+    }
+    for (const block of ['farmland', 'chest', 'hopper']) {
+      const f = fixture();
+      f.bot.terrain = (x, y) => y === 63 ? block : 'air';
+      f.stock.push({ name: 'water_bucket' });
+      f.drop(70);
+      await flush();
+      f.drop(66);
+      await flush();
+      assert.deepEqual(f.used, []);
+    }
+    // A dimension change between the inventory acknowledgement and aiming
+    // must cancel the clutch even when the coordinates happen to match.
+    const transfer = fixture();
+    transfer.stock.push({ name: 'water_bucket' });
+    transfer.drop(70);
+    await flush();
+    transfer.drop(66);
+    transfer.bot.game.dimension = 'the_nether';
+    await flush();
+    assert.deepEqual(transfer.used, []);
+    const grazed = fixture();
+    grazed.stock.push({ name: 'cooked_beef' });
+    grazed.drop(68);
+    grazed.entity.onGround = true;
+    grazed.entity.position.y = 64;
+    grazed.tick();
+    grazed.bot.health = 15;
+    grazed.tick();
+    await flush();
+    assert.deepEqual(grazed.used, ['cooked_beef']);
+    for (const item of [{ name: 'chorus_fruit' }, { name: 'potion', potionContents: { potion: 'minecraft:slow_falling' } }]) {
+      const f = fixture();
+      f.stock.push(item);
+      f.drop(110);
+      await flush();
+      f.tick();
+      assert.deepEqual(f.used, [item.name]);
+    }
+
+    const gap = (x, y) => x >= 7 && y === 63 ? 'end_stone' : 'air';
+    const fruit = fixture();
+    fruit.bot.terrain = gap;
+    fruit.stock.push({ name: 'chorus_fruit' });
+    fruit.bot.food = 20;
+    fruit.drop(75);
+    await flush();
+    assert.deepEqual(fruit.used, ['chorus_fruit']);
+    fruit.drop(11);
+    assert.deepEqual(fruit.messages, ['/tpa Alice']);
+    const voidFall = fixture('the_end', true);
+    voidFall.bot.terrain = gap;
+    voidFall.owner.onGround = false;
+    voidFall.drop(75);
+    assert.deepEqual(voidFall.messages, []);
+    voidFall.owner.onGround = true;
+    voidFall.tick();
+    voidFall.tick();
+    assert.deepEqual(voidFall.messages, ['/tpa Alice']);
+    const wings = fixture();
+    wings.bot.terrain = (x, y) => x >= 2 && y === 63 ? 'end_stone' : 'air';
+    wings.stock.push({ name: 'elytra' }, { name: 'chorus_fruit' });
+    wings.drop(75);
+    await flush();
+    assert.equal(wings.slots[6].name, 'elytra');
+    assert.ok(wings.entity.elytraFlying && !wings.used.length && !wings.messages.length);
+
+    for (const guard of [false, true]) {
+      const f = fixture('overworld', guard);
+      f.stock.push({ name: 'golden_boots' }, { name: 'potion', potionContents: { potionId: 11 } });
+      f.bot.game.dimension = 'minecraft:the_nether';
+      f.bot.emit('game');
+      await flush();
+      assert.equal(f.slots[8].name, 'golden_boots');
+      f.owner.position.x = 22;
+      f.tick();
+      assert.ok(f.bot.goal);
+      f.entity.isInLava = true;
+      f.tick();
+      await flush();
+      assert.deepEqual(f.used, ['potion']);
+      assert.ok(!f.bot.goal && f.keys.forward && f.keys.jump && !f.keys.sprint && f.bot.aim);
+      f.entity.effects = [{ name: 'fire_resistance' }];
+      f.tick();
+      assert.ok(f.keys.jump);
+      f.entity.isInLava = false;
+      f.tick();
+      assert.ok(!f.keys.jump && f.bot.goal);
+      f.entity.effects = [];
+      f.entity.onFire = true;
+      f.tick(6500);
+      assert.ok(!f.bot.goal && !f.keys.jump);
+      await flush();
+      assert.deepEqual(f.used, ['potion', 'potion']);
+      f.entity.onFire = false;
+      f.tick();
+      assert.ok(f.bot.goal);
+    }
+    return { peaceful: true, followAndGuard: true, landmarks: true, levitation: true,
+      landing: true, voidRescue: true, goldAndFire: true };
+  } finally {
+    Date.now = originalNow;
+    for (const stop of cleanups) stop();
+  }
+}
+
 function checkSwordFollow() {
   for (const smoothEnabled of [true, false]) {
     const target = { username: 'Alice', position: new Vec3(12, 64, 0), heldItem: { name: 'diamond_sword' } };
@@ -7813,14 +8108,17 @@ public class RconFramingTestStream : Stream {
         if (@(Get-AddedExampleSettings HEAD $c2) -cne 'OLD_OPT' -or @(Get-AddedExampleSettings $c2 HEAD).Count) { throw 'empty template' }
     } finally { Pop-Location }
     [IO.File]::WriteAllText($pending, $c2)
+    # The mock is process-local. Enter the deployment stage directly, after
+    # the real fetch/handoff and retry have already been exercised above.
+    $previousHead = (Invoke-TestGit -C $localRepo rev-parse HEAD | Select-Object -Last 1).ToString().Trim()
     $failedShow = & {
         function git.exe {
             if ($args -contains 'show') { throw 'simulated show failure' }
             & (Get-Command git.exe -CommandType Application).Source @args
         }
-        & (Join-Path $localRepo 'update.ps1') -SkipStop 3>&1 6>&1
+        & (Join-Path $localRepo 'update.ps1') -SkipStop -DeployFrom $c2 -PreviousHead $previousHead 3>&1 6>&1
     } | Out-String
-    if ($failedShow -notmatch '更新完成' -or $failedShow -match 'NEW_OPT|OLD_OPT|MC_PORT' -or (Test-Path -LiteralPath $pending)) { throw "failed show: $failedShow" }
+    if ($failedShow -notmatch '无法比较配置项' -or $failedShow -notmatch '更新完成' -or $failedShow -match 'NEW_OPT|OLD_OPT|MC_PORT' -or (Test-Path -LiteralPath $pending)) { throw "failed show: $failedShow" }
   `;
   const result = runCheck('powershell.exe', ['-NoProfile', '-ExecutionPolicy', 'Bypass', '-Command', script], {
     cwd: root,
@@ -8723,6 +9021,7 @@ async function main() {
     report.checks.builderAuthorityAndPersistence = await checkBuilderAuthorityAndPersistence();
     report.checks.dailyPlay = await checkDailyPlay();
     report.checks.swordFollow = checkSwordFollow();
+    report.checks.issue164Exploration = await checkIssue164Exploration();
     report.checks.nearbySupply = await checkNearbySupply();
     report.checks.rationRequests = await checkRationRequests();
     report.checks.warehousePriority = await checkWarehousePriority();

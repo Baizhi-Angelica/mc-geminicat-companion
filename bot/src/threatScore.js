@@ -32,7 +32,6 @@ export const THREAT_TIERS = Object.freeze({
   wither_skeleton: 3,
   blaze: 3,
   breeze: 3,
-  shulker: 3,
   hoglin: 3,
   zoglin: 3,
   guardian: 3,

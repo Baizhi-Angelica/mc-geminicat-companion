@@ -362,7 +362,7 @@ const NETHER_LANDMARK_SCAN_RULES = [
  */
 export function attachNetherSurvival(
   bot,
-  { structuredMemory, say, isOpKitEnabled, isEnabled, isBusy } = {}
+  { structuredMemory, say, isOpKitEnabled, isEnabled, isBusy, getOwner, findShore } = {}
 ) {
   let stopped = false;
   let rescueInFlight = false;
@@ -370,7 +370,8 @@ export function attachNetherSurvival(
   let lastGoldCheckAt = 0;
   let lastGhastWarnAt = 0;
   let lastLandmarkScanAt = 0;
-  let lastDimension = getBotDimension(bot);
+  let lastDimension;
+  let goldPending = false, escaping = false, shore, nextShoreScan = 0;
 
   const checkEnabled = () => (typeof isEnabled === 'function' ? Boolean(isEnabled()) : isEnabled !== false);
 
@@ -382,14 +383,71 @@ export function attachNetherSurvival(
 
     rescueInFlight = true;
     lastRescueAt = now;
+    const autoEat = bot.autoEat?.enabled;
     try {
+      if (autoEat) bot.autoEat.disableAuto();
+      if (bot.autoEat?.isEating) bot.autoEat.cancelEat();
       await ensureFireResistance(bot, { isOpKitEnabled, say, reason });
     } catch {
       // ignore
     } finally {
       rescueInFlight = false;
+      if (autoEat && !stopped) bot.autoEat.enableAuto();
     }
   };
+
+  // Mineflayer emits game as soon as it has applied the respawn dimension.
+  // Check again on the regular patrol if inventory/flight delayed equipping.
+  const checkGold = () => {
+    const dim = getBotDimension(bot);
+    if (lastDimension !== dim) lastGoldCheckAt = -Infinity;
+    lastDimension = dim;
+    if (dim !== 'the_nether' || stopped || !checkEnabled() || !bot.inventory ||
+        goldPending || rescueInFlight || (!getOwner?.() && isBusy?.())) return;
+    const now = Date.now();
+    if (now - lastGoldCheckAt < 30000) return;
+    lastGoldCheckAt = now;
+    if (hasGoldArmorEquipped(bot)) return;
+    goldPending = true;
+    ensureNetherGoldArmor(bot, { isOpKitEnabled, say }).then(result => {
+      if (!result.ok || result.pendingEquip) lastGoldCheckAt = now - 27000;
+    }).catch(() => {}).finally(() => { goldPending = false; });
+  };
+
+  function releaseEscape() {
+    if (!escaping) return;
+    escaping = false;
+    shore = null;
+    nextShoreScan = 0;
+    bot.setControlState('forward', false);
+    bot.setControlState('jump', false);
+  }
+
+  function escapeTick() {
+    if (!getOwner?.() || !checkEnabled() || !bot.entity?.position || bot.health <= 0) return releaseEscape();
+    const hazard = isInLavaOrFireHazard(bot);
+    const feet = bot.entity.position.floored();
+    const atFeet = hazard.inHazard && bot.blockAt(feet)?.name;
+    const lava = bot.entity.isInLava || /lava/.test(atFeet);
+    const fire = /^(soul_)?fire$/.test(atFeet);
+    if (hazard.inHazard && !hasFireResistanceEffect(bot)) void tryEmergencyFireRescue(hazard.reason);
+    // Keep swimming after the potion takes effect. Burning on dry ground needs
+    // only the hand, never an unsteered jump near the edge of a bridge.
+    if (!lava && !fire && !rescueInFlight) return releaseEscape();
+    if (!escaping) {
+      escaping = true;
+      bot.pathfinder?.setGoal(null);
+      bot.clearControlStates?.();
+    }
+    if ((lava || fire) && Date.now() >= nextShoreScan) {
+      nextShoreScan = Date.now() + 400;
+      shore = findShore?.(bot);
+      if (shore) bot.lookAt(shore.offset(0, 1.62, 0), true).catch(() => {});
+    }
+    bot.setControlState('jump', Boolean(lava));
+    bot.setControlState('forward', Boolean(lava || (fire && shore)));
+    bot.setControlState('sprint', false);
+  }
 
   const scanNetherLandmarks = () => {
     if (!structuredMemory || typeof structuredMemory.addLandmark !== 'function') return;
@@ -433,20 +491,8 @@ export function attachNetherSurvival(
       await tryEmergencyFireRescue(hazard.reason);
     }
 
-    // 2. 维度切换检测
-    const enteredNether = dim === 'the_nether' && lastDimension !== 'the_nether';
-    lastDimension = dim;
-
+    checkGold();
     if (dim !== 'the_nether') return;
-
-    // 3. 下界自动穿戴防猪灵金甲
-    const busy = typeof isBusy === 'function' ? Boolean(isBusy()) : false;
-    if ((enteredNether || now - lastGoldCheckAt > 30000) && !busy) {
-      lastGoldCheckAt = now;
-      if (!hasGoldArmorEquipped(bot)) {
-        await ensureNetherGoldArmor(bot, { isOpKitEnabled, say }).catch(() => {});
-      }
-    }
 
     // 4. 恶魂预警
     if (now - lastGhastWarnAt > 25000) {
@@ -480,12 +526,19 @@ export function attachNetherSurvival(
     }
   };
   bot.on?.('health', onHealth);
+  bot.on?.('game', checkGold);
+  bot.on?.('physicsTick', escapeTick);
+  checkGold();
 
   return {
+    isRescuing: () => escaping || rescueInFlight,
     stop() {
       stopped = true;
       clearInterval(timer);
       bot.removeListener?.('health', onHealth);
+      bot.removeListener?.('game', checkGold);
+      bot.removeListener?.('physicsTick', escapeTick);
+      releaseEscape();
     },
     ensureGoldArmor: () => ensureNetherGoldArmor(bot, { isOpKitEnabled, say }),
     ensureFireResistance: (opts = {}) => ensureFireResistance(bot, { isOpKitEnabled, say, ...opts }),

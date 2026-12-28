@@ -5,7 +5,7 @@
  * give（定向或批量递交资源）、goto、follow、flee、equipBestArmor、defendNearbyHostiles
  */
 import { isDeepStrictEqual } from 'node:util';
-import { isSpawner, protectSpawners } from './companionSafety.js';
+import { isSpawner, protectSpawners, requestReunion, safeReunionTarget } from './companionSafety.js';
 import { combatDigLocked, combatLanding, combatRange, inTacticalCombat, pursuitRange, rankThreats, runTacticalCombat } from './tacticalCombat.js';
 import { extractMillItemTag } from './millenaireItemTag.js';
 import { isEntityGliding } from './gliding.js';
@@ -258,7 +258,6 @@ const HOSTILE_THREAT_MOBS = new Set([
   'piglin_brute',
   'guardian',
   'elder_guardian',
-  'shulker',
   'giant',
   'wither',
   'ender_dragon',
@@ -332,8 +331,7 @@ export function isHostileThreatEntity(entity) {
   }
   if (name === 'enderman') {
     // 1.21.11 slot 16 is the carried block. Only creepy/stared_at/aggressive flags indicate hostility.
-    return Boolean(entity.metadata?.[17] || entity.metadata?.[18] ||
-      entity.metadata?.[16] === true || mobAggressive);
+    return Boolean(entity.metadata?.[17] || entity.metadata?.[18] || mobAggressive);
   }
   if (name === 'wolf') {
     // 驯服的宠物狼绝不视为敌对
@@ -758,7 +756,7 @@ const openDoor = b => woodenDoor(b?.name) && String(b.getProperties?.()?.open) =
 
 function createSafeMovements(
   bot,
-  { allowClearFoliage = false, canOpenDoors = true, allowParkour = true, netherMode = false, avoidFarmland = true, farmlandStepCost = 18 } = {}
+  { allowClearFoliage = false, canOpenDoors = true, allowParkour = true, netherMode = false, cautious = false, avoidFarmland = true, farmlandStepCost = 18 } = {}
 ) {
   const movements = new Movements(bot);
   for (const name of ['spawner', 'trial_spawner']) {
@@ -827,6 +825,21 @@ function createSafeMovements(
     movements.scafoldingBlocks = fireproofIds;
   }
 
+  if (cautious) {
+    movements.allowParkour = movements.allowSprinting = false;
+    movements.scafoldingBlocks = [];
+    movements.maxDropDown = 3;
+    movements.infiniteLiquidDropdownDistance = false;
+    // blocksToAvoid alone doesn't prevent stepping ON magma or cutting a corner over a gap.
+    const neighbors = movements.getNeighbors.bind(movements);
+    movements.getNeighbors = node => neighbors(node).filter(next => {
+      if (node.y - next.y >= 4 || !safeStep(bot, next, 1)) return false;
+      if (node.x === next.x || node.z === next.z) return true;
+      return safeStep(bot, node.offset(next.x - node.x, 0, 0), 2) &&
+        safeStep(bot, node.offset(0, 0, next.z - node.z), 2);
+    });
+  }
+
   if (!allowClearFoliage) {
     movements.canDig = false;
     return movements;
@@ -869,13 +882,13 @@ function createSafeMovements(
  */
 export function buildSafeMovements(
   bot,
-  { allowClearFoliage = false, canOpenDoors = true, allowParkour = true, netherMode } = {}
+  { allowClearFoliage = false, canOpenDoors = true, allowParkour = true, netherMode, cautious = false } = {}
 ) {
   const clear = Boolean(allowClearFoliage);
   const doors = Boolean(canOpenDoors);
   const parkour = Boolean(allowParkour);
   const isNether = netherMode !== undefined ? Boolean(netherMode) : getBotDimensionNormalized(bot) === 'the_nether';
-  const variantKey = `${clear ? 'clearFoliage' : 'safeNoDig'}:${doors ? 'doors' : 'nodoors'}:${parkour ? 'parkour' : 'noparkour'}:${isNether ? 'nether' : 'normal'}`;
+  const variantKey = `${cautious ? 'cautious' : 'normal'}:${clear ? 'clearFoliage' : 'safeNoDig'}:${doors ? 'doors' : 'nodoors'}:${parkour ? 'parkour' : 'noparkour'}:${isNether ? 'nether' : 'normal'}`;
   const registryReady = Boolean(bot?.registry?.blocksArray?.length);
 
   if (!bot || !registryReady) {
@@ -883,7 +896,7 @@ export function buildSafeMovements(
       allowClearFoliage: clear,
       canOpenDoors: doors,
       allowParkour: parkour,
-      netherMode: isNether,
+      netherMode: isNether, cautious,
     });
   }
 
@@ -899,7 +912,7 @@ export function buildSafeMovements(
         allowClearFoliage: clear,
         canOpenDoors: doors,
         allowParkour: parkour,
-        netherMode: isNether,
+        netherMode: isNether, cautious,
       })
     );
   }
@@ -4703,8 +4716,34 @@ function isFarmlandAhead(bot, yaw) {
   return false;
 }
 
-export function shouldJumpAhead(bot, yaw) {
+const hotStep = new Set(['lava', 'flowing_lava', 'fire', 'soul_fire', 'magma_block', 'campfire', 'soul_campfire']);
+
+function safeStep(bot, feet, depth) {
+  for (let i = -1; i <= depth; i++) {
+    const block = bot.blockAt(feet.offset(0, -i, 0));
+    if (!block || hotStep.has(block.name)) return false;
+    if (i >= 0 && block.boundingBox === 'block') return true;
+  }
+  return false;
+}
+
+// Check both shoulders as well as the line of travel before steering or jumping.
+function unsafeFollowLane(bot, yaw, dimension) {
+  if (dimension === 'overworld') return false;
+  const pos = bot.entity.position;
+  const dx = -Math.sin(yaw), dz = -Math.cos(yaw);
+  for (const d of [0.55, 1.1, 1.6, 2]) {
+    for (const side of [0, -0.75, 0.75]) {
+      const p = pos.offset(dx * d + dz * side, 0.15, dz * d - dx * side).floored();
+      if (!safeStep(bot, p, 4)) return true;
+    }
+  }
+  return false;
+}
+
+export function shouldJumpAhead(bot, yaw, laneChecked = false) {
   if (!bot?.entity?.position) return false;
+  if (!laneChecked && unsafeFollowLane(bot, yaw, getBotDimensionNormalized(bot))) return false;
   if (bot.entity.isInWater || bot.entity.isInLava) return true;
   if (!bot.entity.onGround) return false;
   if (isFarmlandUnderPos(bot, bot.entity.position) || isFarmlandAhead(bot, yaw)) return false;
@@ -4769,6 +4808,8 @@ export function followMacro(bot, username, range = 2, opts = {}) {
   const stopDist = Math.max(2.5, Number(range) + 0.6);
   let holdingForSword = false;
   let pathTarget = null;
+  let dimension = getBotDimensionNormalized(bot);
+  let stalledSince = 0, stallOrigin = null;
 
   function releasePath() {
     if (mode === 'pathfinder') bot.pathfinder?.setGoal(null);
@@ -4781,7 +4822,7 @@ export function followMacro(bot, username, range = 2, opts = {}) {
       pathTarget = liveTarget;
       mode = 'pathfinder';
       clearFollowControls(bot);
-      const movements = buildSafeMovements(bot, { allowClearFoliage: true });
+      const movements = buildSafeMovements(bot, { allowClearFoliage: true, cautious: dimension !== 'overworld' });
       bot.pathfinder.setMovements(movements);
       bot.pathfinder.setGoal(new GoalFollow(liveTarget, range), true);
     }
@@ -4796,6 +4837,20 @@ export function followMacro(bot, username, range = 2, opts = {}) {
       return;
     }
 
+    if (opts.isRescuing?.()) {
+      // The rescue already cancelled the goal. Don't reset its drift/swim controls.
+      mode = 'smooth';
+      pathTarget = stallOrigin = null;
+      lastProgressAt = Date.now();
+      return;
+    }
+    const currentDimension = getBotDimensionNormalized(bot);
+    if (currentDimension !== dimension) {
+      releasePath();
+      dimension = currentDimension;
+      stallOrigin = null;
+      fallbackUntil = 0;
+    }
     const liveEnabled = bot.movement &&
       (typeof opts.isSmoothEnabled === 'function' ? opts.isSmoothEnabled() : smoothEnabled);
     const liveTarget = resolveFollowTarget(bot, username);
@@ -4807,6 +4862,7 @@ export function followMacro(bot, username, range = 2, opts = {}) {
             (p) => p?.username && p.username.toLowerCase() === String(username).toLowerCase()
           ));
       if (stillOnline) {
+        if (dimension !== 'overworld') requestReunion(bot, username);
         releasePath();
         clearFollowControls(bot);
         return;
@@ -4830,6 +4886,23 @@ export function followMacro(bot, username, range = 2, opts = {}) {
     // 分层时照常寻路上楼，护卫及战斗追敌也保留原来的接近距离。
     const sword = !opts.guard && dy <= 3.5 && liveTarget.heldItem?.name?.endsWith('_sword');
     holdingForSword = Boolean(sword && dist <= (holdingForSword ? 6 : 5.5));
+    // Keep a separate progress window across smooth/pathfinder retries.
+    if (dimension !== 'overworld' && !holdingForSword && dist > stopDist) {
+      if (!stallOrigin || curPos.distanceTo(stallOrigin) > 1.5) {
+        stallOrigin = curPos.clone();
+        stalledSince = now;
+      }
+      if (dist > 48 || now - stalledSince >= 4500) {
+        const safe = safeReunionTarget(bot, liveTarget);
+        if (safe) requestReunion(bot, username, now);
+        if (dist > 48 && safe) {
+          releasePath();
+          clearFollowControls(bot);
+          return;
+        }
+      }
+    } else stallOrigin = null;
+
     if (!holdingForSword && (!liveEnabled || dist > 16 || dy > 3.5 || now < fallbackUntil)) {
       switchToPathfinder(liveTarget);
       return;
@@ -4886,8 +4959,8 @@ export function followMacro(bot, username, range = 2, opts = {}) {
     const curYaw = bot.entity.yaw ?? 0;
     const onFarmland = isFarmlandUnderPos(bot, curPos);
     const farmlandAhead = isFarmlandAhead(bot, curYaw);
-    if (!onFarmland && farmlandAhead) {
-      // 前方出现农田时切回带耕地绕行惩罚的 pathfinder，优先沿田边绕路而不是直穿踩田
+    if (unsafeFollowLane(bot, curYaw, dimension) || (!onFarmland && farmlandAhead)) {
+      // 农田绕行、末地细桥或下界陡崖都交给逐格检查落脚点的寻路器。
       fallbackUntil = now + 2500;
       switchToPathfinder(liveTarget);
       return;
@@ -4895,7 +4968,7 @@ export function followMacro(bot, username, range = 2, opts = {}) {
 
     bot.setControlState('forward', true);
     bot.setControlState('sprint', !onFarmland && !farmlandAhead && dist > (sword ? 7.5 : 5.5));
-    bot.setControlState('jump', !onFarmland && !farmlandAhead && shouldJumpAhead(bot, curYaw));
+    bot.setControlState('jump', !onFarmland && !farmlandAhead && shouldJumpAhead(bot, curYaw, true));
   };
 
   const session = {
