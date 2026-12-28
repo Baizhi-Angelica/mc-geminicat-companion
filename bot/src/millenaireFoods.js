@@ -724,6 +724,8 @@ export async function giftMillenaireFood(
   };
 
   let teleported = false;
+  // 已发出与已抵达分开记录。即使没有确认位移，finally 也不能再发第二次 /back。
+  let backSent = false;
   let returnedBack = false;
   try {
     if (!direct && getOwnerDist() > 16) {
@@ -912,14 +914,14 @@ export async function giftMillenaireFood(
           `[MillenaireFoods] 「${food.zhName}」已被 ${claimDelivery.recipient} 右键领取，等待 ${Math.round(claimedWaitMs / 1000)} 秒后 /back 返回原位...`
         );
         await sleepWithAbort(claimedWaitMs, signal);
-        await backMacro(bot);
-        returnedBack = true;
+        backSent = true;
+        returnedBack = (await backMacro(bot, { signal })).ok;
       }
 
       return {
         ...claimDelivery,
         teleported,
-        returnedBack: teleported,
+        returnedBack,
       };
     }
 
@@ -979,8 +981,8 @@ export async function giftMillenaireFood(
         `[MillenaireFoods] 已传送投喂「${food.zhName}」，等待 ${Math.round(waitAfterGiftMs / 1000)} 秒后 /back 返回原位...`
       );
       await sleepWithAbort(waitAfterGiftMs, signal);
-      await backMacro(bot);
-      returnedBack = true;
+      backSent = true;
+      returnedBack = (await backMacro(bot, { signal })).ok;
     }
 
     return {
@@ -989,14 +991,14 @@ export async function giftMillenaireFood(
       recipient: owner.name,
       food,
       count: tossedCount,
-      deliveredMode: teleported ? 'tp_tossed_back' : 'tossed',
+      deliveredMode: returnedBack ? 'tp_tossed_back' : 'tossed',
       teleported,
-      returnedBack: teleported,
+      returnedBack,
     };
   } finally {
     if (foodItem && tossedCount < received && !bot._client?.ended) clearDuplicateBotFood();
-    if (teleported && !returnedBack && !signal?.aborted && bot?._client && !bot._client.ended) {
-      await backMacro(bot).catch(() => {});
+    if (teleported && !backSent && !signal?.aborted && bot?._client && !bot._client.ended) {
+      await backMacro(bot, { signal }).catch(() => {});
     }
   }
 }

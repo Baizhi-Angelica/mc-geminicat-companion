@@ -4,7 +4,7 @@
  * 优先复用背包库存并从附近共享箱子借取缺失原料，按自底向上顺序合成并按需自动放置工作台。
  */
 import minecraftData from 'minecraft-data';
-import { CHEST_CONTENT_STALE_MS } from './baseState.js';
+import { CHEST_CONTENT_STALE_MS, chestSyncTime, sharedContainerIds } from './baseState.js';
 import { withdrawMacro, syncStaleSharedChestsMacro, ensureCraftingTable, isSharedChestsEnabled, canDirectlySeeBlock } from './macros.js';
 
 function checkAborted(signal) {
@@ -333,16 +333,14 @@ export async function recursiveCraft(
       flags,
       new Set()
     );
-    return { res, withdrawNeeds, flags };
+    return { res, withdrawNeeds };
   };
 
-  let { res, withdrawNeeds, flags } = tryBuildPlan();
+  let { res, withdrawNeeds } = tryBuildPlan();
 
   // 缺料时补查从未同步或库存已过期的箱子，再用更新后的库存重算。
   if (!res.ok && isSharedChestsEnabled(baseState, bot)) {
-    const chestIds = ['chest', 'trapped_chest', 'barrel']
-      .map((n) => bot.registry?.blocksByName?.[n]?.id)
-      .filter((id) => id !== undefined);
+    const chestIds = sharedContainerIds(bot);
     const nearbyChests = chestIds.length > 0
       ? (bot.findBlocks?.({
           matching: block => chestIds.includes(block.type) && !bot.isTempChestPos?.(block.position),
@@ -360,8 +358,7 @@ export async function recursiveCraft(
           (c.x === cp.x && c.y === cp.y && c.z === cp.z) ||
           (c.secondary && c.secondary.x === cp.x && c.secondary.y === cp.y && c.secondary.z === cp.z)
         );
-        const synced = rec?.contentSyncedAt;
-        const ms = typeof synced === 'number' ? synced : Date.parse(synced);
+        const ms = chestSyncTime(rec);
         return !ms || Date.now() - ms > CHEST_CONTENT_STALE_MS;
       });
     };
@@ -378,7 +375,7 @@ export async function recursiveCraft(
         return { ok: false, syncedCount: 0 };
       });
       if (syncRes?.syncedCount > 0) {
-        ({ res, withdrawNeeds, flags } = tryBuildPlan());
+        ({ res, withdrawNeeds } = tryBuildPlan());
       }
       if (!res.ok && hasStaleNearbyChest()) {
         const candidateNames = collectCandidateLeafIngredients(bot, mcData, targetDef.id, 0, maxDepth);
@@ -397,7 +394,7 @@ export async function recursiveCraft(
             }
           }
         }
-        ({ res, withdrawNeeds, flags } = tryBuildPlan());
+        ({ res, withdrawNeeds } = tryBuildPlan());
       }
     }
   }

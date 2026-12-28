@@ -4,6 +4,15 @@
  */
 import fs from 'node:fs';
 import path from 'node:path';
+import { Vec3 } from 'vec3';
+
+export const sharedContainers = new Set(['chest', 'barrel', 'trapped_chest']);
+
+// 探索、标记、存取、合成都查同一份名单。各入口仍按自己的距离和数量上限找方块。
+export function sharedContainerIds(bot) {
+  const reg = bot.registry?.blocksByName;
+  return [...sharedContainers].map(name => reg?.[name]?.id).filter(id => id !== undefined);
+}
 
 export const CHEST_CATEGORIES = Object.freeze({
   ores: '矿石金属',
@@ -324,17 +333,20 @@ export function normalizeChestPair(pos, opts = {}) {
 }
 
 /** 从 Mineflayer 方块对象提取共享箱/木桶的朝向与双箱半边元数据，防止双箱被当 2 个箱子重复统计或二次开箱 */
-export function extractChestBlockOpts(block) {
+export function extractChestBlockOpts(block, dimension) {
   if (!block || typeof block !== 'object') return {};
   const name = String(block.name || '').toLowerCase();
   const props = typeof block.getProperties === 'function' ? block.getProperties() : block._properties || {};
   const facing = props?.facing ? String(props.facing).toLowerCase() : null;
   const type = props?.type ? String(props.type).toLowerCase() : null;
+  const location = dimension && sharedContainers.has(name)
+    ? { dimension: String(dimension).replace(/^minecraft:/, '') } : {};
   if (name === 'barrel') {
-    return { kind: 'barrel', ...(facing ? { facing } : {}) };
+    return { ...location, kind: 'barrel', ...(facing ? { facing } : {}) };
   }
   const isDouble = type === 'left' || type === 'right';
   return {
+    ...location,
     ...(facing ? { facing } : {}),
     ...(type ? { type } : {}),
     ...(isDouble ? { isDouble: true, kind: 'double_chest' } : {}),
@@ -456,9 +468,8 @@ export class BaseStateManager {
     );
     if (exact) return exact;
 
-    // 2. Adjacent double-chest pairing (never pair barrels or explicit single chests or mismatched facings)
-    if (norm.kind === 'barrel' || norm.chestType === 'single') return null;
-    const allowAdjacent = Boolean(norm.isDouble || norm.kind === 'double_chest');
+    // 已知另一半时只认这两格。普通坐标查询也不能误认紧挨着的另一组双箱。
+    if (norm.secondary || !norm.isDouble || norm.kind === 'barrel' || norm.chestType === 'single') return null;
     return (
       this.state.sharedChests.find((c) => {
         if (!c || c.kind === 'barrel') return false;
@@ -466,13 +477,7 @@ export class BaseStateManager {
         const adjacent =
           c.y === norm.primary.y &&
           Math.abs(c.x - norm.primary.x) + Math.abs(c.z - norm.primary.z) === 1;
-        if (!adjacent) return false;
-        return Boolean(
-          allowAdjacent ||
-          c.isDouble ||
-          c.kind === 'double_chest' ||
-          (norm.facing && c.facing && norm.facing === c.facing)
-        );
+        return adjacent && !c.secondary;
       }) || null
     );
   }
@@ -550,6 +555,38 @@ export class BaseStateManager {
     return this.upsertSharedChest(pos, null, opts);
   }
 
+  // 复用基地巡检，只核对附近已登记的坐标。findBlocks 有数量上限，没入选不等于被拆。
+  // 旧存档首次重新见到容器才补维度。未加载的区块、施工箱、异维度都不能作为删除依据。
+  reconcileNearbyChests(bot, radius = 18) {
+    const origin = bot.entity?.position;
+    const dim = String(bot.game?.dimension || '').replace(/^minecraft:/, '');
+    if (!origin || !dim || !this.isSharedChestsEnabled()) return;
+    let changed = false;
+    this.state.sharedChests = this.state.sharedChests.filter(rec => {
+      if (rec.dimension !== dim) return true;
+      const points = [rec, rec.secondary].filter(Boolean).map(p => new Vec3(p.x, p.y, p.z));
+      if (points.every(p => origin.distanceTo(p) > radius) || points.some(p => bot.isTempChestPos?.(p))) return true;
+      const blocks = points.map(p => bot.blockAt(p, false));
+      if (blocks.some(b => !b?.name)) return true;
+      const remaining = blocks.find(b => sharedContainers.has(b.name));
+      if (!remaining) {
+        changed = true;
+        return false;
+      }
+      if (!rec.secondary || blocks.every(b => sharedContainers.has(b.name))) return true;
+      // 双箱只剩半边。两半库存原本合计，不能猜还剩哪些物品，保留手动分类并让下次开箱重读。
+      const pos = points[blocks.indexOf(remaining)];
+      Object.assign(rec, {
+        x: pos.x, y: pos.y, z: pos.z, pairKey: posKey(pos), isDouble: false, kind: remaining.name,
+        items: {}, autoCategory: null, contentSyncedAt: null, lastSyncedAt: null, lastSeenAt: null,
+      });
+      delete rec.secondary;
+      changed = true;
+      return true;
+    });
+    if (changed) this._save();
+  }
+
   /** 15s 坐标扫描轻量刷新（不重置内容同步时间） */
   touchSharedChestDiscovery(pos, opts = {}) {
     return this.upsertSharedChest(pos, null, opts);
@@ -569,6 +606,10 @@ export class BaseStateManager {
       if (!existing.discoveredAt) existing.discoveredAt = nowIso;
 
       let metaChanged = false;
+      if (opts.dimension && !existing.dimension) {
+        existing.dimension = opts.dimension;
+        metaChanged = true;
+      }
       if (norm.isDouble && !existing.isDouble) {
         existing.isDouble = true;
         metaChanged = true;
@@ -644,6 +685,7 @@ export class BaseStateManager {
       z: norm.primary.z,
       ...(norm.secondary ? { secondary: { ...norm.secondary } } : {}),
       pairKey: norm.pairKey,
+      ...(opts.dimension ? { dimension: opts.dimension } : {}),
       ...(norm.kind ? { kind: norm.kind } : {}),
       ...(norm.isDouble ? { isDouble: true } : {}),
       ...(norm.facing ? { facing: norm.facing } : {}),

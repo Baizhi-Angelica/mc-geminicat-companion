@@ -22,7 +22,7 @@ import {
   ensurePersonalToolForSuffix,
 } from './opKitManager.js';
 import { recursiveCraft } from './recursiveCraft.js';
-import { classifyItemCategory, extractChestBlockOpts, normalizeChestPair, posKey, chestSyncTime, CHEST_CONTENT_STALE_MS } from './baseState.js';
+import { classifyItemCategory, sharedContainers, extractChestBlockOpts, normalizeChestPair, posKey, chestSyncTime, CHEST_CONTENT_STALE_MS, sharedContainerIds } from './baseState.js';
 
 const { Movements, goals } = pathfinderPkg;
 const { GoalBlock, GoalCompositeAny, GoalFollow, GoalGetToBlock, GoalNear, GoalXZ } = goals;
@@ -2719,8 +2719,6 @@ function summarizeContainer(container) {
   return summary;
 }
 
-const sharedContainers = new Set(['chest', 'barrel', 'trapped_chest']);
-
 // 两半映射到同一份库存。读箱顺序不继承存箱的建筑优先级。
 function chestStockIndex(baseState) {
   const index = new Map();
@@ -2741,9 +2739,7 @@ function localWarehouses(bot, baseState) {
 }
 
 function sharedChestGroups(bot, baseState, radius) {
-  const chestIds = [...sharedContainers]
-    .map((n) => bot.registry?.blocksByName?.[n]?.id)
-    .filter((id) => id !== undefined);
+  const chestIds = sharedContainerIds(bot);
   const origin = bot.entity.position;
   const warehouses = localWarehouses(bot, baseState);
   const primary = [], fallback = [], seen = new Set();
@@ -2775,7 +2771,7 @@ function sharedChestGroups(bot, baseState, radius) {
   for (const p of find({ maxDistance: radius, count: 10 })) add(p);
   if (warehouses.length) {
     for (const c of baseState.getSharedChests()) add(new Vec3(c.x, c.y, c.z), true);
-    for (const blk of primary) baseState.registerSharedChest(blk.position, extractChestBlockOpts(blk));
+    for (const blk of primary) baseState.registerSharedChest(blk.position, extractChestBlockOpts(blk, bot.game?.dimension));
   }
   const nearest = (a, b) => a.position.distanceTo(origin) - b.position.distanceTo(origin);
   return [primary.sort(nearest), fallback.sort(nearest)].filter(group => group.length);
@@ -3187,7 +3183,7 @@ export async function withdrawMacro(bot, { item, count = 1, maxCap = 512, radius
         }
       }
       if (isSharedChestsEnabled(baseState, bot)) {
-        baseState?.upsertSharedChest(chestBlock.position, summarizeContainer(container), extractChestBlockOpts(targetChest));
+        baseState?.upsertSharedChest(chestBlock.position, summarizeContainer(container), extractChestBlockOpts(targetChest, bot.game?.dimension));
       }
     } catch (err) {
       if (err?.name === 'AbortError' || signal?.aborted) throw err;
@@ -3309,7 +3305,7 @@ export async function inspectNearbySupply(bot, baseState, choice, { forFood = fa
         console.log(`[AutoEat] 从附近共享箱取了 1 份 ${food.name}`);
       }
     }
-    baseState.upsertSharedChest(target.position, summarizeContainer(container), extractChestBlockOpts(target));
+    baseState.upsertSharedChest(target.position, summarizeContainer(container), extractChestBlockOpts(target, bot.game?.dimension));
     return !forFood || taken;
   } finally {
     if (stillOpen()) {
@@ -3367,7 +3363,7 @@ export async function syncStaleSharedChestsMacro(
     if (!container) continue;
     try {
       const summary = summarizeContainer(container);
-      baseState.upsertSharedChest(targetChest.position, summary, extractChestBlockOpts(targetChest));
+      baseState.upsertSharedChest(targetChest.position, summary, extractChestBlockOpts(targetChest, bot.game?.dimension));
       syncedCount += 1;
     } catch (err) {
       if (err?.name === 'AbortError' || signal?.aborted) throw err;
@@ -3991,7 +3987,7 @@ export async function depositMacro(bot, { radius = 24, baseState, say, signal, c
         }
       }
       if (isSharedChestsEnabled(baseState)) {
-        baseState?.upsertSharedChest?.(chestBlock.position, summarizeContainer(container), extractChestBlockOpts(targetChest));
+        baseState?.upsertSharedChest?.(chestBlock.position, summarizeContainer(container), extractChestBlockOpts(targetChest, bot.game?.dimension));
       }
       // 某类物品塞不下时，其他种类仍可能在第二轮合并到未满的堆叠。
       const chestSlots = Array.isArray(container.slots) && Number.isFinite(container.inventoryStart)
@@ -4133,10 +4129,25 @@ export async function goHomeMacro(bot, { baseState, signal, timeoutMs = 4500 } =
 
 /** 自主返回上一个位置 (/back) */
 export async function goBackMacro(bot, { waitMs = 1200, signal } = {}) {
-  bot.chat('/back');
-  await sleepWithAbort(waitMs, signal);
-  console.log('[Macro:back] 已执行 /back 返回上一处位置');
-  return { ok: true };
+  checkAborted(signal);
+  const from = bot.entity?.position?.clone?.();
+  const dimension = bot.game?.dimension;
+  let teleported = false;
+  // /back 没有可用历史时可能没有任何系统提示。记录服务端实际修正的位置，
+  // 不把玩家推挤、后续走动或初次同步同一位置当成成功。只发一次，重发可能又传回去。
+  const onMove = () => {
+    const pos = bot.entity?.position;
+    if (from && pos && from.distanceTo(pos) > 0.1) teleported = true;
+  };
+  bot.on?.('forcedMove', onMove);
+  try {
+    bot.chat('/back');
+    await sleepWithAbort(waitMs, signal);
+    const changedDimension = dimension && bot.game?.dimension && dimension !== bot.game.dimension;
+    return teleported || changedDimension ? { ok: true } : { ok: false, reason: 'back_unconfirmed' };
+  } finally {
+    bot.removeListener?.('forcedMove', onMove);
+  }
 }
 
 export async function backMacro(bot, opts = {}) {
@@ -4523,6 +4534,8 @@ export async function giveMacro(bot, { item, count = 1, player, baseState, waitA
   };
 
   let teleported = false;
+  // 已发出与已抵达分开记录。即使没有确认位移，finally 也不能再发第二次 /back。
+  let backSent = false;
   let returnedBack = false;
   try {
     if (getTargetDist() > 6) {
@@ -4596,8 +4609,8 @@ export async function giveMacro(bot, { item, count = 1, player, baseState, waitA
         `[Macro:give] 已传送赠送完毕，等待 ${Math.round(waitAfterGiftMs / 1000)} 秒后 /back 返回原位...`
       );
       await sleepWithAbort(waitAfterGiftMs, signal);
-      await backMacro(bot);
-      returnedBack = true;
+      backSent = true;
+      returnedBack = (await backMacro(bot, { signal })).ok;
     }
 
     if (isGiveAll) {
@@ -4606,7 +4619,7 @@ export async function giveMacro(bot, { item, count = 1, player, baseState, waitA
         item: 'resources',
         count: tossedTotal,
         teleported,
-        returnedBack: teleported,
+        returnedBack,
       };
     }
 
@@ -4615,11 +4628,11 @@ export async function giveMacro(bot, { item, count = 1, player, baseState, waitA
       item: invItem.name,
       count: tossedTotal,
       teleported,
-      returnedBack: teleported,
+      returnedBack,
     };
   } finally {
-    if (teleported && !returnedBack && !signal?.aborted) {
-      await backMacro(bot).catch(() => {});
+    if (teleported && !backSent && !signal?.aborted) {
+      await backMacro(bot, { signal }).catch(() => {});
     }
   }
 }
