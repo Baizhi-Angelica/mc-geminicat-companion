@@ -16,12 +16,13 @@ import minecraftData from 'minecraft-data';
 import { Vec3 } from 'vec3';
 import {
   isProtectedPersonalGear,
+  isBuildingWand,
   hasBuildTag,
   isPersonalOpTagged,
   ensurePersonalToolForSuffix,
 } from './opKitManager.js';
 import { recursiveCraft } from './recursiveCraft.js';
-import { classifyItemCategory, extractChestBlockOpts, normalizeChestPair } from './baseState.js';
+import { classifyItemCategory, extractChestBlockOpts, normalizeChestPair, posKey, chestSyncTime, CHEST_CONTENT_STALE_MS } from './baseState.js';
 
 const { Movements, goals } = pathfinderPkg;
 const { GoalBlock, GoalCompositeAny, GoalFollow, GoalGetToBlock, GoalNear, GoalXZ } = goals;
@@ -595,7 +596,8 @@ const FUEL_PRIORITY = [
   'pale_oak_planks', 'bamboo_planks', 'stick',
 ];
 
-const FOOD_ITEMS = new Set([
+// 整理背包、批量送物时的随身预留。农作物另有留种规则，不用这张表限制进食。
+const RESERVED_FOOD = new Set([
   'bread', 'cooked_beef', 'cooked_porkchop', 'cooked_chicken', 'cooked_mutton',
   'cooked_cod', 'cooked_salmon', 'baked_potato', 'apple', 'golden_apple',
   'golden_carrot', 'carrot', 'sweet_berries', 'melon_slice', 'pumpkin_pie', 'cookie',
@@ -718,7 +720,7 @@ export function isEssentialBotItem(itemName) {
     itemName === 'water_bucket' ||
     itemName === 'bundle' ||
     itemName === 'crafting_table' ||
-    FOOD_ITEMS.has(itemName)
+    RESERVED_FOOD.has(itemName)
   );
 }
 
@@ -2719,13 +2721,31 @@ function summarizeContainer(container) {
 
 const sharedContainers = new Set(['chest', 'barrel', 'trapped_chest']);
 
+// 两半映射到同一份库存。读箱顺序不继承存箱的建筑优先级。
+function chestStockIndex(baseState) {
+  const index = new Map();
+  for (const record of baseState?.getSharedChests?.() || []) {
+    index.set(posKey(record), record);
+    if (record.secondary) index.set(posKey(record.secondary), record);
+  }
+  return index;
+}
+
+function hasStock(record, matches) {
+  return Object.entries(record?.items || {}).some(([name, count]) => count > 0 && matches(name));
+}
+
+function localWarehouses(bot, baseState) {
+  return (baseState?.getWarehouses?.() || []).filter(w =>
+    w.dimension === getBotDimensionNormalized(bot) && w.world === (bot.game?.worldName || 'world'));
+}
+
 function sharedChestGroups(bot, baseState, radius) {
   const chestIds = [...sharedContainers]
     .map((n) => bot.registry?.blocksByName?.[n]?.id)
     .filter((id) => id !== undefined);
   const origin = bot.entity.position;
-  const warehouses = (baseState?.getWarehouses?.() || []).filter(w =>
-    w.dimension === getBotDimensionNormalized(bot) && w.world === (bot.game?.worldName || 'world'));
+  const warehouses = localWarehouses(bot, baseState);
   const primary = [], fallback = [], seen = new Set();
   const add = (p, known = false) => {
     const key = p.toString();
@@ -2737,6 +2757,7 @@ function sharedChestGroups(bot, baseState, radius) {
     const pair = block ? normalizeChestPair(p, extractChestBlockOpts(block)) : null;
     const pairId = pair?.pairKey ? `pair:${pair.pairKey}` : null;
     if (pairId && seen.has(pairId)) return;
+    if (pair?.secondary && [pair.primary, pair.secondary].some(q => bot.isTempChestPos?.(new Vec3(q.x, q.y, q.z)))) return;
     seen.add(key);
     if (pairId) seen.add(pairId);
     (inside ? primary : fallback).push(block || { position: p });
@@ -2869,9 +2890,7 @@ async function openWarehouseDoor(bot, chest, warehouse, options) {
 
 async function approachSharedChest(bot, chest, signal, baseState, careful = false) {
   const distance = bot.entity.position.distanceTo(chest.position);
-  const warehouse = baseState?.getWarehouses?.().find(w =>
-    w.dimension === getBotDimensionNormalized(bot) && w.world === (bot.game?.worldName || 'world') &&
-    baseState.isWarehouseChest(chest.position, [w]));
+  const warehouse = localWarehouses(bot, baseState).find(w => baseState.isWarehouseChest(chest.position, [w]));
   const options = {
     careful,
     signal,
@@ -2964,6 +2983,17 @@ export async function openContainerWithTimeout(
     return { container: null, timedOut: false, error: new Error(`Missing bot.${opener}`) };
   }
 
+  // 主手的营造权杖会被 Paper 插件优先处理右键，导致开箱超时甚至误触预览。
+  // 只切快捷栏，不用 unequip（背包满时 Mineflayer 可能把手持物丢出去）。
+  if (isBuildingWand(bot.heldItem)) {
+    const first = bot.QUICK_BAR_START ?? 36;
+    const bar = bot.inventory.slots.slice(first, first + 9);
+    const empty = bar.findIndex(item => !item);
+    const slot = empty >= 0 ? empty : bar.findIndex(item => !isBuildingWand(item));
+    if (slot < 0) return { container: null, timedOut: false, error: new Error('没有可切换的普通快捷栏') };
+    bot.setQuickBarSlot(slot);
+  }
+
   const mySeq = (openContainerSeq.get(bot) || 0) + 1;
   openContainerSeq.set(bot, mySeq);
   if (bot.currentWindow && typeof bot.currentWindow.close === 'function') {
@@ -3044,6 +3074,43 @@ async function waitForCraftedItemSync(bot, itemName, prevCount, signal, { timeou
   return countInventoryItems(bot, (i) => i.name === itemName) > prevCount;
 }
 
+// ChestSort 1.3 把 500ms 内点两次空槽视为整理。默认 withdraw 拿起整组、
+// 往背包空格放一份、再点空的原槽，会在放回前重排木桶，甚至把旁边物品带走。
+// 拆分时右键取半，在原槽始终留一份。余量只放回原槽，不等定时器也不改插件。
+async function withdrawStack(bot, container, item, count) {
+  if (count >= item.count || !Number.isInteger(item.slot) || !container.slots) {
+    return container.withdraw(item.type, null, count);
+  }
+  const { slots, inventoryStart, inventoryEnd } = container;
+  const from = item.slot;
+  let dest = -1;
+  for (let i = inventoryStart; i < inventoryEnd; i++) {
+    if (!slots[i]) {
+      if (dest < 0) dest = i;
+    } else if (slotCapacity(slots[i], item) >= count) {
+      dest = i;
+      break;
+    }
+  }
+  if (dest < 0) throw new Error('背包没有足够空间');
+  while (count > 0) {
+    if (container.selectedItem || slots[from]?.type !== item.type || slots[from].count <= count) {
+      throw new Error('取物时箱内物品已变化');
+    }
+    await bot.clickWindow(from, 1, 0);
+    const half = container.selectedItem?.count;
+    if (!half) throw new Error('未能拆分箱内物品');
+    if (half <= count) {
+      await bot.clickWindow(dest, 0, 0);
+      count -= half;
+    } else {
+      for (let i = 0; i < count; i++) await bot.clickWindow(dest, 1, 0);
+      await bot.clickWindow(from, 0, 0);
+      return;
+    }
+  }
+}
+
 /** 从共享箱子取出指定材料或物品（支持 'log' / 'planks' / 'coal' 等通配名） */
 export async function withdrawMacro(bot, { item, count = 1, maxCap = 512, radius = 28, baseState, say, signal } = {}) {
   checkAborted(signal);
@@ -3055,7 +3122,7 @@ export async function withdrawMacro(bot, { item, count = 1, maxCap = 512, radius
     return { ok: false, reason: 'shared_chests_disabled', message, item: key, withdrawn: 0 };
   }
   const cap = Math.max(1, Number(maxCap) || 512);
-  const desired = Math.max(1, Math.min(cap, Number(count) || 1));
+  const desired = Math.max(1, Math.floor(Math.min(cap, Number(count) || 1)));
   const chests = sharedChestGroups(bot, baseState, radius).flat();
   if (!chests.length) {
     return { ok: false, reason: 'no_chest', item: key, withdrawn: 0 };
@@ -3068,11 +3135,18 @@ export async function withdrawMacro(bot, { item, count = 1, maxCap = 512, radius
     return name === key;
   };
 
+  // 缓存仅作线索。旧记录可能已空，未盘点的箱子也可能刚被玩家补货。
+  const stock = chestStockIndex(baseState);
+  const stocked = new Set(chests.filter(c => hasStock(stock.get(posKey(c.position)), matcher)));
+  const origin = bot.entity.position;
+  chests.sort((a, b) => Number(stocked.has(b)) - Number(stocked.has(a)) ||
+    a.position.distanceTo(origin) - b.position.distanceTo(origin));
+
   let withdrawn = 0;
   let openTimeouts = 0;
   for (const chestBlock of chests) {
     checkAborted(signal);
-    if (withdrawn >= desired) break;
+    if (withdrawn >= desired || !isSharedChestsEnabled(baseState, bot)) break;
     if (isChestLidBlocked(bot, chestBlock)) {
       console.log('[Macro:withdraw] 箱子上方被实心方块压住无法打开，跳过该箱子');
       continue;
@@ -3083,6 +3157,7 @@ export async function withdrawMacro(bot, { item, count = 1, maxCap = 512, radius
       console.log(`[Macro:withdraw] 无法到达箱子可视开阔侧 (${nav.reason})，跳过该箱子`);
       continue;
     }
+    if (!isSharedChestsEnabled(baseState, bot)) break;
     const targetChest = nav.block || chestBlock;
     if (isChestLidBlocked(bot, targetChest) || !canDirectlySeeBlock(bot, targetChest)) {
       console.log('[Macro:withdraw] 箱子不可见或顶部受阻，跳过该箱子');
@@ -3102,15 +3177,16 @@ export async function withdrawMacro(bot, { item, count = 1, maxCap = 512, radius
     try {
       const candidates = container.containerItems().filter((i) => matcher(i.name));
       for (const c of candidates) {
-        if (withdrawn >= desired) break;
+        checkAborted(signal);
+        if (withdrawn >= desired || !isSharedChestsEnabled(baseState, bot)) break;
         const take = Math.min(c.count, desired - withdrawn);
         if (take > 0) {
-          await container.withdraw(c.type, null, take);
+          await withdrawStack(bot, container, c, take);
           withdrawn += take;
           console.log(`[Macro:withdraw] 从共享箱子借取 ${c.name} x${take}`);
         }
       }
-      if (isSharedChestsEnabled(baseState)) {
+      if (isSharedChestsEnabled(baseState, bot)) {
         baseState?.upsertSharedChest(chestBlock.position, summarizeContainer(container), extractChestBlockOpts(targetChest));
       }
     } catch (err) {
@@ -3153,10 +3229,100 @@ export function isSharedChestsEnabled(baseState, bot = null) {
   return true;
 }
 
+// 日常进食与共享箱共用禁用项，避免背包里只有生鱼时被误判成有饭吃。
+// 1.21.11 的 foodsByName 还包括几种装鱼的桶。金苹果留给原有战斗策略。
+export const RATION_EXCLUSIONS = Object.freeze([
+  'beef', 'porkchop', 'mutton', 'chicken', 'rabbit', 'cod', 'salmon', 'tropical_fish', 'pufferfish',
+  'cod_bucket', 'salmon_bucket', 'tropical_fish_bucket', 'pufferfish_bucket',
+  'rotten_flesh', 'spider_eye', 'poisonous_potato', 'suspicious_stew', 'chorus_fruit',
+  'golden_apple', 'enchanted_golden_apple',
+]);
+
+// 背包已能进食时不动共享库存，拿到一份后仍交给 auto-eat 自己吃。
+function needsRation(bot) {
+  const eat = bot.autoEat;
+  if (!eat?.enabled || eat.isEating || !(bot.food < eat.opts.minHunger) || !bot.inventory.emptySlotCount()) return false;
+  return !eat.findBestChoices(bot.util.inv.getAllItems(), eat.opts.priority).length;
+}
+
+function isRation(bot, name) {
+  return Boolean(bot.registry.foodsByName[name]) && !bot.autoEat.opts.bannedFood.includes(name);
+}
+
+/** 复用基地扫描已经发现的箱子。未知库存只看伸手可及的，走动只为已知口粮。 */
+export function pickNearbySupply(bot, baseState, { forFood = false, canWalk = false, skip } = {}) {
+  if (!isSharedChestsEnabled(baseState, bot) || (forFood && !needsRation(bot))) return null;
+  const now = Date.now(), origin = bot.entity.position;
+  const choices = [];
+  const warehouses = localWarehouses(bot, baseState);
+  for (const record of baseState.getSharedChests()) {
+    if (baseState.isWarehouseChest(record) && !baseState.isWarehouseChest(record, warehouses)) continue;
+    const stocked = forFood && hasStock(record, name => isRation(bot, name));
+    const synced = chestSyncTime(record);
+    if (!stocked && synced && now - synced <= CHEST_CONTENT_STALE_MS) continue;
+    const halves = [record, record.secondary].filter(Boolean).map(p => new Vec3(p.x, p.y, p.z));
+    if (halves.some(p => bot.isTempChestPos?.(p))) continue;
+    for (const p of halves) {
+      const distance = origin.distanceTo(p.offset(0.5, 0.5, 0.5));
+      if (distance > (canWalk && stocked ? 18 : 4.5) || skip?.(p)) continue;
+      const block = bot.blockAt(p);
+      if (!sharedContainers.has(block?.name) || isChestLidBlocked(bot, block)) continue;
+      const walk = distance > 4.5 || !canDirectlySeeBlock(bot, block);
+      if (walk && !(canWalk && stocked)) continue;
+      choices.push({ block, walk, stocked, synced, distance });
+    }
+  }
+  // 同等条件下就近吃饭，普通巡检让最久没看的箱子先轮到。
+  choices.sort((a, b) => Number(b.stocked) - Number(a.stocked) ||
+    Number(a.walk) - Number(b.walk) || (!forFood && a.synced - b.synced) || a.distance - b.distance);
+  return choices[0] || null;
+}
+
+export async function inspectNearbySupply(bot, baseState, choice, { forFood = false, signal, allowed = () => true } = {}) {
+  const ready = () => allowed() && isSharedChestsEnabled(baseState, bot) && (!forFood || needsRation(bot));
+  checkAborted(signal);
+  if (!ready() || bot.currentWindow) return false;
+  let target = choice.block;
+  if (choice.walk) {
+    const nav = await approachSharedChest(bot, target, signal, baseState, true);
+    if (!nav.ok) return false;
+    target = nav.block;
+  }
+  checkAborted(signal);
+  if (!target || !ready() || bot.currentWindow || isChestLidBlocked(bot, target) || !canDirectlySeeBlock(bot, target)) return false;
+  const { container } = await openContainerWithTimeout(bot, target, { timeoutMs: 5000, signal });
+  if (!container) return false;
+  const stillOpen = () => bot.currentWindow === container || bot.currentWindow === undefined;
+  try {
+    checkAborted(signal);
+    if (!ready() || !stillOpen()) return false;
+    let taken = false;
+    if (forFood) {
+      // 千年美食有自定义名称和食物组件，插件以熟牛肉为载体，和普通口粮一样能吃。
+      // 优先拿更顶饿的一份，避免一边有熟肉一边连续取海带。
+      const food = container.containerItems()
+        .filter(i => isRation(bot, i.name) && !hasBuildTag(i) && !isPersonalOpTagged(i))
+        .sort((a, b) => bot.registry.foodsByName[b.name].foodPoints - bot.registry.foodsByName[a.name].foodPoints)[0];
+      if (food) {
+        await withdrawStack(bot, container, food, 1);
+        taken = true;
+        console.log(`[AutoEat] 从附近共享箱取了 1 份 ${food.name}`);
+      }
+    }
+    baseState.upsertSharedChest(target.position, summarizeContainer(container), extractChestBlockOpts(target));
+    return !forFood || taken;
+  } finally {
+    if (stillOpen()) {
+      await cleanupContainerCursor(bot, container);
+      if (stillOpen()) container.close();
+    }
+  }
+}
+
 /** 轻量巡检并同步附近未读或过期的共享箱子库存（只看不取，让主脑与本地烧矿/合成准确掌握箱内原料） */
 export async function syncStaleSharedChestsMacro(
   bot,
-  { baseState, maxChests = 2, radius = 16, staleThresholdMs = 90_000, signal } = {}
+  { baseState, maxChests = 2, radius = 16, staleThresholdMs = CHEST_CONTENT_STALE_MS, signal } = {}
 ) {
   checkAborted(signal);
   if (!baseState || !isSharedChestsEnabled(baseState, bot)) {
@@ -3170,18 +3336,10 @@ export async function syncStaleSharedChestsMacro(
     return { ok: false, reason: 'no_chest', syncedCount: 0 };
   }
 
-  const known = baseState.getSharedChests?.() || [];
+  const known = chestStockIndex(baseState);
   const now = Date.now();
-  const staleTargets = chests.filter((c) => {
-    const pos = c?.position;
-    if (!pos) return false;
-    const rec = known.find(
-      (k) =>
-        (k.x === pos.x && k.y === pos.y && k.z === pos.z) ||
-        (k.secondary && k.secondary.x === pos.x && k.secondary.y === pos.y && k.secondary.z === pos.z)
-    );
-    const synced = rec?.contentSyncedAt || rec?.lastSyncedAt;
-    const ms = typeof synced === 'number' ? synced : Date.parse(synced || '');
+  const staleTargets = chests.filter(c => {
+    const ms = chestSyncTime(known.get(posKey(c.position)));
     return !ms || now - ms > staleThresholdMs;
   });
 
@@ -3725,7 +3883,7 @@ export async function depositMacro(bot, { radius = 24, baseState, say, signal, c
 
   if (!chests.length) {
     console.log(`[Macro:store] 附近 ${radius} 格没有找到共享箱子或木桶`);
-    return { ok: false, reason: 'no_chest', deposited: 0 };
+    return { ok: false, reason: 'no_chest', deposited: 0, message: `附近 ${radius} 格没找到共享箱子或木桶呀~` };
   }
 
   const ironKitUnlocked = Boolean(baseState?.isIronKitUnlocked?.());
@@ -3883,7 +4041,13 @@ export async function depositMacro(bot, { radius = 24, baseState, say, signal, c
   console.log(`[Macro:store] 已存入共享箱子 ${depositedTypes} 类共 ${depositedTotal} 件物品`);
   return {
     ok: depositedTotal > 0,
-    ...(depositedTotal > 0 ? {} : { reason: openTimeouts > 0 ? 'chest_open_timeout' : 'nothing_to_store' }),
+    ...(depositedTotal > 0 ? {} : {
+      // 保持原有多步计划的跳过语义，但不能把开箱失败、已满误报成背包空。
+      reason: openTimeouts > 0 ? 'chest_open_timeout' : 'nothing_to_store',
+      message: openTimeouts > 0 ? '箱子没打开，东西还在我包里喵~' :
+        bot.inventory.items().some(i => amount(i) > 0) ? '没找到能放下的箱子，东西还在我包里喵~' :
+          '背包里没有多余东西需要存进箱子~',
+    }),
     depositedTypes,
     deposited: depositedTotal,
     byCategory: depositedByCategory,
@@ -4580,29 +4744,8 @@ export function followMacro(bot, username, range = 2, opts = {}) {
       ? Boolean(opts.smoothEnabled)
       : isEnvFlagEnabled('SMOOTH_FOLLOW', true);
 
-  if (!smoothEnabled || !bot.movement) {
-    const movements = buildSafeMovements(bot, { allowClearFoliage: true });
-    bot.pathfinder.setMovements(movements);
-    bot.pathfinder.setGoal(new GoalFollow(target, range), true);
-    smoothFollowSessions.set(bot, {
-      username, range, opts,
-      mode: 'pathfinder',
-      stop() {
-        bot.pathfinder?.setGoal(null);
-        clearFollowControls(bot);
-      },
-    });
-    return true;
-  }
-
-  try {
-    if (!Object.keys(bot.movement.heuristic?.active ?? {}).length && bot.movement.goals?.Default) {
-      bot.movement.setGoal(bot.movement.goals.Default);
-    }
-  } catch {
-    // ignore heuristic init edge
-  }
-
+  // 两种跟随方式都要实时看手持物。仅依赖 GoalFollow 无法识别原地换剑。
+  let initialized = false;
   let stopped = false;
   let mode = 'smooth';
   let fallbackUntil = 0;
@@ -4610,10 +4753,19 @@ export function followMacro(bot, username, range = 2, opts = {}) {
   let lastIdleLookAt = 0;
   let lastMovePos = bot.entity?.position?.clone() ?? null;
   let lastProgressAt = Date.now();
-  const stopDist = Math.max(2.5, Math.min(4.0, Number(range) + 0.6));
+  const stopDist = Math.max(2.5, Number(range) + 0.6);
+  let holdingForSword = false;
+  let pathTarget = null;
+
+  function releasePath() {
+    if (mode === 'pathfinder') bot.pathfinder?.setGoal(null);
+    mode = 'smooth';
+    pathTarget = null;
+  }
 
   const switchToPathfinder = (liveTarget) => {
-    if (mode !== 'pathfinder') {
+    if (mode !== 'pathfinder' || liveTarget !== pathTarget) {
+      pathTarget = liveTarget;
       mode = 'pathfinder';
       clearFollowControls(bot);
       const movements = buildSafeMovements(bot, { allowClearFoliage: true });
@@ -4626,33 +4778,14 @@ export function followMacro(bot, username, range = 2, opts = {}) {
   const onPhysicsTick = () => {
     if (stopped) return;
     const curPos = bot.entity?.position;
-    if (!curPos || (bot.health ?? 0) <= 0 || bot.isSleeping) {
+    if (!curPos || bot.health <= 0 || bot.isSleeping) {
       stopFollowMacro(bot);
       return;
     }
 
-    const liveEnabled =
-      typeof opts.isSmoothEnabled === 'function' ? Boolean(opts.isSmoothEnabled()) : smoothEnabled;
+    const liveEnabled = bot.movement &&
+      (typeof opts.isSmoothEnabled === 'function' ? opts.isSmoothEnabled() : smoothEnabled);
     const liveTarget = resolveFollowTarget(bot, username);
-
-    if (!liveEnabled) {
-      stopFollowMacro(bot);
-      if (liveTarget) {
-        const movements = buildSafeMovements(bot, { allowClearFoliage: true });
-        bot.pathfinder.setMovements(movements);
-        bot.pathfinder.setGoal(new GoalFollow(liveTarget, range), true);
-        smoothFollowSessions.set(bot, {
-          username, range, opts,
-          mode: 'pathfinder',
-          stop() {
-            bot.pathfinder?.setGoal(null);
-            clearFollowControls(bot);
-          },
-        });
-      }
-      return;
-    }
-
     if (!liveTarget?.position) {
       const stillOnline =
         username &&
@@ -4661,13 +4794,11 @@ export function followMacro(bot, username, range = 2, opts = {}) {
             (p) => p?.username && p.username.toLowerCase() === String(username).toLowerCase()
           ));
       if (stillOnline) {
-        mode = 'smooth';
+        releasePath();
         clearFollowControls(bot);
-        bot.pathfinder?.setGoal(null);
         return;
       }
       stopFollowMacro(bot);
-      bot.pathfinder?.setGoal(null);
       return;
     }
 
@@ -4681,19 +4812,23 @@ export function followMacro(bot, username, range = 2, opts = {}) {
     const dist = curPos.distanceTo(liveTarget.position);
     const dy = Math.abs(liveTarget.position.y - curPos.y);
 
-    if (dist > 16 || dy > 3.5 || now < fallbackUntil) {
+    // 剑在被跟随者主手时才提前收步，给冲刺惯性留余量。这里只松开
+    // 移动键、取消追赶，不设置后退目标。玩家贴过来或原地拔剑都可以。
+    // 分层时照常寻路上楼，护卫及战斗追敌也保留原来的接近距离。
+    const sword = !opts.guard && dy <= 3.5 && liveTarget.heldItem?.name?.endsWith('_sword');
+    holdingForSword = Boolean(sword && dist <= (holdingForSword ? 6 : 5.5));
+    if (!holdingForSword && (!liveEnabled || dist > 16 || dy > 3.5 || now < fallbackUntil)) {
       switchToPathfinder(liveTarget);
       return;
     }
 
     if (mode === 'pathfinder') {
-      mode = 'smooth';
-      bot.pathfinder?.setGoal(null);
+      releasePath();
       lastMovePos = curPos.clone();
       lastProgressAt = now;
     }
 
-    if (dist <= stopDist) {
+    if (holdingForSword || dist <= stopDist) {
       clearFollowControls(bot);
       lastMovePos = curPos.clone();
       lastProgressAt = now;
@@ -4718,6 +4853,12 @@ export function followMacro(bot, username, range = 2, opts = {}) {
     if (now - lastSteerAt >= 100) {
       lastSteerAt = now;
       try {
+        if (!initialized) {
+          if (!Object.keys(bot.movement.heuristic?.active ?? {}).length && bot.movement.goals?.Default) {
+            bot.movement.setGoal(bot.movement.goals.Default);
+          }
+          initialized = true;
+        }
         bot.movement.heuristic.get('proximity')?.target(liveTarget.position);
         const yaw = bot.movement.getYaw(240, 15, 1);
         bot.look(yaw, 0, true).catch(() => {});
@@ -4740,7 +4881,7 @@ export function followMacro(bot, username, range = 2, opts = {}) {
     }
 
     bot.setControlState('forward', true);
-    bot.setControlState('sprint', !onFarmland && !farmlandAhead && dist > 5.5);
+    bot.setControlState('sprint', !onFarmland && !farmlandAhead && dist > (sword ? 7.5 : 5.5));
     bot.setControlState('jump', !onFarmland && !farmlandAhead && shouldJumpAhead(bot, curYaw));
   };
 
@@ -4749,14 +4890,15 @@ export function followMacro(bot, username, range = 2, opts = {}) {
     stop() {
       if (stopped) return;
       stopped = true;
-      bot.removeListener('physicsTick', onPhysicsTick);
+      bot.removeListener?.('physicsTick', onPhysicsTick);
       bot.pathfinder?.setGoal(null);
       clearFollowControls(bot);
     },
   };
 
   smoothFollowSessions.set(bot, session);
-  bot.on('physicsTick', onPhysicsTick);
+  bot.on?.('physicsTick', onPhysicsTick);
+  if (!smoothEnabled || !bot.movement) onPhysicsTick();
   return true;
 }
 

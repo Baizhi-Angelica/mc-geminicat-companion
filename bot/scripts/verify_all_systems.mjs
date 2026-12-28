@@ -35,6 +35,10 @@ import {
 } from '../src/millenaireBuilder.js';
 import {
   depositMacro,
+  RATION_EXCLUSIONS,
+  pickNearbySupply,
+  inspectNearbySupply,
+  openContainerWithTimeout,
   withdrawMacro,
   giveMacro,
   isEngageableHostile,
@@ -1121,6 +1125,27 @@ function checkRequiredJars() {
 }
 
 async function checkOpKitManager() {
+  // 真实插件通过 PublicBukkitValues 标记权杖。快捷栏满时也不能用 unequip 丢弃手中物品。
+  const wand = { name: 'breeze_rod', components: [
+    { type: 'custom_data', data: { PublicBukkitValues: { 'geminicat:village_wand': 1 } } },
+  ] };
+  const material = { name: 'breeze_rod' };
+  assert.equal(isProtectedPersonalGear(wand), true);
+  assert.equal(isProtectedPersonalGear(material), false);
+  const slots = Array(45).fill(wand);
+  const actor = {
+    heldItem: wand, inventory: { slots }, setQuickBarSlot(i) { this.heldItem = slots[36 + i]; },
+    async openContainer() { assert.notEqual(this.heldItem, wand); return { ok: true }; },
+  };
+  assert.equal((await openContainerWithTimeout(actor, {})).container, null);
+  slots[41] = material;
+  assert.ok((await openContainerWithTimeout(actor, {})).container.ok);
+  assert.equal(actor.heldItem, material);
+  slots[42] = null;
+  actor.heldItem = wand;
+  await openContainerWithTimeout(actor, {});
+  assert.equal(actor.heldItem, null);
+  assert.equal(slots[36], wand);
   assert.equal(
     isProtectedPersonalGear({ name: 'stone_pickaxe' }, { ironKitUnlocked: false }),
     true
@@ -5692,6 +5717,22 @@ async function continuousWorkProbe() {
   await import('./src/index.js');
   await new Promise(resolve => setImmediate(resolve));
   bot.emit('spawn');
+  // 真实 index.js 的受伤监听器。顺劈动物、自己被误伤和无来源伤害不能给和平铁傀儡拉仇恨。
+  {
+    const { isNeutralMobProvoked } = await import('./src/macros.js');
+    const owner = { username: 'Alice', position: new Vec3(1,64,0) };
+    const golem = { name: 'iron_golem', position: new Vec3(1,64,1) };
+    bot.players.Alice.entity = owner;
+    bot.entities = { 1: golem };
+    bot.emit('entityHurt', { name: 'cow' }, golem);
+    bot.emit('entityHurt', bot.entity, owner);
+    bot.emit('entityHurt', owner);
+    assert.equal(isNeutralMobProvoked(golem), false);
+    bot.emit('entityHurt', owner, golem);
+    assert.equal(isNeutralMobProvoked(golem), true);
+    delete bot.entities;
+    delete bot.players.Alice.entity;
+  }
   const base = 'http://127.0.0.1:' + port;
   async function control(command) {
     const res = await fetch(base + '/control', {
@@ -6677,6 +6718,182 @@ async function checkCoopMealsAndOutfits() {
   return { initiatorFirst: true, ownerFallback: true, armorSets: sets.length, slotVerification: true };
 }
 
+function checkSwordFollow() {
+  for (const smoothEnabled of [true, false]) {
+    const target = { username: 'Alice', position: new Vec3(12, 64, 0), heldItem: { name: 'diamond_sword' } };
+    const keys = {};
+    let goal = null;
+    const bot = Object.assign(new EventEmitter(), {
+      username: 'GeminiCat', registry: minecraftData('1.21.11'), health: 20, entity: { position: new Vec3(0, 64, 0) },
+      players: { Alice: { entity: target } }, blockAt: () => null,
+      pathfinder: { setMovements() {}, setGoal(value) { goal = value; } },
+      movement: { heuristic: { get: () => null }, getYaw: () => 0 },
+      async look() {}, async lookAt() {},
+      setControlState(key, value) {
+        if (key === 'back') assert.equal(value, false, '主人走近不能让猫猫后退');
+        keys[key] = value;
+      },
+    });
+    function tick(x, chasing) {
+      target.position.x = x;
+      bot.emit('physicsTick');
+      assert.equal(Boolean(goal || keys.forward), chasing, 'smooth=' + smoothEnabled + ', x=' + x);
+      if (goal) assert.equal(goal.entity, target);
+      if (!chasing) assert.ok(!keys.sprint && !keys.jump);
+    }
+    assert.ok(followMacro(bot, 'Alice', 2, { smoothEnabled }));
+    tick(12, true);
+    tick(5.4, false);
+    tick(5.9, false);
+    tick(1, false);
+    tick(6.2, true);
+    tick(5, false);
+    target.heldItem = { name: 'diamond_pickaxe' };
+    tick(5, true);
+    target.heldItem = { name: 'iron_sword' };
+    tick(2, false);
+    tick(20, true);
+    tick(5, false);
+    target.position.y = 68;
+    tick(0, true); // 隔层仍需上楼
+    target.position.y = 64;
+    followMacro(bot, 'Alice', 3, { guard: true, smoothEnabled });
+    tick(5, true);
+    assert.equal(bot.listenerCount('physicsTick'), 1);
+    stopFollowMacro(bot);
+    assert.equal(bot.listenerCount('physicsTick'), 0);
+    assert.ok(!keys.forward && !goal);
+  }
+  return { sword: true, approach: true, swap: true, pathfinder: true, guard: true };
+}
+
+async function checkRationRequests() {
+  const lines = [], emotes = [];
+  const actor = Object.assign(new EventEmitter(), {
+    username: 'GeminiCat', food: 13, health: 20, entity: { position: new Vec3(0,64,0) },
+    chat: line => emotes.push(line),
+  });
+  let enabled = true;
+  // 模拟站定跟随。允许气泡和表情，移动键仍由跟随掌管。
+  const body = attachBodyLanguage(actor, { isEnabled: () => enabled, isBusy: () => true });
+  const say = text => Boolean(lines.push(text));
+  try {
+    assert.equal(body.requestRations(() => false), false);
+    for (let i = 0; i < 6; i++) {
+      enabled = i !== 5;
+      actor.food = 13;
+      assert.ok(body.requestRations(say));
+      assert.equal(body.requestRations(say), false, '连续吃小份不刷屏');
+      actor.food = 16;
+      await new Promise(resolve => setTimeout(resolve, 390));
+    }
+    assert.equal(new Set(lines.slice(0,5)).size, 5);
+    assert.notEqual(lines[4], lines[5]);
+    assert.equal(emotes.length, 5, '关闭肢体语言后仍然有文字');
+    assert.ok(emotes.every(text => text === '/geminicat_emote GeminiCat beg 50'));
+  } finally {
+    body.stop();
+  }
+  assert.equal(body.requestRations(say), false);
+  return { fiveLines: true, beg: true, noSpam: true };
+}
+
+async function checkNearbySupply() {
+  const state = new BaseStateManager(path.join(tempRoot, 'supply.json'));
+  const pos = new Vec3(2,64,0), origin = new Vec3(0,64,0);
+  state.upsertSharedChest(pos, { bread: 8 }, { kind: 'barrel' });
+  const bread = { name: 'bread', type: 5, count: 8 };
+  let items = [bread], bag = [], closed = 0, free = 1, enabled = true, allow = true;
+  const bot = {
+    entity: { position: origin }, food: 13, registry: minecraftData('1.21.11'),
+    inventory: { emptySlotCount: () => free }, util: { inv: { getAllItems: () => bag } },
+    autoEat: { enabled: true, opts: { minHunger: 16, bannedFood: [...RATION_EXCLUSIONS] },
+      findBestChoices(inv) { return inv.filter(i => !this.opts.bannedFood.includes(i.name)); } },
+    _isSharedChestsEnabled: () => enabled,
+    blockAt: position => ({ position, name: 'barrel' }), canSeeBlock: () => true,
+    async openContainer() {
+      return { containerItems: () => items, close() { closed++; },
+        async withdraw(type, meta, n) { assert.deepEqual([type, n], [items[0].type, 1]); items[0].count -= n; } };
+    },
+  };
+  const pick = (canWalk = false) => pickNearbySupply(bot, state, { forFood: true, canWalk });
+  const use = choice => inspectNearbySupply(bot, state, choice, { forFood: true, allowed: () => allow });
+  assert.equal(pickNearbySupply(bot, state), null, '新鲜库存不重复巡检');
+  bot.entity.position = new Vec3(11,64,0);
+  assert.equal(pick(), null, '跟随中不绕路取食');
+  assert.ok(pick(true).walk);
+  bot.entity.position = origin;
+  for (const change of [
+    value => enabled = !value, value => free = value ? 0 : 1, value => bag = value ? [bread] : [],
+    value => bot.isTempChestPos = () => value, value => bot.food = value ? 16 : 13,
+    value => bot.autoEat.isEating = value, value => bot.autoEat.enabled = !value,
+  ]) {
+    change(true);
+    assert.equal(pick(true), null);
+    change(false);
+    assert.ok(pick());
+  }
+  state.setWarehouses([{ world: 'world', dimension: 'the_nether', minX: 1, maxX: 3, minY: 62, maxY: 66, minZ: -1, maxZ: 1 }]);
+  assert.equal(pick(), null, '不按另一维度的仓库记忆找口粮');
+  state.setWarehouses([]);
+  assert.ok(await use(pick()));
+  assert.equal(state.getAggregatedChestItems().bread, 7);
+  const excluded = ['beef', 'porkchop', 'chicken', 'mutton', 'rabbit', 'cod', 'salmon', 'pufferfish', 'tropical_fish',
+    'salmon_bucket', 'golden_apple', 'enchanted_golden_apple', 'rotten_flesh', 'chorus_fruit', 'suspicious_stew'];
+  items = excluded.map((name, type) => ({ name, count: 2, type: type + 10 }));
+  assert.equal(await use(pick()), false);
+  items = [bread];
+  state.upsertSharedChest(pos, { bread: bread.count });
+  const pending = use(pick());
+  allow = false; // 开箱时收到新指令
+  assert.equal(await pending, false);
+  assert.equal(closed, 3);
+  assert.equal(bread.count, 7);
+  allow = true;
+  items = [];
+  assert.equal(await use(pick()), false);
+  assert.equal(pick(), null, '历史有货但实际为空，刷新后不再反复打开');
+  bag = [{ name: 'salmon' }, { name: 'enchanted_golden_apple' }];
+  for (const name of excluded) {
+    state.upsertSharedChest(pos, { [name]: 1 });
+    assert.equal(pick(), null, name);
+  }
+  for (const name of ['golden_carrot', 'honey_bottle', 'beetroot_soup', 'mushroom_stew', 'rabbit_stew',
+    'dried_kelp', 'cooked_cod', 'cooked_salmon', 'cooked_rabbit', 'glow_berries', 'apple', 'potato']) {
+    state.upsertSharedChest(pos, { [name]: 1 });
+    assert.ok(pick(), name);
+  }
+  items = [{ name: 'cooked_beef', type: 7, count: 1, customName: '诺曼慢炖牛肚',
+    components: [{ type: 'custom_data', data: { PublicBukkitValues: { 'geminicat:mill_food': 'tripes' } } }] }];
+  assert.ok(await use(pick()), '有千年美食组件也可拿');
+  bag = [];
+  // 使用 Mineflayer 的真实窗口实现跑点击序列。ChestSort 1.3 会把两次点击空槽当作整理。
+  const windows = require('prismarine-windows')('1.21.11');
+  const Item = require('prismarine-item')('1.21.11');
+  bot.registry = minecraftData('1.21.11');
+  bot.findBlocks = () => [pos];
+  for (const [total, count] of [[6,1], [8,3], [64,32], [64,59]]) {
+    const w = windows.createWindow(1, 'minecraft:generic_9x3', 'barrel', 27);
+    w.updateSlot(0, new Item(bot.registry.itemsByName.bread.id, total));
+    w.updateSlot(3, new Item(bot.registry.itemsByName.raw_iron.id, 8));
+    let emptyClicks = 0;
+    w.close = () => { bot.currentWindow = null; };
+    bot.openContainer = async () => (bot.currentWindow = w);
+    bot.clickWindow = async (slot, mouseButton, mode) => {
+      if (!w.slots[slot]) emptyClicks++;
+      w.acceptClick({ slot, mouseButton, mode, item: w.slots[slot] });
+    };
+    const result = await withdrawMacro(bot, { baseState: state, item: 'bread', count });
+    assert.equal(result.withdrawn, count);
+    assert.equal(emptyClicks, 1);
+    assert.equal(w.slots[0].count, total - count);
+    assert.equal(w.slots[3].count, 8);
+    assert.equal(w.slots[w.inventoryStart].count, count);
+    assert.ok(!w.selectedItem && !bot.currentWindow);
+  }
+  return { splitStack: true, singleServing: true, passiveFollow: true, specialFood: true, cancel: true };
+}
+
 async function checkWarehousePriority() {
   const root = fs.mkdtempSync(path.join(tempRoot, 'warehouse-priority-'));
   const buildingsPath = path.join(root, 'village_buildings.json');
@@ -6693,6 +6910,7 @@ async function checkWarehousePriority() {
   baseState.registerSharedChest(old);
   baseState.setChestCategory(old, '矿石');
   const bag = [], opened = [], full = new Set();
+  let emptyOutside = false;
   const ore = () => ({ name: 'raw_iron', type: 1, count: 5 });
   const cells = new Map([[old.x, 'chest']]);
   const bot = Object.assign(new EventEmitter(), {
@@ -6714,7 +6932,7 @@ async function checkWarehousePriority() {
     async openContainer({position}) {
       opened.push(position.x);
       return {
-        containerItems: () => [ore()],
+        containerItems: () => emptyOutside && position.x === old.x ? [] : [ore()],
         async deposit(type) {
           if (full.has(position.x)) throw new Error('full');
           bag.splice(bag.findIndex(i => i.type === type), 1);
@@ -6790,12 +7008,26 @@ async function checkWarehousePriority() {
   assert.equal((await withdrawMacro(bot, {baseState, item:'raw_iron', count:3})).withdrawn,3);
   assert.deepEqual(opened,[40]);
   reset();
+  baseState.upsertSharedChest(old, { raw_iron: 5 });
+  assert.equal((await withdrawMacro(bot, {baseState, item:'raw_iron', count:3})).withdrawn,3);
+  assert.deepEqual(opened,[old.x], '两边都有，先从手边取');
+  reset();
+  emptyOutside = true;
+  assert.equal((await withdrawMacro(bot, {baseState, item:'raw_iron', count:3})).withdrawn,3);
+  assert.deepEqual(opened,[old.x, hall.x], '外箱实际已空，继续找仓内库存');
+  emptyOutside = false;
+  reset();
   full.add(hall.x);
   full.add(wood.x);
   bag.push(ore());
   assert.equal((await depositMacro(bot, {baseState})).deposited,5);
   assert.equal(opened.at(-1),old.x);
   assert.ok(opened.includes(hall.x) && opened.includes(wood.x));
+  assert.match((await depositMacro(bot, {baseState})).message, /没有多余/);
+  full.add(old.x);
+  bag.push(ore());
+  assert.match((await depositMacro(bot, {baseState})).message, /东西还在我包里/);
+  assert.equal(bag[0].count, 5);
   return { completion: true, restart: true, remoteBarrel: true, categories: true, withdraw: true, fullFallback: true };
 }
 
@@ -8387,6 +8619,9 @@ async function main() {
     report.checks.issue154FarmlandFollowProactive = await checkIssue154FarmlandFollowAndProactive();
     report.checks.issue156CombatTorchAndCraft = await checkIssue156CombatTorchAndCraft();
     report.checks.builderAuthorityAndPersistence = await checkBuilderAuthorityAndPersistence();
+    report.checks.swordFollow = checkSwordFollow();
+    report.checks.nearbySupply = await checkNearbySupply();
+    report.checks.rationRequests = await checkRationRequests();
     report.checks.warehousePriority = await checkWarehousePriority();
     report.checks.issue104Chores = await checkIssue104Chores();
     report.checks.jars = assetsRoot ? checkRequiredJars() : { skipped: true };

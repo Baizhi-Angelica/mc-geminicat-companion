@@ -265,7 +265,7 @@ function comparePos(a, b) {
   return a.y - b.y;
 }
 
-function posKey(p) {
+export function posKey(p) {
   return `${p.x},${p.y},${p.z}`;
 }
 
@@ -345,6 +345,11 @@ function parseTimestampMs(ts) {
   if (!ts) return 0;
   const ms = Date.parse(ts);
   return Number.isFinite(ms) ? ms : 0;
+}
+
+export function chestSyncTime(chest) {
+  const value = chest?.contentSyncedAt || chest?.lastSyncedAt || chest?.lastSeenAt;
+  return typeof value === 'number' ? value : parseTimestampMs(value);
 }
 
 function isProtectedFromEviction(chest) {
@@ -675,7 +680,7 @@ export class BaseStateManager {
           : Infinity;
         if (Math.min(d1, d2) > maxDistance) continue;
       }
-      const syncMs = parseTimestampMs(c.contentSyncedAt || c.lastSyncedAt || c.lastSeenAt);
+      const syncMs = chestSyncTime(c);
       const isStale = syncMs === 0 || now - syncMs > staleThresholdMs;
       if (!isStale) continue;
       if (syncMs < bestSyncMs) {
