@@ -776,6 +776,7 @@ export async function buildDashboardPayload() {
         netherSurvival: isEnvFlagEnabled(env.NETHER_SURVIVAL, true),
         elytraFlight: isEnvFlagEnabled(env.ELYTRA_FLIGHT, true),
         autoRestBreak: isEnvFlagEnabled(env.AUTO_REST_BREAK, true),
+        freePlay: isEnvFlagEnabled(env.FREE_PLAY_ENABLED, true),
       },
     };
     effectiveBotState = effectiveBotState ? { ...offlineFallback, ...effectiveBotState } : offlineFallback;
@@ -1320,6 +1321,7 @@ async function handlePanelRequest(req, res, serverRef) {
           netherSurvival: 'NETHER_SURVIVAL',
           elytraFlight: 'ELYTRA_FLIGHT',
           autoRestBreak: 'AUTO_REST_BREAK',
+          freePlay: 'FREE_PLAY_ENABLED',
         };
         for (const [featKey, envKey] of Object.entries(featureEnvMap)) {
           if (featKey in body.features) {

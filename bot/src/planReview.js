@@ -20,6 +20,7 @@ const activities = {
   sethome: '记住咱们的家', mark_landmark: '记个路标', give_wand: '给你拿根权杖',
   home: '回家看看', back: '回刚才的地方', follow: '跟着你一起走', defend: '帮忙打怪',
   give: '送点东西给你', tpa: '去找你', goto: '去那边看看', gift_food: '去送点好吃的',
+  free_play: '自由探索玩一会儿',
 };
 
 // 主脑可以按现场情况写一句话。只在交接确认后使用，避免和普通巡检的 say 重复播报。
@@ -27,7 +28,8 @@ export function switchNotice(previous, decision, first) {
   const line = decision.switchSay?.trim();
   if (line && !line.startsWith('/')) return line;
   const before = { follow: '先不跟着你跑啦', guard: '护卫先歇一小会儿', defend: '护卫先歇一小会儿',
-    fish: '鱼竿先收一收', mine: '镐子先放一放', tree: '斧头先放一放', farm: '田里先忙到这儿' };
+    fish: '鱼竿先收一收', mine: '镐子先放一放', tree: '斧头先放一放', farm: '田里先忙到这儿',
+    free_play: '自由游玩先告一段落' };
   const next = activities[first.action] || decision.goal || '去忙点别的';
   return (before[previous] || '手头的事先放一放') + '，我想' + next + '喵～';
 }

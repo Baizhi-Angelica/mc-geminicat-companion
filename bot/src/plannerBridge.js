@@ -37,6 +37,7 @@ export const ALLOWED_ACTIONS = new Set([
   'nether_prepare',
   'fly_to',
   'fly_stop',
+  'free_play',
   'tpa',
   'sethome',
   'home',
@@ -174,6 +175,17 @@ function sanitizeActionArgs(action, rawArgs) {
   }
   if (args.maxCrops !== undefined) {
     args.maxCrops = clampFiniteInt(args.maxCrops, 16, 1, 128);
+  }
+  if (action === 'free_play') {
+    if (args.durationSec !== undefined) {
+      args.durationSec = clampFiniteInt(args.durationSec, 240, 30, 240);
+    }
+    if (args.maxTurns !== undefined) {
+      args.maxTurns = clampFiniteInt(args.maxTurns, 8, 2, 16);
+    }
+    if (typeof args.goal === 'string') {
+      args.goal = args.goal.replace(/[\r\n]+/g, ' ').trim().slice(0, 100);
+    }
   }
   return args;
 }
@@ -537,7 +549,7 @@ function isLikelyQuotaError(msg) {
 const catalog = modelCatalog(async bin => (await spawnCommand(bin, ['models'], { timeoutMs: 3000 })).stdout);
 export const listAgyModels = (refresh = false) => catalog(resolveAgyBin(), refresh);
 
-async function callAgyCli(prompt, { model, effort, timeoutMs, signal = null }) {
+async function callAgyCli(prompt, { model, effort, timeoutMs, signal = null, parse = parsePlannerOutput }) {
   if (signal?.aborted) throw createPlannerAbortError();
   const agyBin = resolveAgyBin();
   const timeoutSec = Math.max(15, Math.round(timeoutMs / 1000));
@@ -551,10 +563,10 @@ async function callAgyCli(prompt, { model, effort, timeoutMs, signal = null }) {
   if (env && env.status === 'ERROR') {
     throw new Error(env.error || 'agy returned status=ERROR');
   }
-  return { parsed: parsePlannerOutput(stdout), model: typeof env?.model === 'string' ? env.model : model };
+  return { parsed: parse(stdout), model: typeof env?.model === 'string' ? env.model : model };
 }
 
-async function callPiCli(prompt, { provider, model, timeoutMs, signal = null }) {
+async function callPiCli(prompt, { provider, model, timeoutMs, signal = null, parse = parsePlannerOutput }) {
   if (signal?.aborted) throw createPlannerAbortError();
   const piBin = resolvePiBin();
   const args = ['-p', '--no-session', '--no-tools'];
@@ -571,7 +583,7 @@ async function callPiCli(prompt, { provider, model, timeoutMs, signal = null }) 
     signal,
   });
   if (signal?.aborted) throw createPlannerAbortError();
-  return { parsed: parsePlannerOutput(stdout), model: `${provider}/${model}` };
+  return { parsed: parse(stdout), model: `${provider}/${model}` };
 }
 
 /** 规范化 OpenAI 兼容端点：兼容仅填根地址、/v1 或已带 /chat/completions 的地址 */
@@ -628,7 +640,7 @@ function cachedTokens(data) {
 }
 
 /** 通用 OpenAI 兼容备用 API 调用（支持 DeepSeek、智谱 GLM 5.3/5.4、硅基流动、Ollama 等） */
-async function callOpenAICompatApi(prompt, { apiKey, baseUrl, model, timeoutMs, providerId = '', signal = null }) {
+async function callOpenAICompatApi(prompt, { apiKey, baseUrl, model, timeoutMs, providerId = '', signal = null, parse = parsePlannerOutput }) {
   if (signal?.aborted) throw createPlannerAbortError();
   if (!baseUrl || !model) throw new Error('Missing baseUrl or model');
   const endpoint = resolveOpenAIChatEndpoint(baseUrl);
@@ -680,7 +692,7 @@ async function callOpenAICompatApi(prompt, { apiKey, baseUrl, model, timeoutMs, 
     }
     const data = await res.json();
     const content = extractOpenAIMessageText(data);
-    const parsed = parsePlannerOutput(content);
+    const parsed = parse(content);
     if (!parsed) throw new Error('Invalid or empty JSON output from OpenAI-compat API');
     return { parsed, model, cachedTokens: cachedTokens(data) };
   } catch (err) {
@@ -698,7 +710,7 @@ async function callOpenAICompatApi(prompt, { apiKey, baseUrl, model, timeoutMs, 
 }
 
 /** Google Gemini 官方 REST API 备用调用（默认 gemini-4-hydrogen） */
-async function callGeminiRestApi(prompt, { apiKey, baseUrl, model, timeoutMs, signal = null }) {
+async function callGeminiRestApi(prompt, { apiKey, baseUrl, model, timeoutMs, signal = null, parse = parsePlannerOutput }) {
   if (signal?.aborted) throw createPlannerAbortError();
   if (!apiKey) throw new Error('Missing GEMINI_API_KEY');
   const m = String(model || 'gemini-4-hydrogen').trim() || 'gemini-4-hydrogen';
@@ -757,7 +769,7 @@ async function callGeminiRestApi(prompt, { apiKey, baseUrl, model, timeoutMs, si
     const parts = data?.candidates?.[0]?.content?.parts || [];
     const answerParts = parts.filter((p) => !p?.thought && typeof p?.text === 'string');
     const content = answerParts.map((p) => p?.text || '').join('').trim();
-    const parsed = parsePlannerOutput(content);
+    const parsed = parse(content);
     if (!parsed) throw new Error('Invalid or empty JSON output from Gemini API');
     return { parsed, model: m, cachedTokens: cachedTokens(data) };
   } catch (err) {
@@ -775,21 +787,21 @@ async function callGeminiRestApi(prompt, { apiKey, baseUrl, model, timeoutMs, si
 }
 
 /** 小米 MiMo 备用规划 API 调用 */
-async function callMiMoPlannerApi(prompt, { model, apiKey, baseUrl, timeoutMs, signal = null }) {
+async function callMiMoPlannerApi(prompt, { model, apiKey, baseUrl, timeoutMs, signal = null, parse = parsePlannerOutput }) {
   if (signal?.aborted) throw createPlannerAbortError();
   const m = model || 'mimo-v2.6-flash';
   const data = await postMiMoChatCompletion(
     {
       model: m,
       temperature: 0.4,
-      max_tokens: 400,
+      max_tokens: 500,
       messages: plannerMessages(prompt),
     },
     { apiKey, baseUrl, timeoutMs, signal }
   );
   if (signal?.aborted) throw createPlannerAbortError();
   const content = extractOpenAIMessageText(data);
-  const parsed = parsePlannerOutput(content);
+  const parsed = parse(content);
   if (!parsed) throw new Error('Invalid or empty JSON output from MiMo API');
   return { parsed, model: m, cachedTokens: cachedTokens(data) };
 }
@@ -1186,4 +1198,180 @@ export async function requestSlowPlan(
     requestEpoch,
     requestSeq,
   };
+}
+
+/**
+ * 供自由游玩频道（free_play）单回合调用：复用与主脑一致的主引擎 + 备用 API 回退链与前缀缓存，
+ * 但使用调用方提供的自由游玩 JSON 解析器，且不走本地规则假规划（所有通道不可用时干净报错退出）。
+ */
+export async function requestFreePlayTurn(
+  promptOrPayload,
+  {
+    signal = null,
+    requestEpoch = null,
+    getCurrentEpoch = null,
+    parse,
+    timeoutMs: customTimeoutMs = null,
+  } = {}
+) {
+  if (typeof parse !== 'function') {
+    throw new Error('requestFreePlayTurn requires a parse function');
+  }
+  const prompt = plannerPayload(promptOrPayload);
+  const throwIfStale = () => {
+    if (signal?.aborted) {
+      throw createPlannerAbortError('FreePlay request aborted', { stale: false, code: 'PLANNER_ABORTED' });
+    }
+    if (
+      requestEpoch !== null &&
+      requestEpoch !== undefined &&
+      typeof getCurrentEpoch === 'function' &&
+      getCurrentEpoch() !== requestEpoch
+    ) {
+      throw createPlannerAbortError('FreePlay request superseded by newer epoch', {
+        stale: true,
+        code: 'PLANNER_STALE',
+      });
+    }
+  };
+
+  throwIfStale();
+  const backend = (process.env.PLANNER_BACKEND || 'agy').trim().toLowerCase();
+  if (backend === 'fallback') {
+    throw new Error('FreePlay disabled when PLANNER_BACKEND=fallback');
+  }
+  const provider = (process.env.PLANNER_MODEL_PROVIDER || 'antigravity-acp').trim();
+  const configuredModel = process.env.PLANNER_MODEL?.trim();
+  const model = configuredModel || AGY_DEFAULT;
+  const effort = (process.env.PLANNER_EFFORT || 'low').trim();
+  const envTimeout = clampFiniteInt(process.env.PLANNER_TIMEOUT_MS || 45000, 45000, 1, 300000);
+  const timeoutMs = clampFiniteInt(customTimeoutMs ?? Math.min(envTimeout, 35000), 30000, 5000, 120000);
+
+  plannerTelemetry.totalCalls += 1;
+  const t0 = Date.now();
+  const remaining = () => Math.max(0, Math.round(1.6 * timeoutMs) - (Date.now() - t0));
+
+  const primaryChain =
+    backend === 'agy'
+      ? ['agy']
+      : backend === 'pi'
+        ? ['pi']
+        : ['deepseek', 'glm', 'gemini', 'mimo', 'custom'].includes(backend)
+          ? []
+          : ['agy', 'pi'];
+
+  let lastErrMsg = null;
+
+  for (const step of primaryChain) {
+    throwIfStale();
+    if (remaining() <= 0) break;
+    try {
+      const res =
+        step === 'agy'
+          ? await runAgy({
+              model,
+              timeoutMs: Math.min(timeoutMs, remaining()),
+              signal,
+              check: throwIfStale,
+              list: listAgyModels,
+              preference: process.env.AGY_FALLBACK_MODELS?.trim() || 'auto',
+              invoke: (id, rem) => callAgyCli(prompt.fullPrompt, { model: id, effort, timeoutMs: rem, signal, parse }),
+            })
+          : await callPiCli(prompt.fullPrompt, {
+              provider,
+              model: process.env.PI_MODEL?.trim() || configuredModel || 'gemini-4-hydrogen-low',
+              timeoutMs: Math.min(timeoutMs, remaining()),
+              signal,
+              parse,
+            });
+      throwIfStale();
+      if (res?.parsed) {
+        plannerTelemetry.lastBackend = step;
+        plannerTelemetry.cachedTokens = null;
+        plannerTelemetry.lastModel = res.model;
+        plannerTelemetry.lastLatencyMs = Date.now() - t0;
+        plannerTelemetry.lastAt = new Date().toISOString();
+        return { parsed: res.parsed, backend: step, model: res.model, latencyMs: plannerTelemetry.lastLatencyMs };
+      }
+      throw new Error(`Invalid FreePlay JSON output from ${step}`);
+    } catch (err) {
+      if (isPlannerAbortError(err) || isExternalAbort(signal, requestEpoch, getCurrentEpoch)) {
+        throwIfStale();
+        throw err;
+      }
+      lastErrMsg = err.message;
+    }
+  }
+
+  const allDefs = getBackupProviderDefs();
+  const fallbackList = getConfiguredBackupProviders().filter((b) => b.configured);
+  const orderedApis = [];
+  const seenIds = new Set();
+  if (['deepseek', 'glm', 'gemini', 'mimo', 'custom'].includes(backend)) {
+    const primaryApi = allDefs[backend];
+    if (primaryApi?.configured) {
+      orderedApis.push(primaryApi);
+      seenIds.add(primaryApi.id);
+    }
+  }
+  for (const b of fallbackList) {
+    if (seenIds.has(b.id)) continue;
+    seenIds.add(b.id);
+    orderedApis.push(b);
+  }
+
+  for (const b of orderedApis) {
+    throwIfStale();
+    if (remaining() <= 0) break;
+    try {
+      const apiTimeout = Math.max(1, Math.min(timeoutMs, 30000, remaining()));
+      const res =
+        b.kind === 'gemini'
+          ? await callGeminiRestApi(prompt, {
+              apiKey: b.apiKey,
+              baseUrl: b.baseUrl,
+              model: b.model,
+              timeoutMs: apiTimeout,
+              signal,
+              parse,
+            })
+          : b.kind === 'mimo'
+            ? await callMiMoPlannerApi(prompt, {
+                model: b.model,
+                apiKey: b.apiKey,
+                baseUrl: b.baseUrl,
+                timeoutMs: apiTimeout,
+                signal,
+                parse,
+              })
+            : await callOpenAICompatApi(prompt, {
+                apiKey: b.apiKey,
+                baseUrl: b.baseUrl,
+                model: b.model,
+                timeoutMs: apiTimeout,
+                providerId: b.id,
+                signal,
+                parse,
+              });
+      throwIfStale();
+      if (res?.parsed) {
+        plannerTelemetry.lastBackend = `backup:${b.id}`;
+        plannerTelemetry.cachedTokens = res.cachedTokens;
+        plannerTelemetry.lastModel = res.model;
+        plannerTelemetry.lastLatencyMs = Date.now() - t0;
+        plannerTelemetry.lastAt = new Date().toISOString();
+        return { parsed: res.parsed, backend: `backup:${b.id}`, model: res.model, latencyMs: plannerTelemetry.lastLatencyMs };
+      }
+      throw new Error(`Invalid FreePlay JSON output from ${b.id}`);
+    } catch (err) {
+      if (isPlannerAbortError(err) || isExternalAbort(signal, requestEpoch, getCurrentEpoch)) {
+        throwIfStale();
+        throw err;
+      }
+      lastErrMsg = err.message;
+    }
+  }
+
+  throwIfStale();
+  throw new Error(lastErrMsg || 'No planner backend available for FreePlay');
 }

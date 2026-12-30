@@ -103,10 +103,26 @@ import {
   createTranscriptDispatcher,
 } from '../src/voiceChatClient.js';
 import {
+  ALLOWED_ACTIONS,
+  parsePlannerOutput,
+  requestFreePlayTurn,
   getConfiguredBackupProviders,
   resolveOpenAIChatEndpoint,
   testProviderConnection,
 } from '../src/plannerBridge.js';
+import {
+  FREE_PLAY_SYSTEM_PROMPT,
+  computeFreePlayQuota,
+  recordFreePlaySession,
+  renderAsciiRadar,
+  parseFreePlayTurnOutput,
+  isPosInsideProtectedBuilding,
+  isDigBlockedBlock,
+  isPutBlockedItem,
+  executeFreePlayOp,
+  runFreePlaySession,
+} from '../src/freePlay.js';
+import { SandwichContextManager } from '../src/contextManager.js';
 import {
   isProtectedPersonalGear,
   computeWarehouseIronCount,
@@ -4783,7 +4799,7 @@ async function checkIssue109() {
   assert.equal(ctx.buildPlannerPrompt(event), two.fullPrompt);
   assert.doesNotMatch(one.systemPrompt, /1111|北岸|爱吃苹果|37,65,79|刚收了麦子/);
   assert.deepEqual(JSON.parse(two.userPrompt.split('# 世界快照\n')[1].split('\n')[0]), ctx.latestSnapshot);
-  assert.equal(ALLOWED_ACTIONS.size, 33);
+  assert.equal(ALLOWED_ACTIONS.size, 34);
   for (const action of ALLOWED_ACTIONS) assert.ok(two.systemPrompt.includes(action + ' {'), action);
   assert.doesNotMatch(two.userPrompt, /\(\d+[sm]前\)/);
   let at = -1;
@@ -9004,6 +9020,328 @@ async function checkIssue156CombatTorchAndCraft() {
   };
 }
 
+async function checkIssue167FreePlayChannel() {
+  // 1. ALLOWED_ACTIONS 与主脑参数清洗
+  assert.equal(ALLOWED_ACTIONS.has('free_play'), true, 'ALLOWED_ACTIONS must include free_play');
+  const parsedMain = parsePlannerOutput(JSON.stringify({
+    goal: '河边自由散步',
+    steps: [{ action: 'free_play', args: { goal: '去河边种两朵花', durationSec: 999, maxTurns: 99 } }],
+    say: '我去逛一会儿喵~',
+  }));
+  assert.equal(parsedMain.action, 'free_play');
+  assert.equal(parsedMain.args.durationSec, 240, 'free_play durationSec must clamp to <= 240s');
+  assert.equal(parsedMain.args.maxTurns, 16, 'free_play maxTurns must clamp to <= 16');
+
+  // 2. 冷却、每小时次数与在线/维度/夜间门控
+  const t0 = 1_800_000_000_000;
+  const tracker = { proactiveTpaHistory: [], freePlayHistory: [], lastFreePlayEndedAt: null };
+  assert.equal(
+    computeFreePlayQuota(tracker, { ownerOnline: true, dimension: 'overworld', time: 'day' }, t0).allowed,
+    true
+  );
+  assert.equal(
+    computeFreePlayQuota(tracker, { ownerOnline: false, dimension: 'overworld', time: 'day' }, t0).blockedReason,
+    'owner_offline'
+  );
+  assert.equal(
+    computeFreePlayQuota(tracker, { ownerOnline: true, dimension: 'the_nether', time: 'day' }, t0).blockedReason,
+    'unsafe_dimension'
+  );
+  assert.equal(
+    computeFreePlayQuota(tracker, { ownerOnline: true, dimension: 'overworld', time: 'night', nearHome: false, ownerDist: 50 }, t0).blockedReason,
+    'night'
+  );
+  assert.equal(
+    computeFreePlayQuota(tracker, { ownerOnline: true, dimension: 'overworld', time: 'night', nearHome: true, ownerDist: 50 }, t0).allowed,
+    true
+  );
+
+  recordFreePlaySession(tracker, t0);
+  const cd1 = computeFreePlayQuota(tracker, { ownerOnline: true, cooldownMinutes: 20, maxPerHour: 2 }, t0 + 5 * 60000);
+  assert.equal(cd1.allowed, false);
+  assert.equal(cd1.blockedReason, 'cooldown');
+  assert.equal(cd1.cooldownRemainingMin, 15);
+  assert.equal(
+    computeFreePlayQuota(tracker, { ownerOnline: true, cooldownMinutes: 20, maxPerHour: 2 }, t0 + 20 * 60000).allowed,
+    true
+  );
+
+  recordFreePlaySession(tracker, t0 + 25 * 60000);
+  const hrCap = computeFreePlayQuota(tracker, { ownerOnline: true, cooldownMinutes: 20, maxPerHour: 2 }, t0 + 46 * 60000);
+  assert.equal(hrCap.allowed, false);
+  assert.equal(hrCap.blockedReason, 'hourly_limit');
+  assert.equal(hrCap.usedLastHour, 2);
+  assert.equal(
+    computeFreePlayQuota(tracker, { ownerOnline: true, cooldownMinutes: 20, maxPerHour: 2 }, t0 + 61 * 60000).allowed,
+    true
+  );
+
+  // 3. 15x15 ASCII 雷达与主脑提示词集成
+  const radarBlocks = new Map([
+    ['1,64,0', { name: 'water', boundingBox: 'empty', position: new Vec3(1, 64, 0) }],
+    ['-1,64,0', { name: 'oak_log', boundingBox: 'block', position: new Vec3(-1, 64, 0) }],
+    ['0,64,-1', { name: 'farmland', boundingBox: 'block', position: new Vec3(0, 64, -1) }],
+    ['0,65,1', { name: 'orange_tulip', boundingBox: 'empty', position: new Vec3(0, 65, 1) }],
+    ['2,65,0', { name: 'oak_sign', boundingBox: 'empty', position: new Vec3(2, 65, 0) }],
+  ]);
+  const radarBot = {
+    entity: { position: new Vec3(0, 64, 0) },
+    blockAt: (p) => {
+      const k = `${p.x},${p.y},${p.z}`;
+      if (radarBlocks.has(k)) return radarBlocks.get(k);
+      if (p.y <= 63) return { name: 'grass_block', boundingBox: 'block', position: p };
+      return { name: 'air', boundingBox: 'empty', position: p };
+    },
+  };
+  const radarText = renderAsciiRadar(radarBot, {
+    radius: 7,
+    ownerEnt: { position: new Vec3(3, 64, -2) },
+  });
+  const radarLines = radarText.split('\n');
+  assert.equal(radarLines.length, 16, '1 header + 15 radar rows');
+  assert.equal(radarLines[8][7], '@', 'center cell must be @');
+  assert.equal(radarLines[8][8], '~', 'east cell must be water ~');
+  assert.equal(radarLines[8][6], 'T', 'west cell must be log T');
+  assert.equal(radarLines[7][7], '=', 'north cell must be farmland =');
+  assert.equal(radarLines[9][7], '*', 'south cell must show flower *');
+  assert.equal(radarLines[8][9], 'S', 'sign cell must show S');
+  assert.equal(radarLines[6][10], 'P', 'owner cell must show P');
+
+  const ctxMgr = new SandwichContextManager(path.join(tempRoot, 'issue167_memory.json'));
+  ctxMgr.updateSnapshot({
+    pos: [0, 64, 0],
+    dimension: 'overworld',
+    time: 'day',
+    ownerOnline: true,
+    ownerName: 'Alice',
+    ownerDist: 10,
+    proactiveState: { freePlayQuota: hrCap },
+  });
+  const mainPayload = ctxMgr.buildPlannerPayload({ type: 'proactive_idle_tick' });
+  assert.ok(mainPayload.systemPrompt.includes('free_play'), 'SYSTEM_PROMPT must document free_play');
+  assert.ok(mainPayload.userPrompt.includes('free_play 当前不可自主选用'), 'cooldown hint must appear when blocked');
+
+  // 4. 单回合 JSON 解析（兼容 agy 信封、限流 4 步）
+  const agyWrapped = JSON.stringify({
+    model: 'gemini-helium-low',
+    response: '```json\n{"thought":"去河边看看","actions":[{"op":"go","x":1,"y":64,"z":2},{"op":"put","item":"oak_planks","x":2,"y":63,"z":2},{"op":"write_sign","x":2,"y":64,"z":2,"lines":["橘子湾","猫猫到此一游"]},{"op":"emote","name":"happy"},{"op":"wait","sec":2}],"say":"来河边透透气喵~","done":false}\n```',
+  });
+  const parsedTurn = parseFreePlayTurnOutput(agyWrapped);
+  assert.equal(parsedTurn.actions.length, 4, 'actions must be capped at 4 per turn');
+  assert.equal(parsedTurn.actions[2].op, 'write_sign');
+  assert.deepEqual(parsedTurn.actions[2].lines, ['橘子湾', '猫猫到此一游']);
+
+  // 5. 安全护栏校验（村庄建筑、箱子/床/耕地/危险物品）
+  const fakeBuilder = {
+    getStatus: () => ({
+      buildings: [{ id: 'norman_house', dimension: 'overworld', anchor: { x: 10, y: 63, z: 10 }, width: 8, height: 8, depth: 8 }],
+    }),
+  };
+  assert.equal(isPosInsideProtectedBuilding(new Vec3(14, 65, 14), fakeBuilder, 'overworld'), true);
+  assert.equal(isPosInsideProtectedBuilding(new Vec3(50, 65, 50), fakeBuilder, 'overworld'), false);
+  assert.equal(isDigBlockedBlock('chest'), true);
+  assert.equal(isDigBlockedBlock('white_bed'), true);
+  assert.equal(isDigBlockedBlock('farmland'), true);
+  assert.equal(isDigBlockedBlock('wheat'), true);
+  assert.equal(isDigBlockedBlock('oak_sign'), true);
+  assert.equal(isDigBlockedBlock('note_block', { name: 'note_block', getProperties: () => ({ powered: 'true', instrument: 'banjo', note: 2 }) }), true);
+  assert.equal(isDigBlockedBlock('orange_tulip'), false);
+  assert.equal(isDigBlockedBlock('dirt'), false);
+  assert.equal(isPutBlockedItem('lava_bucket'), true);
+  assert.equal(isPutBlockedItem('water_bucket'), true);
+  assert.equal(isPutBlockedItem('tnt'), true);
+  assert.equal(isPutBlockedItem('oak_planks'), false);
+  assert.equal(isPutBlockedItem('oak_sign'), false);
+
+  // 6. 多回合 runFreePlaySession 闭环（放置 + 刻字木牌 + 发言限流 + 下马/下船清理 + 记忆/地标回传）
+  const mcData = minecraftData('1.21.11');
+  const placedMap = new Map();
+  const updatedSigns = [];
+  const spoken = [];
+  const emotes = [];
+  let dismounted = false;
+  const mockFpBot = {
+    entity: { position: new Vec3(0.5, 64, 0.5), isInWater: false, isCollidedHorizontally: false },
+    game: { dimension: 'minecraft:overworld' },
+    health: 20,
+    food: 20,
+    oxygenLevel: 20,
+    time: { isDay: true, timeOfDay: 4000 },
+    isRaining: false,
+    heldItem: null,
+    vehicle: { name: 'oak_boat' },
+    dismount: () => { dismounted = true; mockFpBot.vehicle = null; },
+    registry: mcData,
+    entities: {},
+    players: {},
+    inventory: {
+      items: () => [
+        { name: 'oak_planks', type: mcData.itemsByName.oak_planks.id, count: 8 },
+        { name: 'oak_sign', type: mcData.itemsByName.oak_sign.id, count: 2 },
+      ],
+      emptySlotCount: () => 34,
+    },
+    blockAt: (p) => {
+      const k = `${p.x},${p.y},${p.z}`;
+      if (placedMap.has(k)) return placedMap.get(k);
+      if (p.y <= 63) return { name: 'grass_block', boundingBox: 'block', position: p.clone() };
+      return { name: 'air', boundingBox: 'empty', position: p.clone() };
+    },
+    findBlocks: () => [new Vec3(2, 63, 0)],
+    findBlock: () => null,
+    equip: async (it) => { mockFpBot.heldItem = it; },
+    lookAt: async () => {},
+    placeBlock: async (ref, face) => {
+      const dst = ref.position.plus(face);
+      const nm = mockFpBot.heldItem?.name || 'oak_planks';
+      placedMap.set(`${dst.x},${dst.y},${dst.z}`, {
+        name: nm,
+        boundingBox: nm.includes('sign') ? 'empty' : 'block',
+        position: dst.clone(),
+      });
+    },
+    updateSign: (blk, text) => {
+      updatedSigns.push({ pos: blk.position.toArray(), text });
+    },
+    clearControlStates: () => {},
+    pathfinder: { setGoal: () => {}, setMovements: () => {} },
+  };
+
+  let turnCalls = 0;
+  let seenTurn2Prompt = '';
+  const sessionRes = await runFreePlaySession(mockFpBot, {
+    goal: '在草地上立一块纪念木牌',
+    durationMs: 60000,
+    maxTurns: 4,
+    minTurnGapMs: 1000,
+    millenaireBuilder: fakeBuilder,
+    bodyLanguage: { trigger: (n) => emotes.push(n) },
+    say: (t) => { spoken.push(t); return true; },
+    requestTurn: async (payload, { parse }) => {
+      turnCalls += 1;
+      assert.equal(payload.systemPrompt, FREE_PLAY_SYSTEM_PROMPT, 'must reuse static FREE_PLAY_SYSTEM_PROMPT for prefix caching');
+      if (turnCalls === 1) {
+        return {
+          parsed: parse(JSON.stringify({
+            thought: '先放块木板再立牌子',
+            actions: [
+              { op: 'look_blocks', query: 'grass_block', radius: 8, count: 2 },
+              { op: 'put', item: 'oak_planks', x: 2, y: 64, z: 0 },
+              { op: 'write_sign', x: 2, y: 65, z: 0, lines: ['橘子湾', '猫猫的小木牌'] },
+              { op: 'emote', name: 'happy' },
+            ],
+            say: '我在草地上立了块小木牌喵~',
+            done: false,
+          })),
+        };
+      }
+      seenTurn2Prompt = payload.userPrompt;
+      return {
+        parsed: parse(JSON.stringify({
+          thought: '木牌刻好啦，收工交回主脑',
+          actions: [{ op: 'say', text: '这句在30秒冷却内会被静音防刷屏' }],
+          done: true,
+          summary: '放了橡木板并立了橘子湾小木牌',
+          memory: '在草地立了橘子湾纪念木牌',
+          landmark: { name: '猫猫木牌角', category: 'landmark' },
+        })),
+      };
+    },
+  });
+  assert.equal(sessionRes.ok, true);
+  assert.equal(sessionRes.reason, 'done');
+  assert.equal(sessionRes.turns, 2);
+  assert.equal(dismounted, true, 'must dismount vehicle on exit');
+  assert.equal(updatedSigns.length, 1);
+  assert.equal(updatedSigns[0].text, '橘子湾\n猫猫的小木牌');
+  assert.equal(spoken.length, 1, 'second say inside 30s cooldown must be throttled');
+  assert.deepEqual(emotes, ['happy']);
+  assert.ok(seenTurn2Prompt.includes('已立牌(2,65,0)'), 'turn 2 prompt must carry turn 1 action feedback');
+  assert.equal(sessionRes.memory, '在草地立了橘子湾纪念木牌');
+  assert.equal(sessionRes.landmark?.name, '猫猫木牌角');
+
+  // 阻止覆盖玩家已有木牌
+  const existingSignRes = await executeFreePlayOp(
+    {
+      ...mockFpBot,
+      blockAt: (p) => (p.equals(new Vec3(3, 64, 0))
+        ? { name: 'oak_sign', boundingBox: 'empty', position: p }
+        : mockFpBot.blockAt(p)),
+    },
+    { op: 'write_sign', x: 3, y: 64, z: 0, lines: ['覆盖测试'] },
+    { placedSigns: new Set(), leashOrigin: new Vec3(0, 64, 0), leashRadius: 48, isInDanger: () => false }
+  );
+  assert.equal(existingSignRes.ok, false, 'must refuse overwriting existing player sign');
+
+  // 危险中断立刻退出（不消耗 LLM 回合）
+  let dangerCalls = 0;
+  const dangerRes = await runFreePlaySession(mockFpBot, {
+    goal: '遇险测试',
+    isInDanger: () => true,
+    requestTurn: async () => { dangerCalls += 1; return null; },
+  });
+  assert.equal(dangerRes.reason, 'danger');
+  assert.equal(dangerCalls, 0);
+
+  // 7. requestFreePlayTurn 接入 OpenAI 兼容接口并验证 system/user 前缀分离
+  const seenApiBodies = [];
+  const mockServer = http.createServer((req, res) => {
+    let raw = '';
+    req.on('data', (c) => { raw += c; });
+    req.on('end', () => {
+      seenApiBodies.push(JSON.parse(raw));
+      res.writeHead(200, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({
+        choices: [{ message: { content: JSON.stringify({ thought: 'ok', actions: [], done: true, summary: 'api_ok' }) } }],
+        usage: { prompt_tokens_details: { cached_tokens: 320 } },
+      }));
+    });
+  });
+  await new Promise((resolve) => mockServer.listen(0, '127.0.0.1', resolve));
+  const { port: mockPort } = mockServer.address();
+  const prevEnv = {
+    PLANNER_BACKEND: process.env.PLANNER_BACKEND,
+    CUSTOM_BASE_URL: process.env.CUSTOM_BASE_URL,
+    CUSTOM_MODEL: process.env.CUSTOM_MODEL,
+    CUSTOM_API_KEY: process.env.CUSTOM_API_KEY,
+  };
+  try {
+    process.env.PLANNER_BACKEND = 'custom';
+    process.env.CUSTOM_BASE_URL = `http://127.0.0.1:${mockPort}/v1`;
+    process.env.CUSTOM_MODEL = 'test-freeplay-model';
+    process.env.CUSTOM_API_KEY = 'test-key';
+    const apiRes = await requestFreePlayTurn(
+      { systemPrompt: FREE_PLAY_SYSTEM_PROMPT, userPrompt: '# 目标: 测试' },
+      { parse: parseFreePlayTurnOutput, timeoutMs: 10000 }
+    );
+    assert.equal(apiRes.parsed.summary, 'api_ok');
+    assert.equal(seenApiBodies.length, 1);
+    assert.equal(seenApiBodies[0].messages[0].role, 'system');
+    assert.equal(seenApiBodies[0].messages[0].content, FREE_PLAY_SYSTEM_PROMPT);
+
+    process.env.PLANNER_BACKEND = 'fallback';
+    await assert.rejects(
+      () => requestFreePlayTurn({ systemPrompt: FREE_PLAY_SYSTEM_PROMPT, userPrompt: 'test' }, { parse: parseFreePlayTurnOutput }),
+      /fallback/i
+    );
+  } finally {
+    mockServer.close();
+    for (const [k, v] of Object.entries(prevEnv)) {
+      if (v === undefined) delete process.env[k];
+      else process.env[k] = v;
+    }
+  }
+
+  return {
+    freePlayActionRegistered: true,
+    quotaCooldownAndHourlyEnforced: true,
+    asciiRadar15x15: true,
+    signPlaceAndWriteProtected: true,
+    dangerPreemptionAndDismount: true,
+    prefixCacheApiRoundTrip: true,
+  };
+}
+
 async function main() {
   const report = { ok: true, isolated: true, dataDir, checks: {} };
   try {
@@ -9018,6 +9356,7 @@ async function main() {
     report.checks.pantheonLoneBuilding = checkPantheonLoneBuilding();
     report.checks.issue154FarmlandFollowProactive = await checkIssue154FarmlandFollowAndProactive();
     report.checks.issue156CombatTorchAndCraft = await checkIssue156CombatTorchAndCraft();
+    report.checks.issue167FreePlayChannel = await checkIssue167FreePlayChannel();
     report.checks.builderAuthorityAndPersistence = await checkBuilderAuthorityAndPersistence();
     report.checks.dailyPlay = await checkDailyPlay();
     report.checks.swordFollow = checkSwordFollow();

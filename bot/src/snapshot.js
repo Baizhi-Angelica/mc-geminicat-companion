@@ -5,6 +5,7 @@ import { selectRelevant121Suggestions } from './guide121.js';
 import { isExposedToAir, isHostileThreatEntity } from './macros.js';
 import { CROP_CONFIG, getCropAge } from './chores.js';
 import { extractChestBlockOpts, sharedContainerIds } from './baseState.js';
+import { computeFreePlayQuota } from './freePlay.js';
 
 const require = createRequire(import.meta.url);
 let RaycastIterator = null, OctahedronIterator = null;
@@ -423,7 +424,23 @@ function localOwnerActivity(bot, owner, look, dimension) {
 }
 
 // 同一在线主人连续远离才累计时间。额度跨 Bot 重连保留，按实际探班时间滑动。
-export function updateProactiveState(tracker, { ownerOnline, ownerDist, ownerActivity, ownerName, proactiveEnabled }, now = Date.now()) {
+export function updateProactiveState(
+  tracker,
+  {
+    ownerOnline,
+    ownerDist,
+    ownerActivity,
+    ownerName,
+    proactiveEnabled,
+    freePlayEnabled = true,
+    freePlayActive = false,
+    freePlayConfig = {},
+    dimension = 'overworld',
+    time = 'day',
+    nearHome = false,
+  },
+  now = Date.now()
+) {
   const history = tracker.proactiveTpaHistory;
   while (history.length && now - history[0] >= 3600000) history.shift();
   if (tracker.ownerName !== ownerName) {
@@ -443,6 +460,22 @@ export function updateProactiveState(tracker, { ownerOnline, ownerDist, ownerAct
       cooldownRemainingMin: history.length ? Math.ceil((history[0] + 3600000 - now) / 6000) / 10 : 0,
       blockedReason,
     },
+    freePlayQuota: computeFreePlayQuota(
+      tracker,
+      {
+        enabled: freePlayEnabled,
+        proactiveEnabled,
+        ownerOnline,
+        dimension,
+        time,
+        nearHome,
+        ownerDist,
+        active: freePlayActive,
+        cooldownMinutes: freePlayConfig?.cooldownMinutes,
+        maxPerHour: freePlayConfig?.maxPerHour,
+      },
+      now
+    ),
   };
 }
 
@@ -451,6 +484,7 @@ export function buildWorldSnapshot(
   {
     includeEnv = false, ownerUsername = '', viewerUsername = '', baseState = null, ownerOnline = true, millenaireBuilder = null,
     serverActivity = null, tracker = { proactiveTpaHistory: [] }, proactiveEnabled = true,
+    freePlayEnabled = true, freePlayActive = false, freePlayConfig = {},
   } = {}
 ) {
   const pos = bot.entity?.position;
@@ -491,8 +525,15 @@ export function buildWorldSnapshot(
   const playerLookingAt = (viewerEntity || ownerEntity) ? computePlayerLookingAt(bot, viewerEntity || ownerEntity, 32) : null;
   const ownerActivity = serverActivity ?? (ownerEntity && ownerDist <= 64
     ? localOwnerActivity(bot, ownerEntity, viewerEntity === ownerEntity ? playerLookingAt : computePlayerLookingAt(bot, ownerEntity, 32), dimension) : null);
+  const homeForQuota = baseState?.getHome?.() || null;
+  const homeDimMatches = !homeForQuota?.dimension || String(homeForQuota.dimension).replace(/^minecraft:/, '') === dimension;
+  const nearHomeForQuota = Boolean(
+    homeForQuota && pos && homeDimMatches && Math.hypot(pos.x - homeForQuota.x, pos.z - homeForQuota.z) <= 40
+  );
   const proactiveState = updateProactiveState(tracker, {
     ownerOnline, ownerDist, ownerActivity, ownerName: ownerUsername, proactiveEnabled,
+    freePlayEnabled, freePlayActive, freePlayConfig,
+    dimension, time: bot.time?.isDay ? 'day' : 'night', nearHome: nearHomeForQuota,
   });
 
   // 判定陪伴状态：在玩家身边 / 玩家去远方挖矿探险我在家看家干活 / 玩家离线我在家留守
