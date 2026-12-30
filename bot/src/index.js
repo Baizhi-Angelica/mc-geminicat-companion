@@ -1,6 +1,6 @@
 import { SKIN_VARIANTS, matchSkinChange } from './cpmSkins.js';
 import fs from 'node:fs';
-import { MAX_PLAN_STEPS, reviewWeight, canReplace, switchNotice } from './planReview.js';
+import { MAX_PLAN_STEPS, FREE_PLAY_WEIGHT, reviewWeight, canReplace, switchNotice } from './planReview.js';
 import http from 'node:http';
 import { createRequire } from 'node:module';
 import path from 'node:path';
@@ -1747,18 +1747,40 @@ function startBotSession() {
       case 'free_play': {
         if (!featureFlags.freePlay) {
           if (triggerEvent?.type === 'chat') {
-            safeChat('自由游玩频道当前已关闭，可在控制面板重新开启喵~');
+            safeChat('「猫猫可以自己玩一会」当前已关闭，可在控制面板重新开启喵~');
           }
           return { ok: false, reason: 'free_play_disabled' };
         }
+        const maxAllowedDurationMs = Math.max(480000, runtimeConfig.freePlayDurationMs);
         const reqDurationMs = args.durationSec != null
-          ? clampIntArg(args.durationSec, Math.round(runtimeConfig.freePlayDurationMs / 1000), 30, 240) * 1000
+          ? clampIntArg(args.durationSec, Math.round(runtimeConfig.freePlayDurationMs / 1000), 30, 480) * 1000
           : runtimeConfig.freePlayDurationMs;
-        const durationMs = Math.min(runtimeConfig.freePlayDurationMs, reqDurationMs);
+        const durationMs = Math.min(maxAllowedDurationMs, reqDurationMs);
         const maxTurns = args.maxTurns != null
           ? Math.min(runtimeConfig.freePlayMaxTurns, clampIntArg(args.maxTurns, runtimeConfig.freePlayMaxTurns, 2, 16))
           : runtimeConfig.freePlayMaxTurns;
         const fpGoal = args.goal || activePlan?.goal || '在附近自由探索和玩耍';
+        const fpOwner = defaultSender || getOnlineOwnerName() || OWNER_USERNAME;
+        const findFreePlayThreats = () => {
+          const me = bot.entity?.position;
+          if (!me) return [];
+          return Object.values(bot.entities ?? {}).filter((e) => {
+            if (!e || e === bot.entity || !e.position || !isHostileThreatEntity(e)) return false;
+            const dist = e.position.distanceTo(me);
+            if (dist > 12) return false;
+            if (!isEntityReachableForCombat(bot, e, 12)) return false;
+            if (isUndeadBurningInDaylight(bot, e, dist)) return false;
+            return true;
+          });
+        };
+        const isFreePlayInDanger = () => {
+          if (!isSessionActive() || (bot.health ?? 0) <= 0) return true;
+          if (inTacticalCombat(bot) || Boolean(bot.pvp?.target)) return true;
+          if (detectImmediateHazard(bot)) return true;
+          const recentlyHurt = Date.now() - lastHurtAt <= 6000;
+          if ((bot.health ?? 20) <= 8 && recentlyHurt) return true;
+          return findFreePlayThreats().length > 0;
+        };
         let fpRes = null;
         try {
           fpRes = await runFreePlaySession(bot, {
@@ -1774,14 +1796,33 @@ function startBotSession() {
             baseState,
             millenaireBuilder,
             bodyLanguage,
-            ownerUsername: defaultSender || getOnlineOwnerName() || OWNER_USERNAME,
+            ownerUsername: fpOwner,
             isOwnerOnline,
-            isInDanger: () =>
-              !isSessionActive() ||
-              inTacticalCombat(bot) ||
-              Boolean(bot.pvp?.target) ||
-              (bot.health ?? 20) <= 10 ||
-              Boolean(detectImmediateHazard(bot)),
+            isInDanger: isFreePlayInDanger,
+            onDangerDefend: async ({ signal: defSignal }) => {
+              if (!isSessionActive() || defSignal?.aborted) return { ok: false, note: 'aborted' };
+              const hazard = detectImmediateHazard(bot);
+              if (hazard) {
+                if (hazard.kind === 'lava' && featureFlags.netherSurvival && netherSurvival) {
+                  await netherSurvival.ensureFireResistance?.({ force: true, reason: 'free_play_hazard' }).catch(() => {});
+                }
+                fleeMacro(bot, 10, { threatPos: hazard.pos || null });
+                await new Promise((r) => setTimeout(r, 1400));
+              }
+              if (defSignal?.aborted || !isSessionActive()) return { ok: false, note: 'aborted' };
+              const threats = findFreePlayThreats();
+              if (threats.length > 0 || inTacticalCombat(bot) || Boolean(bot.pvp?.target)) {
+                await defendNearbyHostiles(bot, {
+                  maxRange: 20,
+                  protectPlayer: fpOwner,
+                  signal: defSignal,
+                });
+              }
+              if (!inTacticalCombat(bot) && bot.inventory?.slots?.[45]?.name === 'shield') {
+                await stowShield(bot).catch(() => {});
+              }
+              return { ok: true, note: '遇险已自动切换 defend 清理威胁，安全后继续剩余自由游玩时间' };
+            },
             say: (text) => safeChat(text),
             onStateChange: (st) => {
               activeFreePlay = st;
@@ -1991,7 +2032,16 @@ function startBotSession() {
 
     const review = isIdleTick && reviewTask();
     const following = isAutonomousTick && continuousWork?.mode === 'follow' ? continuousWork : null;
-    // 旧格式和本地兜底没有替换授权。follow 自主替换权重为 0.8（严格 >0.8 可替换）；不替换时仍允许短程协助与顺手送礼并自动归队。
+    const rawPreviewSteps = plannerSteps(decision);
+    const wantsFreePlay = isIdleTick && !decision.fallback && featureFlags.freePlay && !guardMode &&
+      rawPreviewSteps.some((s) => s.action === 'free_play');
+    const freePlayOverridesReview = Boolean(
+      wantsFreePlay &&
+      review &&
+      review.info.weight < FREE_PLAY_WEIGHT &&
+      worldSnapshot(false, triggerEvent.ownerActivity).proactiveState.freePlayQuota?.allowed
+    );
+    // 旧格式和本地兜底没有替换授权。follow 自主替换权重为 0.8，free_play 权重为 0.85（严格 >0.8，主脑觉得适合即可切入自己玩一会）。
     if (isIdleTick && (decision.planMode === 'continue' || decision.planMode === 'idle')) {
       rememberSkip(decision);
       return;
@@ -2000,10 +2050,10 @@ function startBotSession() {
     if (review && following) {
       if (decision.planMode === 'replace') {
         if (!canReplace(decision, review.info.weight)) return;
-      } else if (decision.planMode || activePlan || isBusy) {
+      } else if (!freePlayOverridesReview && (decision.planMode || activePlan || isBusy)) {
         return;
       }
-    } else if (review && decision.planMode !== 'append' && !canReplace(decision, review.info.weight)) {
+    } else if (review && !freePlayOverridesReview && decision.planMode !== 'append' && !canReplace(decision, review.info.weight)) {
       return;
     }
 
@@ -2037,32 +2087,42 @@ function startBotSession() {
       if (decision.say && isOwnerOnline()) safeChat(decision.say);
       return;
     }
-    const rawSteps = plannerSteps(decision);
+    const rawSteps = rawPreviewSteps;
     let actionable = rawSteps.filter(isActionStep);
     if (isAutonomousTick) {
       actionable = actionable.filter(s => !['build', 'upgrade_building', 'stop'].includes(s.action));
     }
+    const switching = Boolean(
+      review && (
+        (decision.planMode === 'replace' && canReplace(decision, review.info.weight)) ||
+        freePlayOverridesReview
+      )
+    );
     const freePlayStep = actionable.find(s => s.action === 'free_play');
     if (freePlayStep) {
       if (!featureFlags.freePlay) {
         if (triggerEvent?.type === 'chat') {
-          safeChat('自由游玩频道当前已关闭，可在控制面板重新开启喵~');
+          safeChat('「猫猫可以自己玩一会」当前已关闭，可在控制面板重新开启喵~');
         }
         actionable = actionable.filter(s => s.action !== 'free_play');
       } else if (isAutonomousTick) {
         const fpQuota = worldSnapshot(false, triggerEvent.ownerActivity).proactiveState.freePlayQuota;
-        if (!fpQuota?.allowed || (following && !switching)) {
+        if (!fpQuota?.allowed || guardMode) {
           actionable = actionable.filter(s => s.action !== 'free_play');
         } else {
-          // 自由游玩频道独立占用本轮 4 分钟时间窗，不与其它宏混排
-          actionable = [freePlayStep];
+          // 勾选 skipNextPlanning 时默认把本轮自由游玩延长至 8 分钟（跳过中间一轮 4 分钟巡检）
+          const fpStepAdjusted = decision.skipNextPlanning === true && freePlayStep.args?.durationSec == null
+            ? { ...freePlayStep, args: { ...freePlayStep.args, durationSec: 480 } }
+            : freePlayStep;
+          actionable = [fpStepAdjusted];
         }
+      } else if (decision.skipNextPlanning === true && freePlayStep.args?.durationSec == null) {
+        freePlayStep.args = { ...freePlayStep.args, durationSec: 480 };
       }
     }
     const visiting = isAutonomousTick && actionable.some(s => s.action === 'tpa');
     const actor = following?.actor || defaultSender;
     const nearby = isAutonomousTick && ownerDistance(actor) <= 32;
-    const switching = Boolean(review && decision.planMode === 'replace' && canReplace(decision, review.info.weight));
     const helpStep = isIdleTick && nearby && !visiting && !switching && actionable.find(s => LIGHT_ACTIONS.has(s.action));
     const companionGift = Boolean(
       following && nearby && !visiting && !switching && !helpStep && actionable.length > 0 &&
@@ -4156,6 +4216,8 @@ function startBotSession() {
           dropRetreat('避险后等了一分钟还没法继续');
         }
         if (isRescuing()) return;
+        // 自由游玩频道内部自带 400ms 险情监听与自动 defend+暂停续时，外层巡检不得强行 cancelActiveTask 打断
+        if (activeFreePlay) return;
         const hazard = detectImmediateHazard(bot);
         // Adjacent lava is normal on a narrow Nether bridge. The follow lane
         // check and fire monitor handle it without cancelling the player's mode.

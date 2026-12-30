@@ -111,6 +111,7 @@ import {
   testProviderConnection,
 } from '../src/plannerBridge.js';
 import {
+  FREE_PLAY_DEFAULTS,
   FREE_PLAY_SYSTEM_PROMPT,
   computeFreePlayQuota,
   recordFreePlaySession,
@@ -120,8 +121,10 @@ import {
   isDigBlockedBlock,
   isPutBlockedItem,
   executeFreePlayOp,
+  executeFreePlayCode,
   runFreePlaySession,
 } from '../src/freePlay.js';
+import { FREE_PLAY_WEIGHT, reviewWeight, canReplace } from '../src/planReview.js';
 import { SandwichContextManager } from '../src/contextManager.js';
 import {
   isProtectedPersonalGear,
@@ -9021,18 +9024,42 @@ async function checkIssue156CombatTorchAndCraft() {
 }
 
 async function checkIssue167FreePlayChannel() {
-  // 1. ALLOWED_ACTIONS 与主脑参数清洗
+  // 1. ALLOWED_ACTIONS、默认配额参数、权重 0.85 与 4/8 分钟时长上限
   assert.equal(ALLOWED_ACTIONS.has('free_play'), true, 'ALLOWED_ACTIONS must include free_play');
+  assert.equal(FREE_PLAY_DEFAULTS.cooldownMinutes, 15, 'default cooldown must be 15 minutes');
+  assert.equal(FREE_PLAY_DEFAULTS.maxPerHour, 4, 'default maxPerHour must be 4');
+  assert.equal(FREE_PLAY_DEFAULTS.maxTurns, 10, 'default maxTurns must be 10');
+  assert.equal(FREE_PLAY_DEFAULTS.durationMs, 240000, 'default base duration must be 4 minutes');
+  assert.equal(FREE_PLAY_DEFAULTS.extendedDurationMs, 480000, 'extended duration must be 8 minutes');
+  assert.equal(FREE_PLAY_WEIGHT, 0.85);
+  assert.equal(reviewWeight('free_play', 'autonomous'), 0.85);
+  assert.equal(
+    canReplace({ planMode: 'replace', action: 'free_play', steps: [{ action: 'free_play', args: {} }] }, 0.8),
+    true,
+    'free_play weight 0.85 must be able to replace follow (0.8)'
+  );
+  assert.equal(
+    canReplace({ planMode: 'replace', action: 'free_play', steps: [{ action: 'free_play', args: {} }] }, 0.85),
+    false,
+    'replace must remain strictly greater than current weight'
+  );
+
   const parsedMain = parsePlannerOutput(JSON.stringify({
     goal: '河边自由散步',
+    skipNextPlanning: true,
     steps: [{ action: 'free_play', args: { goal: '去河边种两朵花', durationSec: 999, maxTurns: 99 } }],
     say: '我去逛一会儿喵~',
   }));
   assert.equal(parsedMain.action, 'free_play');
-  assert.equal(parsedMain.args.durationSec, 240, 'free_play durationSec must clamp to <= 240s');
+  assert.equal(parsedMain.args.durationSec, 480, 'free_play durationSec must clamp to <= 480s (8 min)');
   assert.equal(parsedMain.args.maxTurns, 16, 'free_play maxTurns must clamp to <= 16');
 
-  // 2. 冷却、每小时次数与在线/维度/夜间门控
+  // 面板文案校验
+  const panelHtml = fs.readFileSync(path.join(PROJECT_ROOT, 'panel', 'public', 'index.html'), 'utf8');
+  assert.ok(panelHtml.includes('猫猫可以自己玩一会'), 'panel toggle must be renamed to 猫猫可以自己玩一会');
+  assert.ok(panelHtml.includes('DeepSeek-flash1214'), 'panel description must note DeepSeek-flash1214 500B+ recommendation');
+
+  // 2. 冷却（15m）、每小时次数（4次）与在线/维度/夜间门控
   const t0 = 1_800_000_000_000;
   const tracker = { proactiveTpaHistory: [], freePlayHistory: [], lastFreePlayEndedAt: null };
   assert.equal(
@@ -9057,22 +9084,25 @@ async function checkIssue167FreePlayChannel() {
   );
 
   recordFreePlaySession(tracker, t0);
-  const cd1 = computeFreePlayQuota(tracker, { ownerOnline: true, cooldownMinutes: 20, maxPerHour: 2 }, t0 + 5 * 60000);
+  const cd1 = computeFreePlayQuota(tracker, { ownerOnline: true }, t0 + 5 * 60000);
   assert.equal(cd1.allowed, false);
   assert.equal(cd1.blockedReason, 'cooldown');
-  assert.equal(cd1.cooldownRemainingMin, 15);
+  assert.equal(cd1.cooldownRemainingMin, 10);
   assert.equal(
-    computeFreePlayQuota(tracker, { ownerOnline: true, cooldownMinutes: 20, maxPerHour: 2 }, t0 + 20 * 60000).allowed,
+    computeFreePlayQuota(tracker, { ownerOnline: true }, t0 + 15 * 60000).allowed,
     true
   );
 
-  recordFreePlaySession(tracker, t0 + 25 * 60000);
-  const hrCap = computeFreePlayQuota(tracker, { ownerOnline: true, cooldownMinutes: 20, maxPerHour: 2 }, t0 + 46 * 60000);
+  // 连续 4 次后触发每小时 4 次封顶
+  recordFreePlaySession(tracker, t0 + 15 * 60000);
+  recordFreePlaySession(tracker, t0 + 30 * 60000);
+  recordFreePlaySession(tracker, t0 + 45 * 60000);
+  const hrCap = computeFreePlayQuota(tracker, { ownerOnline: true }, t0 + 59 * 60000);
   assert.equal(hrCap.allowed, false);
   assert.equal(hrCap.blockedReason, 'hourly_limit');
-  assert.equal(hrCap.usedLastHour, 2);
+  assert.equal(hrCap.usedLastHour, 4);
   assert.equal(
-    computeFreePlayQuota(tracker, { ownerOnline: true, cooldownMinutes: 20, maxPerHour: 2 }, t0 + 61 * 60000).allowed,
+    computeFreePlayQuota(tracker, { ownerOnline: true }, t0 + 61 * 60000).allowed,
     true
   );
 
@@ -9273,15 +9303,72 @@ async function checkIssue167FreePlayChannel() {
   );
   assert.equal(existingSignRes.ok, false, 'must refuse overwriting existing player sign');
 
-  // 危险中断立刻退出（不消耗 LLM 回合）
+  // 危险中断：未提供 onDangerDefend 时立刻退出；提供 onDangerDefend 时自动切 defend，脱险后暂停续时并继续完成自由游玩！
   let dangerCalls = 0;
   const dangerRes = await runFreePlaySession(mockFpBot, {
-    goal: '遇险测试',
+    goal: '遇险无护卫兜底测试',
     isInDanger: () => true,
     requestTurn: async () => { dangerCalls += 1; return null; },
   });
   assert.equal(dangerRes.reason, 'danger');
   assert.equal(dangerCalls, 0);
+
+  // 遇险自动切换 defend -> 危险解除 -> 补回暂停时间 -> 继续完成后续自由游玩脚本！
+  let activeDanger = true;
+  let defendInvoked = 0;
+  let resumeTurns = 0;
+  let sawResumeLog = '';
+  const defendResumeRes = await runFreePlaySession(mockFpBot, {
+    goal: '遇险护卫后继续搭桥',
+    durationMs: 30000,
+    maxTurns: 4,
+    minTurnGapMs: 1000,
+    dangerPollMs: 100,
+    isInDanger: () => activeDanger,
+    onDangerDefend: async () => {
+      defendInvoked += 1;
+      await new Promise((r) => setTimeout(r, 220));
+      activeDanger = false;
+      return { ok: true, note: '击退了靠近的僵尸，恢复安全' };
+    },
+    requestTurn: async (payload, { parse }) => {
+      resumeTurns += 1;
+      sawResumeLog = payload.userPrompt;
+      return {
+        parsed: parse(JSON.stringify({
+          thought: '危险解除了，用沙箱 JS 循环铺 3 块桥板！',
+          code: `for (let x = 1; x <= 3; x++) { await put('oak_planks', x, 64, 1); } log('桥板数量', n('oak_planks'), '中心方块', at(2, 64, 1)?.name);`,
+          done: true,
+          summary: '击退僵尸后继续铺好了 3 块小木桥',
+        })),
+      };
+    },
+  });
+  assert.equal(defendResumeRes.ok, true);
+  assert.equal(defendResumeRes.reason, 'done');
+  assert.equal(defendInvoked, 1, 'must automatically switch to defend on danger');
+  assert.equal(defendResumeRes.defenseCount, 1);
+  assert.ok(defendResumeRes.defensePausedMs >= 180, 'defense pause time must be credited back to session timer');
+  assert.equal(resumeTurns, 1);
+  assert.ok(sawResumeLog.includes('击退了靠近的僵尸'), 'post-defend prompt must see defense resume log');
+  assert.equal(placedMap.get('1,64,1')?.name, 'oak_planks');
+  assert.equal(placedMap.get('2,64,1')?.name, 'oak_planks');
+  assert.equal(placedMap.get('3,64,1')?.name, 'oak_planks');
+
+  // 沙箱隔离校验：禁止访问 process/require，且拒绝在脚本中破坏受保护方块，同时拦截死循环
+  const escapeRes = await executeFreePlayCode(
+    mockFpBot,
+    `log(typeof process, typeof require); const r = await dig(1, 64, 1); log('dig', r.ok);`,
+    { placedSigns: new Set(), leashOrigin: new Vec3(0, 64, 0), leashRadius: 48, isInDanger: () => false }
+  );
+  assert.ok(escapeRes.logs[0]?.includes('undefined undefined'), `sandbox leaked globals: ${escapeRes.logs[0]}`);
+  const loopRes = await executeFreePlayCode(
+    mockFpBot,
+    `while (true) {}`,
+    { placedSigns: new Set(), leashOrigin: new Vec3(0, 64, 0), leashRadius: 48, isInDanger: () => false },
+    { scriptTimeoutMs: 4000 }
+  );
+  assert.equal(loopRes.ok, false, 'sync infinite loop must be terminated by vm timeout');
 
   // 7. requestFreePlayTurn 接入 OpenAI 兼容接口并验证 system/user 前缀分离
   const seenApiBodies = [];
@@ -9334,10 +9421,11 @@ async function checkIssue167FreePlayChannel() {
 
   return {
     freePlayActionRegistered: true,
-    quotaCooldownAndHourlyEnforced: true,
+    quota15m4hr10turnsWeight085: true,
     asciiRadar15x15: true,
+    sandboxedJsPlaykitAndLoopGuard: true,
+    dangerAutoDefendAndResumeTimer: true,
     signPlaceAndWriteProtected: true,
-    dangerPreemptionAndDismount: true,
     prefixCacheApiRoundTrip: true,
   };
 }

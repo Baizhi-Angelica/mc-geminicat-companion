@@ -178,10 +178,10 @@ function sanitizeActionArgs(action, rawArgs) {
   }
   if (action === 'free_play') {
     if (args.durationSec !== undefined) {
-      args.durationSec = clampFiniteInt(args.durationSec, 240, 30, 240);
+      args.durationSec = clampFiniteInt(args.durationSec, 240, 30, 480);
     }
     if (args.maxTurns !== undefined) {
-      args.maxTurns = clampFiniteInt(args.maxTurns, 8, 2, 16);
+      args.maxTurns = clampFiniteInt(args.maxTurns, 10, 2, 16);
     }
     if (typeof args.goal === 'string') {
       args.goal = args.goal.replace(/[\r\n]+/g, ' ').trim().slice(0, 100);
