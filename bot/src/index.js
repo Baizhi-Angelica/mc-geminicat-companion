@@ -79,7 +79,8 @@ import {
   isFollowActive,
   fleeMacro,
 } from './macros.js';
-import { requestSlowPlan, getPlannerTelemetry, testProviderConnection, isPlannerAbortError } from './plannerBridge.js';
+import { requestSlowPlan, requestFreePlayTurn, getPlannerTelemetry, testProviderConnection, isPlannerAbortError } from './plannerBridge.js';
+import { getFreePlayConfig, recordFreePlaySession, runFreePlaySession } from './freePlay.js';
 
 const require = createRequire(import.meta.url);
 let movementPlugin = null;
@@ -169,6 +170,7 @@ function getNightCycleKey(bot) {
 
 // 运行时可由控制面板实时热调整的参数（每次启动默认主动陪伴开启，仅手动点击暂停才暂停）
 const initialTtsConfig = getTtsConfig();
+const initialFreePlayConfig = getFreePlayConfig();
 const runtimeConfig = {
   plannerCooldownMs: Number(process.env.PLANNER_COOLDOWN_MS || 4000),
   proactiveIntervalMs: Number(process.env.PROACTIVE_IDLE_INTERVAL_MS || process.env.PROACTIVE_TASK_INTERVAL_MS || 240000),
@@ -176,6 +178,12 @@ const runtimeConfig = {
   offlineChoreMaxMinutes: Number(process.env.OFFLINE_CHORE_MAX_MINUTES ?? 60),
   voiceHearDistance: Number(process.env.VOICE_HEAR_MAX_DISTANCE || 20),
   buildStepDelayMs: Number(process.env.BUILD_STEP_DELAY_MS || 140),
+  freePlayDurationMs: initialFreePlayConfig.durationMs,
+  freePlayMaxTurns: initialFreePlayConfig.maxTurns,
+  freePlayCooldownMinutes: initialFreePlayConfig.cooldownMinutes,
+  freePlayMaxPerHour: initialFreePlayConfig.maxPerHour,
+  freePlayMinTurnGapMs: initialFreePlayConfig.minTurnGapMs,
+  freePlayLeashRadius: initialFreePlayConfig.leashRadius,
   tts: initialTtsConfig,
 };
 
@@ -201,6 +209,7 @@ const featureFlags = {
   netherSurvival: isEnvFlagEnabled('NETHER_SURVIVAL', true),
   elytraFlight: isEnvFlagEnabled('ELYTRA_FLIGHT', true),
   autoRestBreak: isEnvFlagEnabled('AUTO_REST_BREAK', true),
+  freePlay: initialFreePlayConfig.enabled,
 };
 
 function getLiveTtsConfig() {
@@ -474,6 +483,7 @@ function scheduleReconnect(delayMs, reason = 'reconnect') {
 }
 
 const proactiveTpaHistory = [];
+const freePlayTracker = { freePlayHistory: [], lastFreePlayEndedAt: null };
 const PLAYER_STATE_PREFIX = '[GC_PLAYER_STATE]';
 const LIGHT_ACTIONS = new Set(['mine', 'farm', 'fish', 'defend']);
 
@@ -522,7 +532,17 @@ function startBotSession() {
   let messageSequence = 0;
   let latestPlayerAction = 0;
   let latestChatReply = 0;
-  const tracker = { proactiveTpaHistory };
+  const tracker = {
+    proactiveTpaHistory,
+    freePlayHistory: freePlayTracker.freePlayHistory,
+    get lastFreePlayEndedAt() {
+      return freePlayTracker.lastFreePlayEndedAt;
+    },
+    set lastFreePlayEndedAt(val) {
+      freePlayTracker.lastFreePlayEndedAt = val;
+    },
+  };
+  let activeFreePlay = null;
   let lastProactiveTickAt = 0;
   let taskRevision = 0;
   let skipReview = null; // 只属于当前会话与当前任务，不在每分钟轮询时反复续期。
@@ -920,6 +940,12 @@ function startBotSession() {
     return buildWorldSnapshot(bot, {
       includeEnv, ownerUsername: ownerName || OWNER_USERNAME, viewerUsername, ownerOnline: Boolean(ownerName),
       baseState, millenaireBuilder, serverActivity, tracker, proactiveEnabled,
+      freePlayEnabled: featureFlags.freePlay,
+      freePlayActive: Boolean(activeFreePlay),
+      freePlayConfig: {
+        cooldownMinutes: runtimeConfig.freePlayCooldownMinutes,
+        maxPerHour: runtimeConfig.freePlayMaxPerHour,
+      },
     });
   }
 
@@ -978,6 +1004,7 @@ function startBotSession() {
     if (guardMode) return '保护 ' + guardOwner;
     if (foodGifter?.isGifting?.()) return '送餐';
     if (elytraFlight?.getStatus?.()?.isFlying) return '飞行';
+    if (activeFreePlay) return `自由游玩「${activeFreePlay.goal}」(${activeFreePlay.turn}/${activeFreePlay.maxTurns})`;
     if (activePlan) return `执行「${activePlan.goal}」第 ${activePlan.currentIndex + 1} 步`;
     if (isBusy) return ({ store: '存箱子', sleep: '找床睡觉', torch: '插火把' })[activeTaskLabel] || '处理上一件差事';
     if (includePlanning && activePlanningCount > 0) return '想下一步怎么做';
@@ -1717,6 +1744,73 @@ function startBotSession() {
         return await elytraFlight.stop();
       }
 
+      case 'free_play': {
+        if (!featureFlags.freePlay) {
+          if (triggerEvent?.type === 'chat') {
+            safeChat('自由游玩频道当前已关闭，可在控制面板重新开启喵~');
+          }
+          return { ok: false, reason: 'free_play_disabled' };
+        }
+        const reqDurationMs = args.durationSec != null
+          ? clampIntArg(args.durationSec, Math.round(runtimeConfig.freePlayDurationMs / 1000), 30, 240) * 1000
+          : runtimeConfig.freePlayDurationMs;
+        const durationMs = Math.min(runtimeConfig.freePlayDurationMs, reqDurationMs);
+        const maxTurns = args.maxTurns != null
+          ? Math.min(runtimeConfig.freePlayMaxTurns, clampIntArg(args.maxTurns, runtimeConfig.freePlayMaxTurns, 2, 16))
+          : runtimeConfig.freePlayMaxTurns;
+        const fpGoal = args.goal || activePlan?.goal || '在附近自由探索和玩耍';
+        let fpRes = null;
+        try {
+          fpRes = await runFreePlaySession(bot, {
+            goal: fpGoal,
+            durationMs,
+            maxTurns,
+            minTurnGapMs: runtimeConfig.freePlayMinTurnGapMs,
+            leashRadius: runtimeConfig.freePlayLeashRadius,
+            requestTurn: requestFreePlayTurn,
+            signal,
+            requestEpoch: cancelEpoch,
+            getCurrentEpoch: () => cancelEpoch,
+            baseState,
+            millenaireBuilder,
+            bodyLanguage,
+            ownerUsername: defaultSender || getOnlineOwnerName() || OWNER_USERNAME,
+            isOwnerOnline,
+            isInDanger: () =>
+              !isSessionActive() ||
+              inTacticalCombat(bot) ||
+              Boolean(bot.pvp?.target) ||
+              (bot.health ?? 20) <= 10 ||
+              Boolean(detectImmediateHazard(bot)),
+            say: (text) => safeChat(text),
+            onStateChange: (st) => {
+              activeFreePlay = st;
+            },
+          });
+        } finally {
+          activeFreePlay = null;
+          if (fpRes && fpRes.turns > 0 && fpRes.reason !== 'planner_unavailable') {
+            recordFreePlaySession(freePlayTracker, Date.now());
+          }
+        }
+        if (fpRes?.memory) {
+          ctx.addMemory(fpRes.memory);
+          console.log(`[FreePlay:Memory] 已记录: ${fpRes.memory}`);
+        }
+        if (fpRes?.landmark?.name) {
+          structuredMemory.addLandmark(
+            fpRes.landmark.name,
+            bot.entity?.position,
+            fpRes.landmark.category || 'landmark',
+            bot.game?.dimension
+          );
+        }
+        if (fpRes?.summary) {
+          ctx.pushOutcome(`[自由游玩] ${fpRes.summary}`);
+        }
+        return { ok: Boolean(fpRes?.ok), reason: fpRes?.reason || 'done', summary: fpRes?.summary || '' };
+      }
+
       case 'defend':
         return await defendNearbyHostiles(bot, {
           maxRange: clampIntArg(args.maxRange, 20, 2, 24),
@@ -1874,6 +1968,7 @@ function startBotSession() {
     return (
       !isSessionActive() || !proactiveEnabled || nightHomeStandby || pausedAtHome ||
       Boolean(bot.isSleeping) || inTacticalCombat(bot) || Boolean(bot.pvp?.target) ||
+      Boolean(activeFreePlay) ||
       Boolean(foodGifter?.isGifting?.() || elytraFlight?.getStatus?.()?.isFlying) ||
       Boolean(interruptedWork || deathRecoveryPromise || millenaireBuilder?.getStatus?.()?.building) ||
       (isBusy && activeTaskSource === 'system') || activeTaskLabel === 'guard_equip' ||
@@ -1947,6 +2042,23 @@ function startBotSession() {
     if (isAutonomousTick) {
       actionable = actionable.filter(s => !['build', 'upgrade_building', 'stop'].includes(s.action));
     }
+    const freePlayStep = actionable.find(s => s.action === 'free_play');
+    if (freePlayStep) {
+      if (!featureFlags.freePlay) {
+        if (triggerEvent?.type === 'chat') {
+          safeChat('自由游玩频道当前已关闭，可在控制面板重新开启喵~');
+        }
+        actionable = actionable.filter(s => s.action !== 'free_play');
+      } else if (isAutonomousTick) {
+        const fpQuota = worldSnapshot(false, triggerEvent.ownerActivity).proactiveState.freePlayQuota;
+        if (!fpQuota?.allowed || (following && !switching)) {
+          actionable = actionable.filter(s => s.action !== 'free_play');
+        } else {
+          // 自由游玩频道独立占用本轮 4 分钟时间窗，不与其它宏混排
+          actionable = [freePlayStep];
+        }
+      }
+    }
     const visiting = isAutonomousTick && actionable.some(s => s.action === 'tpa');
     const actor = following?.actor || defaultSender;
     const nearby = isAutonomousTick && ownerDistance(actor) <= 32;
@@ -1991,8 +2103,8 @@ function startBotSession() {
       if (first.action === 'follow' && !resolvePlayerTarget(bot, first.args?.player || defaultSender).entity) return;
       if (['craft', 'withdraw', 'give'].includes(first.action) && !(first.args?.item || first.args?.name)) return;
       if (decision.planMode === 'append') {
-        // 追加不能绕过探班/跟随约束，整组放不下就保留原队列，不截掉收尾步骤。
-        if (visiting || actionable.some(s => s.action === 'follow')) return;
+        // 追加不能绕过探班/跟随/自由游玩约束，整组放不下就保留原队列，不截掉收尾步骤。
+        if (visiting || actionable.some(s => s.action === 'follow' || s.action === 'free_play')) return;
         if (activePlan && !activePlan.steps.some(s => s.action === 'follow')) {
           if (activePlan.steps.length + actionable.length > MAX_PLAN_STEPS) return;
           activePlan.steps.push(...actionable.map(step => ({ ...step, autonomous: true })));
@@ -3387,6 +3499,7 @@ function startBotSession() {
             : snap.companionMode,
       proactiveEnabled,
       proactiveState: snap.proactiveState,
+      freePlay: activeFreePlay ? { ...activeFreePlay } : null,
       ownerActivity: snap.ownerActivity,
       pausedAtHome,
       guardMode,
@@ -3725,6 +3838,18 @@ function startBotSession() {
         if ('SHARED_CHESTS_ENABLED' in patch.envPatch && !(patch.features && 'sharedChestEnabled' in patch.features)) {
           featureFlags.sharedChestEnabled = isEnvFlagEnabled('SHARED_CHESTS_ENABLED', true);
         }
+        if ('FREE_PLAY_ENABLED' in patch.envPatch && !(patch.features && 'freePlay' in patch.features)) {
+          featureFlags.freePlay = isEnvFlagEnabled('FREE_PLAY_ENABLED', true);
+        }
+        if (Object.keys(patch.envPatch).some((key) => key.startsWith('FREE_PLAY_'))) {
+          const fpCfg = getFreePlayConfig();
+          runtimeConfig.freePlayDurationMs = fpCfg.durationMs;
+          runtimeConfig.freePlayMaxTurns = fpCfg.maxTurns;
+          runtimeConfig.freePlayCooldownMinutes = fpCfg.cooldownMinutes;
+          runtimeConfig.freePlayMaxPerHour = fpCfg.maxPerHour;
+          runtimeConfig.freePlayMinTurnGapMs = fpCfg.minTurnGapMs;
+          runtimeConfig.freePlayLeashRadius = fpCfg.leashRadius;
+        }
       }
       const ttsPatch = patch.ttsConfig || patch.tts;
       if (ttsPatch && typeof ttsPatch === 'object') {
@@ -4011,6 +4136,7 @@ function startBotSession() {
       try {
         if (!isSessionActive()) return;
         if (
+          !activeFreePlay &&
           restCycle.shouldTriggerRest({
             isFollowing: Boolean(followWork()) || isFollowActive(bot),
             isGuardMode: guardMode,
@@ -4891,6 +5017,7 @@ function buildOfflinePanelState() {
     hasOwnerJoinedThisSession: false,
     companionMode: 'offline',
     proactiveEnabled: true,
+    freePlay: null,
     pausedAtHome: false,
     guardMode: false,
     isBusy: false,
@@ -4987,11 +5114,21 @@ function applyGlobalSettings(patch = {}) {
       ['NETHER_SURVIVAL', 'netherSurvival'],
       ['ELYTRA_FLIGHT', 'elytraFlight'],
       ['AUTO_REST_BREAK', 'autoRestBreak'],
+      ['FREE_PLAY_ENABLED', 'freePlay'],
     ];
     for (const [envKey, flagKey] of envToFlag) {
       if (envKey in patch.envPatch && !(patch.features && flagKey in patch.features)) {
         featureFlags[flagKey] = isEnvFlagEnabled(envKey, true);
       }
+    }
+    if (Object.keys(patch.envPatch).some((key) => key.startsWith('FREE_PLAY_'))) {
+      const fpCfg = getFreePlayConfig();
+      runtimeConfig.freePlayDurationMs = fpCfg.durationMs;
+      runtimeConfig.freePlayMaxTurns = fpCfg.maxTurns;
+      runtimeConfig.freePlayCooldownMinutes = fpCfg.cooldownMinutes;
+      runtimeConfig.freePlayMaxPerHour = fpCfg.maxPerHour;
+      runtimeConfig.freePlayMinTurnGapMs = fpCfg.minTurnGapMs;
+      runtimeConfig.freePlayLeashRadius = fpCfg.leashRadius;
     }
     if (Object.keys(patch.envPatch).some((key) => key.startsWith('TTS_'))) {
       runtimeConfig.tts = getTtsConfig();
