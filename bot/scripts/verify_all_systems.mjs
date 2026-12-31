@@ -2,7 +2,7 @@
 /**
  * 综合系统验收脚本（bot/scripts/verify_all_systems.mjs）
  * 用法：
- *   node bot/scripts/verify_all_systems.mjs [--skip-live-mimo | --live-mimo] [--temp-dir DIR] [--assets-root DIR]
+ *   node bot/scripts/verify_all_systems.mjs [--free-play-only | --skip-live-mimo | --live-mimo] [--temp-dir DIR] [--assets-root DIR]
  */
 import { matchSkinChange } from '../src/cpmSkins.js';
 import assert from 'node:assert/strict';
@@ -104,6 +104,8 @@ import {
 } from '../src/voiceChatClient.js';
 import {
   ALLOWED_ACTIONS,
+  fitAgyPromptForWin32,
+  getPlannerTelemetry,
   parsePlannerOutput,
   requestFreePlayTurn,
   resolveFreePlayEffortAndModel,
@@ -121,6 +123,7 @@ import {
   hasOverheadCover,
   renderAsciiRadar,
   renderAsciiSlice,
+  buildCompassScout,
   buildSessionPrefix,
   loadFreePlayNote,
   saveFreePlayNote,
@@ -160,6 +163,7 @@ const __dirname = path.dirname(__filename);
 const BOT_ROOT = path.resolve(__dirname, '..');
 const PROJECT_ROOT = path.resolve(BOT_ROOT, '..');
 const { values: args } = parseArgs({ options: {
+  'free-play-only': { type: 'boolean' },
   'skip-live-mimo': { type: 'boolean' },
   'live-mimo': { type: 'boolean' },
   isolated: { type: 'boolean' }, // Isolation is always enabled.
@@ -9081,9 +9085,11 @@ async function checkIssue167FreePlayChannel() {
   assert.equal(parsedMain.args.maxTurns, undefined, 'free_play must not inject an artificial maxTurns cap');
 
   // 面板文案校验
-  const panelHtml = fs.readFileSync(path.join(PROJECT_ROOT, 'panel', 'public', 'index.html'), 'utf8');
-  assert.ok(panelHtml.includes('猫猫可以自己玩一会'), 'panel toggle must be renamed to 猫猫可以自己玩一会');
-  assert.ok(panelHtml.includes('DeepSeek-flash1214'), 'panel description must note DeepSeek-flash1214 500B+ recommendation');
+  if (!args['free-play-only']) {
+    const panelHtml = fs.readFileSync(path.join(PROJECT_ROOT, 'panel', 'public', 'index.html'), 'utf8');
+    assert.ok(panelHtml.includes('猫猫可以自己玩一会'), 'panel toggle must be renamed to 猫猫可以自己玩一会');
+    assert.ok(panelHtml.includes('DeepSeek-flash1214'), 'panel description must note DeepSeek-flash1214 500B+ recommendation');
+  }
 
   // 2. 冷却（15m）、每小时次数（4次）与在线/维度/夜间门控
   const t0 = 1_800_000_000_000;
@@ -9428,10 +9434,13 @@ async function checkIssue167FreePlayChannel() {
     process.env.CUSTOM_MODEL = 'test-freeplay-model';
     process.env.CUSTOM_API_KEY = 'test-key';
     const apiRes = await requestFreePlayTurn(
-      { systemPrompt: FREE_PLAY_SYSTEM_PROMPT, userPrompt: '# 目标: 测试' },
+      { systemPrompt: FREE_PLAY_SYSTEM_PROMPT, userPrompt: '# 目标: 测试', deltaPrompt: '只供 agy 续接' },
       { parse: parseFreePlayTurnOutput, timeoutMs: 10000 }
     );
     assert.equal(apiRes.parsed.summary, 'api_ok');
+    assert.equal(apiRes.cachedTokens, 320);
+    assert.equal(getPlannerTelemetry().cachedTokens, 320);
+    assert.equal(seenApiBodies[0].messages[1].content, '# 目标: 测试');
     assert.equal(seenApiBodies.length, 1);
     assert.equal(seenApiBodies[0].messages[0].role, 'system');
     assert.equal(seenApiBodies[0].messages[0].content, FREE_PLAY_SYSTEM_PROMPT);
@@ -9695,6 +9704,7 @@ async function checkSafeCraftAndMixedVariants() {
         else inv.push({ name: outDef.name, type: outDef.id, count: (recipe.result.count || 1) * batches });
       },
       _craftCalls: craftCalls,
+      _stock: inv,
     };
   };
 
@@ -9726,6 +9736,28 @@ async function checkSafeCraftAndMixedVariants() {
   const boatRes = await craftMacro(oakBoatBot, { item: 'oak_boat', count: 1 });
   assert.equal(boatRes.ok, true, 'oak_boat must auto-substitute to acacia_boat when only acacia exists');
   assert.equal(boatRes.item, 'acacia_boat');
+
+  // 从共享桶借到的实际木种、部分库存与整批产量，要能在同一段脚本里继续使用。
+  const maker = makeMockCraftBot([]);
+  const store = new BaseStateManager(path.join(tempRoot, 'fp-borrow.json'));
+  const barrel = new Vec3(0, 64, 2);
+  const log = { name: 'acacia_log', type: mcData.itemsByName.acacia_log.id, count: 2 };
+  const blockAt = maker.blockAt;
+  maker.blockAt = p => p.equals(barrel) ? { name: 'barrel', position: p } : blockAt(p);
+  maker.findBlocks = () => [barrel];
+  maker.canSeeBlock = () => true;
+  let stock = [log];
+  maker.openContainer = async () => ({
+    containerItems: () => stock, close() {},
+    async withdraw() { maker._stock.push(...stock); stock = []; },
+  });
+  const borrowed = await executeFreePlayOp(maker, { op: 'borrow', item: 'log', count: 4 }, { baseState: store });
+  assert.deepEqual([borrowed.ok, borrowed.item, borrowed.withdrawn], [true, 'acacia_log', 2]);
+  maker._isSharedChestsEnabled = () => false;
+  assert.equal((await executeFreePlayOp(maker, { op: 'borrow', item: 'log' }, { baseState: store })).ok, false);
+  const planks = await executeFreePlayOp(maker, { op: 'craft', item: 'oak_planks', count: 5 }, {});
+  assert.deepEqual([planks.ok, planks.item, planks.count], [true, 'acacia_planks', 8]);
+  assert.equal((await executeFreePlayOp(maker, { op: 'craft', item: 'missing_recipe' }, {})).ok, false);
 
   return {
     mixedVariantTemplateVerified: true,
@@ -10144,11 +10176,13 @@ async function checkIssue176FreePlayUpgradeAndChestMemory() {
 
   // 4. 配置与面板校验
   const envEx = fs.readFileSync(path.join(PROJECT_ROOT, '.env.example'), 'utf8');
-  const panelHtml = fs.readFileSync(path.join(PROJECT_ROOT, 'panel', 'public', 'index.html'), 'utf8');
-  const panelSrv = fs.readFileSync(path.join(PROJECT_ROOT, 'panel', 'server.js'), 'utf8');
   assert.ok(envEx.includes('FREE_PLAY_EFFORT=medium'), '.env.example must document FREE_PLAY_EFFORT=medium');
-  assert.ok(panelHtml.includes('cfg-freeplay-effort'), 'panel HTML must expose freePlayEffort selector');
-  assert.ok(panelSrv.includes('FREE_PLAY_EFFORT'), 'panel server must wire FREE_PLAY_EFFORT');
+  if (!args['free-play-only']) {
+    const panelHtml = fs.readFileSync(path.join(PROJECT_ROOT, 'panel', 'public', 'index.html'), 'utf8');
+    const panelSrv = fs.readFileSync(path.join(PROJECT_ROOT, 'panel', 'server.js'), 'utf8');
+    assert.ok(panelHtml.includes('cfg-freeplay-effort'), 'panel HTML must expose freePlayEffort selector');
+    assert.ok(panelSrv.includes('FREE_PLAY_EFFORT'), 'panel server must wire FREE_PLAY_EFFORT');
+  }
 
   return {
     freePlayEffortDefaultMediumAndRestore: true,
@@ -10248,9 +10282,477 @@ async function checkIssue178FreePlay8MinAndWeights() {
   };
 }
 
+async function checkIssue180WaterSafety() {
+  const { attachWaterSafety } = await import('../src/waterSafety.js');
+  const registry = minecraftData('1.21.11');
+  function fixture({ roof = false, gap = false, owner = 'safe', home = 'overworld' } = {}) {
+    let time = 0;
+    const keys = {}, commands = [], notices = [], goals = [];
+    const alice = { username: 'Alice', position: new Vec3(10.5, 64, 0.5), onGround: true,
+      dimension: owner === 'away' ? 'the_end' : 'minecraft:overworld' };
+    const bot = Object.assign(new EventEmitter(), {
+      username: 'GeminiCat', registry, health: 20, game: { dimension: 'overworld' },
+      players: owner === 'offline' ? {} : { Alice: { entity: alice } },
+      entity: { position: new Vec3(0.5, 64, 0.5), isInWater: true, effects: {} },
+      pathfinder: { setMovements() {}, setGoal(goal) { this.goal = goal; goals.push(goal); } },
+      setControlState(key, value) { keys[key] = value; },
+      async look(yaw) { bot.yaw = yaw; },
+      chat: msg => commands.push(msg),
+      blockAt({ x, y, z }) {
+        const lid = roof && y === 66 && x < 6 && !(gap && x === 2 && z === 0);
+        if (y < 64 || lid) return { name: 'stone', boundingBox: 'block' };
+        const wet = y <= 65 && (x < 6 || owner === 'underwater');
+        return { name: wet ? 'water' : 'air', boundingBox: 'empty' };
+      },
+    });
+    const guard = attachWaterSafety(bot, {
+      getOwner: () => 'Alice', now: () => time, say: msg => notices.push(msg),
+      baseState: { getHome: () => ({ dimension: home }) },
+    });
+    function tick(oxygen, ms = 50) {
+      time += ms;
+      bot.oxygenLevel = oxygen;
+      bot.emit('physicsTick');
+    }
+    return { bot, keys, commands, notices, goals, guard, tick };
+  }
+
+  const normal = fixture({ roof: true });
+  for (const level of [20, 18, 11, undefined, NaN]) normal.tick(level);
+  for (const effect of ['WaterBreathing', 'ConduitPower']) {
+    const { id } = registry.effectsByName[effect];
+    normal.bot.entity.effects = { [id]: { id } };
+    normal.tick(2);
+  }
+  normal.bot.entity.effects = {};
+  normal.bot.entity.position.y = 65;
+  normal.tick(2); // wading with eyes in air
+  normal.bot.entity.position.y = 64;
+  normal.bot.health = 0;
+  normal.tick(0);
+  assert.ok(!normal.guard.isRescuing());
+  assert.deepEqual([normal.keys, normal.goals, normal.commands], [{}, [], []]);
+  normal.guard.stop();
+
+  const open = fixture();
+  open.tick(8);
+  assert.ok(open.guard.isRescuing() && open.keys.jump);
+  assert.deepEqual(open.goals, [null]);
+  open.bot.entity.position.y = 65;
+  open.tick(2);
+  assert.ok(open.keys.jump);
+  open.tick(16);
+  assert.ok(!open.guard.isRescuing() && !open.keys.jump && !open.keys.forward);
+  assert.deepEqual(open.commands, []);
+  open.guard.stop();
+  assert.equal(open.bot.listenerCount('physicsTick'), 0);
+
+  const gap = fixture({ roof: true, gap: true });
+  gap.tick(8);
+  assert.ok(gap.keys.forward && gap.keys.jump && gap.bot.yaw === -Math.PI / 2);
+  assert.deepEqual(gap.commands, []);
+  gap.tick(4, 2100);
+  assert.deepEqual(gap.commands, ['/tpa Alice']);
+  gap.guard.stop();
+
+  const trapped = fixture({ roof: true });
+  trapped.tick(8);
+  trapped.tick(4, 2000);
+  trapped.tick(0, 1500);
+  assert.deepEqual(trapped.commands, ['/tpa Alice']);
+  assert.equal(trapped.notices.length, 1);
+  trapped.guard.stop();
+  for (const owner of ['offline', 'away', 'underwater']) {
+    const f = fixture({ owner });
+    f.tick(2);
+    f.tick(0);
+    assert.deepEqual(f.commands, ['/home'], owner);
+    f.guard.stop();
+  }
+  const away = fixture({ owner: 'offline', home: 'the_end' });
+  away.tick(0);
+  assert.deepEqual(away.commands, []);
+  away.guard.stop();
+
+  const follow = fixture();
+  assert.ok(followMacro(follow.bot, 'Alice', 2, { smoothEnabled: false, isRescuing: follow.guard.isRescuing }));
+  follow.tick(20);
+  assert.ok(follow.bot.pathfinder.goal);
+  follow.tick(8);
+  assert.equal(follow.bot.pathfinder.goal, null);
+  follow.bot.entity.isInWater = false;
+  follow.bot.entity.position.x = 6;
+  follow.tick(9);
+  assert.equal(follow.bot.pathfinder.goal?.entity, follow.bot.players.Alice.entity);
+  stopFollowMacro(follow.bot);
+  follow.guard.stop();
+
+  // 远景八方位 64 格本地速览（零 OP）与沙箱按需 scout(r) 及提示词引导校验
+  assert.ok(FREE_PLAY_SYSTEM_PROMPT.includes('scout(r?)') && FREE_PLAY_SYSTEM_PROMPT.includes('find('), 'FREE_PLAY_SYSTEM_PROMPT must document scout/find query usage');
+  const scoutBot = {
+    entity: { position: new Vec3(0.5, 64, 0.5), isInWater: false, isCollidedHorizontally: false },
+    game: { dimension: 'minecraft:overworld', worldName: 'world' },
+    health: 20, food: 20, oxygenLevel: 20,
+    time: { isDay: true, timeOfDay: 3000 },
+    isRaining: false, heldItem: null, registry,
+    entities: {
+      88: { id: 88, name: 'horse', isValid: true, position: new Vec3(45, 66, 0) },
+    },
+    players: {},
+    inventory: { items: () => [], emptySlotCount: () => 36 },
+    blockAt: (p) => {
+      // 北方 (-Z) 32 格有水面，东方 (+X) 48 格是花林且高坡 +10
+      if (p.z <= -28 && p.z >= -36 && Math.abs(p.x) <= 4) {
+        return p.y <= 63 ? { name: 'water', boundingBox: 'empty', biome: { name: 'river' }, position: p } : { name: 'air', boundingBox: 'empty', position: p };
+      }
+      if (p.x >= 44 && p.x <= 52 && Math.abs(p.z) <= 4) {
+        if (p.y === 75) return { name: 'orange_tulip', boundingBox: 'empty', biome: { name: 'flower_forest' }, position: p };
+        if (p.y <= 74) return { name: 'grass_block', boundingBox: 'block', biome: { name: 'flower_forest' }, position: p };
+        return { name: 'air', boundingBox: 'empty', position: p };
+      }
+      return p.y <= 63 ? { name: 'grass_block', boundingBox: 'block', biome: { name: 'plains' }, position: p } : { name: 'air', boundingBox: 'empty', position: p };
+    },
+    findBlock: () => null,
+    findBlocks: () => [],
+    clearControlStates: () => {},
+    pathfinder: { setGoal: () => {}, setMovements: () => {} },
+  };
+  const sc = buildCompassScout(scoutBot, { radius: 64 });
+  assert.match(sc.summary, /高坡\+10@44,74,0/);
+  assert.match(sc.summary, /花@44,75,0/);
+  let reads = 0;
+  const terrain = buildCompassScout({
+    ...scoutBot,
+    entities: {
+      1: { name: 'cow', id: 1, position: new Vec3(-30.4, 64, 0) },
+      2: { name: 'horse', id: 2, position: new Vec3(-30.2, 64, 0) },
+      3: { name: 'cat', id: 3, position: new Vec3(-20, 64, 0), isValid: false },
+    },
+    blockAt(p) {
+      reads++;
+      if (p.x > 0) return null;
+      if ((p.z > 0 && p.y >= 66) || (p.x === -26 && p.z === 0)) return { name: 'stone', boundingBox: 'block' };
+      if (p.y >= 70 && p.y <= 78) return { name: 'oak_leaves', boundingBox: 'block' };
+      if (p.z === -20 && p.y === 63) return { name: 'water', boundingBox: 'empty' };
+      if (p.z === 12 && p.y === 64) return { name: 'poppy', boundingBox: 'empty' };
+      return p.y < 64 ? { name: 'dirt', boundingBox: 'block' } : { name: 'air', boundingBox: 'empty' };
+    },
+  }, { basePos: new Vec3(-1.1, 64, 0), radius: 64 });
+  assert.match(terrain.summary, /水面\(20m@-2,63,-20\)/);
+  assert.match(terrain.summary, /树林/);
+  assert.match(terrain.summary, /东:未加载/);
+  assert.match(terrain.summary, /花@-2,64,12/);
+  assert.match(terrain.summary, /horse#2@-31,64,0/);
+  assert.doesNotMatch(terrain.summary, /高坡|cow#|cat#/);
+  assert.ok(reads < 1200, 'flat loaded columns should not scan the full vertical range');
+  assert.ok(buildCompassScout({ ...scoutBot, blockAt: () => null }).directions.every(d => !d.loadedSamples));
+  const partial = buildCompassScout({ ...scoutBot, blockAt: p => p.x > 50 ? null : scoutBot.blockAt(p) });
+  assert.ok(partial.directions[2].tags.includes('部分未加载'));
+  assert.ok(!sc.summary.includes('未加载'));
+  assert.ok(sc.summary.includes('北:') && sc.summary.includes('水面'), `north river must appear in compass scout: ${sc.summary}`);
+  assert.ok(sc.summary.includes('东:') && sc.summary.includes('flower_forest') && sc.summary.includes('horse#88@45,66,0'), `east flower_forest & horse must appear in compass scout: ${sc.summary}`);
+  const scoutCode = await executeFreePlayCode(
+    scoutBot,
+    `const s = scout(64); log(s.summary);`,
+    { placedSigns: new Set(), leashOrigin: new Vec3(0, 64, 0), leashRadius: 128, isInDanger: () => false }
+  );
+  assert.equal(scoutCode.ok, true);
+  assert.equal(scoutCode.observedWorld, true, 'calling scout() in sandbox must count as active world observation');
+  assert.ok(scoutCode.logs[0]?.includes('horse#88@45,66,0'));
+  const scoutOp = await executeFreePlayOp(
+    scoutBot,
+    { op: 'scout', radius: 64 },
+    { placedSigns: new Set(), leashOrigin: new Vec3(0, 64, 0), leashRadius: 128, isInDanger: () => false }
+  );
+  assert.equal(scoutOp.ok, true);
+  assert.ok(scoutOp.note.includes('远景速览(64格)'));
+  let capturedScoutPrefix = '';
+  await runFreePlaySession(scoutBot, {
+    goal: '去看看周边风景',
+    durationMs: 30000,
+    maxTurns: 1,
+    minTurnGapMs: 1,
+    requestTurn: async (payload, { parse }) => {
+      capturedScoutPrefix = payload.userPrompt;
+      return { parsed: parse(JSON.stringify({ thought: '看到远景', done: true, summary: 'ok' })) };
+    },
+  });
+  assert.ok(capturedScoutPrefix.includes('# 远景速览(64格八方位):') && capturedScoutPrefix.includes('horse#88@45,66,0'), 'frozen sessionPrefix must include initial 64m compass scout');
+
+  // 第 2 步规划失败，第 3 步最后一个动作触发防溺水。续接须保留已完成动作，丢弃未完成的收尾。
+  const swim = fixture();
+  const prompts = [];
+  const recovered = await runFreePlaySession(swim.bot, {
+    minTurnGapMs: 0, maxTurns: 4,
+    isInDanger: swim.guard.isRescuing,
+    bodyLanguage: { trigger: () => swim.tick(8) },
+    onDangerDefend: async () => {
+      swim.bot.entity.position.x = 160;
+      swim.bot.entity.isInWater = false;
+      swim.tick(16);
+      return { water: true, defended: false };
+    },
+    requestTurn: async (payload, { parse }) => {
+      prompts.push(payload);
+      if (prompts.length === 2) throw new Error('timeout');
+      const decision = prompts.length === 1
+        ? { plan: '北岸', code: 'scout(16)', memory: '发现渡口', nextNote: '再来钓鱼', landmark: { name: '渡口', position: [-2, 64, 3] } }
+        : prompts.length === 3
+          ? { actions: [{ op: 'emote', name: 'happy' }], done: true, memory: '桥已完工', nextNote: '假成果' }
+          : { done: true, summary: '换气后收尾' };
+      return { backend: 'agy', conversationId: 'river', model: 'test', parsed: parse(JSON.stringify(decision)) };
+    },
+  });
+  swim.guard.stop();
+  assert.equal(recovered.reason, 'done');
+  assert.equal(recovered.defenseCount, 1);
+  assert.match(prompts[2].deltaPrompt, /T1:.*远景速览.*再来钓鱼[\s\S]*T2:.*规划失败/);
+  assert.match(prompts[3].deltaPrompt, /emote: OK[\s\S]*防溺水换气[\s\S]*"origin":\[160,64,0\]/);
+  assert.doesNotMatch(prompts[3].deltaPrompt, /清理威胁|defend 护卫|T1:|# 检索/);
+  assert.equal(recovered.memory, '发现渡口');
+  assert.equal(recovered.nextNote, '再来钓鱼');
+  assert.deepEqual(recovered.landmark.position, new Vec3(-2, 64, 3));
+  assert.equal(recovered.landmark.dimension, 'overworld');
+
+  const now = Date.now;
+  let clock = now();
+  const phases = [];
+  try {
+    Date.now = () => clock;
+    const timed = await runFreePlaySession(scoutBot, {
+      minTurnGapMs: 0,
+      requestTurn: async ({ deltaPrompt }) => {
+        phases.push(deltaPrompt);
+        clock += phases.length === 1 ? 380000 : 51000;
+        return { plan: '找马群', actions: [{ op: 'look_blocks', query: 'grass_block' }] };
+      },
+    });
+    assert.equal(timed.reason, 'time_up');
+    assert.match(timed.nextNote, /0,64,0.*找马群.*grass_block/);
+    assert.doesNotMatch(phases[0], /# 提示/);
+    assert.match(phases[1], /先用 nextNote/);
+    assert.match(phases[2], /收尾设 done:true/);
+  } finally {
+    Date.now = now;
+  }
+
+  return { ok: true, waterSafety: true, compassScout64m: true };
+}
+
+async function checkFreePlayConversation() {
+  const live = '\n# 当前现场\n余38s 换气后在(-20,64,3)，准备收尾';
+  const head = '系统\n# 目标: 造桥\n# 本次探索完整历程\n';
+  assert.equal(fitAgyPromptForWin32(head + live), head + live);
+  assert.equal(fitAgyPromptForWin32('abc'.repeat(10000)).length, 28000);
+  for (const prefix of [head, '# 新增历程\n']) {
+    const prompt = prefix + 'T1: ' + '"\\'.repeat(9500) + '\nT2: 东岸花林' + live;
+    const fitted = fitAgyPromptForWin32(prompt);
+    assert.ok(fitted.startsWith(prefix) && fitted.endsWith('T2: 东岸花林' + live));
+    assert.ok(fitted.length + (fitted.match(/["\\]/g)?.length || 0) <= 28000);
+    assert.ok(fitAgyPromptForWin32(prefix + '字'.repeat(35000) + '桥头' + live).endsWith('桥头' + live));
+  }
+  assert.equal(parseFreePlayTurnOutput('{"actions":[{"op":"wait"}],"done":'), null);
+  assert.equal(parseFreePlayTurnOutput('{"actions":[{"op":"wait"}],}'), null);
+  assert.equal(parseFreePlayTurnOutput('{"op":"wait"}').actions[0].op, 'wait');
+
+  // Exercise the real CLI argv, decoder, timeout and fallback without starting agy.
+  const { syncBuiltinESMExports } = await import('node:module');
+  const { PassThrough } = await import('node:stream');
+  const cp = require('node:child_process');
+  const original = cp.spawn;
+  const env = { PLANNER_BACKEND: 'agy', PLANNER_MODEL: 'test-a-low', FREE_PLAY_EFFORT: 'medium',
+    AGY_FALLBACK_MODELS: 'off', BACKUP_API_ORDER: 'none', AGY_BIN: 'fixture-only' };
+  const previous = Object.fromEntries(Object.keys(env).map(key => [key, process.env[key]]));
+  const calls = [];
+  const answer = (id, body, cached = 0) => ({
+    conversation_id: id, model: 'display-name', response: JSON.stringify(body), usage: { cache_read_tokens: cached },
+  });
+  const replies = [
+    answer('A', { plan: '沿河', nextNote: '西岸有花', thought: '第一处' }),
+    { response: '{"actions":[{"op":"wait"}]' }, answer('A2', { thought: '第二处' }),
+    answer(null, { thought: '第三处' }), answer('B', { thought: '第四处' }),
+    'timeout', answer('B2', { done: true, summary: '橘子湾' }, 42),
+    { status: 'ERROR', error: 'quota exceeded' }, 'timeout',
+  ];
+  try {
+    Object.assign(process.env, env);
+    cp.spawn = (cmd, argv) => {
+      assert.equal(cmd, 'fixture-only');
+      calls.push({ id: argv.includes('--conversation') ? argv[argv.indexOf('--conversation') + 1] : null,
+        prompt: argv[argv.indexOf('-p') + 1], model: argv[argv.indexOf('--model') + 1] });
+      const child = Object.assign(new EventEmitter(), { stdout: new PassThrough(), stderr: new PassThrough(), kill() {} });
+      const reply = replies.shift();
+      if (reply !== 'timeout') queueMicrotask(() => {
+        const bytes = Buffer.from(JSON.stringify(reply));
+        const cut = bytes.indexOf('橘') + 1;
+        child.stdout.write(bytes.subarray(0, cut));
+        child.stdout.end(bytes.subarray(cut));
+        child.emit('close', 0);
+      });
+      return child;
+    };
+    syncBuiltinESMExports();
+    const bot = { entity: { position: new Vec3(0, 64, 0) } };
+    let step = 0;
+    const results = [];
+    const sessionRes = await runFreePlaySession(bot, {
+      maxTurns: 5, minTurnGapMs: 0,
+      async requestTurn(payload, opts) {
+        if (++step === 3) process.env.PLANNER_MODEL = 'test-b-low';
+        const result = await requestFreePlayTurn(payload, { ...opts, timeoutMs: 400 });
+        results.push(result);
+        return result;
+      },
+    });
+    assert.equal(sessionRes.summary, '橘子湾');
+    assert.equal(results[0].cachedTokens, 0);
+    assert.equal(results.at(-1).cachedTokens, 42);
+    assert.equal(getPlannerTelemetry().cachedTokens, 42);
+    assert.deepEqual(calls.map(c => c.id), [null, 'A', null, null, null, 'B', null]);
+    assert.equal(calls[3].model, 'test-b-medium');
+    assert.ok(calls[1].prompt.startsWith('# 新增历程') && calls[1].prompt.includes('西岸有花'));
+    assert.ok(calls[5].prompt.includes('T4:') && !calls[5].prompt.includes('T3:'));
+    for (const i of [2, 3, 4, 6]) {
+      assert.ok(calls[i].prompt.startsWith(FREE_PLAY_SYSTEM_PROMPT));
+      assert.match(calls[i].prompt, /T1:.*西岸有花/);
+    }
+    const payload = { systemPrompt: 'system', userPrompt: 'full', deltaPrompt: 'delta' };
+    const opts = { parse: parseFreePlayTurnOutput, timeoutMs: 400, session: { conversationId: 'B2' } };
+    await assert.rejects(requestFreePlayTurn(payload, opts), /quota/);
+    const controller = new AbortController();
+    const pending = requestFreePlayTurn(payload, { ...opts, session: { conversationId: 'B3' }, signal: controller.signal });
+    controller.abort();
+    await assert.rejects(pending, { name: 'AbortError' });
+    assert.deepEqual(calls.slice(7).map(c => c.id), ['B2', 'B3'], 'no full replay on quota or stop');
+  } finally {
+    cp.spawn = original;
+    syncBuiltinESMExports();
+    for (const [k, v] of Object.entries(previous)) {
+      if (v === undefined) delete process.env[k];
+      else process.env[k] = v;
+    }
+  }
+  return { delta: true, modelChange: true, fullRetry: true, win32: true };
+}
+
+async function checkFreePlayRiverTrip() {
+  const world = new Map();
+  const placements = [], walks = [], turns = [], packets = [], signs = [], books = [];
+  const client = new EventEmitter();
+  const serializer = require('minecraft-protocol').createSerializer({ state: 'play', version: '1.21.11' });
+  client.write = (name, params) => {
+    serializer.createPacketBuffer({ name, params });
+    packets.push({ name, ...params });
+  };
+  const horse = { id: 3, name: 'horse', position: new Vec3(1, 64, 0) };
+  const bot = Object.assign(new EventEmitter(), {
+    _client: client, registry: minecraftData('1.21.11'), version: '1.21.11',
+    entity: { id: 1, position: new Vec3(0.5, 64, 0.5) }, entities: { 3: horse },
+    inventory: { items: () => ['oak_boat', 'oak_planks', 'oak_stairs', 'oak_sign', 'writable_book']
+      .map((name, i) => ({ name, count: 8, slot: 36 + i })) },
+    blockAt(p) {
+      const name = world.get(p.toString()) ?? (p.y <= 63 ? (p.x <= 0 ? 'grass_block' : 'water') : 'air');
+      return { name, position: p, boundingBox: ['air', 'water'].includes(name) ? 'empty' : 'block' };
+    },
+    pathfinder: {
+      setGoal() {}, setMovements() {},
+      async goto({ x, y, z }) {
+        walks.push([x,y,z]);
+        bot.entity.position.set(x + 0.5, y, z + 0.5);
+      },
+    },
+    async equip(it) { bot.heldItem = it; }, async unequip() { bot.heldItem = null; },
+    async lookAt(p) { turns.push(p); },
+    async placeBlock(ref, face, opts) {
+      placements.push({ ref: ref.name, face, opts });
+      world.set(ref.position.plus(face).toString(), bot.heldItem.name);
+    },
+    updateSign(b, text) { signs.push(text); },
+    async signBook(slot, pages) { books.push(pages); },
+    activateItem() { bot.entities[7] = { id: 7, name: 'oak_boat', position: new Vec3(2.5, 63.8, 0.5) }; },
+    mount(e) { bot.vehicle = e; e.passengers = [bot.entity]; },
+    moveVehicle(left, forward) { client.write('player_input', { inputs: { forward: Boolean(forward) } }); },
+    setControlState(key, val) {
+      if (key === 'sneak' && val && bot.vehicle) client.emit('set_passengers', { entityId: bot.vehicle.id, passengers: [] });
+    },
+  });
+  bot._placeBlockWithOptions = bot.placeBlock;
+  const state = { placedBlocks: new Map(), placedSigns: new Set(), leashOrigin: new Vec3(0,64,0), leashRadius: 128 };
+  const op = action => executeFreePlayOp(bot, action, state);
+  assert.equal((await op({ op: 'put', item: 'oak_boat', x: -1, y: 64, z: 0 })).ok, false);
+  const prompts = [];
+  const trip = await runFreePlaySession(bot, {
+    maxTurns: 3, minTurnGapMs: 0,
+    async requestTurn(payload) {
+      prompts.push(payload);
+      if (prompts.length === 1) return { code: 'await useEntity(3); await dismount(); const b = await put("oak_boat",2,64,0); await useEntity(b.id);' };
+      if (prompts.length === 2) return { code: 'await swim(6,0,3)' };
+      return { done: true };
+    },
+  });
+  assert.equal(trip.reason, 'done');
+  assert.match(prompts[1].deltaPrompt, /已乘上 horse#3.*已下船或下坐骑.*船已下水.*已乘上 oak_boat#7/);
+  assert.match(prompts[1].deltaPrompt, /"mounted":"oak_boat#7"/);
+  assert.match(prompts[2].deltaPrompt, /已划船至/);
+  assert.equal(bot.vehicle, null);
+  assert.equal(client.listenerCount('set_passengers'), 0);
+  const steps = packets.filter(p => p.name === 'vehicle_move');
+  assert.ok(steps.length > 3 && steps.every((p, i) => p.yaw === -90 && p.x > (steps[i-1]?.x ?? 2.5) && p.z === 0.5));
+  assert.equal(steps.at(-1).x, bot.entity.position.x);
+  assert.deepEqual(packets.filter(p => p.name === 'steer_boat').map(p => p.leftPaddle && p.rightPaddle), [true, false]);
+  bot.mount(bot.entities[7]);
+  const row = () => op({ op: 'swim', x: 12, z: 0, sec: 2 });
+  const correction = { x: 3.5, y: 63.8, z: 0.5 };
+  setTimeout(() => client.emit('vehicle_move', correction), 10);
+  assert.equal((await row()).ok, false);
+  assert.equal(bot.entity.position.x, correction.x);
+  assert.equal(client.listenerCount('vehicle_move'), 0);
+  world.set(new Vec3(4, 64, 0).toString(), 'stone');
+  const beforeObstacle = packets.filter(p => p.name === 'vehicle_move').length;
+  assert.equal((await row()).ok, false);
+  assert.ok(packets.filter(p => p.name === 'vehicle_move').slice(beforeObstacle).every(p => p.x < 4));
+  world.clear();
+  bot.vehicle.passengers.unshift(horse);
+  const packetCount = packets.length;
+  assert.equal((await row()).ok, false);
+  assert.equal(packets.length, packetCount);
+  bot.vehicle = null;
+  bot.entity.position.set(0.5, 64, 0.5);
+
+  const put = (x, opts) => op({ op: 'put', item: 'oak_planks', x, y: 64, z: 1, ...opts });
+  assert.equal((await put(3)).ok, false, 'no floating bridge');
+  for (let i = 0; i <= 5; i++) assert.equal((await put(i, i === 5 ? { face: 'east' } : {})).ok, true, 'bridge plank ' + i);
+  assert.deepEqual(walks, [[4,65,1]], 'advance along bridge only when necessary');
+  assert.ok(placements.slice(1).every(p => p.ref === 'oak_planks' && p.face.x === 1));
+  assert.equal((await put(5, { item: 'oak_stairs', y: 65, lookAt: [5, 63, -7] })).ok, true);
+  assert.ok(turns.at(-1).z > bot.entity.position.z && turns.at(-1).x === bot.entity.position.x);
+  assert.equal(placements.at(-1).opts.forceLook, 'ignore');
+  assert.ok((await op({ op: 'write_sign', face: 'north', x: 5, y: 64, z: 0, lines: ['桥头', '橘子湾'] })).ok);
+  assert.equal(placements.at(-1).face.z, -1);
+  assert.deepEqual(signs, ['桥头\n橘子湾']);
+  const pages = ['第一天\n桥头', '花'.repeat(270), ...Array(12).fill('河边')];
+  assert.equal((await op({ op: 'write_book', pages })).pageCount, 12);
+  assert.deepEqual(books[0].slice(0, 2), ['第一天\n桥头', '花'.repeat(256)]);
+  assert.equal((await op({ op: 'write_book', pages: [''] })).ok, false);
+  assert.equal(books.length, 1);
+  return { boatPackets: true, dismount: true, bridge: true, chair: true, sign: true, book: true };
+}
+
+async function checkFreePlaySuite(checks) {
+  checks.freePlayConversation = await checkFreePlayConversation();
+  checks.freePlayRiverTrip = await checkFreePlayRiverTrip();
+  checks.issue167FreePlayChannel = await checkIssue167FreePlayChannel();
+  checks.safeCraftAndMixedVariants = await checkSafeCraftAndMixedVariants();
+  checks.freePlayDoorOpScanAndWarehouseLv2 = await checkFreePlayDoorOpScanAndWarehouseLv2();
+  checks.issue176FreePlayUpgradeAndChestMemory = await checkIssue176FreePlayUpgradeAndChestMemory();
+  checks.issue178FreePlay8MinAndWeights = await checkIssue178FreePlay8MinAndWeights();
+  checks.issue180WaterSafety = await checkIssue180WaterSafety();
+}
+
 async function main() {
   const report = { ok: true, isolated: true, dataDir, checks: {} };
-  try {
+  async function runChecks() {
+    if (args['free-play-only']) return checkFreePlaySuite(report.checks);
     report.checks.syntax = checkSyntaxAll();
     report.checks.issue109 = await checkIssue109();
     report.checks.issue111 = await checkIssue111();
@@ -10262,11 +10764,7 @@ async function main() {
     report.checks.pantheonLoneBuilding = checkPantheonLoneBuilding();
     report.checks.issue154FarmlandFollowProactive = await checkIssue154FarmlandFollowAndProactive();
     report.checks.issue156CombatTorchAndCraft = await checkIssue156CombatTorchAndCraft();
-    report.checks.issue167FreePlayChannel = await checkIssue167FreePlayChannel();
-    report.checks.safeCraftAndMixedVariants = await checkSafeCraftAndMixedVariants();
-    report.checks.freePlayDoorOpScanAndWarehouseLv2 = await checkFreePlayDoorOpScanAndWarehouseLv2();
-    report.checks.issue176FreePlayUpgradeAndChestMemory = await checkIssue176FreePlayUpgradeAndChestMemory();
-    report.checks.issue178FreePlay8MinAndWeights = await checkIssue178FreePlay8MinAndWeights();
+    await checkFreePlaySuite(report.checks);
     report.checks.builderAuthorityAndPersistence = await checkBuilderAuthorityAndPersistence();
     report.checks.dailyPlay = await checkDailyPlay();
     report.checks.swordFollow = checkSwordFollow();
@@ -10306,6 +10804,9 @@ async function main() {
     } else {
       report.checks.liveMiMo = { skipped: true };
     }
+  }
+  try {
+    await runChecks();
   } catch (err) {
     report.ok = false;
     report.error = err?.stack || err?.message || String(err);

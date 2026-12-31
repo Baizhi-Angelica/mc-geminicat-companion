@@ -12,11 +12,17 @@ export function outsideOwnerFence(bot, name, owner = name && resolvePlayerTarget
     bot.entity.position.distanceTo(owner.position) > 128;
 }
 
+export const waterBlock = block => /^(water|bubble_column|kelp|kelp_plant|seagrass|tall_seagrass)$/.test(block?.name) ||
+  block?.getProperties?.().waterlogged === true;
+
 // A visible player may still be flying across the gap or standing in fire.
 export function safeReunionTarget(bot, owner) {
   if (!owner?.position || owner.isValid === false || owner.onGround === false ||
-      owner.elytraFlying || owner.isInLava || owner.onFire || (owner.metadata?.[0] & 0x81)) return false;
+      owner.elytraFlying || owner.isInLava || owner.onFire || (owner.metadata?.[0] & 0x81) ||
+      (owner.dimension != null && bot.game?.dimension != null && dimensionId(owner.dimension) !== dimensionId(bot.game.dimension))) return false;
   const feet = owner.position.offset(0, 0.15, 0).floored();
+  const head = bot.blockAt(owner.position.offset(0, 1.62, 0).floored());
+  if (waterBlock(head) || head?.name === 'lava' || (owner.isInWater && !head)) return false;
   const surface = bot.blockAt(feet);
   const floor = surface?.boundingBox === 'block' ? surface : bot.blockAt(feet.offset(0, -1, 0));
   return floor?.boundingBox === 'block' && !/magma|fire|lava|cactus|powder_snow/.test(floor.name) &&

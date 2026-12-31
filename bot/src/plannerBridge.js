@@ -246,12 +246,9 @@ function spawnCommand(cmd, args, { timeoutMs = 45000, useShell = false, stdinTex
       reject(new Error(`Planner CLI timed out after ${timeoutMs}ms`));
     }, timeoutMs);
 
-    child.stdout.on('data', (chunk) => {
-      stdout += chunk.toString('utf-8');
-    });
-    child.stderr.on('data', (chunk) => {
-      stderr += chunk.toString('utf-8');
-    });
+    // A chunk boundary may split a Chinese character in the JSON response.
+    child.stdout.setEncoding('utf8').on('data', chunk => { stdout += chunk; });
+    child.stderr.setEncoding('utf8').on('data', chunk => { stderr += chunk; });
     child.on('error', (err) => {
       if (settled) return;
       settled = true;
@@ -549,32 +546,40 @@ function isLikelyQuotaError(msg) {
 const catalog = modelCatalog(async bin => (await spawnCommand(bin, ['models'], { timeoutMs: 15000 })).stdout);
 export const listAgyModels = (refresh = false) => catalog(resolveAgyBin(), refresh);
 
-function fitAgyPromptForWin32(prompt, maxChars = 28000) {
+export function fitAgyPromptForWin32(prompt, maxChars = 28000) {
   const text = String(prompt || '');
-  if (process.platform !== 'win32' || text.length <= maxChars) return text;
-  const histMarker = '\n# 本次探索完整历程\n';
-  const liveMarker = '\n# 当前现场\n';
-  const hIdx = text.indexOf(histMarker);
-  const lIdx = text.indexOf(liveMarker);
-  if (hIdx > 0 && lIdx > hIdx) {
-    const head = text.slice(0, hIdx + histMarker.length);
-    const tail = text.slice(lIdx);
-    const budget = maxChars - head.length - tail.length - 32;
-    if (budget > 200) {
-      const historyBody = text.slice(hIdx + histMarker.length, lIdx);
-      const kept = historyBody.slice(-budget);
-      const nl = kept.indexOf('\n');
-      return `${head}(早期历程已省略)\n${nl >= 0 ? kept.slice(nl + 1) : kept}${tail}`;
-    }
+  // libuv quotes argv on Windows. Quotes and preceding backslashes cost extra UTF-16 units.
+  const cost = s => s.length + (s.match(/["\\]/g)?.length || 0);
+  const unit = ch => ch === '"' || ch === '\\' ? 2 : 1;
+  if (cost(text) <= maxChars) return text;
+  const live = text.lastIndexOf('\n# 当前现场\n');
+  if (live < 0) {
+    let left = maxChars;
+    let end = 0;
+    while (end < text.length && (left -= unit(text[end])) >= 0) end++;
+    return text.slice(0, end);
   }
-  return text.slice(0, maxChars);
+  const marker = '\n# 本次探索完整历程\n';
+  const hist = text.indexOf(marker);
+  const gap = '\n(部分历程已省略)\n';
+  // Keep the frozen instructions and the newest results, even for a single huge
+  // script log or a delta with no history heading. Never cut off the live scene.
+  const budget = maxChars - gap.length;
+  const headEnd = hist >= 0 ? hist + marker.length : '# 新增历程\n'.length;
+  const head = text.slice(0, Math.min(headEnd, Math.floor(budget / 4)));
+  let left = budget - cost(head);
+  let start = text.length;
+  while (start > head.length && (left -= unit(text[start - 1])) >= 0) start--;
+  const nextTurn = text.indexOf('\nT', start);
+  if (nextTurn >= 0 && nextTurn < live) start = nextTurn + 1;
+  return head + gap + text.slice(start);
 }
 
 async function callAgyCli(prompt, { model, effort, timeoutMs, signal = null, parse = parsePlannerOutput, conversationId = null }) {
   if (signal?.aborted) throw createPlannerAbortError();
   const agyBin = resolveAgyBin();
   const timeoutSec = Math.max(15, Math.round(timeoutMs / 1000));
-  const safePrompt = fitAgyPromptForWin32(prompt);
+  const safePrompt = process.platform === 'win32' ? fitAgyPromptForWin32(prompt) : prompt;
   const args = [];
   if (conversationId) args.push('--conversation', conversationId);
   args.push('-p', safePrompt, '--output-format', 'json', '--print-timeout', `${timeoutSec}s`);
@@ -589,12 +594,12 @@ async function callAgyCli(prompt, { model, effort, timeoutMs, signal = null, par
   if (env && env.status === 'ERROR') {
     throw new Error(env.error || 'agy returned status=ERROR');
   }
-  const cacheRead = env?.usage?.cache_read_tokens;
   return {
     parsed: parse(stdout),
     model: typeof env?.model === 'string' ? env.model : model,
+    requestedModel: model,
     conversationId: typeof env?.conversation_id === 'string' && env.conversation_id ? env.conversation_id : null,
-    cachedTokens: Number.isFinite(cacheRead) ? cacheRead : null,
+    cachedTokens: cachedTokens(env),
   };
 }
 
@@ -666,10 +671,11 @@ function plannerMessages(prompt) {
 }
 
 function cachedTokens(data) {
-  return data.usage?.prompt_tokens_details?.cached_tokens
-    ?? data.usage?.prompt_cache_hit_tokens
-    ?? data.usageMetadata?.cachedContentTokenCount
-    ?? null;
+  const count = data?.usage?.cache_read_tokens
+    ?? data?.usage?.prompt_tokens_details?.cached_tokens
+    ?? data?.usage?.prompt_cache_hit_tokens
+    ?? data?.usageMetadata?.cachedContentTokenCount;
+  return Number.isFinite(count) ? count : null;
 }
 
 /** 通用 OpenAI 兼容备用 API 调用（支持 DeepSeek、智谱 GLM 5.3/5.4、硅基流动、Ollama 等） */
@@ -1332,22 +1338,30 @@ export async function requestFreePlayTurn(
                   promptOrPayload.deltaPrompt.trim()
                 );
                 if (canResume) {
+                  const deadline = Date.now() + rem;
                   try {
-                    return await callAgyCli(promptOrPayload.deltaPrompt, {
+                    const resumed = await callAgyCli(promptOrPayload.deltaPrompt, {
                       model: id,
                       effort,
-                      timeoutMs: rem,
+                      // Reserve part of this same turn for a fresh conversation.
+                      timeoutMs: rem - Math.floor(rem / 4),
                       signal,
                       parse,
                       conversationId: session.conversationId,
                     });
+                    if (resumed.parsed) return resumed;
+                    throw new Error('Unusable FreePlay conversation response');
                   } catch (resumeErr) {
-                    if (isPlannerAbortError(resumeErr) || isExternalAbort(signal, requestEpoch, getCurrentEpoch) || isLikelyQuotaError(resumeErr.message) || modelFailure(resumeErr.message)) {
-                      throw resumeErr;
-                    }
-                    // 若自定义 CLI 不支持 --conversation 或会话已失效，无缝退回完整追加提示词重开
+                    // Even an interrupted CLI may have appended a partial turn.
                     session.conversationId = null;
                     session.model = null;
+                    session.sentHistoryLen = 0;
+                    throwIfStale();
+                    rem = deadline - Date.now();
+                    if (rem <= 0 || isPlannerAbortError(resumeErr) || isLikelyQuotaError(resumeErr.message) ||
+                        (modelFailure(resumeErr.message) && !/invalid or empty JSON/i.test(resumeErr.message))) {
+                      throw resumeErr;
+                    }
                   }
                 }
                 return callAgyCli(prompt.fullPrompt, { model: id, effort, timeoutMs: rem, signal, parse });
@@ -1372,6 +1386,7 @@ export async function requestFreePlayTurn(
           parsed: res.parsed,
           backend: step,
           model: res.model,
+          requestedModel: res.requestedModel,
           conversationId: res.conversationId || null,
           cachedTokens: res.cachedTokens ?? null,
           latencyMs: plannerTelemetry.lastLatencyMs,
@@ -1448,7 +1463,7 @@ export async function requestFreePlayTurn(
         plannerTelemetry.lastModel = res.model;
         plannerTelemetry.lastLatencyMs = Date.now() - t0;
         plannerTelemetry.lastAt = new Date().toISOString();
-        return { parsed: res.parsed, backend: `backup:${b.id}`, model: res.model, latencyMs: plannerTelemetry.lastLatencyMs };
+        return { parsed: res.parsed, backend: `backup:${b.id}`, model: res.model, cachedTokens: res.cachedTokens, latencyMs: plannerTelemetry.lastLatencyMs };
       }
       throw new Error(`Invalid FreePlay JSON output from ${b.id}`);
     } catch (err) {
