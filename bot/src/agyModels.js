@@ -4,6 +4,21 @@ export const AGY_DEFAULT = 'gemini-helium-low';
 const effortSuffix = /-(low|medium|high|xhigh|max|minimal)$/i;
 const family = id => id.replace(effortSuffix, '');
 
+export function normalizeModelEffort(value, fallback = '') {
+  const level = String(value ?? '').trim().toLowerCase();
+  return /^(minimal|low|medium|high|xhigh|max)$/.test(level) ? level : fallback;
+}
+
+export function normalizeFreePlayEffort(value) {
+  const level = String(value ?? '').trim().toLowerCase();
+  return level === 'inherit' ? level : normalizeModelEffort(level, 'medium');
+}
+
+export function applyModelEffort(model, effort) {
+  const level = normalizeModelEffort(effort);
+  return typeof model === 'string' && level ? model.replace(effortSuffix, '-' + level) : model;
+}
+
 // The official CLI accepts either a slug with effort or a base model + --effort.
 // Do not let an old PLANNER_EFFORT silently change a fully qualified selection.
 export function agyArgs(model, effort) {
@@ -78,7 +93,7 @@ export function alternatives(primary, models, preference) {
 }
 
 const cooldowns = new Map();
-export async function runAgy({ model, preference, timeoutMs, check, signal, list, invoke, cooling = cooldowns }) {
+export async function runAgy({ model, originalModel, preference, timeoutMs, check, signal, list, invoke, cooling = cooldowns }) {
   const deadline = Date.now() + timeoutMs;
   const enabled = preference !== 'off';
   const queue = [model];
@@ -87,6 +102,7 @@ export async function runAgy({ model, preference, timeoutMs, check, signal, list
     check();
     const id = queue.shift();
     const until = cooling.get(id) || 0;
+    const canRestore = id === model && originalModel && originalModel !== model;
     if (!enabled || until <= Date.now()) {
       const remaining = deadline - Date.now();
       if (remaining <= 0) break;
@@ -99,17 +115,28 @@ export async function runAgy({ model, preference, timeoutMs, check, signal, list
         return { ...result, switchReason: reason };
       } catch (err) {
         check();
-        if (!enabled || err.name === 'AbortError') throw err;
+        if (err.name === 'AbortError') throw err;
         const why = modelFailure(err.message);
-        if (!why) throw err;
+        // Free Play may request an effort slug absent from this account's catalog.
+        // Restore the configured ID before discovering other families, even with auto fallback off.
+        const restore = canRestore && (why === '模型不可用' || /invalid model|unsupported model|unknown slug/i.test(err.message));
+        if (!restore && (!enabled || !why)) throw err;
         error = err;
         cooling.set(id, Date.now() + (why === '暂时不可用' ? 15000 : 120000));
-        reason ||= id + ' · ' + why;
+        reason ||= id + ' · ' + (why || '模型不可用');
+        if (restore) {
+          queue.push(originalModel);
+          continue;
+        }
       }
     } else {
       reason ||= id + ' · 冷却中';
+      if (canRestore) {
+        queue.push(originalModel);
+        continue;
+      }
     }
-    if (id === model && deadline > Date.now()) {
+    if ((id === model || id === originalModel) && deadline > Date.now()) {
       // Wait for the shared list only within this plan's remaining budget.
       let timer, abort;
       const limit = new Promise(resolve => {

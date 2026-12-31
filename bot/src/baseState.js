@@ -371,6 +371,7 @@ function isProtectedFromEviction(chest) {
 const DEFAULT_STATE = {
   home: null, // { x, y, z, dimension?, setAt }
   sharedChestsEnabled: true,
+  sharedChestAnnounced: false,
   warehouses: [],
   sharedChests: [], // [{ x, y, z, secondary?, pairKey?, isDouble?, facing?, discoveredAt, lastDiscoveredAt, contentSyncedAt, lastSyncedAt, lastSeenAt, category?, autoCategory?, items: { oak_log: 32, ... } }]
   introducedTips: [], // ['bundle', 'shield', ...]
@@ -398,12 +399,17 @@ export class BaseStateManager {
         throw new Error('base_state.json root is not a JSON object');
       }
       this.storeCorrupt = false;
+      const loadedChests = Array.isArray(parsed.sharedChests) ? parsed.sharedChests : [];
+      const loadedWarehouses = Array.isArray(parsed.warehouses) ? parsed.warehouses : [];
       return {
         ...structuredClone(DEFAULT_STATE),
         ...parsed,
         sharedChestsEnabled: parsed.sharedChestsEnabled !== undefined ? Boolean(parsed.sharedChestsEnabled) : true,
-        sharedChests: Array.isArray(parsed.sharedChests) ? parsed.sharedChests : [],
-        warehouses: Array.isArray(parsed.warehouses) ? parsed.warehouses : [],
+        sharedChestAnnounced: parsed.sharedChestAnnounced !== undefined
+          ? Boolean(parsed.sharedChestAnnounced)
+          : Boolean(loadedChests.length > 0 || loadedWarehouses.length > 0),
+        sharedChests: loadedChests,
+        warehouses: loadedWarehouses,
         introducedTips: Array.isArray(parsed.introducedTips) ? parsed.introducedTips : [],
         offlineAccomplishments: Array.isArray(parsed.offlineAccomplishments) ? parsed.offlineAccomplishments : [],
         ironKitUnlocked: Boolean(parsed.ironKitUnlocked),
@@ -781,9 +787,23 @@ export class BaseStateManager {
   }
 
   setWarehouses(warehouses) {
-    if (JSON.stringify(this.state.warehouses) === JSON.stringify(warehouses)) return;
-    this.state.warehouses = warehouses;
+    const nextList = Array.isArray(warehouses) ? warehouses : [];
+    const announcedChange = nextList.length > 0 && !this.state.sharedChestAnnounced;
+    if (JSON.stringify(this.state.warehouses) === JSON.stringify(nextList) && !announcedChange) return;
+    this.state.warehouses = nextList;
+    if (nextList.length > 0) this.state.sharedChestAnnounced = true;
     this._save();
+  }
+
+  isSharedChestAnnounced() {
+    return Boolean(this.state.sharedChestAnnounced);
+  }
+
+  markSharedChestAnnounced() {
+    if (this.state.sharedChestAnnounced) return false;
+    this.state.sharedChestAnnounced = true;
+    this._save();
+    return true;
   }
 
   getWarehouses() {

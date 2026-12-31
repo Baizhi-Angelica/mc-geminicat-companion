@@ -12,7 +12,7 @@ import pvpPkg from 'mineflayer-pvp';
 import { loader as autoEat } from 'mineflayer-auto-eat';
 import { buildWorldSnapshot } from './snapshot.js';
 import { resolvePlayerTarget, groundPlayerReply } from './playerTarget.js';
-import { SandwichContextManager } from './contextManager.js';
+import { SandwichContextManager, SHARED_CHEST_DISCOVERY_FACT, isSharedChestDiscoveryMemory } from './contextManager.js';
 import { BaseStateManager, CHEST_CONTENT_STALE_MS, CHEST_CATEGORIES, normalizeChestCategory, extractChestBlockOpts, chestSyncTime, sharedContainerIds } from './baseState.js';
 import { selectRelevant121Suggestions } from './guide121.js';
 import { runFishingChore, runFarmingChore, runFlattenChore, breedAnimalsMacro, extractItemEnchants } from './chores.js';
@@ -186,6 +186,7 @@ const runtimeConfig = {
   freePlayMaxPerHour: initialFreePlayConfig.maxPerHour,
   freePlayMinTurnGapMs: initialFreePlayConfig.minTurnGapMs,
   freePlayLeashRadius: initialFreePlayConfig.leashRadius,
+  freePlayEffort: initialFreePlayConfig.effort || 'medium',
   tts: initialTtsConfig,
 };
 
@@ -1855,7 +1856,7 @@ function startBotSession() {
         if (fpRes?.landmark?.name) {
           structuredMemory.addLandmark(
             fpRes.landmark.name,
-            bot.entity?.position,
+            fpRes.landmark.position || bot.entity?.position,
             fpRes.landmark.category || 'landmark',
             bot.game?.dimension
           );
@@ -3302,21 +3303,32 @@ function startBotSession() {
 
       if (sharedChestsActive) {
         baseState.reconcileNearbyChests(bot);
-        let foundBrandNewChest = false;
-        for (const cp of chests) {
-          if (millenaireBuilder?.isTempChestPos?.(cp)) continue;
-          if (isChestInsideIgnoredVillageBuilding(cp)) continue;
-          const chestOpts = extractChestBlockOpts(bot.blockAt?.(cp), bot.game?.dimension);
-          const isNew = baseState.touchSharedChestDiscovery(cp, chestOpts);
-          if (isNew) {
-            foundBrandNewChest = true;
+        const hasWarehouse = (baseState.getWarehouses?.() || []).length > 0;
+        if (!hasWarehouse) {
+          const hadChestsBefore = baseState.getSharedChests().length > 0;
+          let foundBrandNewChest = false;
+          for (const cp of chests) {
+            if (millenaireBuilder?.isTempChestPos?.(cp)) continue;
+            if (isChestInsideIgnoredVillageBuilding(cp)) continue;
+            const chestOpts = extractChestBlockOpts(bot.blockAt?.(cp), bot.game?.dimension);
+            const isNew = baseState.touchSharedChestDiscovery(cp, chestOpts);
+            if (isNew) {
+              foundBrandNewChest = true;
+            }
           }
-        }
 
-        if (foundBrandNewChest && isOwnerOnline() && Date.now() - lastChestNoticeAt > 120000) {
-          lastChestNoticeAt = Date.now();
-          ctx.addMemory(`已发现玩家放置的共享箱子（当前共 ${baseState.getSharedChests().length} 处）`);
-          safeChat('看到你放箱子啦！以后咱俩共享用，我采到的物资都会收进去，缺合成材料也自己从里面拿喵~');
+          const hasChestMemory = ctx.memories.some((m) => isSharedChestDiscoveryMemory(m?.fact));
+          const alreadyAnnounced =
+            Boolean(baseState.isSharedChestAnnounced?.()) || hadChestsBefore || hasChestMemory;
+
+          if (foundBrandNewChest && !alreadyAnnounced && isOwnerOnline() && Date.now() - lastChestNoticeAt > 120000) {
+            lastChestNoticeAt = Date.now();
+            baseState.markSharedChestAnnounced?.();
+            ctx.addMemory(SHARED_CHEST_DISCOVERY_FACT);
+            safeChat('看到你放箱子啦！以后咱俩共享用，我采到的物资都会收进去，缺合成材料也自己从里面拿喵~');
+          } else if (foundBrandNewChest && alreadyAnnounced && !baseState.isSharedChestAnnounced?.()) {
+            baseState.markSharedChestAnnounced?.();
+          }
         }
       }
 
@@ -3973,6 +3985,7 @@ function startBotSession() {
           runtimeConfig.freePlayMaxPerHour = fpCfg.maxPerHour;
           runtimeConfig.freePlayMinTurnGapMs = fpCfg.minTurnGapMs;
           runtimeConfig.freePlayLeashRadius = fpCfg.leashRadius;
+          runtimeConfig.freePlayEffort = fpCfg.effort || 'medium';
         }
       }
       const ttsPatch = patch.ttsConfig || patch.tts;
@@ -5255,6 +5268,7 @@ function applyGlobalSettings(patch = {}) {
       runtimeConfig.freePlayMaxPerHour = fpCfg.maxPerHour;
       runtimeConfig.freePlayMinTurnGapMs = fpCfg.minTurnGapMs;
       runtimeConfig.freePlayLeashRadius = fpCfg.leashRadius;
+      runtimeConfig.freePlayEffort = fpCfg.effort || 'medium';
     }
     if (Object.keys(patch.envPatch).some((key) => key.startsWith('TTS_'))) {
       runtimeConfig.tts = getTtsConfig();

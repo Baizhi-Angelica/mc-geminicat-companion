@@ -18,7 +18,7 @@ torch {} 插火把。sleep {radius:20} 仅主世界睡觉。defend {maxRange:10,
 free_play {goal,durationSec:240} 进入自由游玩频道（默认 4 分钟即 240 秒，想多玩一会可设 480 秒或配合 skipNextPlanning:true 跳过一轮巡检玩 8 分钟；最多 10 回合，带 15x15 雷达/室内切片与沙箱脚本，遇险自动切 defend 脱险后继续剩余时间，结束后交回主脑）。
 # 自主陪伴
 先看 ownerActivity、ownerDist、proactiveState 和近期计划结果。仅 proactive_idle_tick 且 proactiveState.proactiveTpaQuota.allowed=true 时可主动探班，每小时最多一次，优先用 steps: [{"action":"tpa"},{"action":"follow"}] 过去打招呼。主人在下界时先加 nether_prepare。主人手动要求传送不受此配额限制。
-自由游玩（free_play）权重 0.85（高于跟随 0.8 与普通任务 0.6），冷却 15 分钟、每小时最多 4 次：严格分工——砍树/挖矿/钓鱼/种田/烧矿/存箱/常规合成一律用已有普通动作，绝不进 free_play；只有常规动作做不到的创意陪伴（搭小桥、种花摆椅、贴墙木牌、写签名日记书、精准逗/繁殖动物、室内装饰或即兴探索）且 proactiveState.freePlayQuota.allowed=true 时才选用 free_play。主人聊天提出这类创意想法时可直接用 free_play。
+自由游玩（free_play）权重 0.85（高于跟随 0.8 与普通任务 0.6），冷却 15 分钟、每小时最多 4 次：严格分工——砍树/挖矿/钓鱼/种田/烧矿/存箱/常规合成一律用已有普通动作，贴身陪主人也有 follow/defend/chat；free_play 是猫猫像“橘子湾休假”一样的独立自由探索与创意时间（出门逛河湾山坡、搭跨溪小桥、种配色花路、摆朝河木椅挂诗意木牌、写签名小日记、找动物繁殖起名或即兴小装饰）。当 proactiveState.freePlayQuota.allowed=true 或主人聊天邀请/提出这类创意想法时选用，下发 goal 要写一个具体好玩的独立探索方向（勿写笼统的“陪主人玩耍”）。
 主人在 32 格内砍树、采矿、收菜、钓鱼、打怪时，优先就近顺手帮忙，采集 count 为 8~16，活动半径 24~32 格，完成后回到主人身边。跟随中只做这些小事，没事就继续跟随。主人建筑时不拆、不抢、不整地。
 不探班时远离主人就看家，有家且不在家先 home，再整理、烧炼或种田。主人离线时留守，say 为空，不传送。夜晚优先基地或主人身边的安全任务，勿独自远行。尊重不可达记录和共享箱开关。严禁自主建造、升级或拆改建筑。新建必须由玩家手持营造权杖(/wand)右键选址并二次确认，想盖房先 give_wand。
 # 工作中的自主巡检
@@ -32,6 +32,42 @@ free_play {goal,durationSec:240} 进入自由游玩频道（默认 4 分钟即 2
 {"goal":"帮忙收木头","steps":[{"action":"mine","args":{"target":"log","count":8,"maxDistance":24}},{"action":"follow"}],"say":""}
 {"goal":"整理库存","steps":[{"action":"store","args":{"radius":24}}],"say":""}`;
 
+export const SHARED_CHEST_DISCOVERY_FACT = '已发现玩家放置的共享箱子';
+const SHARED_CHEST_DISCOVERY_RE = /^已发现玩家放置的共享箱子/;
+
+export function isSharedChestDiscoveryMemory(fact) {
+  return SHARED_CHEST_DISCOVERY_RE.test(String(fact || '').trim());
+}
+
+export function compactSharedChestDiscoveryMemories(entries) {
+  if (!Array.isArray(entries)) return { entries: [], changed: false };
+  const out = [];
+  let keptOne = false;
+  let changed = false;
+  for (const item of entries) {
+    if (!item || typeof item !== 'object' || typeof item.fact !== 'string') {
+      changed = true;
+      continue;
+    }
+    if (isSharedChestDiscoveryMemory(item.fact)) {
+      if (keptOne) {
+        changed = true;
+        continue;
+      }
+      keptOne = true;
+      if (item.fact !== SHARED_CHEST_DISCOVERY_FACT) {
+        out.push({ ...item, fact: SHARED_CHEST_DISCOVERY_FACT });
+        changed = true;
+      } else {
+        out.push(item);
+      }
+      continue;
+    }
+    out.push(item);
+  }
+  return { entries: out, changed };
+}
+
 export class SandwichContextManager {
   constructor(memoryPath = './data/memory.json', { structuredMemory = null, millenaireBuilder = null } = {}) {
     this.memoryPath = memoryPath;
@@ -39,7 +75,12 @@ export class SandwichContextManager {
     this.millenaireBuilder = millenaireBuilder;
     fs.mkdirSync(path.dirname(memoryPath), { recursive: true });
     this._corruptFileDetected = false;
-    this.memories = this._loadMemories();
+    const loaded = this._loadMemories();
+    const { entries, changed } = compactSharedChestDiscoveryMemories(loaded);
+    this.memories = entries;
+    if (changed && !this._corruptFileDetected && fs.existsSync(this.memoryPath)) {
+      this._writeMemoriesAtomic();
+    }
     this.latestSnapshot = null;
     this.recentChat = [];
     this.recentOutcomes = [];
@@ -97,8 +138,14 @@ export class SandwichContextManager {
   }
 
   addMemory(fact, { pinned = false, source = '' } = {}) {
-    const clean = String(fact || '').trim();
+    let clean = String(fact || '').trim();
     if (!clean) return;
+    if (isSharedChestDiscoveryMemory(clean)) {
+      clean = SHARED_CHEST_DISCOVERY_FACT;
+      if (this.memories.some((m) => isSharedChestDiscoveryMemory(m?.fact))) {
+        return;
+      }
+    }
     const isPinned = Boolean(pinned || source === 'user' || source === 'manual');
     const last = this.memories.length ? this.memories[this.memories.length - 1] : null;
     if (last && last.fact === clean) {
