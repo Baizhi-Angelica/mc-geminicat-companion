@@ -115,7 +115,12 @@ import {
   FREE_PLAY_SYSTEM_PROMPT,
   computeFreePlayQuota,
   recordFreePlaySession,
+  hasOverheadCover,
   renderAsciiRadar,
+  renderAsciiSlice,
+  buildSessionPrefix,
+  loadFreePlayNote,
+  saveFreePlayNote,
   parseFreePlayTurnOutput,
   isPosInsideProtectedBuilding,
   isDigBlockedBlock,
@@ -9419,10 +9424,152 @@ async function checkIssue167FreePlayChannel() {
     }
   }
 
+  // 8. 室内/洞穴水平切片感知、chip 防岩浆/防挖脚下、writeBook、墙牌自动潜行、按实体ID交互、小纸条持久化与同轮前缀缓存稳定性
+  const indoorBlocks = new Map([
+    ['1,65,0', { name: 'iron_ore', boundingBox: 'block', position: new Vec3(1, 65, 0) }],
+    ['-1,64,0', { name: 'barrel', boundingBox: 'block', position: new Vec3(-1, 64, 0) }],
+    ['0,65,-1', { name: 'oak_wall_sign', boundingBox: 'empty', position: new Vec3(0, 65, -1) }],
+  ]);
+  const indoorBot = {
+    entity: { position: new Vec3(0, 64, 0) },
+    blockAt: (p) => {
+      const k = `${p.x},${p.y},${p.z}`;
+      if (indoorBlocks.has(k)) return indoorBlocks.get(k);
+      if (p.y >= 66) return { name: 'stone', boundingBox: 'block', position: p };
+      if (p.y <= 63) return { name: 'stone', boundingBox: 'block', position: p };
+      return { name: 'air', boundingBox: 'empty', position: p };
+    },
+  };
+  assert.equal(hasOverheadCover(indoorBot, new Vec3(0, 64, 0)), true, 'stone ceiling must trigger overhead cover');
+  const indoorRadar = renderAsciiRadar(indoorBot, { radius: 4 });
+  const indoorLines = indoorRadar.split('\n');
+  assert.ok(indoorLines[0].includes('室内/墙面切片'), 'indoor radar header must indicate horizontal slice mode');
+  assert.equal(indoorLines[5][5], 'O', 'wall iron_ore at eye level must render as O even under stone roof');
+  assert.equal(indoorLines[5][3], 'C', 'interior barrel must render as C');
+  assert.equal(indoorLines[4][4], 'S', 'wall sign must render as S');
+  assert.equal(indoorLines[6][4], '.', 'walkable indoor floor must render as .');
+
+  const leafCanopyBot = {
+    blockAt: (p) => (p.y === 66 ? { name: 'oak_leaves', boundingBox: 'block', position: p } : { name: 'air', boundingBox: 'empty', position: p }),
+  };
+  assert.equal(hasOverheadCover(leafCanopyBot, new Vec3(0, 64, 0)), false, 'tree leaves must NOT trigger indoor slice');
+  assert.ok(renderAsciiSlice(indoorBot, { dy: 1, radius: 3 }).includes('O'), 'renderAsciiSlice(dy=1) must show eye-level wall ore');
+
+  // chip 紧邻岩浆与直挖脚下深坑护栏
+  const hazardChipBot = {
+    entity: { position: new Vec3(0.5, 64, 0.5) },
+    game: { dimension: 'minecraft:overworld' },
+    blockAt: (p) => {
+      if (p.equals(new Vec3(1, 64, 0))) return { name: 'stone', boundingBox: 'block', position: p };
+      if (p.equals(new Vec3(2, 64, 0))) return { name: 'lava', boundingBox: 'empty', position: p };
+      if (p.equals(new Vec3(0, 63, 0))) return { name: 'stone', boundingBox: 'block', position: p };
+      return { name: 'air', boundingBox: 'empty', position: p };
+    },
+  };
+  const chipLava = await executeFreePlayOp(
+    hazardChipBot,
+    { op: 'chip', x: 1, y: 64, z: 0 },
+    { placedSigns: new Set(), leashOrigin: new Vec3(0, 64, 0), leashRadius: 48, isInDanger: () => false }
+  );
+  assert.equal(chipLava.ok, false, 'chip must refuse digging block adjacent to lava');
+  const chipUnderFeet = await executeFreePlayOp(
+    hazardChipBot,
+    { op: 'chip', x: 0, y: 63, z: 0 },
+    { placedSigns: new Set(), leashOrigin: new Vec3(0, 64, 0), leashRadius: 48, isInDanger: () => false }
+  );
+  assert.equal(chipUnderFeet.ok, false, 'chip must refuse digging directly under feet into air pit');
+
+  // writeBook + 实体 ID 精确交互 + 贴木桶自动潜行
+  let signedBookArgs = null;
+  let activatedEntityId = null;
+  const sneakStates = [];
+  const v2Bot = {
+    ...mockFpBot,
+    username: 'GeminiCat',
+    inventory: {
+      items: () => [
+        { name: 'writable_book', slot: 37, type: mcData.itemsByName.writable_book.id, count: 1 },
+        { name: 'oak_sign', slot: 38, type: mcData.itemsByName.oak_sign.id, count: 2 },
+      ],
+      emptySlotCount: () => 34,
+    },
+    entities: {
+      76: { id: 76, name: 'cow', isValid: true, position: new Vec3(1.2, 64, 0.5), height: 1.4 },
+      77: { id: 77, name: 'cow', isValid: true, position: new Vec3(2.4, 64, 0.5), height: 1.4 },
+    },
+    blockAt: (p) => {
+      if (p.equals(new Vec3(-1, 64, 0))) return { name: 'barrel', boundingBox: 'block', position: p.clone() };
+      return mockFpBot.blockAt(p);
+    },
+    setControlState: (k, v) => { if (k === 'sneak') sneakStates.push(v); },
+    signBook: async (slot, pages, author, title) => { signedBookArgs = { slot, pages, author, title }; },
+    activateEntity: async (ent) => { activatedEntityId = ent.id; },
+  };
+  const v2State = { placedSigns: new Set(), leashOrigin: new Vec3(0, 64, 0), leashRadius: 48, isInDanger: () => false };
+  const bookRes = await executeFreePlayOp(
+    v2Bot,
+    { op: 'write_book', title: '橘子湾手记', pages: ['今天和主人一起看了夕阳喵。'], sign: true },
+    v2State
+  );
+  assert.equal(bookRes.ok, true);
+  assert.equal(signedBookArgs.title, '橘子湾手记');
+  assert.equal(signedBookArgs.author, 'GeminiCat');
+  const entByIdRes = await executeFreePlayOp(v2Bot, { op: 'use_entity', target: 77 }, v2State);
+  assert.equal(entByIdRes.ok, true);
+  assert.equal(activatedEntityId, 77, 'use_entity with numeric ID must target exact entity #77');
+  const barrelSignRes = await executeFreePlayOp(
+    v2Bot,
+    { op: 'put', item: 'oak_sign', x: 0, y: 64, z: 0, face: 'east' },
+    { ...v2State, leashOrigin: new Vec3(2, 64, 0) }
+  );
+  assert.equal(barrelSignRes.ok, true);
+  assert.deepEqual(sneakStates, [true, false], 'placing on interactable barrel must sneak and release');
+
+  // 跨轮次小纸条持久化与同轮前缀缓存逐字节稳定校验
+  const notePath = path.join(tempRoot, 'issue170_freeplay_note.json');
+  assert.equal(saveFreePlayNote(notePath, '下次去河边再摆一把白桦椅子'), true);
+  assert.equal(loadFreePlayNote(notePath), '下次去河边再摆一把白桦椅子');
+  const capturedPayloads = [];
+  const prefixRes = await runFreePlaySession(mockFpBot, {
+    goal: '前缀缓存测试',
+    durationMs: 30000,
+    maxTurns: 2,
+    minTurnGapMs: 1000,
+    sessionContext: {
+      memories: ['主人在河边建了诺曼小宅'],
+      landmarks: [{ name: '橘子湾', x: 13, y: 63, z: 65 }],
+      prevNote: loadFreePlayNote(notePath),
+    },
+    requestTurn: async (payload, { parse }) => {
+      capturedPayloads.push(payload);
+      return {
+        parsed: parse(JSON.stringify({
+          thought: '记录小纸条',
+          actions: [{ op: 'emote', name: 'happy' }],
+          done: capturedPayloads.length >= 2,
+          summary: '前缀一致测试完成',
+          nextNote: '明天继续写第二页日记',
+        })),
+      };
+    },
+  });
+  assert.equal(capturedPayloads.length, 2);
+  assert.equal(capturedPayloads[0].systemPrompt, capturedPayloads[1].systemPrompt, 'systemPrompt must be byte-identical across turns');
+  const expectedPrefix = buildSessionPrefix({
+    goal: '前缀缓存测试',
+    memories: ['主人在河边建了诺曼小宅'],
+    landmarks: [{ name: '橘子湾', x: 13, y: 63, z: 65 }],
+    prevNote: '下次去河边再摆一把白桦椅子',
+  });
+  assert.ok(capturedPayloads[0].userPrompt.startsWith(expectedPrefix), 'turn 1 userPrompt must start with frozen session prefix');
+  assert.ok(capturedPayloads[1].userPrompt.startsWith(expectedPrefix), 'turn 2 userPrompt must share identical frozen session prefix for cache hits');
+  assert.equal(prefixRes.nextNote, '明天继续写第二页日记');
+
   return {
     freePlayActionRegistered: true,
     quota15m4hr10turnsWeight085: true,
-    asciiRadar15x15: true,
+    asciiRadar15x15AndIndoorSlice: true,
+    chipSafetyAndWriteBook: true,
     sandboxedJsPlaykitAndLoopGuard: true,
     dangerAutoDefendAndResumeTimer: true,
     signPlaceAndWriteProtected: true,

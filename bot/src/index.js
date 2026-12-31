@@ -80,7 +80,7 @@ import {
   fleeMacro,
 } from './macros.js';
 import { requestSlowPlan, requestFreePlayTurn, getPlannerTelemetry, testProviderConnection, isPlannerAbortError } from './plannerBridge.js';
-import { getFreePlayConfig, recordFreePlaySession, runFreePlaySession } from './freePlay.js';
+import { getFreePlayConfig, loadFreePlayNote, saveFreePlayNote, recordFreePlaySession, runFreePlaySession } from './freePlay.js';
 
 const require = createRequire(import.meta.url);
 let movementPlugin = null;
@@ -1781,6 +1781,16 @@ function startBotSession() {
           if ((bot.health ?? 20) <= 8 && recentlyHurt) return true;
           return findFreePlayThreats().length > 0;
         };
+        const fpNotePath = path.join(DATA_DIR, 'freeplay_note.json');
+        const curDimNorm = String(bot.game?.dimension || 'overworld').replace(/^minecraft:/, '');
+        const fpLandmarks = (structuredMemory.getLandmarks?.() || [])
+          .filter((l) => String(l.dimension || 'overworld').replace(/^minecraft:/, '') === curDimNorm)
+          .slice(-4);
+        const fpSessionContext = {
+          memories: ctx.memories.slice(-4).map((m) => m.fact),
+          landmarks: fpLandmarks,
+          prevNote: loadFreePlayNote(fpNotePath),
+        };
         let fpRes = null;
         try {
           fpRes = await runFreePlaySession(bot, {
@@ -1796,6 +1806,7 @@ function startBotSession() {
             baseState,
             millenaireBuilder,
             bodyLanguage,
+            sessionContext: fpSessionContext,
             ownerUsername: fpOwner,
             isOwnerOnline,
             isInDanger: isFreePlayInDanger,
@@ -1845,6 +1856,9 @@ function startBotSession() {
             fpRes.landmark.category || 'landmark',
             bot.game?.dimension
           );
+        }
+        if (fpRes?.nextNote) {
+          saveFreePlayNote(fpNotePath, fpRes.nextNote);
         }
         if (fpRes?.summary) {
           ctx.pushOutcome(`[自由游玩] ${fpRes.summary}`);
