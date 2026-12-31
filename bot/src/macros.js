@@ -2925,6 +2925,183 @@ async function openWarehouseDoor(bot, chest, warehouse, options) {
   return false;
 }
 
+/**
+ * 通用木门脱困与穿门助手（进屋/出门/屋内跨房找门/卡在门框内均适用）：
+ * - 先在脚下与 3.2 格内找木门；若未找到则在 12 格内查找最近木门并先走到门前；
+ * - 若门关闭则右键推开，再按门扇碰撞箱 shapes[0] 偏移避开 0.1875 厚的门板，直线平稳迈出到门对面可站立格。
+ */
+export async function tryPassBlockingDoor(bot, targetPos = null, signal = null) {
+  if (!bot?.entity?.position || typeof bot.blockAt !== 'function') return { ok: false, reason: 'no_bot' };
+  checkAborted(signal);
+  let pos = bot.entity.position;
+  const feet = pos.floored();
+
+  // 1) 先查脚下与 3.2 格内贴身木门；2) 若在较大房间内（门距自己 3~12 格），经 findBlocks 查找最近木门
+  const doors = [];
+  const seenDoors = new Set();
+  const pushDoorCandidate = (p) => {
+    const k = `${p.x},${p.y},${p.z}`;
+    if (seenDoors.has(k)) return;
+    const blk = bot.blockAt(p);
+    if (!woodenDoor(blk?.name)) return;
+    const half = blk.getProperties?.()?.half;
+    if (half === 'upper') return;
+    seenDoors.add(k);
+    const distMe = pos.distanceTo(p.offset(0.5, 0.5, 0.5));
+    const distTarget = targetPos ? p.distanceTo(targetPos) : 0;
+    doors.push({ pos: p.clone(), blk, distMe, distTarget });
+  };
+
+  for (let dy = -1; dy <= 1; dy++) {
+    for (let dx = -2; dx <= 2; dx++) {
+      for (let dz = -2; dz <= 2; dz++) {
+        pushDoorCandidate(feet.offset(dx, dy, dz));
+      }
+    }
+  }
+  if (!doors.length && typeof bot.findBlocks === 'function' && bot.registry?.blocksArray) {
+    const doorIds = bot.registry.blocksArray.filter((b) => woodenDoor(b.name)).map((b) => b.id);
+    if (doorIds.length) {
+      const hits = bot.findBlocks({ matching: doorIds, maxDistance: 12, count: 24 }) || [];
+      for (const hp of hits) {
+        if (Math.abs(hp.y - feet.y) <= 2) pushDoorCandidate(hp);
+      }
+    }
+  }
+  if (!doors.length) return { ok: false, reason: 'no_nearby_door' };
+  doors.sort(
+    (a, b) =>
+      (a.distMe < 0.9 ? -1 : 0) - (b.distMe < 0.9 ? -1 : 0) ||
+      (a.distMe + a.distTarget * 0.35) - (b.distMe + b.distTarget * 0.35)
+  );
+
+  for (const picked of doors.slice(0, 3)) {
+    checkAborted(signal);
+    const doorPos = picked.pos;
+    // 若门距离 > 2.4 格，先走近到门前再推门
+    pos = bot.entity.position;
+    if (pos.distanceTo(doorPos.offset(0.5, 0.5, 0.5)) > 2.4 && bot.pathfinder && typeof GoalGetToBlock === 'function') {
+      try {
+        await gotoWithAbort(bot, new GoalGetToBlock(doorPos.x, doorPos.y, doorPos.z), {
+          careful: false,
+          canOpenDoors: true,
+          timeoutMs: 6000,
+          stuckTimeoutMs: 2200,
+          signal,
+        });
+      } catch (err) {
+        if (err?.name === 'AbortError' || signal?.aborted) throw err;
+      }
+      pos = bot.entity.position;
+      if (pos.distanceTo(doorPos.offset(0.5, 0.5, 0.5)) > 3.2) continue;
+    }
+
+    let door = bot.blockAt(doorPos) || picked.blk;
+    // 若门关闭则先推开
+    if (!openDoor(door) && typeof bot.activateBlock === 'function') {
+      try {
+        await bot.lookAt?.(doorPos.offset(0.5, 0.8, 0.5), true);
+        checkAborted(signal);
+        await bot.activateBlock(door);
+        for (let tick = 0; tick < 16; tick++) {
+          await sleep(50);
+          checkAborted(signal);
+          const fresh = bot.blockAt(doorPos);
+          if (fresh && openDoor(fresh)) {
+            door = fresh;
+            break;
+          }
+        }
+      } catch (err) {
+        if (err?.name === 'AbortError' || signal?.aborted) throw err;
+      }
+    }
+    door = bot.blockAt(doorPos) || door;
+    if (!openDoor(door)) continue;
+
+    // 选择穿过门的目标侧：优先朝向 targetPos 且与当前站位异侧的空旷可站立格
+    pos = bot.entity.position;
+    const cardinal = [new Vec3(1, 0, 0), new Vec3(-1, 0, 0), new Vec3(0, 0, 1), new Vec3(0, 0, -1)];
+    const passableTile = (p) => {
+      const floor = bot.blockAt(p.offset(0, -1, 0));
+      const low = bot.blockAt(p);
+      const high = bot.blockAt(p.offset(0, 1, 0));
+      return isSafeInteractFloor(floor) && isPassableInteractSpace(low) && isPassableInteractSpace(high);
+    };
+    const sideChoices = [];
+    for (const dir of cardinal) {
+      const exitTile = doorPos.plus(dir);
+      if (!passableTile(exitTile)) continue;
+      const fromBotVec = exitTile.offset(0.5, 0, 0.5).minus(pos);
+      const curToDoor = doorPos.offset(0.5, 0, 0.5).minus(pos);
+      const crossDot = curToDoor.x * dir.x + curToDoor.z * dir.z;
+      const targetDist = targetPos ? exitTile.offset(0.5, 0, 0.5).distanceTo(targetPos) : 0;
+      const openSky = (() => {
+        for (let sy = 2; sy <= 6; sy++) {
+          const b = bot.blockAt(exitTile.offset(0, sy, 0));
+          if (b && b.boundingBox === 'block') return 0;
+        }
+        return 1;
+      })();
+      const score =
+        (crossDot > 0.15 ? 40 : 0) +
+        (targetPos ? -targetDist * 3 : openSky * 15) +
+        (fromBotVec.norm() > 0.8 ? 5 : 0);
+      sideChoices.push({ dir, exitTile, score });
+    }
+    sideChoices.sort((a, b) => b.score - a.score);
+    const chosen = sideChoices[0];
+    if (!chosen) return { ok: true, openedOnly: true, doorPos };
+
+    if (typeof bot.lookAt !== 'function' || typeof bot.setControlState !== 'function') {
+      return { ok: true, openedOnly: true, doorPos, exitPos: chosen.exitTile };
+    }
+
+    let offX = 0.5;
+    let offZ = 0.5;
+    const shape = door?.shapes?.[0];
+    if (Array.isArray(shape) && shape.length >= 6) {
+      if (chosen.dir.z !== 0) {
+        if (shape[0] >= 0.5) offX = 0.32;
+        else if (shape[3] <= 0.5) offX = 0.68;
+      } else if (chosen.dir.x !== 0) {
+        if (shape[2] >= 0.5) offZ = 0.32;
+        else if (shape[5] <= 0.5) offZ = 0.68;
+      }
+    }
+
+    const entryTile = doorPos.minus(chosen.dir).offset(offX, 0, offZ);
+    const exitPt = chosen.exitTile.offset(offX, 0, offZ);
+    const walkStep = async (pt, maxMs, tol) => {
+      await bot.lookAt(pt.offset(0, 1.5, 0), true);
+      checkAborted(signal);
+      bot.setControlState('sprint', false);
+      bot.setControlState('forward', true);
+      const deadline = Date.now() + maxMs;
+      while (Date.now() < deadline) {
+        checkAborted(signal);
+        if (Math.hypot(bot.entity.position.x - pt.x, bot.entity.position.z - pt.z) <= tol) break;
+        await bot.lookAt(pt.offset(0, 1.5, 0), true);
+        await sleep(50);
+      }
+      bot.setControlState('forward', false);
+    };
+
+    try {
+      bot.pathfinder?.setGoal?.(null);
+      if (pos.distanceTo(doorPos.offset(0.5, 0, 0.5)) > 0.7 && pos.distanceTo(entryTile) <= 2.2) {
+        await walkStep(entryTile, 750, 0.28);
+      }
+      await walkStep(exitPt, 1500, 0.48);
+    } finally {
+      bot.setControlState('forward', false);
+    }
+    const crossed = Math.hypot(bot.entity.position.x - exitPt.x, bot.entity.position.z - exitPt.z) <= 1.1;
+    return { ok: true, crossed, doorPos, exitPos: chosen.exitTile };
+  }
+  return { ok: false, reason: 'door_not_passed' };
+}
+
 async function approachSharedChest(bot, chest, signal, baseState, careful = false) {
   const distance = bot.entity.position.distanceTo(chest.position);
   const warehouse = localWarehouses(bot, baseState).find(w => baseState.isWarehouseChest(chest.position, [w]));
@@ -3148,6 +3325,173 @@ async function withdrawStack(bot, container, item, count) {
   }
 }
 
+const OP_CHEST_SCAN_PREFIX = '[GC_CHEST_SCAN]';
+const opChestScanCooldown = new WeakMap();
+let opChestScanSeq = 0;
+
+function canAttemptOpChestScan(bot) {
+  if (!bot || typeof bot.chat !== 'function' || typeof bot.on !== 'function' || typeof bot.off !== 'function') {
+    return false;
+  }
+  // 离线 Mock 单测若未显式声明支持 OP 扫描且无真实协议客户端，直接走原有逻辑避免 900ms 等待
+  if (!bot._client && bot._supportsOpChestScan !== true) return false;
+  const blockedUntil = opChestScanCooldown.get(bot) || 0;
+  return Date.now() >= blockedUntil;
+}
+
+function runSingleOpChestScanCmd(bot, cmd, reqId, timeoutMs = 900) {
+  return new Promise((resolve) => {
+    const chunks = new Map();
+    let expectedTotal = null;
+    let settled = false;
+    const finish = (res) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      bot.off('messagestr', onMsg);
+      resolve(res);
+    };
+    const header = `${OP_CHEST_SCAN_PREFIX}${reqId}:`;
+    const onMsg = (message, position) => {
+      if (position === 'chat' || typeof message !== 'string' || !message.startsWith(header)) return;
+      const rest = message.slice(header.length);
+      const colonIdx = rest.indexOf(':');
+      if (colonIdx <= 0) return;
+      const frac = rest.slice(0, colonIdx).split('/');
+      const idx = Number(frac[0]);
+      const total = Number(frac[1]);
+      if (!Number.isInteger(idx) || !Number.isInteger(total) || idx < 1 || total < 1) return;
+      try {
+        const parsed = JSON.parse(rest.slice(colonIdx + 1));
+        chunks.set(idx, Array.isArray(parsed?.c) ? parsed.c : []);
+        expectedTotal = total;
+        if (chunks.size >= expectedTotal) {
+          const all = [];
+          for (let k = 1; k <= expectedTotal; k++) {
+            all.push(...(chunks.get(k) || []));
+          }
+          finish({ ok: true, entries: all });
+        }
+      } catch {
+        // ignore malformed chunk
+      }
+    };
+    const timer = setTimeout(() => finish({ ok: false, timeout: true, entries: [] }), timeoutMs);
+    bot.on('messagestr', onMsg);
+    try {
+      bot.chat(cmd);
+    } catch {
+      finish({ ok: false, error: true, entries: [] });
+    }
+  });
+}
+
+/**
+ * 经 Paper 插件 OP 命令 `/geminicat_scan_chests` 无感瞬时读取仓库或指定箱子库存：
+ * - 零走动、零开箱动画、不触发 ChestSort、不向其他玩家刷屏；
+ * - 优先一次性 `box` 扫描整座共享大仓库全部箱子/木桶；若服务未装插件则静默退回原有方案。
+ */
+export async function scanChestsViaOp(
+  bot,
+  { baseState, warehousesOnly = false, positions = null, timeoutMs = 900, signal = null } = {}
+) {
+  checkAborted(signal);
+  if (!baseState || !isSharedChestsEnabled(baseState, bot)) {
+    return { ok: false, supported: false, scannedCount: 0, scannedKeys: new Set() };
+  }
+  if (!canAttemptOpChestScan(bot)) {
+    return { ok: false, supported: false, scannedCount: 0, scannedKeys: new Set() };
+  }
+
+  const warehouses = localWarehouses(bot, baseState);
+  const commands = [];
+  for (const w of warehouses) {
+    const reqId = `w${(++opChestScanSeq).toString(36)}`;
+    commands.push({
+      reqId,
+      cmd: `/geminicat_scan_chests ${reqId} box ${Math.floor(w.minX)} ${Math.floor(w.minY)} ${Math.floor(w.minZ)} ${Math.floor(w.maxX)} ${Math.floor(w.maxY)} ${Math.floor(w.maxZ)}`,
+    });
+  }
+
+  if (!warehousesOnly && Array.isArray(positions) && positions.length > 0) {
+    // 剔除已在大仓库包围盒内的坐标（避免与 box 扫描重复），按 220 字符分批打包发送
+    const looseTokens = [];
+    const seenTok = new Set();
+    for (const p of positions) {
+      if (!p) continue;
+      const x = Math.floor(p.x), y = Math.floor(p.y), z = Math.floor(p.z);
+      const v = new Vec3(x, y, z);
+      if (bot.isTempChestPos?.(v)) continue;
+      if (warehouses.length && baseState.isWarehouseChest(v, warehouses)) continue;
+      const tok = `${x},${y},${z}`;
+      if (seenTok.has(tok)) continue;
+      seenTok.add(tok);
+      looseTokens.push(tok);
+    }
+    let batch = [];
+    let batchLen = 0;
+    const flushBatch = () => {
+      if (!batch.length) return;
+      const reqId = `p${(++opChestScanSeq).toString(36)}`;
+      commands.push({ reqId, cmd: `/geminicat_scan_chests ${reqId} pts ${batch.join(';')}` });
+      batch = [];
+      batchLen = 0;
+    };
+    for (const tok of looseTokens.slice(0, 36)) {
+      if (batch.length >= 12 || batchLen + tok.length + 1 > 180) flushBatch();
+      batch.push(tok);
+      batchLen += tok.length + 1;
+    }
+    flushBatch();
+  }
+
+  if (!commands.length) {
+    return { ok: true, supported: true, scannedCount: 0, scannedKeys: new Set() };
+  }
+
+  const dim = bot.game?.dimension;
+  let anyResponded = false;
+  let scannedCount = 0;
+  const scannedKeys = new Set();
+
+  for (const { reqId, cmd } of commands) {
+    checkAborted(signal);
+    const res = await runSingleOpChestScanCmd(bot, cmd, reqId, timeoutMs);
+    if (!res.ok) {
+      if (!anyResponded && res.timeout) {
+        // 服务端不支持该命令时暂避 120s，平滑退回物理开箱
+        opChestScanCooldown.set(bot, Date.now() + 120000);
+        return { ok: false, supported: false, scannedCount: 0, scannedKeys };
+      }
+      continue;
+    }
+    anyResponded = true;
+    for (const e of res.entries) {
+      if (!e || !Number.isFinite(e.x) || !Number.isFinite(e.y) || !Number.isFinite(e.z)) continue;
+      const pos = new Vec3(Math.floor(e.x), Math.floor(e.y), Math.floor(e.z));
+      if (bot.isTempChestPos?.(pos)) continue;
+      if (e.m) {
+        baseState.removeSharedChest?.(pos);
+        continue;
+      }
+      const opts = {
+        dimension: dim,
+        kind: e.k || 'chest',
+        ...(e.f ? { facing: e.f } : {}),
+        ...(e.d && Number.isFinite(e.sx) && Number.isFinite(e.sy) && Number.isFinite(e.sz)
+          ? { isDouble: true, secondPos: { x: Math.floor(e.sx), y: Math.floor(e.sy), z: Math.floor(e.sz) } }
+          : {}),
+      };
+      baseState.upsertSharedChest(pos, e.i && typeof e.i === 'object' ? e.i : {}, opts);
+      scannedCount += 1;
+      scannedKeys.add(posKey(pos));
+      if (opts.secondPos) scannedKeys.add(posKey(opts.secondPos));
+    }
+  }
+
+  return { ok: anyResponded, supported: anyResponded, scannedCount, scannedKeys };
+}
+
 /** 从共享箱子取出指定材料或物品（支持 'log' / 'planks' / 'coal' 等通配名） */
 export async function withdrawMacro(bot, { item, count = 1, maxCap = 512, radius = 28, baseState, say, signal, skipChests = null } = {}) {
   checkAborted(signal);
@@ -3160,7 +3504,8 @@ export async function withdrawMacro(bot, { item, count = 1, maxCap = 512, radius
   }
   const cap = Math.max(1, Number(maxCap) || 512);
   const desired = Math.max(1, Math.floor(Math.min(cap, Number(count) || 1)));
-  const chests = sharedChestGroups(bot, baseState, radius).flat();
+  const groups = sharedChestGroups(bot, baseState, radius);
+  const chests = groups.flat();
   if (!chests.length) {
     return { ok: false, reason: 'no_chest', item: key, withdrawn: 0 };
   }
@@ -3172,11 +3517,52 @@ export async function withdrawMacro(bot, { item, count = 1, maxCap = 512, radius
     return name === key;
   };
 
-  // 缓存仅作线索。旧记录可能已空，未盘点的箱子也可能刚被玩家补货。
+  const warehouses = localWarehouses(bot, baseState);
+  const isWhChest = (c) => Boolean(warehouses.length && baseState?.isWarehouseChest?.(c.position, warehouses));
+
+  // 有 OP 瞬时扫箱能力时：先无感扫一遍过期箱子（优先共享大仓库），直接精确命中含目标物品的箱子，彻底跳过空箱/诺曼食物箱！
+  let scannedKeys = new Set();
+  if (baseState && canAttemptOpChestScan(bot)) {
+    const now = Date.now();
+    const curStock = chestStockIndex(baseState);
+    const needWhScan = warehouses.length > 0 && chests.some((c) => {
+      if (!isWhChest(c)) return false;
+      const ms = chestSyncTime(curStock.get(posKey(c.position)));
+      return !ms || now - ms > CHEST_CONTENT_STALE_MS;
+    });
+    if (needWhScan) {
+      const whScan = await scanChestsViaOp(bot, { baseState, warehousesOnly: true, signal });
+      if (whScan.supported) scannedKeys = whScan.scannedKeys;
+    }
+    const postWhStock = chestStockIndex(baseState);
+    const whHasMatch = warehouses.length > 0 && chests.some((c) => isWhChest(c) && hasStock(postWhStock.get(posKey(c.position)), matcher));
+    // 仅当共享大仓库里没有目标物品时，才顺手 OP 扫描散落箱子（零走动）
+    if (!whHasMatch) {
+      const staleLoose = chests
+        .filter((c) => !isWhChest(c))
+        .filter((c) => {
+          const ms = chestSyncTime(postWhStock.get(posKey(c.position)));
+          return !ms || now - ms > CHEST_CONTENT_STALE_MS;
+        })
+        .map((c) => c.position);
+      if (staleLoose.length > 0) {
+        const looseScan = await scanChestsViaOp(bot, { baseState, warehousesOnly: false, positions: staleLoose, signal });
+        if (looseScan.supported) {
+          for (const k of looseScan.scannedKeys) scannedKeys.add(k);
+        }
+      }
+    }
+  }
+
+  // 缓存仅作线索；有共享大仓库时严格将大仓库箱子置顶（最高优先级），其余箱子作为低优先级回退
   const stock = chestStockIndex(baseState);
+  const nowAfterScan = Date.now();
   const stocked = new Set(chests.filter(c => hasStock(stock.get(posKey(c.position)), matcher)));
   const origin = bot.entity.position;
-  chests.sort((a, b) => Number(stocked.has(b)) - Number(stocked.has(a)) ||
+  // 优先级：1.有货的大仓库箱 > 2.有货的散落箱（仅当仓库已知无货时） > 3.未知库存的大仓库箱 > 4.未知库存的散落箱
+  const withdrawTier = (c) => (isWhChest(c) ? (stocked.has(c) ? 3 : 1) : (stocked.has(c) ? 2 : 0));
+  chests.sort((a, b) =>
+    withdrawTier(b) - withdrawTier(a) ||
     a.position.distanceTo(origin) - b.position.distanceTo(origin));
 
   let withdrawn = 0;
@@ -3186,6 +3572,12 @@ export async function withdrawMacro(bot, { item, count = 1, maxCap = 512, radius
     if (withdrawn >= desired || !isSharedChestsEnabled(baseState, bot)) break;
     const cKey = posKey(chestBlock.position);
     if (skipChests?.has(cKey)) continue;
+    // OP 刚实测扫描确认该箱不含目标物品（或在 10s 内刚扫过且不含），直接跳过不再白跑开箱！
+    const rec = stock.get(cKey);
+    const freshlyConfirmedEmptyForItem =
+      !stocked.has(chestBlock) &&
+      (scannedKeys.has(cKey) || (canAttemptOpChestScan(bot) && rec && chestSyncTime(rec) > 0 && nowAfterScan - chestSyncTime(rec) <= CHEST_CONTENT_STALE_MS));
+    if (freshlyConfirmedEmptyForItem) continue;
     if (isChestLidBlocked(bot, chestBlock)) {
       skipChests?.add(cKey);
       console.log('[Macro:withdraw] 箱子上方被实心方块压住无法打开，跳过该箱子');
@@ -3291,14 +3683,17 @@ function isRation(bot, name) {
   return Boolean(bot.registry.foodsByName[name]) && !bot.autoEat.opts.bannedFood.includes(name);
 }
 
-/** 复用基地扫描已经发现的箱子。未知库存只看伸手可及的，走动只为已知口粮。 */
+/** 复用基地扫描已经发现的箱子。有共享大仓库时严格以仓库为最高优先级，普通巡检绝不乱翻诺曼建筑散箱。 */
 export function pickNearbySupply(bot, baseState, { forFood = false, canWalk = false, skip } = {}) {
   if (!isSharedChestsEnabled(baseState, bot) || (forFood && !needsRation(bot))) return null;
   const now = Date.now(), origin = bot.entity.position;
   const choices = [];
   const warehouses = localWarehouses(bot, baseState);
   for (const record of baseState.getSharedChests()) {
-    if (baseState.isWarehouseChest(record) && !baseState.isWarehouseChest(record, warehouses)) continue;
+    const inLocalWarehouse = warehouses.length > 0 && baseState.isWarehouseChest(record, warehouses);
+    if (baseState.isWarehouseChest(record) && !inLocalWarehouse) continue;
+    // 已有共享大仓库时，日常非觅食巡检仅巡仓库箱子，绝不再挨个去翻其他建筑里的箱子
+    if (warehouses.length > 0 && !forFood && !inLocalWarehouse) continue;
     const stocked = forFood && hasStock(record, name => isRation(bot, name));
     const synced = chestSyncTime(record);
     if (!stocked && synced && now - synced <= CHEST_CONTENT_STALE_MS) continue;
@@ -3306,16 +3701,18 @@ export function pickNearbySupply(bot, baseState, { forFood = false, canWalk = fa
     if (halves.some(p => bot.isTempChestPos?.(p))) continue;
     for (const p of halves) {
       const distance = origin.distanceTo(p.offset(0.5, 0.5, 0.5));
-      if (distance > (canWalk && stocked ? 18 : 4.5) || skip?.(p)) continue;
+      if (distance > (canWalk && stocked ? (inLocalWarehouse ? 32 : 18) : 4.5) || skip?.(p)) continue;
       const block = bot.blockAt(p);
       if (!sharedContainers.has(block?.name) || isChestLidBlocked(bot, block)) continue;
       const walk = distance > 4.5 || !canDirectlySeeBlock(bot, block);
       if (walk && !(canWalk && stocked)) continue;
-      choices.push({ block, walk, stocked, synced, distance });
+      choices.push({ block, walk, stocked, synced, distance, inWarehouse: inLocalWarehouse });
     }
   }
-  // 同等条件下就近吃饭，普通巡检让最久没看的箱子先轮到。
-  choices.sort((a, b) => Number(b.stocked) - Number(a.stocked) ||
+  // 共享大仓库最高优先级；同等条件下就近吃饭，普通巡检让最久没看的箱子先轮到。
+  choices.sort((a, b) =>
+    Number(b.inWarehouse) - Number(a.inWarehouse) ||
+    Number(b.stocked) - Number(a.stocked) ||
     Number(a.walk) - Number(b.walk) || (!forFood && a.synced - b.synced) || a.distance - b.distance);
   return choices[0] || null;
 }
@@ -3361,19 +3758,51 @@ export async function inspectNearbySupply(bot, baseState, choice, { forFood = fa
   }
 }
 
-/** 轻量巡检并同步附近未读或过期的共享箱子库存（只看不取，让主脑与本地烧矿/合成准确掌握箱内原料） */
+/** 轻量巡检并同步附近未读或过期的共享箱子库存（优先经 OP 命令瞬时读取大仓库，零走动不打扰；无插件时回退物理开箱且优先大仓库） */
 export async function syncStaleSharedChestsMacro(
   bot,
-  { baseState, maxChests = 2, radius = 16, staleThresholdMs = CHEST_CONTENT_STALE_MS, signal } = {}
+  { baseState, maxChests = 2, radius = 16, staleThresholdMs = CHEST_CONTENT_STALE_MS, signal, includeLoose = false } = {}
 ) {
   checkAborted(signal);
   if (!baseState || !isSharedChestsEnabled(baseState, bot)) {
     return { ok: false, reason: 'shared_chests_disabled', syncedCount: 0 };
   }
+  const warehouses = localWarehouses(bot, baseState);
+  const groups = sharedChestGroups(bot, baseState, radius);
+  const warehouseChests = warehouses.length > 0
+    ? groups.flat().filter((c) => baseState.isWarehouseChest(c.position, warehouses))
+    : [];
+  const targetPool = warehouseChests.length > 0 && !includeLoose ? warehouseChests : groups.flat();
+
+  // 1. 优先走 Paper OP 瞬时扫箱（零走动、零开箱动画、覆盖大仓库全部 36 处容器）
+  if (canAttemptOpChestScan(bot) && (warehouses.length > 0 || targetPool.length > 0)) {
+    const known = chestStockIndex(baseState);
+    const now = Date.now();
+    const stalePos = targetPool
+      .filter((c) => {
+        const ms = chestSyncTime(known.get(posKey(c.position)));
+        return !ms || now - ms > staleThresholdMs;
+      })
+      .map((c) => c.position);
+    const anyWhStale = warehouses.length > 0 && (warehouseChests.length === 0 || stalePos.length > 0);
+    if (!anyWhStale && stalePos.length === 0) {
+      return { ok: true, syncedCount: 0, alreadyFresh: true, via: 'op_scan' };
+    }
+    const opRes = await scanChestsViaOp(bot, {
+      baseState,
+      warehousesOnly: warehouses.length > 0 && !includeLoose,
+      positions: stalePos,
+      signal,
+    });
+    if (opRes.supported) {
+      return { ok: opRes.scannedCount > 0, syncedCount: opRes.scannedCount, via: 'op_scan' };
+    }
+  }
+
   if (typeof bot?.openContainer !== 'function') {
     return { ok: false, reason: 'no_container_api', syncedCount: 0 };
   }
-  const chests = sharedChestGroups(bot, baseState, radius).flat();
+  const chests = targetPool;
   if (!chests.length) {
     return { ok: false, reason: 'no_chest', syncedCount: 0 };
   }

@@ -429,6 +429,9 @@ public final class GeminiVillageWandPlugin extends JavaPlugin implements Listene
             sender.sendMessage("[GC_PLAYER_STATE]" + playerState(args[0]));
             return true;
         }
+        if ("geminicat_scan_chests".equals(cmdName)) {
+            return handleGeminiCatScanChestsCommand(sender, args);
+        }
         if ("geminicat_emote".equals(cmdName)) {
             return handleGeminiCatEmoteCommand(sender, args);
         }
@@ -3518,7 +3521,7 @@ public final class GeminiVillageWandPlugin extends JavaPlugin implements Listene
                 new BlueprintSummary("indian_estate", "拉杰普特王公府邸", "indian", "SMOOTH_RED_SANDSTONE", 24, 16, 23, 1, 1, -1, "residential", "", ""),
                 new BlueprintSummary("inuit_large_house", "因纽特极地大木屋", "inuit", "SPRUCE_DOOR", 16, 6, 11, 1, 2, -1, "residential", "", ""),
                 new BlueprintSummary("seljuk_medium_house", "塞尔柱穹顶大宅", "seljuk", "CYAN_GLAZED_TERRACOTTA", 14, 10, 14, 1, 2, -1, "residential", "", ""),
-                new BlueprintSummary("geminicat_warehouse", "猫猫共享大仓库", "geminicat", "CHEST", 11, 7, 9, 2, 0, -1, "storage", "", "")
+                new BlueprintSummary("geminicat_warehouse", "猫猫共享大仓库", "geminicat", "CHEST", 11, 7, 9, 3, 0, -1, "storage", "", "")
         );
     }
 
@@ -6350,5 +6353,188 @@ public final class GeminiVillageWandPlugin extends JavaPlugin implements Listene
         obj.addProperty("notreDameAnchor", notreDameAnchor != null ? notreDameAnchor : "");
         obj.addProperty("notreDamePendingGrant", notreDamePendingGrant);
         writeJsonFileAtomically(milestonesFile, gson.toJson(obj), "milestones.json", forceSync);
+    }
+
+    private boolean isBotInternalTaggedItem(ItemStack stack) {
+        if (stack == null || stack.getType().isAir()) return true;
+        ItemMeta meta = stack.getItemMeta();
+        if (meta == null) return false;
+        PersistentDataContainer pdc = meta.getPersistentDataContainer();
+        for (NamespacedKey key : pdc.getKeys()) {
+            String k = key.getKey();
+            if ("geminicat_build".equals(k) || "geminicat_personal".equals(k)) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    private boolean isSharedStorageMaterial(Material mat) {
+        return mat == Material.CHEST || mat == Material.TRAPPED_CHEST || mat == Material.BARREL;
+    }
+
+    private JsonObject inspectStorageContainerAt(World world, int x, int y, int z, Set<String> seenPairs) {
+        if (!world.isChunkLoaded(x >> 4, z >> 4)) return null;
+        Block block = world.getBlockAt(x, y, z);
+        Material mat = block.getType();
+        if (!isSharedStorageMaterial(mat)) {
+            JsonObject miss = new JsonObject();
+            miss.addProperty("x", x);
+            miss.addProperty("y", y);
+            miss.addProperty("z", z);
+            miss.addProperty("m", true);
+            return miss;
+        }
+        BlockState state = block.getState();
+        if (!(state instanceof Container container)) return null;
+
+        Inventory inv = container.getInventory();
+        int px = x, py = y, pz = z;
+        int sx = Integer.MIN_VALUE, sy = Integer.MIN_VALUE, sz = Integer.MIN_VALUE;
+        boolean isDouble = false;
+        if (inv instanceof DoubleChestInventory dci) {
+            Location lLoc = dci.getLeftSide().getLocation();
+            Location rLoc = dci.getRightSide().getLocation();
+            if (lLoc != null && rLoc != null) {
+                int lx = lLoc.getBlockX(), ly = lLoc.getBlockY(), lz = lLoc.getBlockZ();
+                int rx = rLoc.getBlockX(), ry = rLoc.getBlockY(), rz = rLoc.getBlockZ();
+                if (lx < rx || (lx == rx && (ly < ry || (ly == ry && lz <= rz)))) {
+                    px = lx; py = ly; pz = lz;
+                    sx = rx; sy = ry; sz = rz;
+                } else {
+                    px = rx; py = ry; pz = rz;
+                    sx = lx; sy = ly; sz = lz;
+                }
+                isDouble = true;
+            }
+        }
+        String dedupKey = isDouble ? (px + "," + py + "," + pz + "|" + sx + "," + sy + "," + sz) : (px + "," + py + "," + pz);
+        if (!seenPairs.add(dedupKey)) return null;
+
+        Map<String, Integer> counts = new LinkedHashMap<>();
+        for (ItemStack item : inv.getContents()) {
+            if (item == null || item.getType().isAir() || item.getAmount() <= 0) continue;
+            if (isBotInternalTaggedItem(item)) continue;
+            String itemKey = item.getType().getKey().getKey();
+            counts.merge(itemKey, item.getAmount(), Integer::sum);
+        }
+
+        JsonObject entry = new JsonObject();
+        entry.addProperty("x", px);
+        entry.addProperty("y", py);
+        entry.addProperty("z", pz);
+        if (isDouble) {
+            entry.addProperty("sx", sx);
+            entry.addProperty("sy", sy);
+            entry.addProperty("sz", sz);
+            entry.addProperty("d", true);
+        }
+        entry.addProperty("k", mat.getKey().getKey());
+        if (block.getBlockData() instanceof Directional dir) {
+            entry.addProperty("f", dir.getFacing().name().toLowerCase(Locale.ROOT));
+        }
+        JsonObject itemsObj = new JsonObject();
+        for (Map.Entry<String, Integer> e : counts.entrySet()) {
+            itemsObj.addProperty(e.getKey(), e.getValue());
+        }
+        entry.add("i", itemsObj);
+        return entry;
+    }
+
+    private boolean handleGeminiCatScanChestsCommand(CommandSender sender, String[] args) {
+        if (!sender.isOp() && !(sender instanceof ConsoleCommandSender) && !sender.hasPermission("geminicat.player_state")) {
+            return true;
+        }
+        if (args.length < 3) return false;
+        String reqId = args[0].replaceAll("[^A-Za-z0-9_-]", "");
+        if (reqId.isEmpty()) reqId = "0";
+        String mode = args[1].toLowerCase(Locale.ROOT);
+
+        World world = null;
+        if (sender instanceof Player p) {
+            world = p.getWorld();
+        } else {
+            Player botPlayer = Bukkit.getPlayerExact(botUsername);
+            if (botPlayer != null) world = botPlayer.getWorld();
+            else if (!Bukkit.getWorlds().isEmpty()) world = Bukkit.getWorlds().get(0);
+        }
+        if (world == null) {
+            sender.sendMessage("[GC_CHEST_SCAN]" + reqId + ":1/1:{\"c\":[]}");
+            return true;
+        }
+
+        List<JsonObject> found = new ArrayList<>();
+        Set<String> seenPairs = new HashSet<>();
+
+        if ("box".equals(mode) && args.length >= 8) {
+            try {
+                int x1 = Integer.parseInt(args[2]);
+                int y1 = Integer.parseInt(args[3]);
+                int z1 = Integer.parseInt(args[4]);
+                int x2 = Integer.parseInt(args[5]);
+                int y2 = Integer.parseInt(args[6]);
+                int z2 = Integer.parseInt(args[7]);
+                int minX = Math.min(x1, x2), maxX = Math.max(x1, x2);
+                int minY = Math.min(y1, y2), maxY = Math.max(y1, y2);
+                int minZ = Math.min(z1, z2), maxZ = Math.max(z1, z2);
+                // 限制单次扫描包围盒体积 <= 8192 格（大仓库仅 693 格），避免主线程卡顿
+                long vol = (long) (maxX - minX + 1) * (maxY - minY + 1) * (maxZ - minZ + 1);
+                if (vol > 8192L) {
+                    sender.sendMessage("[GC_CHEST_SCAN]" + reqId + ":1/1:{\"c\":[],\"err\":\"box_too_large\"}");
+                    return true;
+                }
+                for (int y = minY; y <= maxY; y++) {
+                    for (int x = minX; x <= maxX; x++) {
+                        for (int z = minZ; z <= maxZ; z++) {
+                            if (!world.isChunkLoaded(x >> 4, z >> 4)) continue;
+                            if (!isSharedStorageMaterial(world.getBlockAt(x, y, z).getType())) continue;
+                            JsonObject obj = inspectStorageContainerAt(world, x, y, z, seenPairs);
+                            if (obj != null && !obj.has("m")) {
+                                found.add(obj);
+                                if (found.size() >= 64) break;
+                            }
+                        }
+                        if (found.size() >= 64) break;
+                    }
+                    if (found.size() >= 64) break;
+                }
+            } catch (NumberFormatException ex) {
+                sender.sendMessage("[GC_CHEST_SCAN]" + reqId + ":1/1:{\"c\":[],\"err\":\"bad_coords\"}");
+                return true;
+            }
+        } else if ("pts".equals(mode)) {
+            String[] tokens = args[2].split(";");
+            int limit = Math.min(tokens.length, 32);
+            for (int i = 0; i < limit; i++) {
+                String[] xyz = tokens[i].split(",");
+                if (xyz.length != 3) continue;
+                try {
+                    int x = Integer.parseInt(xyz[0]);
+                    int y = Integer.parseInt(xyz[1]);
+                    int z = Integer.parseInt(xyz[2]);
+                    JsonObject obj = inspectStorageContainerAt(world, x, y, z, seenPairs);
+                    if (obj != null) found.add(obj);
+                } catch (NumberFormatException ignored) {
+                }
+            }
+        } else {
+            return false;
+        }
+
+        // 按每包最多 6 个箱子分片回传，避免单条系统消息超长
+        int chunkSize = 6;
+        int totalChunks = Math.max(1, (found.size() + chunkSize - 1) / chunkSize);
+        for (int idx = 0; idx < totalChunks; idx++) {
+            JsonObject payload = new JsonObject();
+            JsonArray arr = new JsonArray();
+            int from = idx * chunkSize;
+            int to = Math.min(found.size(), from + chunkSize);
+            for (int j = from; j < to; j++) {
+                arr.add(found.get(j));
+            }
+            payload.add("c", arr);
+            sender.sendMessage("[GC_CHEST_SCAN]" + reqId + ":" + (idx + 1) + "/" + totalChunks + ":" + payload.toString());
+        }
+        return true;
     }
 }

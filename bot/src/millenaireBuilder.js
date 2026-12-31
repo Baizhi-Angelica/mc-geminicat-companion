@@ -1413,12 +1413,24 @@ export function createMillenaireBuilder({
       warehouses.push({ id: b.id, world, dimension, anchor, ...bounds });
       if (!bp) continue;
       const plan = buildTransformedPlan(bp, { anchor, facing, targetLevel: b.level ?? 0, isUpgrade: false });
-      for (const t of plan.pass2) {
-        if (!['chest', 'trapped_chest', 'barrel'].includes(stripNamespace(t.name))) continue;
+      const activeWarehouseKeys = new Set();
+      for (const t of [...plan.pass1, ...plan.pass2]) {
+        if (t.isAirCarve || !['chest', 'trapped_chest', 'barrel'].includes(stripNamespace(t.name))) continue;
         const p = new Vec3(t.wx, t.wy, t.wz);
+        activeWarehouseKeys.add(`${p.x},${p.y},${p.z}`);
         const live = world === liveWorld() && dimension === getCurrentBotDimension() && bot?.blockAt?.(p);
         // Unloaded chunks retain their blueprint coordinates for navigation.
         if (!live || ['chest', 'trapped_chest', 'barrel'].includes(live.name)) containers.push(p);
+      }
+      // 升级仓库拆掉旧版二楼/屋顶箱后，顺手移除不再存在的仓库内旧箱记录
+      if (world === liveWorld() && dimension === getCurrentBotDimension() && typeof baseState.removeSharedChest === 'function') {
+        for (const rec of baseState.getSharedChests?.() || []) {
+          if (!baseState.isWarehouseChest(rec, [{ ...bounds }])) continue;
+          const live = bot?.blockAt?.(new Vec3(rec.x, rec.y, rec.z));
+          if (live && !['chest', 'trapped_chest', 'barrel'].includes(live.name) && !activeWarehouseKeys.has(`${rec.x},${rec.y},${rec.z}`)) {
+            baseState.removeSharedChest(rec);
+          }
+        }
       }
     }
     baseState.setWarehouses(warehouses);
