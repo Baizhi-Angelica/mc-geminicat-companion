@@ -22,6 +22,7 @@ import {
   ensurePersonalToolForSuffix,
 } from './opKitManager.js';
 import { recursiveCraft } from './recursiveCraft.js';
+import { safeCraft, findCraftableRecipe } from './safeCraft.js';
 import { classifyItemCategory, sharedContainers, extractChestBlockOpts, normalizeChestPair, posKey, chestSyncTime, CHEST_CONTENT_STALE_MS, sharedContainerIds } from './baseState.js';
 
 const { Movements, goals } = pathfinderPkg;
@@ -549,6 +550,8 @@ const LOG_TO_PLANKS = {
   cherry_log: 'cherry_planks',
   mangrove_log: 'mangrove_planks',
   pale_oak_log: 'pale_oak_planks',
+  crimson_stem: 'crimson_planks',
+  warped_stem: 'warped_planks',
 };
 
 const LOG_TO_SAPLING = {
@@ -2376,7 +2379,7 @@ async function ensurePlanks(bot, mcData, minCount) {
 
     const neededBatches = Math.min(logCount, Math.ceil((minCount - current) / 4));
     if (neededBatches > 0) {
-      await bot.craft(recipes[0], neededBatches, null);
+      await safeCraft(bot, recipes[0], neededBatches, null);
       console.log(`[Macro:craft] 自动将 ${logName} 合成 ${planksName} x${neededBatches * 4}`);
       for (let w = 0; w < 6; w++) {
         current = countInventoryItems(bot, (i) => i.name.endsWith('_planks'));
@@ -2397,11 +2400,11 @@ async function ensureSticks(bot, mcData, minCount) {
   await ensurePlanks(bot, mcData, Math.max(2, batches * 2));
   const stickDef = mcData.itemsByName.stick;
   if (!stickDef) return false;
-  const recipes = bot.recipesFor(stickDef.id, null, batches * 4, null);
-  if (!recipes.length) {
-    const oneBatch = bot.recipesFor(stickDef.id, null, 1, null);
-    if (!oneBatch.length) return false;
-    await bot.craft(oneBatch[0], 1, null);
+  const pick = findCraftableRecipe(bot, mcData, stickDef.id, batches * 4, null);
+  if (!pick?.recipe) {
+    const onePick = findCraftableRecipe(bot, mcData, stickDef.id, 1, null);
+    if (!onePick?.recipe) return false;
+    await safeCraft(bot, onePick.recipe, 1, null);
     console.log('[Macro:craft] 自动合成木棍 x4');
     for (let w = 0; w < 6; w++) {
       if (countInventoryItems(bot, (i) => i.name === 'stick') >= minCount) return true;
@@ -2410,8 +2413,16 @@ async function ensureSticks(bot, mcData, minCount) {
     return countInventoryItems(bot, (i) => i.name === 'stick') >= minCount;
   }
 
-  await bot.craft(recipes[0], batches, null);
-  console.log(`[Macro:craft] 自动合成木棍 x${batches * 4}`);
+  const runBatches = pick.isMixed ? 1 : batches;
+  await safeCraft(bot, pick.recipe, runBatches, null);
+  console.log(`[Macro:craft] 自动合成木棍 x${runBatches * 4}`);
+  if (pick.isMixed && batches > 1) {
+    for (let b = 1; b < batches; b++) {
+      const nextPick = findCraftableRecipe(bot, mcData, stickDef.id, 1, null);
+      if (!nextPick?.recipe) break;
+      await safeCraft(bot, nextPick.recipe, 1, null);
+    }
+  }
   for (let w = 0; w < 6; w++) {
     if (countInventoryItems(bot, (i) => i.name === 'stick') >= minCount) return true;
     await sleep(40);
@@ -2449,13 +2460,29 @@ export async function placeUtilityBlockNearBot(bot, itemName, signal) {
   if (!item) return null;
 
   const feet = bot.entity.position.floored();
-  const offsets = [
+  const baseOffsets = [
     [1, 0, 0], [-1, 0, 0], [0, 0, 1], [0, 0, -1],
     [1, 0, 1], [1, 0, -1], [-1, 0, 1], [-1, 0, -1],
     [2, 0, 0], [-2, 0, 0], [0, 0, 2], [0, 0, -2],
     [1, 1, 0], [-1, 1, 0], [0, 1, 1], [0, 1, -1],
     ...(itemName === 'torch' || itemName === 'soul_torch' ? [[0, 0, 0]] : []),
   ];
+  const adjacentToChestOrDoor = (pos) => {
+    for (const [ax, az] of [[1, 0], [-1, 0], [0, 1], [0, -1]]) {
+      const nb = bot.blockAt(pos.offset(ax, 0, az));
+      if (!nb) continue;
+      if (sharedContainers.has(nb.name) || nb.name?.endsWith('_door')) return true;
+    }
+    return false;
+  };
+  // 优先选不紧贴箱子/门的空地，避免工作台正好堵在箱子正前方
+  const offsets = itemName === 'torch' || itemName === 'soul_torch'
+    ? baseOffsets
+    : [...baseOffsets].sort((a, b) => {
+        const pa = feet.offset(a[0], a[1], a[2]);
+        const pb = feet.offset(b[0], b[1], b[2]);
+        return Number(adjacentToChestOrDoor(pa)) - Number(adjacentToChestOrDoor(pb));
+      });
 
   for (const [dx, dy, dz] of offsets) {
     checkAborted(signal);
@@ -2674,9 +2701,9 @@ export async function ensureCraftingTable(bot, mcData, signal) {
     const okPlanks = await ensurePlanks(bot, mcData, 4);
     if (!okPlanks) return null;
     const tableDef = mcData.itemsByName.crafting_table;
-    const recipes = tableDef ? bot.recipesFor(tableDef.id, null, 1, null) : [];
-    if (!recipes.length) return null;
-    await bot.craft(recipes[0], 1, null);
+    const pick = tableDef ? findCraftableRecipe(bot, mcData, tableDef.id, 1, null) : null;
+    if (!pick?.recipe) return null;
+    await safeCraft(bot, pick.recipe, 1, null);
     console.log('[Macro:craft] 附近无工作台，已自动手搓 1 个工作台');
   }
 
@@ -2687,15 +2714,16 @@ export async function ensureCraftingTable(bot, mcData, signal) {
 const SHARED_CHEST_RECIPE_NEEDS = {
   bundle: { leather: 1, string: 1 },
   shield: { iron_ingot: 1, planks: 6 },
-  barrel: { planks: 8 },
-  composter: { planks: 4 },
+  barrel: { planks: 9 },
+  composter: { planks: 6 },
+  chiseled_bookshelf: { planks: 9 },
   fletching_table: { planks: 4, flint: 2 },
   campfire: { stick: 3, coal: 1, log: 3 },
   lantern: { iron_ingot: 1, coal: 1, stick: 1 },
   stonecutter: { iron_ingot: 1, stone: 3 },
   smoker: { furnace: 1, log: 4 },
   smithing_table: { planks: 4, iron_ingot: 2 },
-  grindstone: { planks: 2, stick: 2, stone: 1 },
+  grindstone: { planks: 2, stick: 2, stone: 3 },
   blast_furnace: { iron_ingot: 5, smooth_stone: 3, furnace: 1 },
   cartography_table: { planks: 4, paper: 2 },
   lectern: { planks: 4, bookshelf: 1 },
@@ -3121,7 +3149,7 @@ async function withdrawStack(bot, container, item, count) {
 }
 
 /** 从共享箱子取出指定材料或物品（支持 'log' / 'planks' / 'coal' 等通配名） */
-export async function withdrawMacro(bot, { item, count = 1, maxCap = 512, radius = 28, baseState, say, signal } = {}) {
+export async function withdrawMacro(bot, { item, count = 1, maxCap = 512, radius = 28, baseState, say, signal, skipChests = null } = {}) {
   checkAborted(signal);
   const key = resolveItemName(item);
   if (!isSharedChestsEnabled(baseState, bot)) {
@@ -3138,7 +3166,7 @@ export async function withdrawMacro(bot, { item, count = 1, maxCap = 512, radius
   }
 
   const matcher = (name) => {
-    if (key === 'log') return name.endsWith('_log');
+    if (key === 'log') return name.endsWith('_log') || name.endsWith('_stem');
     if (key === 'planks') return name.endsWith('_planks');
     if (key === 'coal') return name === 'coal' || name === 'charcoal';
     return name === key;
@@ -3156,19 +3184,24 @@ export async function withdrawMacro(bot, { item, count = 1, maxCap = 512, radius
   for (const chestBlock of chests) {
     checkAborted(signal);
     if (withdrawn >= desired || !isSharedChestsEnabled(baseState, bot)) break;
+    const cKey = posKey(chestBlock.position);
+    if (skipChests?.has(cKey)) continue;
     if (isChestLidBlocked(bot, chestBlock)) {
+      skipChests?.add(cKey);
       console.log('[Macro:withdraw] 箱子上方被实心方块压住无法打开，跳过该箱子');
       continue;
     }
 
     const nav = await approachSharedChest(bot, chestBlock, signal, baseState);
     if (!nav.ok) {
+      skipChests?.add(cKey);
       console.log(`[Macro:withdraw] 无法到达箱子可视开阔侧 (${nav.reason})，跳过该箱子`);
       continue;
     }
     if (!isSharedChestsEnabled(baseState, bot)) break;
     const targetChest = nav.block || chestBlock;
     if (isChestLidBlocked(bot, targetChest) || !canDirectlySeeBlock(bot, targetChest)) {
+      skipChests?.add(cKey);
       console.log('[Macro:withdraw] 箱子不可见或顶部受阻，跳过该箱子');
       continue;
     }
@@ -3395,10 +3428,14 @@ export async function syncStaleSharedChestsMacro(
 }
 
 /** 若背包缺少合成材料，自动去附近共享箱子借取缺失的原料 */
-async function pullMissingIngredientsFromChests(bot, itemName, qty, baseState, signal) {
+async function pullMissingIngredientsFromChests(bot, itemName, qty, baseState, signal, skipChests = null) {
   if (!isSharedChestsEnabled(baseState, bot)) return;
   const recipeNeeds = SHARED_CHEST_RECIPE_NEEDS[itemName];
   if (!recipeNeeds) return;
+
+  const agg = baseState?.getAggregatedChestItems?.() || {};
+  const knownHasPlanks = Object.entries(agg).some(([k, v]) => k.endsWith('_planks') && Number(v) > 0);
+  const knownHasLogs = Object.entries(agg).some(([k, v]) => (k.endsWith('_log') || k.endsWith('_stem')) && Number(v) > 0);
 
   for (const [ing, perUnit] of Object.entries(recipeNeeds)) {
     const neededTotal = perUnit * qty;
@@ -3406,9 +3443,9 @@ async function pullMissingIngredientsFromChests(bot, itemName, qty, baseState, s
     if (ing === 'planks') {
       have =
         countInventoryItems(bot, (i) => i.name.endsWith('_planks')) +
-        countInventoryItems(bot, (i) => i.name.endsWith('_log')) * 4;
+        countInventoryItems(bot, (i) => i.name.endsWith('_log') || i.name.endsWith('_stem')) * 4;
     } else if (ing === 'log') {
-      have = countInventoryItems(bot, (i) => i.name.endsWith('_log'));
+      have = countInventoryItems(bot, (i) => i.name.endsWith('_log') || i.name.endsWith('_stem'));
     } else if (ing === 'coal') {
       have = countInventoryItems(bot, (i) => i.name === 'coal' || i.name === 'charcoal');
     } else {
@@ -3417,12 +3454,24 @@ async function pullMissingIngredientsFromChests(bot, itemName, qty, baseState, s
 
     if (have < neededTotal) {
       const shortage = neededTotal - have;
-      await withdrawMacro(bot, { item: ing, count: shortage, radius: 24, baseState, signal });
+      // 已知箱子全存原木、没有现成木板时直接借原木，省去一轮白跑所有箱子
+      if (ing === 'planks' && !knownHasPlanks && knownHasLogs) {
+        await withdrawMacro(bot, {
+          item: 'log',
+          count: Math.ceil(shortage / 4),
+          radius: 24,
+          baseState,
+          signal,
+          skipChests,
+        });
+      } else {
+        await withdrawMacro(bot, { item: ing, count: shortage, radius: 24, baseState, signal, skipChests });
+      }
       // 如果缺木板而箱子里只有原木，再尝试借原木
       if (ing === 'planks') {
         const afterHave =
           countInventoryItems(bot, (i) => i.name.endsWith('_planks')) +
-          countInventoryItems(bot, (i) => i.name.endsWith('_log')) * 4;
+          countInventoryItems(bot, (i) => i.name.endsWith('_log') || i.name.endsWith('_stem')) * 4;
         if (afterHave < neededTotal) {
           await withdrawMacro(bot, {
             item: 'log',
@@ -3430,6 +3479,7 @@ async function pullMissingIngredientsFromChests(bot, itemName, qty, baseState, s
             radius: 24,
             baseState,
             signal,
+            skipChests,
           });
         }
       }
@@ -3437,20 +3487,68 @@ async function pullMissingIngredientsFromChests(bot, itemName, qty, baseState, s
   }
 }
 
-/** 合成宏：支持自动从共享箱子借原料、任意木种转木板、自动补木棍/木板、自动寻找或合成放置工作台 */
+const OAK_WOOD_SUBSTITUTABLE_SUFFIXES = [
+  '_planks', '_slab', '_stairs', '_door', '_trapdoor',
+  '_fence', '_fence_gate', '_sign', '_boat', '_chest_boat',
+  '_button', '_pressure_plate',
+];
+
+function getOakWoodSuffix(itemName) {
+  if (!itemName?.startsWith('oak_')) return null;
+  for (const suffix of OAK_WOOD_SUBSTITUTABLE_SUFFIXES) {
+    if (itemName === `oak${suffix}`) return suffix;
+  }
+  return null;
+}
+
+/** 当主脑/别名请求默认橡木制品（oak_planks/oak_boat/oak_door/oak_sign 等）但背包与箱子全无橡木时，自动改用现存最多的木种 */
+function substituteGenericOakItem(bot, itemName, mcData, baseState) {
+  const suffix = getOakWoodSuffix(itemName);
+  if (!suffix) return itemName;
+
+  const agg = isSharedChestsEnabled(baseState, bot) ? (baseState?.getAggregatedChestItems?.() || {}) : {};
+  const countWood = (prefix) => {
+    const logName = (prefix === 'crimson' || prefix === 'warped') ? `${prefix}_stem` : `${prefix}_log`;
+    const planksName = `${prefix}_planks`;
+    const invPlanks = countInventoryItems(bot, (i) => i.name === planksName);
+    const invLogs = countInventoryItems(bot, (i) => i.name === logName);
+    const chestPlanks = Number(agg[planksName] || 0);
+    const chestLogs = Number(agg[logName] || 0);
+    return {
+      bagScore: invPlanks + invLogs * 4,
+      totalScore: invPlanks + invLogs * 4 + chestPlanks + chestLogs * 4,
+    };
+  };
+
+  // 背包或箱子已有橡木时保持原样
+  if (countWood('oak').totalScore > 0) return itemName;
+
+  let bestName = null;
+  let bestBag = -1;
+  let bestTotal = 0;
+  for (const logName of Object.keys(LOG_TO_PLANKS)) {
+    const prefix = logName.replace(/_(?:log|stem)$/, '');
+    if (prefix === 'oak') continue;
+    const candidate = `${prefix}${suffix}`;
+    if (!mcData.itemsByName[candidate]) continue;
+    const { bagScore, totalScore } = countWood(prefix);
+    if (totalScore <= 0) continue;
+    if (bagScore > bestBag || (bagScore === bestBag && totalScore > bestTotal)) {
+      bestBag = bagScore;
+      bestTotal = totalScore;
+      bestName = candidate;
+    }
+  }
+  return bestName || itemName;
+}
+
+/** 合成宏：支持自动从共享箱子借原料、任意/混合木种转木板、自动补木棍/木板、自动寻找或合成放置工作台 */
 export async function craftMacro(bot, { item, count = 1, baseState, signal } = {}) {
   checkAborted(signal);
   const mcData = minecraftData(bot.version);
   let itemName = resolveItemName(item);
 
-  if (itemName === 'oak_planks' && countInventoryItems(bot, (i) => i.name === 'oak_log') === 0) {
-    for (const [logName, planksName] of Object.entries(LOG_TO_PLANKS)) {
-      if (countInventoryItems(bot, (i) => i.name === logName) > 0) {
-        itemName = planksName;
-        break;
-      }
-    }
-  }
+  itemName = substituteGenericOakItem(bot, itemName, mcData, baseState);
 
   const itemDef = mcData.itemsByName[itemName];
   if (!itemDef) {
@@ -3459,11 +3557,12 @@ export async function craftMacro(bot, { item, count = 1, baseState, signal } = {
   }
 
   const qty = Math.max(1, Math.min(32, Number(count) || 1));
+  const skipChests = new Set();
 
   // 先检查是否需要从共享箱子借取缺失原料（如皮革/线/铁锭/铜锭/圆石）
   if (isSharedChestsEnabled(baseState, bot)) {
     try {
-      await pullMissingIngredientsFromChests(bot, itemName, qty, baseState, signal);
+      await pullMissingIngredientsFromChests(bot, itemName, qty, baseState, signal, skipChests);
     } catch (err) {
       if (err?.name === 'AbortError' || signal?.aborted) throw err;
       console.log(`[Macro:craft] 从共享箱子借原料跳过:`, err.message);
@@ -3504,24 +3603,32 @@ export async function craftMacro(bot, { item, count = 1, baseState, signal } = {
     console.log(`[Macro:craft] 自动准备前置材料跳过 (${itemName}):`, prepErr.message);
   }
 
-  let recipes = bot.recipesFor(itemDef.id, null, qty, null);
+  let directPick = findCraftableRecipe(bot, mcData, itemDef.id, qty, null);
   let craftingTable = null;
 
-  if (!recipes.length) {
+  if (!directPick?.recipe) {
     craftingTable = await ensureCraftingTable(bot, mcData, signal);
     if (craftingTable) {
-      recipes = bot.recipesFor(itemDef.id, null, qty, craftingTable);
+      directPick = findCraftableRecipe(bot, mcData, itemDef.id, qty, craftingTable);
     }
   }
 
   const prevCraftCount = countInventoryItems(bot, (i) => i.name === itemName);
 
-  if (!recipes.length) {
+  // 多批混合变体（maxBatches < batches）交由 recursiveCraft 逐批规划，单批或原生配方直接执行
+  const directOutPerBatch = Math.max(1, directPick?.recipe?.result?.count || 1);
+  const directBatches = Math.ceil(qty / directOutPerBatch);
+  const canRunDirect = Boolean(
+    directPick?.recipe && (!directPick.isMixed || (directPick.maxBatches || 1) >= directBatches)
+  );
+
+  if (!canRunDirect) {
     const recRes = await recursiveCraft(bot, {
       item: itemName,
       count: qty,
       baseState,
       signal,
+      skipChests,
     });
     if (recRes.ok) {
       await waitForCraftedItemSync(bot, itemName, prevCraftCount, signal);
@@ -3534,11 +3641,9 @@ export async function craftMacro(bot, { item, count = 1, baseState, signal } = {
   }
 
   try {
-    const outPerBatch = Math.max(1, recipes[0]?.result?.count || 1);
-    const batches = Math.ceil(qty / outPerBatch);
-    await bot.craft(recipes[0], batches, craftingTable);
+    await safeCraft(bot, directPick.recipe, directBatches, craftingTable);
     await waitForCraftedItemSync(bot, itemName, prevCraftCount, signal);
-    console.log(`[Macro:craft] 成功合成 ${itemName} x${qty} (${batches} 批)`);
+    console.log(`[Macro:craft] 成功合成 ${itemName} x${qty} (${directBatches} 批${directPick.isMixed ? '，混合变体' : ''})`);
     await equipBestArmor(bot);
     return { ok: true, item: itemName, count: qty };
   } catch (err) {
@@ -4475,6 +4580,11 @@ export async function giveMacro(bot, { item, count = 1, player, baseState, waitA
       const all = bot.inventory?.items?.() ?? [];
       const exact = all.filter((i) => i.name === itemName);
       if (exact.length) return exact;
+      const oakSuffix = getOakWoodSuffix(itemName);
+      if (oakSuffix) {
+        const woodFamily = all.filter((i) => i.name.endsWith(oakSuffix));
+        if (woodFamily.length) return woodFamily;
+      }
       return all.filter((i) => i.name.includes(itemName));
     };
     let matching = findMatchingItems();

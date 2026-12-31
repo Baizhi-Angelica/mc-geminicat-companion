@@ -81,6 +81,7 @@ import {
 } from './macros.js';
 import { requestSlowPlan, requestFreePlayTurn, getPlannerTelemetry, testProviderConnection, isPlannerAbortError } from './plannerBridge.js';
 import { getFreePlayConfig, loadFreePlayNote, saveFreePlayNote, recordFreePlaySession, runFreePlaySession } from './freePlay.js';
+import { ensurePerWindowStateId } from './safeCraft.js';
 
 const require = createRequire(import.meta.url);
 let movementPlugin = null;
@@ -906,6 +907,7 @@ function startBotSession() {
     version: process.env.MC_VERSION || false,
   });
   patchBotDigTimeFor121(bot);
+  ensurePerWindowStateId(bot);
   currentBot = bot;
 
   bot.loadPlugin(pathfinder);

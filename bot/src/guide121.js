@@ -25,7 +25,7 @@ export const GUIDE_1_21_ITEMS = [
     stage: 'early',
     craftableItem: 'barrel',
     nameZh: '木桶 (Barrel)',
-    ingredients: { planks: 8 },
+    ingredients: { planks: 9 },
     tip: '1.14 新版木桶容量和单箱子一样，但头顶紧贴方块也能直接打开，堆墙角收纳超顺手！',
   },
   {
@@ -33,7 +33,7 @@ export const GUIDE_1_21_ITEMS = [
     stage: 'early',
     craftableItem: 'composter',
     nameZh: '堆肥桶 (Composter)',
-    ingredients: { planks: 4 },
+    ingredients: { planks: 6 },
     tip: '用木台阶合个堆肥桶，多余的小麦种子和树叶扔进去就能白嫖骨粉，种田催熟超省事！',
   },
   {
@@ -89,7 +89,7 @@ export const GUIDE_1_21_ITEMS = [
     stage: 'mid',
     craftableItem: 'grindstone',
     nameZh: '砂轮 (Grindstone)',
-    ingredients: { planks: 2, stick: 2, stone: 1 },
+    ingredients: { planks: 2, stick: 2, stone: 3 },
     tip: '砂轮能把不需要的附魔洗掉返还经验，还能给武器匠村民当工作方块，刷掉诅咒外的垃圾附魔超实用！',
   },
   {
@@ -129,7 +129,7 @@ export const GUIDE_1_21_ITEMS = [
     stage: 'mid',
     craftableItem: 'crafter',
     nameZh: '自动合成器 (Crafter)',
-    ingredients: { iron_ingot: 5, redstone: 2, cobblestone: 7 },
+    ingredients: { iron_ingot: 5, redstone: 3, cobblestone: 7, planks: 4 },
     tip: '1.21 最强红石新方块自动合成器（Crafter）！给红石脉冲就能全自动合面包、合矿块，回基地可以一起搭个小机器~',
   },
   {
