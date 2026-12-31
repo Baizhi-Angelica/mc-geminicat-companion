@@ -1,6 +1,6 @@
 import { SKIN_VARIANTS, matchSkinChange } from './cpmSkins.js';
 import fs from 'node:fs';
-import { MAX_PLAN_STEPS, FREE_PLAY_WEIGHT, reviewWeight, canReplace, switchNotice } from './planReview.js';
+import { MAX_PLAN_STEPS, reviewWeight, canReplace, switchNotice } from './planReview.js';
 import http from 'node:http';
 import { createRequire } from 'node:module';
 import path from 'node:path';
@@ -1546,7 +1546,17 @@ function startBotSession() {
         nightHomeStandby = false;
         if (bot.isSleeping) await wakeBotSafe(bot);
         if (targetUser && followCompanion(targetUser, { range })) {
-          continuousWork = { mode: 'follow', actor: resolvePlayerTarget(bot, targetUser).name || targetUser, range, startedAt: Date.now() };
+          const followSource =
+            Boolean(step?.autonomous) || ['proactive_idle_tick', 'progress_checkin_15m'].includes(triggerEvent?.type)
+              ? 'autonomous'
+              : 'player';
+          continuousWork = {
+            mode: 'follow',
+            actor: resolvePlayerTarget(bot, targetUser).name || targetUser,
+            range,
+            source: followSource,
+            startedAt: Date.now(),
+          };
           return { ok: true };
         }
         if (triggerEvent?.type === 'chat') {
@@ -1755,14 +1765,10 @@ function startBotSession() {
           }
           return { ok: false, reason: 'free_play_disabled' };
         }
-        const maxAllowedDurationMs = Math.max(480000, runtimeConfig.freePlayDurationMs);
-        const reqDurationMs = args.durationSec != null
-          ? clampIntArg(args.durationSec, Math.round(runtimeConfig.freePlayDurationMs / 1000), 30, 480) * 1000
-          : runtimeConfig.freePlayDurationMs;
-        const durationMs = Math.min(maxAllowedDurationMs, reqDurationMs);
-        const maxTurns = args.maxTurns != null
-          ? Math.min(runtimeConfig.freePlayMaxTurns, clampIntArg(args.maxTurns, runtimeConfig.freePlayMaxTurns, 2, 16))
-          : runtimeConfig.freePlayMaxTurns;
+        const durationMs = Math.max(60000, Number(runtimeConfig.freePlayDurationMs) || 480000);
+        const maxTurns = Math.max(0, Math.floor(Number(runtimeConfig.freePlayMaxTurns) || 0));
+        const isAutonomousFreePlay =
+          Boolean(step?.autonomous) || ['proactive_idle_tick', 'progress_checkin_15m'].includes(triggerEvent?.type);
         const fpGoal = args.goal || activePlan?.goal || '在附近自由探索和玩耍';
         const fpOwner = defaultSender || getOnlineOwnerName() || OWNER_USERNAME;
         const findFreePlayThreats = () => {
@@ -1845,7 +1851,8 @@ function startBotSession() {
           });
         } finally {
           activeFreePlay = null;
-          if (fpRes && fpRes.turns > 0 && fpRes.reason !== 'planner_unavailable') {
+          // 主人主动触发不计入自主每小时 3 次配额与 15 分钟冷却；仅自主触发计入配额
+          if (isAutonomousFreePlay && fpRes && fpRes.turns > 0 && fpRes.reason !== 'planner_unavailable') {
             recordFreePlaySession(freePlayTracker, Date.now());
           }
         }
@@ -2001,7 +2008,7 @@ function startBotSession() {
     const action = work?.mode || step?.action || activeTaskLabel;
     const task = work || activePlan || (activeTaskSource !== 'system' ? activeTaskController : null);
     if (!task) return null;
-    const source = work ? 'player' : step?.autonomous ? 'autonomous' : activeTaskSource;
+    const source = work ? (work.source || 'player') : step?.autonomous ? 'autonomous' : activeTaskSource;
     const startedAt = task.startedAt;
     return {
       task, index: activePlan?.currentIndex,
@@ -2051,15 +2058,7 @@ function startBotSession() {
     const review = isIdleTick && reviewTask();
     const following = isAutonomousTick && continuousWork?.mode === 'follow' ? continuousWork : null;
     const rawPreviewSteps = plannerSteps(decision);
-    const wantsFreePlay = isIdleTick && !decision.fallback && featureFlags.freePlay && !guardMode &&
-      rawPreviewSteps.some((s) => s.action === 'free_play');
-    const freePlayOverridesReview = Boolean(
-      wantsFreePlay &&
-      review &&
-      review.info.weight < FREE_PLAY_WEIGHT &&
-      worldSnapshot(false, triggerEvent.ownerActivity).proactiveState.freePlayQuota?.allowed
-    );
-    // 旧格式和本地兜底没有替换授权。follow 自主替换权重为 0.8，free_play 权重为 0.85（严格 >0.8，主脑觉得适合即可切入自己玩一会）。
+    // 旧格式和本地兜底没有替换授权。被替换权重仅计当前任务（主人跟随/护卫 0.8，自主跟随/普通玩家任务 0.6，自主普通任务 0），新任务 priority 均由模型动态评定。
     if (isIdleTick && (decision.planMode === 'continue' || decision.planMode === 'idle')) {
       rememberSkip(decision);
       return;
@@ -2068,10 +2067,10 @@ function startBotSession() {
     if (review && following) {
       if (decision.planMode === 'replace') {
         if (!canReplace(decision, review.info.weight)) return;
-      } else if (!freePlayOverridesReview && (decision.planMode || activePlan || isBusy)) {
+      } else if (decision.planMode || activePlan || isBusy) {
         return;
       }
-    } else if (review && !freePlayOverridesReview && decision.planMode !== 'append' && !canReplace(decision, review.info.weight)) {
+    } else if (review && decision.planMode !== 'append' && !canReplace(decision, review.info.weight)) {
       return;
     }
 
@@ -2111,10 +2110,7 @@ function startBotSession() {
       actionable = actionable.filter(s => !['build', 'upgrade_building', 'stop'].includes(s.action));
     }
     const switching = Boolean(
-      review && (
-        (decision.planMode === 'replace' && canReplace(decision, review.info.weight)) ||
-        freePlayOverridesReview
-      )
+      review && decision.planMode === 'replace' && canReplace(decision, review.info.weight)
     );
     const freePlayStep = actionable.find(s => s.action === 'free_play');
     if (freePlayStep) {
@@ -2128,14 +2124,8 @@ function startBotSession() {
         if (!fpQuota?.allowed || guardMode) {
           actionable = actionable.filter(s => s.action !== 'free_play');
         } else {
-          // 勾选 skipNextPlanning 时默认把本轮自由游玩延长至 8 分钟（跳过中间一轮 4 分钟巡检）
-          const fpStepAdjusted = decision.skipNextPlanning === true && freePlayStep.args?.durationSec == null
-            ? { ...freePlayStep, args: { ...freePlayStep.args, durationSec: 480 } }
-            : freePlayStep;
-          actionable = [fpStepAdjusted];
+          actionable = [freePlayStep];
         }
-      } else if (decision.skipNextPlanning === true && freePlayStep.args?.durationSec == null) {
-        freePlayStep.args = { ...freePlayStep.args, durationSec: 480 };
       }
     }
     const visiting = isAutonomousTick && actionable.some(s => s.action === 'tpa');
@@ -2596,7 +2586,7 @@ function startBotSession() {
       if (bot.isSleeping) await wakeBotSafe(bot);
       const canonicalActor = (actor && resolvePlayerTarget(bot, actor).name) || actor;
       if (followCompanion(canonicalActor)) {
-        continuousWork = { mode: 'follow', actor: canonicalActor, modeToken: myModeToken, startedAt: Date.now() };
+        continuousWork = { mode: 'follow', actor: canonicalActor, modeToken: myModeToken, source: 'player', startedAt: Date.now() };
         safeChat('来啦，我会一直跟着你！（发 stop 或 home 结束跟随）');
         return { ok: true, mode: 'follow', modeToken: myModeToken };
       } else {
@@ -2752,7 +2742,7 @@ function startBotSession() {
         cancelActiveTask();
         if (bot.isSleeping) await wakeBotSafe(bot);
         guardMode = true;
-        const guardWork = { mode: 'guard', actor: guardOwner, modeToken: myModeToken, startedAt: Date.now() };
+        const guardWork = { mode: 'guard', actor: guardOwner, modeToken: myModeToken, source: 'player', startedAt: Date.now() };
         continuousWork = guardWork;
         if (!elytraFlight?.getStatus?.()?.isFlying) {
           await runExclusiveTask('guard_equip', signal => equipNormanArmor(bot, signal),

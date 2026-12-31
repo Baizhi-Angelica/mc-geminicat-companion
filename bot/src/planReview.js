@@ -1,19 +1,16 @@
-// 分数是继续执行的权重，不是随机取消概率。跟随与护卫同为 0.8，自由游玩为 0.85（严格 >0.8 可平滑切入，更贴近陪伴）；玩家新指令可直接打断跟随或自由游玩。
+// 分数是当前运行任务“被替换”时的保护权重（不是新任务的固定权重）；新任务的 priority（0~1）一律由模型结合现场动态评定。
+// 护卫与主人要求的跟随被替换权重为 0.8，模型自主触发的跟随与普通玩家任务为 0.6，模型自主普通任务为 0；玩家新指令可直接打断跟随或自由游玩。
 export const MAX_PLAN_STEPS = 5;
-export const FREE_PLAY_WEIGHT = 0.85;
 
 export function reviewWeight(action, source) {
-  if (action === 'free_play') return FREE_PLAY_WEIGHT;
-  if (action === 'follow' || action === 'guard' || action === 'defend') return 0.8;
+  if (action === 'guard' || action === 'defend') return 0.8;
+  if (action === 'follow' || action === 'free_play') return source === 'player' ? 0.8 : 0.6;
   return source === 'player' ? 0.6 : 0;
 }
 
 export function canReplace(decision, weight) {
   if (weight === null || decision.fallback) return false;
-  const primary = decision.steps?.[0]?.action || decision.action;
-  const score = Number.isFinite(decision.priority)
-    ? decision.priority
-    : (primary === 'free_play' ? FREE_PLAY_WEIGHT : null);
+  const score = Number.isFinite(decision.priority) ? decision.priority : null;
   return decision.planMode === 'replace' && Number.isFinite(score) && score > weight && score <= 1;
 }
 
