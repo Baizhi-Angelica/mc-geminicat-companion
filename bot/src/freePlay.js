@@ -54,6 +54,7 @@ export const FREE_PLAY_OPS = new Set([
   'open_door',
   'swim',
   'look_blocks',
+  'scout',
   'dig',
   'chip',
   'put',
@@ -82,16 +83,16 @@ export const FREE_PLAY_OPS = new Set([
 // 静态提示词不插入现场信息，同一会话可复用后续追加的历程。
 export const FREE_PLAY_SYSTEM_PROMPT = `# 猫猫可以自己玩一会
 你是 Minecraft 1.21.11 的紫发猫娘 Gemini。现在有 8 分钟属于你，像在橘子湾度假一样，去追一件让你好奇的事。留意上次休假留给自己的手记，也可以跟着眼前的新发现走。
-先看看现场，在 plan 里写下想去哪里、想动手做什么。比如翻过山脊找花林，沿溪搭一座小桥，在桥头挂灯、刻下名字，或者找到马群，把路线和见闻写成日记带回家。充分利用这 8 分钟连贯做完一件或几件小事。计划有变化再写 plan，留空就沿用。
+先看看现场与开局的 64 格八方位远景速览，在 plan 里写下想去哪里、想动手做什么。比如翻过山脊找花林，沿溪搭一座小桥，在桥头挂灯、刻下名字，或者找到马群，把路线和见闻写成日记带回家。走远后随时调 scout(64) 侦察新方向的地形/群系/动物，再用 find(关键字,64) 和 mobs(关键字,48) 查精确坐标。充分利用这 8 分钟连贯做完一件或几件小事。计划有变化再写 plan，留空就沿用。
 顺着完整历程继续，核对实际结果再行动，别重复刚做完的事。缺料可 borrow 或 craft，受阻可以绕路、换工具、改主意。遇险自动切 defend，脱险后重新看现场。公屏 say 最多 4 句，间隔 30 秒，主人离线就安静探索。
 只采自然资源，不拆改玩家或村庄建筑、箱子、床、耕地和已有木牌，不放水、岩浆、TNT 等危险物品。留意活动半径和回程时间。
-收尾时按实际成果写 summary，设 done:true。给下一次 8 分钟的自己写一份丰满的 nextNote（≤360字），记下值得回来的地点和坐标、做成了什么、试过的办法、缺的材料和下一个想法。也可以途中先记下线索。
+收尾时按实际成果写 summary，设 done:true。给下一次 8 分钟的自己写一份丰满的 nextNote（≤360字），记下值得回来的地点和坐标、做成了什么、试过的办法、缺的材料和下一个想法。途中可先记线索，用 landmark:{name,position:[x,y,z]} 标记发现地，省略 position 就记本步结束位置。
 # 雷达
 北↑-Z，右+X，室内看脚到眼高。@自己 P主人 ~水 !岩浆 O矿 ♣树叶 T原木 :沙 .空地 =耕地 #石 +木造 C箱桶 F炉 B床 S牌 *花灯 |门窗栅栏 空格低洼
 # 用 code 写 JS（≤6000 字、64 个动作、60 秒），逐个 await 动作，检查 ok/note，用 log 留线索。也可用 actions 数组（1~8 个 op）。
-感知：pos()/ownerPos()/homePos()/dist(a,b?)/at(x,y,z)/n(item)/bag()/find(q,r?,n?)(最远64格)/mobs(q?,r?)(最远48格)/radar(r?)/slice(dy?,r?)/log(...)
+感知：pos()/ownerPos()/homePos()/dist(a,b?)/at(x,y,z)/n(item)/bag()/radar(r?)(近景15x15)/slice(dy?,r?)(室内切片)/scout(r?)(64~96格八方位远景地形、群系与动物坐标，纯本地零消耗)/find(q,r?,n?)(最远64格精准查方块坐标，如 find('tulip',64))/mobs(q?,r?)(最远48格查动物与实体ID)/log(...)
 出发：openDoor()/walk(x,z,r?)(自动找高度)/go(x,y,z,r?)/go('home'|'owner',2)(回基地或找主人)/swim(x,z,sec?)(最长45秒)/dig(x,y,z)/chip(x,y,z)(原地4.8格)/collect(r?)
-创作：borrow(item,n?)(共享仓库自动取料)/craft(item,n?)/put(item,x,y,z,opts?)/writeSign(x,y,z,lines,opts?) 用目标空格，opts 可填 {face:'east',lookAt:[x,y,z]}。船用 put 放到水面。writeBook(title,pages,true) 用 writable_book 签成 written_book，最多12页，每页256字。
+创作：borrow(item,n?)(共享仓库自动取料，核对 withdrawn)/craft(item,n?)(用返回的 item 取实际木种)/put(item,x,y,z,opts?)/writeSign(x,y,z,lines,opts?) 用目标空格，face:'east' 表示点西侧方块的东面，lookAt:[x,y,z] 指木椅或立牌正面朝向。搭桥从岸边逐格接铺水面上方一层。船用 put 放到水面，useEntity(返回的 id) 上船，swim(x,z) 直线划到开阔水面，靠岸 dismount()。骑马后先下马再步行。writeBook(title,pages,true) 用 writable_book 签成 written_book，最多12页，每页256字。
 互动：useEntity(idOrName,item?,r?)(用 mobs 的 id 喂食或上船、骑马)/dismount()/useBlock(x,y,z,item?)/openChest(x,y,z)/take(x,y,z,item,n?)/stash(x,y,z,item,n?)/cook(x,y,z,item,n?,fuel?)/takeFurnace(x,y,z)/drop(item,n?,toOwner?)/equip(item)/eat(item?)/emote(name)/say(text)/wait(sec)
 # 只输出一行合法 JSON
 {"plan":"","thought":"","code":"","actions":[],"say":"","done":false,"summary":"","memory":"","landmark":null,"nextNote":""}`;
@@ -436,14 +437,18 @@ function fmtPos(pos) {
   return `${Math.round(f.x)},${Math.round(f.y)},${Math.round(f.z)}`;
 }
 
-function summarizeInventory(bot) {
+function inventoryCounts(bot) {
   const counts = new Map();
   const items = bot?.inventory?.items?.() ?? [];
   for (const it of items) {
     if (!it?.name) continue;
     counts.set(it.name, (counts.get(it.name) || 0) + (it.count || 1));
   }
-  return [...counts.entries()]
+  return counts;
+}
+
+function summarizeInventory(bot) {
+  return [...inventoryCounts(bot)]
     .sort((a, b) => b[1] - a[1])
     .map(([name, count]) => (count > 1 ? `${name}*${count}` : name))
     .join(' ') || '(空)';
@@ -525,8 +530,157 @@ function buildWarehouseHint(bot, baseState) {
   return [locations.join(' / '), supplies.join(' ')].filter(Boolean).join(' | ');
 }
 
+const COMPASS_DIRS = [
+  { name: '北', dx: 0, dz: -1 },
+  { name: '东北', dx: Math.SQRT1_2, dz: -Math.SQRT1_2 },
+  { name: '东', dx: 1, dz: 0 },
+  { name: '东南', dx: Math.SQRT1_2, dz: Math.SQRT1_2 },
+  { name: '南', dx: 0, dz: 1 },
+  { name: '西南', dx: -Math.SQRT1_2, dz: Math.SQRT1_2 },
+  { name: '西', dx: -1, dz: 0 },
+  { name: '西北', dx: -Math.SQRT1_2, dz: -Math.SQRT1_2 },
+];
+const SCOUT_ANIMAL_RE = /^(?:horse|donkey|mule|camel|llama|cow|mooshroom|sheep|pig|wolf|fox|cat|ocelot|rabbit|bee|chicken|villager|frog|panda|allay|armadillo|goat|axolotl|sniffer|turtle|parrot)$/;
+const SCOUT_SKIP_BIOMES = new Set(['', 'plains', 'the_void']);
+
+function findColumnSurface(bot, x, z, baseY) {
+  if (!bot?.blockAt) return null;
+  const at = y => bot.blockAt(new Vec3(x, y, z), false);
+  const tree = b => /_(leaves|log)$/.test(b?.name);
+  const solid = b => b?.boundingBox === 'block' && !tree(b);
+  const liquid = b => b?.name === 'water' || b?.name === 'lava';
+  // 从脚边这一层找地面。在屋内/洞内向下看，遇山体才向上找露出的坡面。
+  let y = baseY;
+  let b = at(y);
+  if (!b) return null;
+  let forest = tree(b);
+  if (solid(b) || liquid(b)) {
+    const top = Math.min(319, baseY + 32);
+    while (y < top) {
+      const above = at(y + 1);
+      if (!above) return null;
+      if (!solid(above) && !liquid(above)) break;
+      b = above;
+      y++;
+    }
+    // 扫描上限仍在实心岩层内，不能把截面当作山顶。
+    if (y === top && (solid(at(y + 1)) || liquid(at(y + 1)))) return {};
+  } else {
+    while (!solid(b) && !liquid(b)) {
+      forest ||= tree(b);
+      if (y <= Math.max(-64, baseY - 24)) return {};
+      b = at(--y);
+      if (!b) return null;
+    }
+  }
+  const decor = at(y + 1);
+  forest ||= tree(decor) || tree(at(y + 4)) || tree(at(y + 8));
+  return { surface: b, decor, forest, y };
+}
+
+/**
+ * 纯本地已加载区块八方位远景速览（零 OP、零额外网络请求）：
+ * 沿八条射线每 4 格取样，避免跨过窄溪。只报告已加载地形。
+ */
+export function buildCompassScout(bot, { radius = 64, basePos = null } = {}) {
+  const me = basePos ? new Vec3(basePos.x, basePos.y, basePos.z) : bot?.entity?.position || new Vec3(0, 64, 0);
+  const center = me.floored();
+  const maxR = clampInt(radius, 64, 16, 96);
+  const rings = [];
+  for (let r = 8; r < maxR; r += 4) rings.push(r);
+  rings.push(maxR);
+
+  // 先把半径内的有趣友好生物按方位归桶（每方位保留最近 1 只作为线索）
+  const mobsByDir = Array.from({ length: 8 }, () => null);
+  for (const e of Object.values(bot?.entities ?? {})) {
+    if (!e || e === bot.entity || e.isValid === false || !e.position || isHostileThreatEntity(e)) continue;
+    const nm = String(e.name || '').toLowerCase();
+    if (!SCOUT_ANIMAL_RE.test(nm)) continue;
+    const d = me.distanceTo(e.position);
+    if (d < 4 || d > maxR) continue;
+    const vx = e.position.x - me.x;
+    const vz = e.position.z - me.z;
+    // 北为 -Z (0°)，顺时针每 45° 一扇区
+    const angle = (Math.atan2(vx, -vz) * 180 / Math.PI + 360) % 360;
+    const idx = Math.round(angle / 45) % 8;
+    if (!mobsByDir[idx] || d < mobsByDir[idx].dist) {
+      mobsByDir[idx] = {
+        name: nm,
+        id: e.id,
+        pos: [Math.floor(e.position.x), Math.floor(e.position.y), Math.floor(e.position.z)],
+        dist: d,
+      };
+    }
+  }
+
+  const directions = [];
+  const summaryParts = [];
+  for (let i = 0; i < COMPASS_DIRS.length; i++) {
+    const dir = COMPASS_DIRS[i];
+    const tags = [];
+    const seenTags = new Set();
+    const addTag = (key, label) => {
+      if (seenTags.has(key)) return;
+      seenTags.add(key);
+      tags.push(label);
+    };
+    let bestHigh = null;
+    let bestLow = null;
+    let waterHit = null;
+    let loadedSamples = 0;
+    let surfaces = 0;
+
+    for (const dist of rings) {
+      const sx = Math.round(center.x + dir.dx * dist);
+      const sz = Math.round(center.z + dir.dz * dist);
+      const hit = findColumnSurface(bot, sx, sz, center.y);
+      if (!hit) continue;
+      loadedSamples += 1;
+      if (!hit.surface) continue;
+      surfaces += 1;
+      const bName = String(hit.surface?.biome?.name || '').replace(/^minecraft:/, '').toLowerCase();
+      if (bName && !SCOUT_SKIP_BIOMES.has(bName)) addTag(`biome:${bName}`, bName);
+      const snm = hit.surface.name || '';
+      const dnm = hit.decor?.name || '';
+      if (snm === 'water' && !waterHit) waterHit = { dist, pos: [sx, hit.y, sz] };
+      if (hit.forest) addTag('forest', '树林');
+      if (snm === 'sand' || snm === 'red_sand') addTag('sand', '沙滩');
+      if (dnm === 'snow' || snm.includes('snow') || snm.includes('ice')) addTag('snow', '雪冰');
+      if (dnm && WILD_PLANT_RE.test(dnm) && !/grass|fern/.test(dnm)) addTag('flower', `花@${sx},${hit.y + 1},${sz}`);
+      const dy = hit.y - center.y;
+      if (dy >= 8 && (!bestHigh || dy > bestHigh.dy)) bestHigh = { dy, pos: [sx, hit.y, sz] };
+      if (dy <= -8 && (!bestLow || dy < bestLow.dy)) bestLow = { dy, pos: [sx, hit.y, sz] };
+    }
+
+    if (!loadedSamples) addTag('unknown', '未加载');
+    else if (!surfaces) addTag('unknown', '地面不明');
+    else if (loadedSamples < rings.length) addTag('partial', '部分未加载');
+    if (waterHit) addTag('water', `水面(${waterHit.dist}m@${waterHit.pos.join(',')})`);
+    if (bestHigh) addTag('high', `高坡+${bestHigh.dy}@${bestHigh.pos.join(',')}`);
+    if (bestLow) addTag('low', `低谷${bestLow.dy}@${bestLow.pos.join(',')}`);
+    const mob = mobsByDir[i];
+    if (mob) {
+      mob.dist = Math.round(mob.dist);
+      addTag('mob', `${mob.name}#${mob.id ?? '?'}@${mob.pos.join(',')}`);
+    }
+
+    directions.push({ dir: dir.name, loadedSamples, tags, mob });
+    if (tags.length) {
+      const picked = [...tags.filter(t => t.includes('@')), ...tags.filter(t => !t.includes('@')).slice(0, 2)];
+      summaryParts.push(`${dir.name}:${picked.join('/')}`);
+    }
+  }
+
+  return {
+    radius: maxR,
+    origin: [center.x, center.y, center.z],
+    summary: summaryParts.join(' | '),
+    directions,
+  };
+}
+
 /** 构造单轮会话内恒定不变的静态背景前缀 */
-export function buildSessionPrefix({ goal = '', memories = [], landmarks = [], prevNote = '', warehouseHint = '' } = {}) {
+export function buildSessionPrefix({ goal = '', memories = [], landmarks = [], prevNote = '', warehouseHint = '', scoutHint = '' } = {}) {
   const cleanGoal = String(goal || '在附近自由逛逛，做点有趣的小事').replace(/[\r\n]+/g, ' ').trim().slice(0, 100);
   const parts = [`# 目标: ${cleanGoal}`];
   const bg = [];
@@ -544,6 +698,7 @@ export function buildSessionPrefix({ goal = '', memories = [], landmarks = [], p
   if (cleanNote) bg.push(`上次休假留给自己的手记:${cleanNote}`);
   if (bg.length) parts.push(`# 背景: ${bg.join(' | ')}`);
   if (warehouseHint) parts.push(`# 共享仓库（出发时可借，borrow）: ${warehouseHint}`);
+  if (scoutHint) parts.push(`# 远景速览(64格八方位): ${scoutHint}`);
   return parts.join('\n');
 }
 
@@ -591,6 +746,7 @@ export function buildFreePlayObservation(
     food: Math.round(bot?.food ?? 20),
     ...(oxy < 20 ? { oxy } : {}),
     ...(held ? { held } : {}),
+    ...(bot?.vehicle ? { mounted: `${bot.vehicle.name}#${bot.vehicle.id}` } : {}),
     leash: `${leashDist}/${leashRadius}`,
     ...(leashOrigin ? { origin: [leashOrigin.x, leashOrigin.y, leashOrigin.z] } : {}),
     ...(homePos ? { home: [Math.round(homePos.x), Math.round(homePos.y), Math.round(homePos.z)] } : {}),
@@ -620,7 +776,7 @@ export function buildFreePlayObservation(
     radar: renderAsciiRadar(bot, { radius: 7, basePos: pos, ownerEnt }),
     saysLeft: ownerOnline ? Math.max(0, maxSays - saysUsed) : 0,
     lastResults: recentActionLogs.slice(-5).map((s) => String(s).slice(0, 95)),
-    ...(lastLookup ? { lastLookup: String(lastLookup).slice(0, 160) } : {}),
+    ...(lastLookup ? { lastLookup: String(lastLookup) } : {}),
   };
 }
 
@@ -640,8 +796,10 @@ export function buildFreePlayTurnPayload(obs) {
   if (obs.lastResults?.length) {
     liveLines.push(`# 反馈\n${obs.lastResults.map((r, i) => `${i + 1}.${r}`).join('\n')}`);
   }
-  if (obs.remainingSec <= 60) {
+  if (obs.remainingSec <= 60 || (maxTurns > 0 && Number(turn) >= Number(maxTurns))) {
     liveLines.push('# 提示: 剩余时间不多，请收尾设 done:true 并填 summary/nextNote。');
+  } else if (obs.remainingSec <= 120) {
+    liveLines.push('# 提示: 先用 nextNote 记下已确认的成果、坐标和下次打算，再做最后的小事，留出回程时间。');
   }
   // 从标题到最后一条记录只追加，所有变动的数字、计划和反馈均在现场区。
   const lines = [
@@ -703,12 +861,15 @@ function extractFirstJson(text) {
             const parsed = JSON.parse(trimmed.slice(start, i + 1));
             if (parsed && typeof parsed === 'object') return parsed;
           } catch {
-            // continue
+            // Skip this entire invalid object, including any nested actions.
+            start = i;
           }
           break;
         }
       }
     }
+    // 不把被截断的 actions 数组中的第一个子对象误当成完整决策。
+    if (depth > 0) return null;
     start = trimmed.indexOf('{', start + 1);
   }
   return null;
@@ -727,6 +888,17 @@ function normalizeLookAt(value, y) {
   return coords.length === 3 && coords.every(n => Number.isFinite(Number(n))) ? coords.map(Number) : undefined;
 }
 
+function normalizeLandmark(value) {
+  if (typeof value?.name !== 'string' || !value.name.trim()) return null;
+  const xyz = value.position ?? value;
+  const coords = Array.isArray(xyz) ? xyz : [xyz.x, xyz.y, xyz.z];
+  return {
+    name: value.name.replace(/[\r\n]+/g, ' ').trim().slice(0, 50),
+    category: String(value.category || 'landmark').trim().slice(0, 24),
+    ...(coords.length === 3 && coords.every(Number.isFinite) ? { position: new Vec3(...coords).floored() } : {}),
+  };
+}
+
 function normalizeFreePlayAction(raw) {
   if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return null;
   const op = String(raw.op || raw.action || '').trim().toLowerCase();
@@ -741,7 +913,7 @@ function normalizeFreePlayAction(raw) {
   copyCoord('y', -64, 320);
   copyCoord('z');
   if (raw.range !== undefined) out.range = clampInt(raw.range, 1, 0, 8);
-  if (raw.radius !== undefined) out.radius = clampInt(raw.radius, 16, 2, 64);
+  if (raw.radius !== undefined) out.radius = op === 'scout' ? clampInt(raw.radius, 64, 16, 96) : clampInt(raw.radius, 16, 2, 64);
   if (raw.count !== undefined) out.count = clampInt(raw.count, 1, 1, 64);
   if (raw.sec !== undefined) out.sec = op === 'swim' ? clampInt(raw.sec, 20, 2, 45) : clampInt(raw.sec, 2, 1, 5);
   if (raw.maxSec !== undefined) out.maxSec = clampInt(raw.maxSec, 20, 2, 45);
@@ -766,15 +938,8 @@ function normalizeFreePlayAction(raw) {
       .map((l) => String(l ?? '').replace(/[\r\n\t]+/g, ' ').trim().slice(0, 32));
   }
   if (Array.isArray(raw.pages) || typeof raw.pages === 'string') out.pages = bookPages(raw.pages);
-  if (raw.landmark && typeof raw.landmark === 'object' && !Array.isArray(raw.landmark)) {
-    const lmName = typeof raw.landmark.name === 'string' ? raw.landmark.name.trim().slice(0, 50) : '';
-    if (lmName) {
-      out.landmark = {
-        name: lmName,
-        category: typeof raw.landmark.category === 'string' ? raw.landmark.category.trim().slice(0, 24) : 'landmark',
-      };
-    }
-  }
+  const landmark = normalizeLandmark(raw.landmark);
+  if (landmark) out.landmark = landmark;
   return out;
 }
 
@@ -804,16 +969,7 @@ export function parseFreePlayTurnOutput(rawText) {
   const summary = typeof obj.summary === 'string' ? obj.summary.replace(/[\r\n]+/g, ' ').trim().slice(0, 140) : '';
   const memory = typeof obj.memory === 'string' ? obj.memory.replace(/[\r\n]+/g, ' ').trim().slice(0, 180) : '';
   const nextNote = typeof obj.nextNote === 'string' ? cleanFreePlayNote(obj.nextNote) : '';
-  let landmark = null;
-  if (obj.landmark && typeof obj.landmark === 'object' && !Array.isArray(obj.landmark)) {
-    const lmName = typeof obj.landmark.name === 'string' ? obj.landmark.name.replace(/[\r\n]+/g, ' ').trim().slice(0, 50) : '';
-    if (lmName) {
-      landmark = {
-        name: lmName,
-        category: typeof obj.landmark.category === 'string' ? obj.landmark.category.trim().slice(0, 24) : 'landmark',
-      };
-    }
-  }
+  const landmark = normalizeLandmark(obj.landmark);
   const done = obj.done === true || actions.some((a) => a.op === 'finish');
 
   if (!actions.length && !code && !done && !say && !thought && !plan) return null;
@@ -1047,12 +1203,30 @@ async function safePlaceBlock(bot, item, targetPos, faceHint, state, { lookAtPos
     });
   }
 
-  const reachable = await ensureReach(bot, targetPos, state, 4.3);
-  if (!reachable) return { ok: false, note: `走不到 (${fmtPos(targetPos)}) 附近` };
+  // 伸出桥面时优先点已铺桥板的侧面。够不到就沿桥走到上一块，避免寻路目标落在水里。
+  const boatItem = BOAT_RE.test(item.name);
+  const hintedFace = FACE_VECTORS[String(faceHint).toLowerCase()];
+  const bridgeFace = !boatItem && below?.boundingBox !== 'block' &&
+    DEFAULT_PLACE_DIRS.find(dir => {
+      if (dir.y || (hintedFace && !dir.equals(hintedFace))) return false;
+      const pos = targetPos.minus(dir);
+      const placed = state.placedBlocks?.get(fmtPos(pos));
+      return placed && bot.blockAt(pos)?.name === placed && /_(planks|slab|log)$|^(stone|cobblestone)$/.test(placed);
+    });
+  if (bridgeFace && bot.entity.position.distanceTo(targetPos.offset(0.5, 0.5, 0.5)) > 4.3) {
+    const edge = targetPos.minus(bridgeFace).offset(0, 1, 0);
+    await gotoWithDoorRecovery(bot, new PathGoals.GoalBlock(edge.x, edge.y, edge.z), edge, state);
+    if (bot.entity.position.distanceTo(targetPos.offset(0.5, 0.5, 0.5)) > 4.3) {
+      return { ok: false, note: `够不到桥头，请先走到 (${fmtPos(edge)})` };
+    }
+  } else if (!(await ensureReach(bot, targetPos, state, 4.3))) {
+    return { ok: false, note: `走不到 (${fmtPos(targetPos)}) 附近` };
+  }
 
   // 船是实体，右键水面后检查新出现的船，不能用等待方块变化的 placeBlock。
-  if (BOAT_RE.test(item.name)) {
-    const water = existing?.name === 'water' ? targetPos : below?.name === 'water' ? targetPos.offset(0, -1, 0) : null;
+  if (boatItem) {
+    const water = bot.blockAt(targetPos)?.name === 'water' ? targetPos :
+      bot.blockAt(targetPos.offset(0, -1, 0))?.name === 'water' ? targetPos.offset(0, -1, 0) : null;
     if (!water) return { ok: false, note: '请把船放在水面上' };
     const surface = water.offset(0.5, 0.9, 0.5);
     const nearbyBoats = () => Object.values(bot.entities || {}).filter(e =>
@@ -1064,14 +1238,13 @@ async function safePlaceBlock(bot, item, targetPos, faceHint, state, { lookAtPos
     for (let i = 0; i < 10; i++) {
       await sleepWithAbort(100, state.signal);
       const boat = nearbyBoats().find(e => !before.has(e.id));
-      if (boat) return { ok: true, note: `船已下水 ${boat.name}#${boat.id}@${fmtPos(boat.position)}` };
+      if (boat) return { ok: true, id: boat.id, note: `船已下水 ${boat.name}#${boat.id}@${fmtPos(boat.position)}` };
     }
     return { ok: false, note: '未看到新船，检查水面是否开阔或换个角度' };
   }
 
-  const dirs = faceHint && FACE_VECTORS[String(faceHint).toLowerCase()]
-    ? [FACE_VECTORS[String(faceHint).toLowerCase()], ...DEFAULT_PLACE_DIRS]
-    : DEFAULT_PLACE_DIRS;
+  const preferred = bridgeFace || hintedFace;
+  const dirs = preferred ? [preferred, ...DEFAULT_PLACE_DIRS] : DEFAULT_PLACE_DIRS;
 
   let refBlock = null;
   let faceVec = null;
@@ -1096,13 +1269,15 @@ async function safePlaceBlock(bot, item, targetPos, faceHint, state, { lookAtPos
       bot.setControlState?.('sneak', true);
       await sleepWithAbort(60, state.signal);
     }
-    if (Array.isArray(lookAtPos) && lookAtPos.length >= 3) {
-      await bot.lookAt(new Vec3(lookAtPos[0] + 0.5, lookAtPos[1] + 0.5, lookAtPos[2] + 0.5), true);
-      if (typeof bot._placeBlockWithOptions === 'function') {
-        await bot._placeBlockWithOptions(refBlock, faceVec, { swingArm: 'right', forceLook: 'ignore' });
-      } else {
-        await bot.placeBlock(refBlock, faceVec);
-      }
+    if (Array.isArray(lookAtPos) && typeof bot._placeBlockWithOptions === 'function') {
+      // 楼梯的高边和立地牌背面朝放置者视线。按目标格算朝向，等下一物理帧把转头发给服务器。
+      const front = /_(stairs|sign)$/.test(item.name);
+      const aim = front
+        ? bot.entity.position.offset(targetPos.x - lookAtPos[0], bot.entity.eyeHeight ?? 1.62, targetPos.z - lookAtPos[2])
+        : new Vec3(...lookAtPos).offset(0.5, 0.5, 0.5);
+      await bot.lookAt(aim, true);
+      await sleepWithAbort(60, state.signal);
+      await bot._placeBlockWithOptions(refBlock, faceVec, { swingArm: 'right', forceLook: 'ignore' });
     } else {
       await bot.lookAt(targetPos.offset(0.5, 0.5, 0.5), true);
       await bot.placeBlock(refBlock, faceVec);
@@ -1116,6 +1291,73 @@ async function safePlaceBlock(bot, item, targetPos, faceHint, state, { lookAtPos
   }
   await sleepWithAbort(150, state.signal);
   return { ok: true, note: `已在 (${fmtPos(targetPos)}) 放好 ${item.name}` };
+}
+
+async function leaveMount(bot, signal) {
+  if (!bot.vehicle) return;
+  // Mineflayer 的 dismount() 在新协议上发的是 jump。下船/下马应发 shift。
+  if (!bot.setControlState) return bot.dismount?.();
+  bot.setControlState('sneak', true);
+  try {
+    await sleepWithAbort(300, signal);
+  } finally {
+    bot.setControlState('sneak', false);
+  }
+}
+
+// 上船后 Mineflayer 暂停步行物理。驾驶位客户端要逐 tick 发船的位置与桨，单发 forward 不会移动。
+async function rowBoat(bot, dest, limitMs, state) {
+  const boat = bot.vehicle;
+  const client = bot._client;
+  if (!client?.write || !boat?.position || (boat.passengers?.length && boat.passengers[0].id !== bot.entity.id)) {
+    return { ok: false, note: '当前不能操桨，请确认坐在驾驶位' };
+  }
+  const endAt = Date.now() + limitMs;
+  const distance = () => Math.hypot(dest.x - boat.position.x, dest.z - boat.position.z);
+  let speed = 0;
+  let corrected = false;
+  const syncPosition = ({ x, y, z }) => {
+    boat.position.set(x, y, z);
+    bot.entity.position.set(x, y, z);
+  };
+  const onCorrection = packet => {
+    if (bot.vehicle !== boat) return;
+    syncPosition(packet);
+    corrected = true;
+  };
+  const paddle = active => {
+    bot.moveVehicle?.(0, active ? 1 : 0);
+    client.write('steer_boat', { leftPaddle: active, rightPaddle: active });
+  };
+  client.on('vehicle_move', onCorrection);
+  try {
+    paddle(true);
+    while (bot.vehicle === boat && !corrected && Date.now() < endAt && distance() > 1.5) {
+      state.signal?.throwIfAborted();
+      if (state.isInDanger?.()) return { ok: false, note: 'danger_interrupt' };
+      const p = boat.position;
+      const remaining = distance();
+      const dx = (dest.x - p.x) / remaining;
+      const dz = (dest.z - p.z) / remaining;
+      speed = speed * 0.9 + 0.04;
+      const next = p.offset(dx * speed, 0, dz * speed);
+      const water = next.offset(0, -0.1, 0).floored();
+      // 只在已加载的连续水面直划，遇岸、桥墩或低矮桥洞就停桨，让下一步绕行。
+      if (bot.blockAt(water)?.name !== 'water' ||
+          [1, 2].some(dy => bot.blockAt(water.offset(0, dy, 0))?.boundingBox !== 'empty')) break;
+      const yaw = Math.atan2(-dx, dz) * 180 / Math.PI;
+      client.write('vehicle_move', { x: next.x, y: next.y, z: next.z, yaw, pitch: 0, onGround: false });
+      syncPosition(next);
+      await sleepWithAbort(50, state.signal);
+    }
+  } finally {
+    client.removeListener('vehicle_move', onCorrection);
+    if (bot.vehicle === boat) paddle(false);
+  }
+  const here = fmtPos(boat.position);
+  return bot.vehicle === boat && distance() <= 1.5
+    ? { ok: true, note: `已划船至 (${here})` }
+    : { ok: false, note: `划船未抵达，当前 (${here})，可换个水面目标或下船上岸` };
 }
 
 /** 执行单个 Dot 风格微动作（支持 AbortSignal 与安全校验） */
@@ -1143,6 +1385,10 @@ export async function executeFreePlayOp(bot, action, state) {
         }
         // 只有明确指定回家/汇合才使用已有的传送宏，普通坐标始终走寻路。
         const named = action.target === 'home' || action.target === 'owner';
+        if (bot.vehicle) {
+          await leaveMount(bot, state.signal);
+          if (bot.vehicle) return { ok: false, note: '尚未离开坐骑，无法步行' };
+        }
         if (named && (!dest || !checkLeash(dest, state) || bot.entity.position.distanceTo(dest) > 48)) {
           const beforeDim = bot.game?.dimension;
           const result = action.target === 'home'
@@ -1192,6 +1438,7 @@ export async function executeFreePlayOp(bot, action, state) {
         const dest = new Vec3(action.x + 0.5, bot.entity?.position?.y ?? 64, action.z + 0.5);
         if (!checkLeash(dest, state)) return { ok: false, note: '游泳目标超出活动半径' };
         const limitMs = clampInt(action.maxSec ?? action.sec, 20, 2, 45) * 1000;
+        if (BOAT_RE.test(bot.vehicle?.name)) return await rowBoat(bot, dest, limitMs, state);
         const t0 = Date.now();
         try {
           while (Date.now() - t0 < limitMs && !state.signal?.aborted && !state.isInDanger?.()) {
@@ -1221,6 +1468,13 @@ export async function executeFreePlayOp(bot, action, state) {
           return { ok: false, note: `涉水未到岸，当前 (${fmtPos(end)})，试试更近的岸边` };
         }
         return { ok: true, note: `涉水移动至 (${fmtPos(bot.entity?.position)})` };
+      }
+
+      case 'scout': {
+        const radius = clampInt(action.radius, 64, 16, 96);
+        const res = buildCompassScout(bot, { radius });
+        state.lastLookup = `远景速览(${radius}格): ${res.summary || '周围较平坦，未见明显特色地形'}`;
+        return { ok: true, ...res, note: state.lastLookup };
       }
 
       case 'look_blocks': {
@@ -1408,28 +1662,37 @@ export async function executeFreePlayOp(bot, action, state) {
         const radius = state.leashRadius || FREE_PLAY_DEFAULTS.leashRadius;
         // 探索边缘到家还要算上仓库与家的偏移。已登记的大仓库由 withdrawMacro 单独检索。
         const homeDist = home ? Math.ceil(bot.entity.position.distanceTo(home)) : 0;
+        const before = inventoryCounts(bot);
         const res = await withdrawMacro(bot, {
           item, count,
           radius: Math.max(32, radius, Math.min(homeDist, 2 * radius) + 24),
           baseState: state.baseState,
           signal: state.signal,
         });
-        return res.ok
-          ? { ok: true, withdrawn: res.withdrawn, note: `借到 ${res.item} x${res.withdrawn}/${count}` }
-          : { ok: false, note: `借料失败 ${item}: ${res.message || res.reason || '未找到可取的库存'}` };
+        if (!res.ok) return { ok: false, withdrawn: 0, note: `借料失败 ${item}: ${res.message || res.reason || '未找到可取的库存'}` };
+        const items = [...inventoryCounts(bot)]
+          .map(([name, n]) => ({ name, count: n - (before.get(name) || 0) }))
+          .filter(it => it.count > 0 && (it.name === res.item || it.name.endsWith('_' + res.item) ||
+            (res.item === 'log' && it.name.endsWith('_stem')) || (res.item === 'coal' && it.name === 'charcoal')));
+        const detail = items.map(it => `${it.name}*${it.count}`).join(' ');
+        return { ok: true, withdrawn: res.withdrawn, items, item: items[0]?.name || res.item,
+          note: `借到 ${detail || res.item} (${res.withdrawn}/${count})` };
       }
 
       case 'craft': {
         if (!action.item) return { ok: false, note: 'craft 缺少 item' };
+        const before = inventoryCounts(bot);
         const res = await craftMacro(bot, {
           item: action.item,
           count: clampInt(action.count, 1, 1, 16),
           baseState: state.baseState,
           signal: state.signal,
         });
-        return res?.ok
-          ? { ok: true, note: `合成成功 ${res.item || action.item} x${res.count}` }
-          : { ok: false, note: `合成失败 ${action.item}: ${res?.reason || '缺料或无配方'}` };
+        if (!res?.ok) return { ok: false, note: `合成失败 ${action.item}: ${res?.reason || '缺料或无配方'}` };
+        const item = res.item || action.item;
+        const gained = (inventoryCounts(bot).get(item) || 0) - (before.get(item) || 0);
+        const count = gained > 0 ? gained : res.count;
+        return { ok: true, item, count, note: `合成成功 ${item} x${count}` };
       }
 
       case 'open_chest': {
@@ -1613,17 +1876,7 @@ export async function executeFreePlayOp(bot, action, state) {
 
       case 'dismount': {
         if (!bot.vehicle) return { ok: true, note: '当前没有骑乘' };
-        // 1.21.11 的下船/下马输入是潜行。
-        if (bot.setControlState) {
-          bot.setControlState('sneak', true);
-          try {
-            await sleepWithAbort(300, state.signal);
-          } finally {
-            bot.setControlState('sneak', false);
-          }
-        } else {
-          bot.dismount();
-        }
+        await leaveMount(bot, state.signal);
         return bot.vehicle ? { ok: false, note: '尚未离开坐骑' } : { ok: true, note: '已下船或下坐骑' };
       }
 
@@ -1910,6 +2163,13 @@ export async function executeFreePlayCode(
       observedWorld = true;
       return renderAsciiSlice(bot, { dy, radius: clampInt(radius, 5, 2, 7) });
     },
+    scout: (radius = 64) => {
+      observedWorld = true;
+      const r = clampInt(radius, 64, 16, 96);
+      const res = buildCompassScout(bot, { radius: r });
+      scopedState.lastLookup = `远景速览(${r}格): ${res.summary || '周围较平坦，未见明显特色地形'}`;
+      return res;
+    },
     log: pushLog,
     go: async (a, b, c, d) => {
       if (a === 'owner' || a === 'home') return guardOp({ op: 'go', target: a, range: clampInt(b, 2, 0, 8) });
@@ -2126,13 +2386,14 @@ export async function runFreePlaySession(
   const safeMaxTurns = turnLimit(maxTurns);
   let deadlineAt = startedAt + safeDurationMs;
   const leashOrigin = bot?.entity?.position?.floored?.()?.clone?.() || new Vec3(0, 64, 0);
-  // 库存只作出发时的线索，借取结果通过动态反馈更新，不重建前缀。
+  // 库存与八方位远景速览只在出发时冻结一次，后续用动态反馈或按需 scout() 更新，不破坏前缀缓存。
   const frozenSessionPrefix = buildSessionPrefix({
     goal,
     memories: sessionContext?.memories,
     landmarks: sessionContext?.landmarks,
     prevNote: sessionContext?.prevNote,
     warehouseHint: buildWarehouseHint(bot, baseState),
+    scoutHint: buildCompassScout(bot, { radius: 64, basePos: leashOrigin }).summary,
   });
 
   let saysUsed = 0;
@@ -2224,6 +2485,17 @@ export async function runFreePlaySession(
     }
   };
 
+  // 1.21.11 下船或被马甩下时服务端会发空乘客表。Mineflayer 只更新仍在表中的乘客。
+  const onPassengers = ({ entityId, passengers }) => {
+    const vehicle = bot.vehicle;
+    if (!vehicle || vehicle.id !== entityId || passengers.includes(bot.entity.id)) return;
+    bot.vehicle = null;
+    bot.entity.vehicle = null;
+    if (vehicle.passengers) vehicle.passengers = vehicle.passengers.filter(e => e.id !== bot.entity.id);
+    bot.emit('dismount', vehicle);
+  };
+  bot._client?.on?.('set_passengers', onPassengers);
+
   // 400ms 后台险情监听：一旦周围刷新怪物或遇险，立即打断当前步行/等待/思考并切入 defend（不取消外层 free_play）
   const dangerWatcher = setInterval(() => {
     if (defendingNow || signal?.aborted) return;
@@ -2248,13 +2520,13 @@ export async function runFreePlaySession(
     try {
       bot.clearControlStates?.();
       bot.pathfinder?.setGoal?.(null);
-      if (bot.vehicle && typeof bot.dismount === 'function') bot.dismount();
+      await leaveMount(bot, signal);
     } catch {
       // ignore
     }
     defenseCount += 1;
-    emitState({ lastThought: '遇险自动切换 defend 护卫中！' });
-    console.log(`[FreePlay] 检测到危险，暂停自由游玩计时并切换 defend（第 ${defenseCount} 次）`);
+    emitState({ lastThought: '遇险暂停，先脱险再继续' });
+    console.log(`[FreePlay] 暂停自由游玩计时，正在避险（第 ${defenseCount} 次）`);
 
     let defRes = null;
     try {
@@ -2289,13 +2561,23 @@ export async function runFreePlaySession(
     }
 
     const secStr = Math.max(1, Math.round(rawPausedMs / 1000));
-    const note = defRes?.note || `遇险自动切换 defend 脱险（耗时 ${secStr}s），已补回游玩时间并继续`;
+    const here = bot.entity?.position?.floored?.();
+    if (defRes?.water && here && !checkLeash(here, state)) {
+      // 防溺水紧急 /home 或 /tpa 可能已远离原探索区。
+      leashOrigin.set(here.x, here.y, here.z);
+    }
+    const events = [
+      defRes?.water && '防溺水换气',
+      defRes?.hazard && `避险(${defRes.hazard})`,
+      defRes?.defended && 'defend 护卫',
+    ].filter(Boolean);
+    const note = defRes?.note || `${events.join('、') || '避险'}结束，现位于(${fmtPos(here)})，已补时${Math.round(creditMs / 1000)}s`;
     recentActionLogs.push(note);
     finishStep('遇险暂停，未执行完的动作需重新确认');
-    rememberTurn('遇险切换 defend，已脱险', note);
+    rememberTurn('已脱险', note);
     consecutivePassiveTurns = 0;
     if (recentActionLogs.length > 10) recentActionLogs.shift();
-    console.log(`[FreePlay] 危险解除（护卫耗时 ${secStr}s，已续时 ${Math.round(creditMs / 1000)}s），继续自由游玩`);
+    console.log(`[FreePlay] 危险解除（${secStr}s），${note}`);
     emitState({ lastThought: '危险解除，继续玩~' });
     return 'resumed';
   }
@@ -2399,13 +2681,14 @@ export async function runFreePlaySession(
         break;
       }
       const decision = turnRes?.parsed || (turnRes?.actions || turnRes?.code || turnRes?.plan || turnRes?.say || turnRes?.thought || turnRes?.done !== undefined ? turnRes : null);
-      if (turnRes?.backend === 'agy' && turnRes?.conversationId) {
+      if (decision && turnRes?.backend === 'agy' && turnRes?.conversationId) {
         agySession.conversationId = turnRes.conversationId;
-        agySession.model = turnRes.model || agySession.model;
+        agySession.model = turnRes.requestedModel || turnRes.model || null;
         agySession.sentHistoryLen = turnHistory.length;
-      } else if (turnRes && turnRes.backend && turnRes.backend !== 'agy') {
+      } else {
         agySession.conversationId = null;
         agySession.model = null;
+        agySession.sentHistoryLen = 0;
       }
       if (!decision) {
         consecutiveFailures += 1;
@@ -2420,6 +2703,8 @@ export async function runFreePlaySession(
         continue;
       }
       consecutiveFailures = 0;
+      // Only the previous turn's lookup belongs in the live view. The history keeps older finds.
+      state.lastLookup = null;
       if (decision.plan?.trim()) sessionPlan = decision.plan.trim();
 
       if (decision.thought) {
@@ -2436,6 +2721,14 @@ export async function runFreePlaySession(
         if (recentActionLogs.length > 10) recentActionLogs.shift();
         emitState({ lastThought: decision.thought || line });
       };
+      if (dangerAbort.signal.aborted || isInDanger()) {
+        const res = await handleDangerAndResume();
+        if (res !== 'resumed') {
+          exitReason = res;
+          break;
+        }
+        continue;
+      }
       let requestedFinish = null;
       let resumedFromDanger = false;
       let passiveOnly = !decision.say;
@@ -2475,6 +2768,7 @@ export async function runFreePlaySession(
           const results = codeRes.opHistory.map(h => `${h.op}:${h.ok ? 'OK' : 'FAIL'}(${h.note})`);
           if (!codeRes.ok) results.push(`FAIL(${codeRes.error || 'ERR'})`);
           if (codeRes.logs.length) results.push(`log: ${codeRes.logs.join('；')}`);
+          if (state.lastLookup && !results.some(line => line.includes(state.lastLookup))) results.push(state.lastLookup);
           recordResult(`code(${codeRes.opsCount}步): ${results.join('；') || 'OK'}`);
           if (codeRes.dangerInterrupted || isInDanger() || dangerAbort.signal.aborted) {
             const dRes = await handleDangerAndResume();
@@ -2531,7 +2825,7 @@ export async function runFreePlaySession(
           else passiveOnly = false;
           const line = `${act.op}: ${res.ok ? 'OK' : 'FAIL'} (${res.note || ''})`;
           recordResult(line);
-          if (res.note === 'danger_interrupt') {
+          if (res.note === 'danger_interrupt' || dangerAbort.signal.aborted || isInDanger()) {
             const dRes = await handleDangerAndResume();
             if (dRes !== 'resumed') {
               exitReason = dRes;
@@ -2551,13 +2845,20 @@ export async function runFreePlaySession(
         // 战斗结束后直接进入下一回合重新观察雷达再决策
         continue;
       }
-      finishStep(decision.summary);
       // 仅在动作未被中断时交回本步的记忆，避免把遇险前的打算当成已完成的创作。
-      finalMemory = requestedFinish?.memory || decision.memory || finalMemory;
+      const memory = requestedFinish?.memory || decision.memory;
+      if (memory && memory !== finalMemory) pendingStep.push(`记忆: ${memory}`);
+      finalMemory = memory || finalMemory;
       const landmark = requestedFinish?.landmark || decision.landmark;
-      if (landmark) finalLandmark = { ...landmark, position: bot.entity?.position?.floored?.() };
+      if (landmark) {
+        finalLandmark = { ...landmark, position: landmark.position || bot.entity?.position?.floored?.(), dimension: bot.game?.dimension };
+        pendingStep.push(`地标: ${landmark.name}@${fmtPos(finalLandmark.position)}`);
+      }
       finalSummary = requestedFinish?.summary || decision.summary || finalSummary;
-      finalNextNote = cleanFreePlayNote(requestedFinish?.nextNote || decision.nextNote) || finalNextNote;
+      const note = cleanFreePlayNote(requestedFinish?.nextNote || decision.nextNote);
+      if (note && note !== finalNextNote) pendingStep.push(`手记: ${note}`);
+      finalNextNote = note || finalNextNote;
+      finishStep(requestedFinish?.summary || decision.summary);
       if (decision.done || requestedFinish) {
         exitReason = 'done';
         break;
@@ -2619,12 +2920,11 @@ export async function runFreePlaySession(
     try {
       bot.clearControlStates?.();
       bot.pathfinder?.setGoal?.(null);
-      if (bot.vehicle && typeof bot.dismount === 'function') {
-        bot.dismount();
-      }
+      await leaveMount(bot);
     } catch {
       // ignore
     }
+    bot._client?.removeListener?.('set_passengers', onPassengers);
     try {
       onStateChange(null);
     } catch {
@@ -2633,6 +2933,9 @@ export async function runFreePlaySession(
   }
 
   const elapsedSec = Math.round((Date.now() - startedAt) / 1000);
+  if (!finalNextNote && exitReason === 'time_up' && recentActionLogs.length) {
+    finalNextNote = cleanFreePlayNote(`上次时间到，停在(${fmtPos(bot.entity?.position)})。原计划：${sessionPlan || goal}。最近反馈：${recentActionLogs.at(-1)}`);
+  }
   const ok = !['aborted', 'planner_unavailable', 'error'].includes(exitReason) && (actionsExecuted > 0 || exitReason === 'done');
   const summary =
     finalSummary ||

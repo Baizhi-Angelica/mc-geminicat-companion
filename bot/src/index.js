@@ -30,6 +30,7 @@ import {
 } from './opKitManager.js';
 import { outsideOwnerFence, protectSpawners } from './companionSafety.js';
 import { attachEndExploration } from './endExploration.js';
+import { attachWaterSafety } from './waterSafety.js';
 import { equipNormanArmor, inTacticalCombat, nearestShore } from './tacticalCombat.js';
 import { attachMiningPartner, createHazardCooldown } from './miningPartner.js';
 import { attachNetherSurvival, isNonOverworldDimension } from './netherSurvival.js';
@@ -595,8 +596,9 @@ function startBotSession() {
   let miningPartner = null;
   let voiceChatClient = null;
   let netherSurvival = null;
+  let waterSafety = null;
   let exploration = null;
-  const isRescuing = () => exploration?.isRescuing() || netherSurvival?.isRescuing?.();
+  const isRescuing = () => exploration?.isRescuing() || netherSurvival?.isRescuing?.() || waterSafety?.isRescuing();
   let elytraFlight = null;
   let kitSyncTimerId = null;
   let sessionEnded = false;
@@ -877,6 +879,8 @@ function startBotSession() {
     exploration = null;
     netherSurvival?.stop();
     netherSurvival = null;
+    waterSafety?.stop();
+    waterSafety = null;
     elytraFlight?.stop().catch(() => {});
     elytraFlight = null;
     foodGifter?.stop?.();
@@ -1783,7 +1787,12 @@ function startBotSession() {
             return true;
           });
         };
+        let waterPause = false;
         const isFreePlayInDanger = () => {
+          if (waterSafety?.isRescuing()) {
+            waterPause = true;
+            return true;
+          }
           if (!isSessionActive() || (bot.health ?? 0) <= 0) return true;
           if (inTacticalCombat(bot) || Boolean(bot.pvp?.target)) return true;
           if (detectImmediateHazard(bot)) return true;
@@ -1821,6 +1830,12 @@ function startBotSession() {
             isOwnerOnline,
             isInDanger: isFreePlayInDanger,
             onDangerDefend: async ({ signal: defSignal }) => {
+              // Keep the current free-play session paused while the water guard owns movement.
+              const water = waterPause || Boolean(waterSafety?.isRescuing());
+              waterPause = false;
+              while (waterSafety?.isRescuing() && isSessionActive() && !defSignal?.aborted && bot.health > 0) {
+                await new Promise(resolve => setTimeout(resolve, 100));
+              }
               if (!isSessionActive() || defSignal?.aborted) return { ok: false, note: 'aborted' };
               const hazard = detectImmediateHazard(bot);
               if (hazard) {
@@ -1832,7 +1847,8 @@ function startBotSession() {
               }
               if (defSignal?.aborted || !isSessionActive()) return { ok: false, note: 'aborted' };
               const threats = findFreePlayThreats();
-              if (threats.length > 0 || inTacticalCombat(bot) || Boolean(bot.pvp?.target)) {
+              const defended = threats.length > 0 || inTacticalCombat(bot) || Boolean(bot.pvp?.target);
+              if (defended) {
                 await defendNearbyHostiles(bot, {
                   maxRange: 20,
                   protectPlayer: fpOwner,
@@ -1842,7 +1858,7 @@ function startBotSession() {
               if (!inTacticalCombat(bot) && bot.inventory?.slots?.[45]?.name === 'shield') {
                 await stowShield(bot).catch(() => {});
               }
-              return { ok: true, note: '遇险已自动切换 defend 清理威胁，安全后继续剩余自由游玩时间' };
+              return { ok: true, water, hazard: hazard?.kind, defended };
             },
             say: (text) => safeChat(text),
             onStateChange: (st) => {
@@ -1865,7 +1881,7 @@ function startBotSession() {
             fpRes.landmark.name,
             fpRes.landmark.position || bot.entity?.position,
             fpRes.landmark.category || 'landmark',
-            bot.game?.dimension
+            fpRes.landmark.dimension || bot.game?.dimension
           );
         }
         if (fpRes?.nextNote) {
@@ -2028,6 +2044,7 @@ function startBotSession() {
   }
 
   function isAutonomousExecutionBlocked(triggerEvent) {
+    if (waterSafety?.isRescuing()) return true;
     const reviewing = triggerEvent?.type === 'proactive_idle_tick' && reviewTask();
     const checkinFollow = triggerEvent?.type === 'progress_checkin_15m' && continuousWork?.mode === 'follow' &&
       !guardMode && !activePlan && !isBusy;
@@ -4157,6 +4174,20 @@ function startBotSession() {
     });
 
     netherSurvival?.stop();
+    waterSafety?.stop();
+    waterSafety = attachWaterSafety(bot, {
+      getOwner: () => followOrGuardActor() || getOnlineOwnerName(),
+      baseState, findShore: nearestShore, say: safeChat,
+      onEscapeCommand: () => {
+        // Follow pauses in its physics tick and reacquires the live player on release.
+        // Cancel stale work only on emergency teleport, never on a normal ascent.
+        if (activeFreePlay || inTacticalCombat(bot) || bot.pvp?.target) return;
+        const work = followWork();
+        if (!activeTaskController && !activePlan && !continuousWork?.targetStack) return;
+        cancelActiveTask({ preserveContinuous: Boolean(work), pauseBuildReason: 'danger' });
+        if (work) followCompanion(work.actor, work);
+      },
+    });
     netherSurvival = attachNetherSurvival(bot, {
       getOwner: followOrGuardActor,
       findShore: nearestShore,
@@ -4171,7 +4202,7 @@ function startBotSession() {
     exploration?.stop();
     exploration = attachEndExploration(bot, {
       structuredMemory, say: safeChat, getOwner: followOrGuardActor,
-      isBusy: () => inTacticalCombat(bot) || netherSurvival?.isRescuing?.() || elytraFlight?.getStatus?.()?.isFlying,
+      isBusy: () => inTacticalCombat(bot) || netherSurvival?.isRescuing?.() || waterSafety?.isRescuing() || elytraFlight?.getStatus?.()?.isFlying,
     });
     elytraFlight = createElytraFlightController(bot, {
       say: safeChat,
