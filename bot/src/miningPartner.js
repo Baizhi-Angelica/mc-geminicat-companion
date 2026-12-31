@@ -1,5 +1,6 @@
 import { resolvePlayerTarget } from './playerTarget.js';
 import minecraftData from 'minecraft-data';
+import { safeCraft } from './safeCraft.js';
 import { Vec3 } from 'vec3';
 import pathfinder from 'mineflayer-pathfinder';
 import { isSpawner, protectSpawners, outsideOwnerFence, requestReunion, placeSurvivalBlock } from './companionSafety.js';
@@ -132,7 +133,7 @@ async function ensureTorchItemInInventory(bot) {
     if (torchDef && typeof bot.recipesFor === 'function') {
       const recipes = bot.recipesFor(torchDef.id, null, 1, null);
       if (recipes.length > 0) {
-        await bot.craft(recipes[0], 1, null);
+        await safeCraft(bot, recipes[0], 1, null);
         const crafted = bot.inventory?.items?.().find((i) => i.name === 'torch');
         if (crafted) return crafted;
       }

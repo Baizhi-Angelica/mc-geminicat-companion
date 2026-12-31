@@ -9577,6 +9577,140 @@ async function checkIssue167FreePlayChannel() {
   };
 }
 
+async function checkSafeCraftAndMixedVariants() {
+  const {
+    buildMixableRecipeTemplates,
+    instantiateMixedRecipe,
+    ensurePerWindowStateId,
+  } = await import('../src/safeCraft.js');
+  const { recursiveCraft } = await import('../src/recursiveCraft.js');
+  const { GUIDE_1_21_ITEMS } = await import('../src/guide121.js');
+  const { craftMacro } = await import('../src/macros.js');
+  const Recipe = createRequire(import.meta.url)('prismarine-recipe')('1.21.11').Recipe;
+  const mcData = minecraftData('1.21.11');
+
+  // 1. 混合标签模板应允许 barrel / chest / furnace 混拼不同木种或圆石+深板岩，但不得把不相关物品混拼
+  const barrelRecs = Recipe.find(mcData.itemsByName.barrel.id);
+  const barrelTpls = buildMixableRecipeTemplates(barrelRecs, mcData);
+  assert.equal(barrelTpls.length, 1, 'barrel should build 1 mixable template');
+  const mixedInv = new Map([
+    [mcData.itemsByName.dark_oak_planks.id, 4],
+    [mcData.itemsByName.acacia_planks.id, 2],
+    [mcData.itemsByName.oak_slab.id, 2],
+  ]);
+  const barrelInst = instantiateMixedRecipe(barrelTpls, mixedInv, { hasTable: true, minResultCount: 1 });
+  assert.ok(barrelInst?.recipe?._isMixedVariant, 'barrel must instantiate from mixed dark_oak + acacia planks + oak_slab');
+
+  // 2. ensurePerWindowStateId 必须按 windowId 独立维护 stateId，防止 win=0 set_slot(45) 污染 win=1 工作台/箱子
+  const fakeClient = new EventEmitter();
+  const written = [];
+  fakeClient.write = (name, params) => written.push({ name, params });
+  const stateBot = { _client: fakeClient };
+  ensurePerWindowStateId(stateBot);
+  fakeClient.emit('window_items', { windowId: 1, stateId: 3, items: [] });
+  fakeClient.emit('set_slot', { windowId: 0, stateId: 99, slot: 45, item: null });
+  fakeClient.write('window_click', { windowId: 1, stateId: 99, slot: 37, mouseButton: 0, mode: 0 });
+  assert.equal(written[0].params.stateId, 3, 'win=1 click must keep win=1 stateId=3 despite win=0 set_slot=99');
+  fakeClient.write('window_click', { windowId: 1, stateId: -1, slot: -999, mouseButton: 2, mode: 5 });
+  assert.equal(written[1].params.stateId, -1, 'barrier stateId=-1 must not be rewritten');
+
+  // 3. guide121 门槛修正校验（木桶 9 木板、堆肥桶 6 木板、砂轮 3 石头、自动合成器含 3 红石 + 4 木板）
+  const byId = Object.fromEntries(GUIDE_1_21_ITEMS.map((g) => [g.id, g]));
+  assert.equal(byId.barrel.ingredients.planks, 9);
+  assert.equal(byId.composter.ingredients.planks, 6);
+  assert.equal(byId.grindstone.ingredients.stone, 3);
+  assert.equal(byId.crafter.ingredients.redstone, 3);
+  assert.equal(byId.crafter.ingredients.planks, 4);
+
+  // 4. 离线递归规划校验：
+  //    a) 背包已有 acacia_log x4，即使箱子有 dark_oak_log x16 也优先零取箱用金合欢，且合并连续同配方步骤
+  //    b) 44 配方的 smoker/campfire 不再被截断，能命中 dark_oak_log / acacia_log
+  //    c) 无橡木仅有金合欢时，craftMacro('oak_boat') 自动替换为 acacia_boat
+  const makeMockCraftBot = (initItems) => {
+    const inv = [...initItems.map((it) => ({ ...it, type: mcData.itemsByName[it.name].id }))];
+    const craftCalls = [];
+    const tablePos = new Vec3(1, 64, 0);
+    const tableBlock = { name: 'crafting_table', type: mcData.blocksByName.crafting_table.id, position: tablePos };
+    return {
+      version: '1.21.11',
+      registry: mcData,
+      entity: { position: new Vec3(0.5, 64, 0.5) },
+      game: { dimension: 'minecraft:overworld' },
+      inventory: {
+        items: () => inv.filter((i) => i.count > 0),
+        count: (id) => inv.filter((i) => i.type === id).reduce((s, i) => s + i.count, 0),
+      },
+      findBlock: ({ matching }) => (matching === tableBlock.type ? tableBlock : null),
+      blockAt: (p) => (p.equals(tablePos) ? tableBlock : { name: 'air', boundingBox: 'empty', position: p }),
+      recipesAll: (id, _m, hasTable) => Recipe.find(id).filter((r) => !r.requiresTable || hasTable),
+      recipesFor: (id, _m, minCount, table) =>
+        Recipe.find(id).filter((r) => {
+          if (r.requiresTable && !table) return false;
+          const batches = Math.ceil((minCount || 1) / (r.result?.count || 1));
+          return r.delta.every((d) => d.count >= 0 || inv.filter((i) => i.type === d.id).reduce((s, i) => s + i.count, 0) + d.count * batches >= 0);
+        }),
+      craft: async (recipe, batches) => {
+        craftCalls.push({ out: mcData.items[recipe.result.id].name, batches, mixed: Boolean(recipe._isMixedVariant) });
+        for (const d of recipe.delta) {
+          if (d.count < 0) {
+            let need = (-d.count) * batches;
+            for (const it of inv) {
+              if (it.type !== d.id || it.count <= 0) continue;
+              const take = Math.min(it.count, need);
+              it.count -= take;
+              need -= take;
+              if (need <= 0) break;
+            }
+            assert.equal(need, 0, `mock craft missing ingredient ${mcData.items[d.id]?.name}`);
+          }
+        }
+        const outDef = mcData.items[recipe.result.id];
+        const existing = inv.find((i) => i.type === outDef.id);
+        if (existing) existing.count += (recipe.result.count || 1) * batches;
+        else inv.push({ name: outDef.name, type: outDef.id, count: (recipe.result.count || 1) * batches });
+      },
+      _craftCalls: craftCalls,
+    };
+  };
+
+  const fakeBaseState = {
+    isSharedChestsEnabled: () => true,
+    getSharedChests: () => [{ x: 10, y: 64, z: 0, items: { dark_oak_log: 16 } }],
+    getAggregatedChestItems: () => ({ dark_oak_log: 16 }),
+  };
+
+  const acaciaBot = makeMockCraftBot([{ name: 'acacia_log', count: 4 }]);
+  const acaciaBarrel = await recursiveCraft(acaciaBot, { item: 'barrel', count: 1, baseState: fakeBaseState });
+  assert.equal(acaciaBarrel.ok, true);
+  assert.deepEqual(
+    acaciaBot._craftCalls.map((c) => `${c.out}x${c.batches}`),
+    ['acacia_planksx3', 'acacia_slabx1', 'barrelx1'],
+    'must prefer in-bag acacia_log over chest dark_oak_log and coalesce planks into 1 batch=3 step'
+  );
+
+  const smokerBot = makeMockCraftBot([{ name: 'dark_oak_log', count: 4 }, { name: 'cobblestone', count: 8 }]);
+  const smokerRes = await recursiveCraft(smokerBot, { item: 'smoker', count: 1 });
+  assert.equal(smokerRes.ok, true, '44-variant smoker must find dark_oak_log at index 43');
+
+  const mixedBot = makeMockCraftBot([{ name: 'dark_oak_log', count: 1 }, { name: 'acacia_log', count: 2 }]);
+  const mixedRes = await recursiveCraft(mixedBot, { item: 'barrel', count: 1 });
+  assert.equal(mixedRes.ok, true, 'mixed 1 dark_oak_log + 2 acacia_log must craft barrel');
+  assert.equal(mixedBot._craftCalls.at(-1).mixed, true);
+
+  const oakBoatBot = makeMockCraftBot([{ name: 'acacia_log', count: 2 }]);
+  const boatRes = await craftMacro(oakBoatBot, { item: 'oak_boat', count: 1 });
+  assert.equal(boatRes.ok, true, 'oak_boat must auto-substitute to acacia_boat when only acacia exists');
+  assert.equal(boatRes.item, 'acacia_boat');
+
+  return {
+    mixedVariantTemplateVerified: true,
+    perWindowStateIdIsolated: true,
+    guide121IngredientCountsFixed: true,
+    inBagWoodPriorityAndStepCoalescing: true,
+    all44SmokerVariantsAndGenericOakSub: true,
+  };
+}
+
 async function main() {
   const report = { ok: true, isolated: true, dataDir, checks: {} };
   try {
@@ -9592,6 +9726,7 @@ async function main() {
     report.checks.issue154FarmlandFollowProactive = await checkIssue154FarmlandFollowAndProactive();
     report.checks.issue156CombatTorchAndCraft = await checkIssue156CombatTorchAndCraft();
     report.checks.issue167FreePlayChannel = await checkIssue167FreePlayChannel();
+    report.checks.safeCraftAndMixedVariants = await checkSafeCraftAndMixedVariants();
     report.checks.builderAuthorityAndPersistence = await checkBuilderAuthorityAndPersistence();
     report.checks.dailyPlay = await checkDailyPlay();
     report.checks.swordFollow = checkSwordFollow();
