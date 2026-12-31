@@ -106,13 +106,16 @@ import {
   ALLOWED_ACTIONS,
   parsePlannerOutput,
   requestFreePlayTurn,
+  resolveFreePlayEffortAndModel,
   getConfiguredBackupProviders,
   resolveOpenAIChatEndpoint,
   testProviderConnection,
 } from '../src/plannerBridge.js';
+import { applyModelEffort, runAgy } from '../src/agyModels.js';
 import {
   FREE_PLAY_DEFAULTS,
   FREE_PLAY_SYSTEM_PROMPT,
+  getFreePlayConfig,
   computeFreePlayQuota,
   recordFreePlaySession,
   hasOverheadCover,
@@ -130,7 +133,12 @@ import {
   runFreePlaySession,
 } from '../src/freePlay.js';
 import { FREE_PLAY_WEIGHT, reviewWeight, canReplace } from '../src/planReview.js';
-import { SandwichContextManager } from '../src/contextManager.js';
+import {
+  SandwichContextManager,
+  SHARED_CHEST_DISCOVERY_FACT,
+  isSharedChestDiscoveryMemory,
+  compactSharedChestDiscoveryMemories,
+} from '../src/contextManager.js';
 import {
   isProtectedPersonalGear,
   computeWarehouseIronCount,
@@ -9869,6 +9877,271 @@ async function checkFreePlayDoorOpScanAndWarehouseLv2() {
   };
 }
 
+async function checkIssue176FreePlayUpgradeAndChestMemory() {
+  // 1. FREE_PLAY_EFFORT 默认 medium、slug 后缀重写、inherit 沿用主脑，以及 runAgy 无效 effort 回退原模型
+  assert.equal(FREE_PLAY_DEFAULTS.effort, 'medium');
+  assert.equal(getFreePlayConfig({}).effort, 'medium');
+  assert.equal(getFreePlayConfig({ FREE_PLAY_EFFORT: 'inherit' }).effort, 'inherit');
+  assert.equal(applyModelEffort('gemini-4-hydrogen-low', 'medium'), 'gemini-4-hydrogen-medium');
+  assert.equal(applyModelEffort('gemini-helium-low', 'high'), 'gemini-helium-high');
+  assert.equal(applyModelEffort('gemini-4-hydrogen-low', 'inherit'), 'gemini-4-hydrogen-low');
+
+  const resolvedDefault = resolveFreePlayEffortAndModel({
+    env: { PLANNER_MODEL: 'gemini-4-hydrogen-low', PLANNER_EFFORT: 'low' },
+  });
+  assert.equal(resolvedDefault.effort, 'medium');
+  assert.equal(resolvedDefault.model, 'gemini-4-hydrogen-medium');
+  assert.equal(resolvedDefault.piModel, 'gemini-4-hydrogen-medium');
+
+  const resolvedInherit = resolveFreePlayEffortAndModel({
+    env: { PLANNER_MODEL: 'gemini-4-hydrogen-low', PLANNER_EFFORT: 'low', FREE_PLAY_EFFORT: 'inherit' },
+  });
+  assert.equal(resolvedInherit.effort, 'low');
+  assert.equal(resolvedInherit.model, 'gemini-4-hydrogen-low');
+
+  const triedIds = [];
+  const restored = await runAgy({
+    model: 'custom-model-medium',
+    originalModel: 'custom-model-low',
+    preference: 'off',
+    timeoutMs: 5000,
+    check: () => {},
+    list: async () => ({ models: [] }),
+    cooling: new Map(),
+    invoke: async (id) => {
+      triedIds.push(id);
+      if (id === 'custom-model-medium') throw new Error('invalid model selection');
+      return { parsed: { ok: true }, model: id };
+    },
+  });
+  assert.deepEqual(triedIds, ['custom-model-medium', 'custom-model-low']);
+  assert.equal(restored.model, 'custom-model-low');
+
+  // Gemini REST API 收到 FREE_PLAY_EFFORT=medium -> thinkingLevel='medium' & maxOutputTokens=1536
+  const geminiBodies = [];
+  const mockGemini = http.createServer((req, res) => {
+    let raw = '';
+    req.on('data', (c) => { raw += c; });
+    req.on('end', () => {
+      geminiBodies.push(JSON.parse(raw));
+      res.writeHead(200, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({
+        candidates: [{ content: { parts: [{ text: JSON.stringify({ plan: '逛河湾', thought: '出发', done: true, summary: 'done' }) }] } }],
+      }));
+    });
+  });
+  await new Promise((r) => mockGemini.listen(0, '127.0.0.1', r));
+  const prevGeminiEnv = {
+    PLANNER_BACKEND: process.env.PLANNER_BACKEND,
+    GEMINI_API_KEY: process.env.GEMINI_API_KEY,
+    GEMINI_BASE_URL: process.env.GEMINI_BASE_URL,
+    GEMINI_MODEL: process.env.GEMINI_MODEL,
+    FREE_PLAY_EFFORT: process.env.FREE_PLAY_EFFORT,
+  };
+  try {
+    process.env.PLANNER_BACKEND = 'gemini';
+    process.env.GEMINI_API_KEY = 'fake-key';
+    process.env.GEMINI_BASE_URL = `http://127.0.0.1:${mockGemini.address().port}/v1beta`;
+    process.env.GEMINI_MODEL = 'gemini-4-hydrogen';
+    process.env.FREE_PLAY_EFFORT = 'medium';
+    const gRes = await requestFreePlayTurn(
+      { systemPrompt: FREE_PLAY_SYSTEM_PROMPT, userPrompt: '# 目标: 测试' },
+      { parse: parseFreePlayTurnOutput, timeoutMs: 8000 }
+    );
+    assert.equal(gRes.parsed.plan, '逛河湾');
+    assert.equal(geminiBodies[0].generationConfig.thinkingConfig.thinkingLevel, 'medium');
+    assert.equal(geminiBodies[0].generationConfig.maxOutputTokens, 1536);
+  } finally {
+    mockGemini.close();
+    for (const [k, v] of Object.entries(prevGeminiEnv)) {
+      if (v === undefined) delete process.env[k];
+      else process.env[k] = v;
+    }
+  }
+
+  // 2. 跨回合 plan/turnHistory、冻结共享仓库前缀缓存稳定性、landmark.position 精确落点、wheat 精确匹配、put 木牌后刻字、长方形建筑保护与 drop 护栏
+  const mcData = minecraftData('1.21.11');
+  const bs176 = new BaseStateManager(path.join(tempRoot, 'issue176_base.json'));
+  bs176.setWarehouses([{ id: 'wh1', world: 'world', dimension: 'overworld', anchor: { x: 60, y: 63, z: -122 }, minX: 60, maxX: 70, minY: 63, maxY: 69, minZ: -122, maxZ: -114 }]);
+  bs176.upsertSharedChest(new Vec3(62, 64, -119), { wheat: 18, oak_planks: 64, poppy: 6 }, { dimension: 'overworld' });
+
+  const placed176 = new Map();
+  let fpBotPos = new Vec3(10.5, 64, 10.5);
+  const fpBot176 = {
+    entity: { get position() { return fpBotPos; }, isInWater: false, isCollidedHorizontally: false },
+    game: { dimension: 'minecraft:overworld', worldName: 'world' },
+    health: 20, food: 20, oxygenLevel: 20,
+    time: { isDay: true, timeOfDay: 2000 },
+    isRaining: false, heldItem: null, registry: mcData,
+    entities: {}, players: {},
+    inventory: {
+      items: () => [
+        { name: 'wheat_seeds', type: mcData.itemsByName.wheat_seeds.id, count: 16 },
+        { name: 'oak_sign', type: mcData.itemsByName.oak_sign.id, count: 2 },
+      ],
+      emptySlotCount: () => 34,
+    },
+    blockAt: (p) => {
+      const k = `${p.x},${p.y},${p.z}`;
+      if (placed176.has(k)) return placed176.get(k);
+      if (p.y <= 63) return { name: 'grass_block', boundingBox: 'block', position: p.clone() };
+      return { name: 'air', boundingBox: 'empty', position: p.clone() };
+    },
+    findBlock: () => null,
+    findBlocks: () => [],
+    equip: async (it) => { fpBot176.heldItem = it; },
+    lookAt: async () => {},
+    placeBlock: async (ref, face) => {
+      const dst = ref.position.plus(face);
+      const nm = fpBot176.heldItem?.name || 'oak_sign';
+      placed176.set(`${dst.x},${dst.y},${dst.z}`, { name: nm, boundingBox: 'empty', position: dst.clone() });
+    },
+    updateSign: () => {},
+    toss: async () => { throw new Error('must not toss when owner is absent'); },
+    clearControlStates: () => {},
+    pathfinder: { setGoal: () => {}, setMovements: () => {} },
+  };
+
+  // wheat 不可误匹配 wheat_seeds；put 放的新木牌随后可 writeSign 刻字
+  const wheatCheck = await executeFreePlayCode(
+    fpBot176,
+    `log('wheat', n('wheat'), 'seeds', n('wheat_seeds')); const p = await put('oak_sign', 12, 64, 10); const w = await writeSign(12, 64, 10, ['橘子湾', '花路']); log('put', p.ok, 'write', w.ok);`,
+    { placedSigns: new Set(), leashOrigin: new Vec3(10, 64, 10), leashRadius: 32, isInDanger: () => false }
+  );
+  assert.ok(wheatCheck.logs[0].includes('wheat 0 seeds 16'), `wheat must not match wheat_seeds: ${wheatCheck.logs[0]}`);
+  assert.ok(wheatCheck.logs[1].includes('put true write true'), `put sign then writeSign must succeed: ${wheatCheck.logs[1]}`);
+
+  // 主人不在场时 drop(toOwner=true) 保留礼物不乱丢地上
+  const dropAway = await executeFreePlayOp(
+    fpBot176,
+    { op: 'drop', item: 'wheat_seeds', count: 1, toOwner: true },
+    { ownerUsername: 'MissingOwner', placedSigns: new Set(), leashOrigin: new Vec3(10, 64, 10), leashRadius: 32, isInDanger: () => false }
+  );
+  assert.equal(dropAway.ok, false, 'drop(toOwner) must keep item when owner is absent');
+
+  // 长方形建筑保护按旋转后实际宽深计算，不误拦屋外空地；巴黎圣母院奇观仍保留保护
+  const rectBuilder = {
+    getStatus: () => ({
+      buildings: [
+        { id: 'long_barn', blueprintId: 'norman_barn', dimension: 'overworld', anchor: { x: 0, y: 63, z: 0 }, width: 6, height: 8, depth: 16 },
+        { id: 'notre', blueprintId: 'norman_notre_dame', marvel: true, dimension: 'overworld', anchor: { x: 100, y: 63, z: 100 }, width: 10, height: 20, depth: 20 },
+      ],
+    }),
+  };
+  assert.equal(isPosInsideProtectedBuilding(new Vec3(10, 64, 2), rectBuilder, 'overworld', 1), false, 'open yard beside narrow X side must not be blocked');
+  assert.equal(isPosInsideProtectedBuilding(new Vec3(4, 64, 12), rectBuilder, 'overworld', 1), true, 'interior of rectangular building must stay protected');
+  assert.equal(isPosInsideProtectedBuilding(new Vec3(118, 64, 102), rectBuilder, 'overworld', 1), true, 'Notre-Dame marvel protection must stay conservative');
+
+  // 多回合前缀冻结 + plan 持久化 + turnHistory + 探索落点 landmark.position
+  const seenPrompts = [];
+  let fpTurn = 0;
+  const fpRes176 = await runFreePlaySession(fpBot176, {
+    goal: '去河边逛逛并立个纪念牌',
+    durationMs: 60000,
+    maxTurns: 5,
+    minTurnGapMs: 1000,
+    baseState: bs176,
+    requestTurn: async (payload, { parse }) => {
+      fpTurn += 1;
+      seenPrompts.push(payload);
+      if (fpTurn === 1) {
+        fpBotPos = new Vec3(22.5, 64, 15.5);
+        return {
+          parsed: parse(JSON.stringify({
+            plan: '先去河湾空地插木牌，再回营地收工',
+            thought: '立一块木牌并记地标',
+            actions: [{ op: 'write_sign', x: 23, y: 64, z: 15, lines: ['橘子湾', '独行小游'] }],
+            landmark: { name: '橘子湾独行角', category: 'landmark' },
+            done: false,
+          })),
+        };
+      }
+      fpBotPos = new Vec3(10.5, 64, 10.5);
+      return {
+        parsed: parse(JSON.stringify({
+          thought: '已经记好地标，收工回家',
+          done: true,
+          summary: '在河湾立牌并记下橘子湾独行角',
+        })),
+      };
+    },
+  });
+  assert.equal(fpRes176.ok, true);
+  assert.equal(seenPrompts.length, 2);
+  assert.equal(seenPrompts[0].systemPrompt, FREE_PLAY_SYSTEM_PROMPT);
+  assert.equal(seenPrompts[1].systemPrompt, FREE_PLAY_SYSTEM_PROMPT);
+  assert.ok(seenPrompts[0].userPrompt.includes('60,63,-122') && seenPrompts[0].userPrompt.includes('oak_planks*64'), 'frozen prefix must include warehouse hint');
+  const prefix1 = seenPrompts[0].userPrompt.split('\n# 节奏:')[0];
+  const prefix2 = seenPrompts[1].userPrompt.split('\n# 节奏:')[0];
+  assert.equal(prefix1, prefix2, 'frozen sessionPrefix must stay byte-identical across turns');
+  assert.ok(seenPrompts[1].userPrompt.includes('# 计划本: 先去河湾空地插木牌，再回营地收工'), 'turn 2 must carry persisted plan');
+  assert.ok(seenPrompts[1].userPrompt.includes('# 已做足迹') && seenPrompts[1].userPrompt.includes('T1:'), 'turn 2 must carry turn history');
+  assert.ok(seenPrompts[1].userPrompt.includes('做完可随时done'), 'turn prompt must soften turn counter');
+  assert.deepEqual(fpRes176.landmark?.position, new Vec3(22, 64, 15), 'landmark must keep exploration position even if bot later walks back');
+
+  // 3. 共享箱子发现长期记忆/纪事刷屏治理 + BaseState 首次播报持久标记（双方向校验）
+  const legacyMemPath = path.join(tempRoot, 'issue176_legacy_memory.json');
+  const legacySmPath = path.join(tempRoot, 'issue176_legacy_sm.json');
+  fs.writeFileSync(legacyMemPath, JSON.stringify([
+    { ts: '2026-12-07T14:17:26.720Z', fact: '已发现玩家放置的共享箱子（当前共 1 处）' },
+    { ts: '2026-12-08T11:50:06.134Z', fact: '在 (65,64,-122) 建造完成了「猫猫共享大仓库」(Lv.0)' },
+    { ts: '2026-12-12T11:48:46.619Z', fact: '已发现玩家放置的共享箱子（当前共 20 处）' },
+    { ts: '2026-12-13T13:38:30.424Z', fact: '玩家已挖到钻石！' },
+    { ts: '2026-12-31T13:17:29.584Z', fact: '已发现玩家放置的共享箱子（当前共 31 处）' },
+  ], null, 2));
+  fs.writeFileSync(legacySmPath, JSON.stringify({
+    landmarks: [],
+    episodes: [
+      { ts: '2026-12-26T12:39:59.769Z', title: '长期记忆', mood: 'cozy', summary: '已发现玩家放置的共享箱子（当前共 22 处）' },
+      { ts: '2026-12-27T12:19:57.398Z', title: '长期记忆', mood: 'cozy', summary: '已发现玩家放置的共享箱子（当前共 24 处）' },
+      { ts: '2026-12-31T13:17:29.584Z', title: '长期记忆', mood: 'cozy', summary: '已发现玩家放置的共享箱子（当前共 31 处）' },
+    ],
+    emotion: { mood: 'energetic' },
+  }, null, 2));
+
+  const sm176 = new StructuredMemoryManager(legacySmPath, legacyMemPath);
+  const ctx176 = new SandwichContextManager(legacyMemPath, { structuredMemory: sm176 });
+  assert.equal(ctx176.memories.filter((m) => isSharedChestDiscoveryMemory(m.fact)).length, 1, 'legacy duplicate chest discovery memories must compact to 1');
+  assert.equal(ctx176.memories[0].fact, SHARED_CHEST_DISCOVERY_FACT);
+  assert.ok(ctx176.memories.some((m) => m.fact === '玩家已挖到钻石！'), 'non-chest memories must stay intact');
+  assert.equal(sm176.getEpisodes(20).filter((e) => isSharedChestDiscoveryMemory(e.summary)).length, 1, 'legacy duplicate chest discovery episodes must compact to 1');
+  // 再次写入变体计数时被拦住；正常新记忆正常放行
+  ctx176.addMemory('已发现玩家放置的共享箱子（当前共 35 处）');
+  ctx176.addMemory('解锁了紫颂果探险');
+  assert.equal(ctx176.memories.filter((m) => isSharedChestDiscoveryMemory(m.fact)).length, 1, 'subsequent chest discovery memory must be deduplicated');
+  assert.ok(ctx176.memories.some((m) => m.fact === '解锁了紫颂果探险'), 'normal new memories must pass');
+
+  // 新存档首次允许播报一次，之后标记持久化；有仓库或老存档有箱子时自动静默不再重复播报
+  const freshBsPath = path.join(tempRoot, 'issue176_fresh_base.json');
+  const freshBs = new BaseStateManager(freshBsPath);
+  assert.equal(freshBs.isSharedChestAnnounced(), false, 'brand-new save must allow first chest announcement');
+  assert.equal(freshBs.markSharedChestAnnounced(), true);
+  assert.equal(new BaseStateManager(freshBsPath).isSharedChestAnnounced(), true, 'announced flag must persist across restarts');
+
+  const legacyBsPath = path.join(tempRoot, 'issue176_legacy_base.json');
+  fs.writeFileSync(legacyBsPath, JSON.stringify({ sharedChests: [{ x: 1, y: 64, z: 1, items: {} }], warehouses: [] }));
+  assert.equal(new BaseStateManager(legacyBsPath).isSharedChestAnnounced(), true, 'existing save with chests must default sharedChestAnnounced=true');
+
+  const whBsPath = path.join(tempRoot, 'issue176_wh_base.json');
+  const whBs = new BaseStateManager(whBsPath);
+  whBs.setWarehouses([{ id: 'wh', minX: 0, maxX: 10, minY: 60, maxY: 70, minZ: 0, maxZ: 10 }]);
+  assert.equal(whBs.isSharedChestAnnounced(), true, 'building shared warehouse must silence future loose-chest announcements');
+
+  // 4. 配置与面板校验
+  const envEx = fs.readFileSync(path.join(PROJECT_ROOT, '.env.example'), 'utf8');
+  const panelHtml = fs.readFileSync(path.join(PROJECT_ROOT, 'panel', 'public', 'index.html'), 'utf8');
+  const panelSrv = fs.readFileSync(path.join(PROJECT_ROOT, 'panel', 'server.js'), 'utf8');
+  assert.ok(envEx.includes('FREE_PLAY_EFFORT=medium'), '.env.example must document FREE_PLAY_EFFORT=medium');
+  assert.ok(panelHtml.includes('cfg-freeplay-effort'), 'panel HTML must expose freePlayEffort selector');
+  assert.ok(panelSrv.includes('FREE_PLAY_EFFORT'), 'panel server must wire FREE_PLAY_EFFORT');
+
+  return {
+    freePlayEffortDefaultMediumAndRestore: true,
+    crossTurnPlanHistoryPrefixCacheAndAuditFixes: true,
+    sharedChestMemoryCompactionAndSingleNotice: true,
+  };
+}
+
 async function main() {
   const report = { ok: true, isolated: true, dataDir, checks: {} };
   try {
@@ -9886,6 +10159,7 @@ async function main() {
     report.checks.issue167FreePlayChannel = await checkIssue167FreePlayChannel();
     report.checks.safeCraftAndMixedVariants = await checkSafeCraftAndMixedVariants();
     report.checks.freePlayDoorOpScanAndWarehouseLv2 = await checkFreePlayDoorOpScanAndWarehouseLv2();
+    report.checks.issue176FreePlayUpgradeAndChestMemory = await checkIssue176FreePlayUpgradeAndChestMemory();
     report.checks.builderAuthorityAndPersistence = await checkBuilderAuthorityAndPersistence();
     report.checks.dailyPlay = await checkDailyPlay();
     report.checks.swordFollow = checkSwordFollow();

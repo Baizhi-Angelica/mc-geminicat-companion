@@ -899,6 +899,15 @@
             </select>
           </div>
           <div class="field">
+            <label for="cfg-freeplay-effort">自由游玩思考强度（Free Play）</label>
+            <select id="cfg-freeplay-effort">
+              <option value="medium">medium（默认推荐）</option>
+              <option value="low">low</option>
+              <option value="high">high</option>
+              <option value="inherit">inherit（沿用主脑）</option>
+            </select>
+          </div>
+          <div class="field">
             <label>5 小时额度耗尽时的备用回退顺序（逗号分隔）</label>
             <input id="cfg-backup-order" value="deepseek,glm,gemini,custom" />
           </div>
@@ -1698,6 +1707,13 @@ function renderDashboard(data) {
     document.getElementById('pi-model').value = config.piModel || 'gemini-4-hydrogen-low';
     document.getElementById('agy-order').value = config.agyFallbackModels || 'auto';
     document.getElementById('cfg-effort').value = config.plannerEffort || 'low';
+    const freePlayEffort = document.getElementById('cfg-freeplay-effort');
+    const level = (config.freePlayEffort || 'medium').trim().toLowerCase();
+    if (['minimal', 'xhigh', 'max'].includes(level) && !freePlayEffort.querySelector(`option[value="${level}"]`)) {
+      freePlayEffort.add(new Option(level, level));
+    }
+    freePlayEffort.value = level;
+    if (!freePlayEffort.value) freePlayEffort.value = 'medium';
     configureAgy();
     document.getElementById('cfg-backup-order').value = config.backupOrder || 'deepseek,glm,gemini,custom';
     for (const bk of (config.backups || [])) {
@@ -2183,6 +2199,7 @@ async function saveEngineSettings() {
     piModel: document.getElementById('pi-model').value,
     agyFallbackModels: document.getElementById('agy-order').value.trim() || 'auto',
     plannerEffort: document.getElementById('cfg-effort').value,
+    freePlayEffort: document.getElementById('cfg-freeplay-effort').value,
     backupOrder: document.getElementById('cfg-backup-order').value,
     deepseekApiKey: document.getElementById('key-deepseek').value,
     deepseekBaseUrl: document.getElementById('url-deepseek').value,

@@ -3,7 +3,10 @@
  * 主引擎：官方 agy CLI (gemini-helium-low) 或 pi (antigravity-acp)
  * 自动回退链（5 小时额度耗尽 / 429 / 超时无缝切换）：DeepSeek API -> 智谱 GLM API -> Gemini 官方 API -> 自定义 OpenAI 兼容端点 -> 本地规则兜底
  */
-import { AGY_DEFAULT, agyArgs, modelCatalog, modelFailure, runAgy } from './agyModels.js';
+import {
+  AGY_DEFAULT, agyArgs, applyModelEffort, modelCatalog, modelFailure,
+  normalizeFreePlayEffort, normalizeModelEffort, runAgy,
+} from './agyModels.js';
 import fs from 'node:fs';
 import { MAX_PLAN_STEPS } from './planReview.js';
 import { SYSTEM_PROMPT } from './contextManager.js';
@@ -566,7 +569,7 @@ async function callAgyCli(prompt, { model, effort, timeoutMs, signal = null, par
   return { parsed: parse(stdout), model: typeof env?.model === 'string' ? env.model : model };
 }
 
-async function callPiCli(prompt, { provider, model, timeoutMs, signal = null, parse = parsePlannerOutput }) {
+async function callPiCli(prompt, { provider, model, effort, timeoutMs, signal = null, parse = parsePlannerOutput }) {
   if (signal?.aborted) throw createPlannerAbortError();
   const piBin = resolvePiBin();
   const args = ['-p', '--no-session', '--no-tools'];
@@ -575,6 +578,7 @@ async function callPiCli(prompt, { provider, model, timeoutMs, signal = null, pa
   } else if (model) {
     args.push('--model', model);
   }
+  if (effort) args.push('--thinking', effort === 'max' ? 'xhigh' : effort);
 
   const { stdout } = await spawnCommand(piBin, args, {
     timeoutMs,
@@ -640,7 +644,7 @@ function cachedTokens(data) {
 }
 
 /** 通用 OpenAI 兼容备用 API 调用（支持 DeepSeek、智谱 GLM 5.3/5.4、硅基流动、Ollama 等） */
-async function callOpenAICompatApi(prompt, { apiKey, baseUrl, model, timeoutMs, providerId = '', signal = null, parse = parsePlannerOutput }) {
+async function callOpenAICompatApi(prompt, { apiKey, baseUrl, model, timeoutMs, maxTokens = 600, providerId = '', signal = null, parse = parsePlannerOutput }) {
   if (signal?.aborted) throw createPlannerAbortError();
   if (!baseUrl || !model) throw new Error('Missing baseUrl or model');
   const endpoint = resolveOpenAIChatEndpoint(baseUrl);
@@ -661,7 +665,7 @@ async function callOpenAICompatApi(prompt, { apiKey, baseUrl, model, timeoutMs, 
     const body = {
       model,
       temperature: 0.4,
-      max_tokens: 600,
+      max_tokens: maxTokens,
       messages: plannerMessages(prompt),
     };
     if (disableThinking) {
@@ -710,7 +714,7 @@ async function callOpenAICompatApi(prompt, { apiKey, baseUrl, model, timeoutMs, 
 }
 
 /** Google Gemini 官方 REST API 备用调用（默认 gemini-4-hydrogen） */
-async function callGeminiRestApi(prompt, { apiKey, baseUrl, model, timeoutMs, signal = null, parse = parsePlannerOutput }) {
+async function callGeminiRestApi(prompt, { apiKey, baseUrl, model, timeoutMs, effort = 'low', maxOutputTokens = 1024, signal = null, parse = parsePlannerOutput }) {
   if (signal?.aborted) throw createPlannerAbortError();
   if (!apiKey) throw new Error('Missing GEMINI_API_KEY');
   const m = String(model || 'gemini-4-hydrogen').trim() || 'gemini-4-hydrogen';
@@ -730,11 +734,11 @@ async function callGeminiRestApi(prompt, { apiKey, baseUrl, model, timeoutMs, si
   const sendOnce = async (withThinkingLevel) => {
     const generationConfig = {
       temperature: 0.4,
-      maxOutputTokens: 1024,
+      maxOutputTokens,
       responseMimeType: 'application/json',
     };
     if (withThinkingLevel) {
-      generationConfig.thinkingConfig = { thinkingLevel: 'low' };
+      generationConfig.thinkingConfig = { thinkingLevel: ['xhigh', 'max'].includes(effort) ? 'high' : effort };
     }
     return fetch(url, {
       method: 'POST',
@@ -787,14 +791,14 @@ async function callGeminiRestApi(prompt, { apiKey, baseUrl, model, timeoutMs, si
 }
 
 /** 小米 MiMo 备用规划 API 调用 */
-async function callMiMoPlannerApi(prompt, { model, apiKey, baseUrl, timeoutMs, signal = null, parse = parsePlannerOutput }) {
+async function callMiMoPlannerApi(prompt, { model, apiKey, baseUrl, timeoutMs, maxTokens = 500, signal = null, parse = parsePlannerOutput }) {
   if (signal?.aborted) throw createPlannerAbortError();
   const m = model || 'mimo-v2.6-flash';
   const data = await postMiMoChatCompletion(
     {
       model: m,
       temperature: 0.4,
-      max_tokens: 500,
+      max_tokens: maxTokens,
       messages: plannerMessages(prompt),
     },
     { apiKey, baseUrl, timeoutMs, signal }
@@ -1200,6 +1204,22 @@ export async function requestSlowPlan(
   };
 }
 
+export function resolveFreePlayEffortAndModel({
+  env = process.env,
+  configuredModel = env.PLANNER_MODEL,
+  configuredPiModel = env.PI_MODEL,
+} = {}) {
+  const override = normalizeFreePlayEffort(env.FREE_PLAY_EFFORT);
+  const effort = override === 'inherit' ? normalizeModelEffort(env.PLANNER_EFFORT, 'low') : override;
+  const base = configuredModel?.trim();
+  // inherit 保留主脑显式指定的完整模型 ID，无后缀时沿用主脑强度。
+  return {
+    effort,
+    model: applyModelEffort(base || AGY_DEFAULT, override),
+    piModel: applyModelEffort(configuredPiModel?.trim() || base || 'gemini-4-hydrogen-low', override),
+  };
+}
+
 /**
  * 供自由游玩频道（free_play）单回合调用：复用与主脑一致的主引擎 + 备用 API 回退链与前缀缓存，
  * 但使用调用方提供的自由游玩 JSON 解析器，且不走本地规则假规划（所有通道不可用时干净报错退出）。
@@ -1242,8 +1262,7 @@ export async function requestFreePlayTurn(
   }
   const provider = (process.env.PLANNER_MODEL_PROVIDER || 'antigravity-acp').trim();
   const configuredModel = process.env.PLANNER_MODEL?.trim();
-  const model = configuredModel || AGY_DEFAULT;
-  const effort = (process.env.PLANNER_EFFORT || 'low').trim();
+  const { model, piModel, effort } = resolveFreePlayEffortAndModel({ configuredModel });
   const envTimeout = clampFiniteInt(process.env.PLANNER_TIMEOUT_MS || 45000, 45000, 1, 300000);
   const timeoutMs = clampFiniteInt(customTimeoutMs ?? Math.min(envTimeout, 35000), 30000, 5000, 120000);
 
@@ -1270,6 +1289,7 @@ export async function requestFreePlayTurn(
         step === 'agy'
           ? await runAgy({
               model,
+              originalModel: configuredModel || AGY_DEFAULT,
               timeoutMs: Math.min(timeoutMs, remaining()),
               signal,
               check: throwIfStale,
@@ -1279,7 +1299,8 @@ export async function requestFreePlayTurn(
             })
           : await callPiCli(prompt.fullPrompt, {
               provider,
-              model: process.env.PI_MODEL?.trim() || configuredModel || 'gemini-4-hydrogen-low',
+              model: piModel,
+              effort,
               timeoutMs: Math.min(timeoutMs, remaining()),
               signal,
               parse,
@@ -1331,6 +1352,8 @@ export async function requestFreePlayTurn(
               apiKey: b.apiKey,
               baseUrl: b.baseUrl,
               model: b.model,
+              effort,
+              maxOutputTokens: 1536,
               timeoutMs: apiTimeout,
               signal,
               parse,
@@ -1340,6 +1363,7 @@ export async function requestFreePlayTurn(
                 model: b.model,
                 apiKey: b.apiKey,
                 baseUrl: b.baseUrl,
+                maxTokens: 900,
                 timeoutMs: apiTimeout,
                 signal,
                 parse,
@@ -1348,6 +1372,7 @@ export async function requestFreePlayTurn(
                 apiKey: b.apiKey,
                 baseUrl: b.baseUrl,
                 model: b.model,
+                maxTokens: 900,
                 timeoutMs: apiTimeout,
                 providerId: b.id,
                 signal,

@@ -184,6 +184,38 @@ function normalizeDim(dim, fallback = 'overworld') {
   return raw;
 }
 
+const SHARED_CHEST_DISCOVERY_SUMMARY = '已发现玩家放置的共享箱子';
+const SHARED_CHEST_DISCOVERY_EPISODE_RE = /^已发现玩家放置的共享箱子/;
+
+function compactChestDiscoveryEpisodes(episodes) {
+  if (!Array.isArray(episodes)) return { episodes: [], changed: false };
+  const out = [];
+  let keptOne = false;
+  let changed = false;
+  for (const ep of episodes) {
+    if (!ep || typeof ep !== 'object') {
+      changed = true;
+      continue;
+    }
+    if (SHARED_CHEST_DISCOVERY_EPISODE_RE.test(String(ep.summary || '').trim())) {
+      if (keptOne) {
+        changed = true;
+        continue;
+      }
+      keptOne = true;
+      if (ep.summary !== SHARED_CHEST_DISCOVERY_SUMMARY) {
+        out.push({ ...ep, summary: SHARED_CHEST_DISCOVERY_SUMMARY });
+        changed = true;
+      } else {
+        out.push(ep);
+      }
+      continue;
+    }
+    out.push(ep);
+  }
+  return { episodes: out, changed };
+}
+
 export class StructuredMemoryManager {
   constructor(
     structuredPath = './data/structured_memory.json',
@@ -197,6 +229,10 @@ export class StructuredMemoryManager {
       fs.mkdirSync(path.dirname(this.legacyPath), { recursive: true });
     }
     this.data = this._load();
+    if (this._needsCompactionSave && !this.storeCorrupt) {
+      this._needsCompactionSave = false;
+      this._save();
+    }
   }
 
   _readLegacyEntries() {
@@ -248,9 +284,12 @@ export class StructuredMemoryManager {
           throw new Error('structured_memory.json root is not a JSON object');
         }
         this.storeCorrupt = false;
+        const rawEpisodes = Array.isArray(parsed.episodes) ? parsed.episodes.slice(-40) : [];
+        const { episodes, changed } = compactChestDiscoveryEpisodes(rawEpisodes);
+        if (changed) this._needsCompactionSave = true;
         return {
           landmarks: Array.isArray(parsed.landmarks) ? parsed.landmarks : [],
-          episodes: Array.isArray(parsed.episodes) ? parsed.episodes.slice(-40) : [],
+          episodes,
           emotion: parsed.emotion?.mood
             ? { ...buildDefaultMood(parsed.emotion.mood), ...parsed.emotion }
             : buildDefaultMood('energetic'),
@@ -654,8 +693,16 @@ export class StructuredMemoryManager {
 
   /** 记录短期共同经历事件（保留最近 40 条，默认仅写入 structured_memory.json，不写入长期 memory.json） */
   addEpisode(summary, { title = '', mood = '', persistToLongTerm = false } = {}) {
-    const clean = String(summary || '').replace(/[\r\n]+/g, ' ').trim();
+    let clean = String(summary || '').replace(/[\r\n]+/g, ' ').trim();
     if (!clean) return null;
+
+    if (SHARED_CHEST_DISCOVERY_EPISODE_RE.test(clean)) {
+      clean = SHARED_CHEST_DISCOVERY_SUMMARY;
+      const existingChestEp = this.data.episodes.find((ep) =>
+        SHARED_CHEST_DISCOVERY_EPISODE_RE.test(String(ep?.summary || '').trim())
+      );
+      if (existingChestEp) return existingChestEp;
+    }
 
     const last = this.data.episodes[this.data.episodes.length - 1];
     if (last && last.summary === clean) {
