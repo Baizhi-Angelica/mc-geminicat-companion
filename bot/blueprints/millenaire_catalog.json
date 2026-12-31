@@ -381528,10 +381528,10 @@
         },
         "blocks": [
           {
-            "x": 3,
+            "x": 2,
             "y": 1,
-            "z": 3,
-            "name": "minecraft:ladder",
+            "z": 6,
+            "name": "minecraft:barrel",
             "props": {
               "facing": "north"
             }
@@ -381539,14 +381539,7 @@
           {
             "x": 3,
             "y": 1,
-            "z": 4,
-            "name": "minecraft:oak_planks",
-            "props": {}
-          },
-          {
-            "x": 4,
-            "y": 1,
-            "z": 5,
+            "z": 6,
             "name": "minecraft:blast_furnace",
             "props": {
               "facing": "north"
@@ -381562,225 +381555,18 @@
             }
           },
           {
-            "x": 3,
+            "x": 8,
+            "y": 1,
+            "z": 6,
+            "name": "minecraft:barrel",
+            "props": {
+              "facing": "north"
+            }
+          },
+          {
+            "x": 2,
             "y": 2,
-            "z": 3,
-            "name": "minecraft:ladder",
-            "props": {
-              "facing": "north"
-            }
-          },
-          {
-            "x": 3,
-            "y": 2,
-            "z": 4,
-            "name": "minecraft:oak_planks",
-            "props": {}
-          },
-          {
-            "x": 3,
-            "y": 3,
-            "z": 3,
-            "name": "minecraft:ladder",
-            "props": {
-              "facing": "north"
-            }
-          },
-          {
-            "x": 3,
-            "y": 3,
-            "z": 4,
-            "name": "minecraft:oak_planks",
-            "props": {}
-          },
-          {
-            "x": 3,
-            "y": 4,
-            "z": 3,
-            "name": "minecraft:ladder",
-            "props": {
-              "facing": "north"
-            }
-          },
-          {
-            "x": 2,
-            "y": 4,
-            "z": 4,
-            "name": "minecraft:oak_planks",
-            "props": {}
-          },
-          {
-            "x": 3,
-            "y": 4,
-            "z": 4,
-            "name": "minecraft:oak_planks",
-            "props": {}
-          },
-          {
-            "x": 4,
-            "y": 4,
-            "z": 4,
-            "name": "minecraft:oak_planks",
-            "props": {}
-          },
-          {
-            "x": 5,
-            "y": 4,
-            "z": 4,
-            "name": "minecraft:oak_planks",
-            "props": {}
-          },
-          {
-            "x": 6,
-            "y": 4,
-            "z": 4,
-            "name": "minecraft:oak_planks",
-            "props": {}
-          },
-          {
-            "x": 7,
-            "y": 4,
-            "z": 4,
-            "name": "minecraft:oak_planks",
-            "props": {}
-          },
-          {
-            "x": 8,
-            "y": 4,
-            "z": 4,
-            "name": "minecraft:oak_planks",
-            "props": {}
-          },
-          {
-            "x": 2,
-            "y": 4,
-            "z": 5,
-            "name": "minecraft:oak_planks",
-            "props": {}
-          },
-          {
-            "x": 3,
-            "y": 4,
-            "z": 5,
-            "name": "minecraft:oak_planks",
-            "props": {}
-          },
-          {
-            "x": 4,
-            "y": 4,
-            "z": 5,
-            "name": "minecraft:oak_planks",
-            "props": {}
-          },
-          {
-            "x": 5,
-            "y": 4,
-            "z": 5,
-            "name": "minecraft:oak_planks",
-            "props": {}
-          },
-          {
-            "x": 6,
-            "y": 4,
-            "z": 5,
-            "name": "minecraft:oak_planks",
-            "props": {}
-          },
-          {
-            "x": 7,
-            "y": 4,
-            "z": 5,
-            "name": "minecraft:oak_planks",
-            "props": {}
-          },
-          {
-            "x": 8,
-            "y": 4,
-            "z": 5,
-            "name": "minecraft:oak_planks",
-            "props": {}
-          },
-          {
-            "x": 2,
-            "y": 4,
-            "z": 6,
-            "name": "minecraft:oak_planks",
-            "props": {}
-          },
-          {
-            "x": 3,
-            "y": 4,
-            "z": 6,
-            "name": "minecraft:oak_planks",
-            "props": {}
-          },
-          {
-            "x": 4,
-            "y": 4,
-            "z": 6,
-            "name": "minecraft:oak_planks",
-            "props": {}
-          },
-          {
-            "x": 5,
-            "y": 4,
-            "z": 6,
-            "name": "minecraft:oak_planks",
-            "props": {}
-          },
-          {
-            "x": 6,
-            "y": 4,
-            "z": 6,
-            "name": "minecraft:oak_planks",
-            "props": {}
-          },
-          {
-            "x": 7,
-            "y": 4,
-            "z": 6,
-            "name": "minecraft:oak_planks",
-            "props": {}
-          },
-          {
-            "x": 8,
-            "y": 4,
-            "z": 6,
-            "name": "minecraft:oak_planks",
-            "props": {}
-          },
-          {
-            "x": 4,
-            "y": 5,
-            "z": 4,
-            "name": "minecraft:oak_fence",
-            "props": {}
-          },
-          {
-            "x": 5,
-            "y": 5,
-            "z": 4,
-            "name": "minecraft:oak_fence",
-            "props": {}
-          },
-          {
-            "x": 6,
-            "y": 5,
-            "z": 4,
-            "name": "minecraft:oak_fence",
-            "props": {}
-          },
-          {
-            "x": 7,
-            "y": 5,
-            "z": 4,
-            "name": "minecraft:oak_fence",
-            "props": {}
-          },
-          {
-            "x": 2,
-            "y": 5,
-            "z": 5,
+            "z": 2,
             "name": "minecraft:chest",
             "props": {
               "facing": "east",
@@ -381788,37 +381574,9 @@
             }
           },
           {
-            "x": 3,
-            "y": 5,
-            "z": 5,
-            "name": "minecraft:lantern",
-            "props": {
-              "hanging": "false"
-            }
-          },
-          {
-            "x": 5,
-            "y": 5,
-            "z": 5,
-            "name": "minecraft:pink_bed",
-            "props": {
-              "facing": "south",
-              "part": "foot"
-            }
-          },
-          {
-            "x": 7,
-            "y": 5,
-            "z": 5,
-            "name": "minecraft:lantern",
-            "props": {
-              "hanging": "false"
-            }
-          },
-          {
             "x": 8,
-            "y": 5,
-            "z": 5,
+            "y": 2,
+            "z": 2,
             "name": "minecraft:chest",
             "props": {
               "facing": "west",
@@ -381827,8 +381585,173 @@
           },
           {
             "x": 2,
+            "y": 2,
+            "z": 3,
+            "name": "minecraft:chest",
+            "props": {
+              "facing": "east",
+              "type": "right"
+            }
+          },
+          {
+            "x": 8,
+            "y": 2,
+            "z": 3,
+            "name": "minecraft:chest",
+            "props": {
+              "facing": "west",
+              "type": "left"
+            }
+          },
+          {
+            "x": 2,
+            "y": 2,
+            "z": 4,
+            "name": "minecraft:chest",
+            "props": {
+              "facing": "east",
+              "type": "left"
+            }
+          },
+          {
+            "x": 8,
+            "y": 2,
+            "z": 4,
+            "name": "minecraft:chest",
+            "props": {
+              "facing": "west",
+              "type": "right"
+            }
+          },
+          {
+            "x": 2,
+            "y": 2,
+            "z": 5,
+            "name": "minecraft:chest",
+            "props": {
+              "facing": "east",
+              "type": "right"
+            }
+          },
+          {
+            "x": 8,
+            "y": 2,
+            "z": 5,
+            "name": "minecraft:chest",
+            "props": {
+              "facing": "west",
+              "type": "left"
+            }
+          },
+          {
+            "x": 5,
             "y": 5,
+            "z": 2,
+            "name": "minecraft:lantern",
+            "props": {
+              "hanging": "true"
+            }
+          },
+          {
+            "x": 5,
+            "y": 5,
+            "z": 5,
+            "name": "minecraft:lantern",
+            "props": {
+              "hanging": "true"
+            }
+          }
+        ]
+      },
+      {
+        "level": 2,
+        "footprint": {
+          "width": 11,
+          "height": 7,
+          "depth": 9
+        },
+        "blocks": [
+          {
+            "x": 3,
+            "y": 1,
+            "z": 3,
+            "name": "minecraft:air",
+            "props": {}
+          },
+          {
+            "x": 3,
+            "y": 1,
+            "z": 4,
+            "name": "minecraft:air",
+            "props": {}
+          },
+          {
+            "x": 4,
+            "y": 1,
+            "z": 5,
+            "name": "minecraft:air",
+            "props": {}
+          },
+          {
+            "x": 2,
+            "y": 1,
             "z": 6,
+            "name": "minecraft:barrel",
+            "props": {
+              "facing": "north"
+            }
+          },
+          {
+            "x": 3,
+            "y": 1,
+            "z": 6,
+            "name": "minecraft:blast_furnace",
+            "props": {
+              "facing": "north"
+            }
+          },
+          {
+            "x": 7,
+            "y": 1,
+            "z": 6,
+            "name": "minecraft:smoker",
+            "props": {
+              "facing": "north"
+            }
+          },
+          {
+            "x": 8,
+            "y": 1,
+            "z": 6,
+            "name": "minecraft:barrel",
+            "props": {
+              "facing": "north"
+            }
+          },
+          {
+            "x": 2,
+            "y": 2,
+            "z": 2,
+            "name": "minecraft:chest",
+            "props": {
+              "facing": "east",
+              "type": "left"
+            }
+          },
+          {
+            "x": 8,
+            "y": 2,
+            "z": 2,
+            "name": "minecraft:chest",
+            "props": {
+              "facing": "west",
+              "type": "right"
+            }
+          },
+          {
+            "x": 2,
+            "y": 2,
+            "z": 3,
             "name": "minecraft:chest",
             "props": {
               "facing": "east",
@@ -381837,62 +381760,564 @@
           },
           {
             "x": 3,
-            "y": 5,
-            "z": 6,
-            "name": "minecraft:chest",
-            "props": {
-              "facing": "north",
-              "type": "right"
-            }
+            "y": 2,
+            "z": 3,
+            "name": "minecraft:air",
+            "props": {}
           },
           {
-            "x": 4,
-            "y": 5,
-            "z": 6,
+            "x": 8,
+            "y": 2,
+            "z": 3,
             "name": "minecraft:chest",
             "props": {
-              "facing": "north",
+              "facing": "west",
               "type": "left"
             }
           },
           {
-            "x": 5,
-            "y": 5,
-            "z": 6,
-            "name": "minecraft:pink_bed",
+            "x": 2,
+            "y": 2,
+            "z": 4,
+            "name": "minecraft:chest",
             "props": {
-              "facing": "south",
-              "part": "head"
+              "facing": "east",
+              "type": "left"
             }
           },
           {
-            "x": 6,
-            "y": 5,
-            "z": 6,
+            "x": 3,
+            "y": 2,
+            "z": 4,
+            "name": "minecraft:air",
+            "props": {}
+          },
+          {
+            "x": 8,
+            "y": 2,
+            "z": 4,
             "name": "minecraft:chest",
             "props": {
-              "facing": "north",
+              "facing": "west",
               "type": "right"
             }
           },
           {
-            "x": 7,
-            "y": 5,
-            "z": 6,
+            "x": 2,
+            "y": 2,
+            "z": 5,
             "name": "minecraft:chest",
             "props": {
-              "facing": "north",
+              "facing": "east",
+              "type": "right"
+            }
+          },
+          {
+            "x": 8,
+            "y": 2,
+            "z": 5,
+            "name": "minecraft:chest",
+            "props": {
+              "facing": "west",
+              "type": "left"
+            }
+          },
+          {
+            "x": 2,
+            "y": 2,
+            "z": 6,
+            "name": "minecraft:barrel",
+            "props": {
+              "facing": "north"
+            }
+          },
+          {
+            "x": 4,
+            "y": 2,
+            "z": 6,
+            "name": "minecraft:barrel",
+            "props": {
+              "facing": "north"
+            }
+          },
+          {
+            "x": 5,
+            "y": 2,
+            "z": 6,
+            "name": "minecraft:barrel",
+            "props": {
+              "facing": "north"
+            }
+          },
+          {
+            "x": 6,
+            "y": 2,
+            "z": 6,
+            "name": "minecraft:barrel",
+            "props": {
+              "facing": "north"
+            }
+          },
+          {
+            "x": 8,
+            "y": 2,
+            "z": 6,
+            "name": "minecraft:barrel",
+            "props": {
+              "facing": "north"
+            }
+          },
+          {
+            "x": 2,
+            "y": 3,
+            "z": 2,
+            "name": "minecraft:chest",
+            "props": {
+              "facing": "east",
               "type": "left"
             }
           },
           {
             "x": 8,
-            "y": 5,
-            "z": 6,
+            "y": 3,
+            "z": 2,
+            "name": "minecraft:chest",
+            "props": {
+              "facing": "west",
+              "type": "right"
+            }
+          },
+          {
+            "x": 2,
+            "y": 3,
+            "z": 3,
+            "name": "minecraft:chest",
+            "props": {
+              "facing": "east",
+              "type": "right"
+            }
+          },
+          {
+            "x": 3,
+            "y": 3,
+            "z": 3,
+            "name": "minecraft:air",
+            "props": {}
+          },
+          {
+            "x": 8,
+            "y": 3,
+            "z": 3,
             "name": "minecraft:chest",
             "props": {
               "facing": "west",
               "type": "left"
+            }
+          },
+          {
+            "x": 2,
+            "y": 3,
+            "z": 4,
+            "name": "minecraft:chest",
+            "props": {
+              "facing": "east",
+              "type": "left"
+            }
+          },
+          {
+            "x": 3,
+            "y": 3,
+            "z": 4,
+            "name": "minecraft:air",
+            "props": {}
+          },
+          {
+            "x": 8,
+            "y": 3,
+            "z": 4,
+            "name": "minecraft:chest",
+            "props": {
+              "facing": "west",
+              "type": "right"
+            }
+          },
+          {
+            "x": 2,
+            "y": 3,
+            "z": 5,
+            "name": "minecraft:chest",
+            "props": {
+              "facing": "east",
+              "type": "right"
+            }
+          },
+          {
+            "x": 8,
+            "y": 3,
+            "z": 5,
+            "name": "minecraft:chest",
+            "props": {
+              "facing": "west",
+              "type": "left"
+            }
+          },
+          {
+            "x": 2,
+            "y": 3,
+            "z": 6,
+            "name": "minecraft:barrel",
+            "props": {
+              "facing": "north"
+            }
+          },
+          {
+            "x": 4,
+            "y": 3,
+            "z": 6,
+            "name": "minecraft:barrel",
+            "props": {
+              "facing": "north"
+            }
+          },
+          {
+            "x": 5,
+            "y": 3,
+            "z": 6,
+            "name": "minecraft:barrel",
+            "props": {
+              "facing": "north"
+            }
+          },
+          {
+            "x": 6,
+            "y": 3,
+            "z": 6,
+            "name": "minecraft:barrel",
+            "props": {
+              "facing": "north"
+            }
+          },
+          {
+            "x": 8,
+            "y": 3,
+            "z": 6,
+            "name": "minecraft:barrel",
+            "props": {
+              "facing": "north"
+            }
+          },
+          {
+            "x": 3,
+            "y": 4,
+            "z": 3,
+            "name": "minecraft:air",
+            "props": {}
+          },
+          {
+            "x": 2,
+            "y": 4,
+            "z": 4,
+            "name": "minecraft:air",
+            "props": {}
+          },
+          {
+            "x": 3,
+            "y": 4,
+            "z": 4,
+            "name": "minecraft:air",
+            "props": {}
+          },
+          {
+            "x": 4,
+            "y": 4,
+            "z": 4,
+            "name": "minecraft:air",
+            "props": {}
+          },
+          {
+            "x": 5,
+            "y": 4,
+            "z": 4,
+            "name": "minecraft:air",
+            "props": {}
+          },
+          {
+            "x": 6,
+            "y": 4,
+            "z": 4,
+            "name": "minecraft:air",
+            "props": {}
+          },
+          {
+            "x": 7,
+            "y": 4,
+            "z": 4,
+            "name": "minecraft:air",
+            "props": {}
+          },
+          {
+            "x": 8,
+            "y": 4,
+            "z": 4,
+            "name": "minecraft:air",
+            "props": {}
+          },
+          {
+            "x": 2,
+            "y": 4,
+            "z": 5,
+            "name": "minecraft:air",
+            "props": {}
+          },
+          {
+            "x": 3,
+            "y": 4,
+            "z": 5,
+            "name": "minecraft:air",
+            "props": {}
+          },
+          {
+            "x": 4,
+            "y": 4,
+            "z": 5,
+            "name": "minecraft:air",
+            "props": {}
+          },
+          {
+            "x": 5,
+            "y": 4,
+            "z": 5,
+            "name": "minecraft:air",
+            "props": {}
+          },
+          {
+            "x": 6,
+            "y": 4,
+            "z": 5,
+            "name": "minecraft:air",
+            "props": {}
+          },
+          {
+            "x": 7,
+            "y": 4,
+            "z": 5,
+            "name": "minecraft:air",
+            "props": {}
+          },
+          {
+            "x": 8,
+            "y": 4,
+            "z": 5,
+            "name": "minecraft:air",
+            "props": {}
+          },
+          {
+            "x": 2,
+            "y": 4,
+            "z": 6,
+            "name": "minecraft:lantern",
+            "props": {
+              "hanging": "false"
+            }
+          },
+          {
+            "x": 3,
+            "y": 4,
+            "z": 6,
+            "name": "minecraft:air",
+            "props": {}
+          },
+          {
+            "x": 4,
+            "y": 4,
+            "z": 6,
+            "name": "minecraft:air",
+            "props": {}
+          },
+          {
+            "x": 5,
+            "y": 4,
+            "z": 6,
+            "name": "minecraft:air",
+            "props": {}
+          },
+          {
+            "x": 6,
+            "y": 4,
+            "z": 6,
+            "name": "minecraft:air",
+            "props": {}
+          },
+          {
+            "x": 7,
+            "y": 4,
+            "z": 6,
+            "name": "minecraft:air",
+            "props": {}
+          },
+          {
+            "x": 8,
+            "y": 4,
+            "z": 6,
+            "name": "minecraft:lantern",
+            "props": {
+              "hanging": "false"
+            }
+          },
+          {
+            "x": 5,
+            "y": 5,
+            "z": 2,
+            "name": "minecraft:lantern",
+            "props": {
+              "hanging": "true"
+            }
+          },
+          {
+            "x": 3,
+            "y": 5,
+            "z": 4,
+            "name": "minecraft:air",
+            "props": {}
+          },
+          {
+            "x": 4,
+            "y": 5,
+            "z": 4,
+            "name": "minecraft:air",
+            "props": {}
+          },
+          {
+            "x": 5,
+            "y": 5,
+            "z": 4,
+            "name": "minecraft:air",
+            "props": {}
+          },
+          {
+            "x": 6,
+            "y": 5,
+            "z": 4,
+            "name": "minecraft:air",
+            "props": {}
+          },
+          {
+            "x": 7,
+            "y": 5,
+            "z": 4,
+            "name": "minecraft:air",
+            "props": {}
+          },
+          {
+            "x": 2,
+            "y": 5,
+            "z": 5,
+            "name": "minecraft:spruce_stairs",
+            "props": {
+              "facing": "east",
+              "half": "bottom"
+            }
+          },
+          {
+            "x": 3,
+            "y": 5,
+            "z": 5,
+            "name": "minecraft:air",
+            "props": {}
+          },
+          {
+            "x": 4,
+            "y": 5,
+            "z": 5,
+            "name": "minecraft:air",
+            "props": {}
+          },
+          {
+            "x": 5,
+            "y": 5,
+            "z": 5,
+            "name": "minecraft:lantern",
+            "props": {
+              "hanging": "true"
+            }
+          },
+          {
+            "x": 6,
+            "y": 5,
+            "z": 5,
+            "name": "minecraft:air",
+            "props": {}
+          },
+          {
+            "x": 7,
+            "y": 5,
+            "z": 5,
+            "name": "minecraft:air",
+            "props": {}
+          },
+          {
+            "x": 8,
+            "y": 5,
+            "z": 5,
+            "name": "minecraft:spruce_stairs",
+            "props": {
+              "facing": "west",
+              "half": "bottom"
+            }
+          },
+          {
+            "x": 2,
+            "y": 5,
+            "z": 6,
+            "name": "minecraft:spruce_stairs",
+            "props": {
+              "facing": "east",
+              "half": "bottom"
+            }
+          },
+          {
+            "x": 3,
+            "y": 5,
+            "z": 6,
+            "name": "minecraft:air",
+            "props": {}
+          },
+          {
+            "x": 4,
+            "y": 5,
+            "z": 6,
+            "name": "minecraft:air",
+            "props": {}
+          },
+          {
+            "x": 5,
+            "y": 5,
+            "z": 6,
+            "name": "minecraft:air",
+            "props": {}
+          },
+          {
+            "x": 6,
+            "y": 5,
+            "z": 6,
+            "name": "minecraft:air",
+            "props": {}
+          },
+          {
+            "x": 7,
+            "y": 5,
+            "z": 6,
+            "name": "minecraft:air",
+            "props": {}
+          },
+          {
+            "x": 8,
+            "y": 5,
+            "z": 6,
+            "name": "minecraft:spruce_stairs",
+            "props": {
+              "facing": "west",
+              "half": "bottom"
             }
           }
         ]

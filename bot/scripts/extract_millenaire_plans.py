@@ -876,7 +876,7 @@ def build_geminicat_warehouse(
     mc_blocks: dict[str, set[str]],
     mill_registry: dict[str, dict[str, str]],
 ) -> dict[str, Any]:
-    """Construct custom Millénaire-style 11x7x9 timber, thatch & stone-ornament barn (Lv.0 + Lv.1)."""
+    """Construct custom Millénaire-style 11x7x9 timber, thatch & stone-ornament barn (Lv.0 + Lv.1 + Lv.2)."""
     width, height, depth = 11, 7, 9
 
     def put(
@@ -899,6 +899,20 @@ def build_geminicat_warehouse(
             "z": z,
             "name": full_name,
             "props": {k: str(v) for k, v in props.items()},
+        }
+
+    def put_air(
+        grid: dict[tuple[int, int, int], dict[str, Any]],
+        x: int,
+        y: int,
+        z: int,
+    ) -> None:
+        grid[(x, y, z)] = {
+            "x": x,
+            "y": y,
+            "z": z,
+            "name": "minecraft:air",
+            "props": {},
         }
 
     def put_mill(
@@ -1007,35 +1021,76 @@ def build_geminicat_warehouse(
     put(lv0, 5, 3, 2, "lantern", hanging="true")
     put(lv0, 5, 3, 5, "lantern", hanging="true")
 
-    # Lv.1 upgrade: second-floor oak loft + 4 double chests + blast_furnace + smoker + pink_bed + extra lanterns
+    # Lv.1 upgrade: 简洁单层双排叠箱（完全取消旧版难以攀爬的二楼/屋顶箱，保留 Lv.0 一楼 4 组大箱零损！）
+    # 两侧墙壁 y=2 再叠 4 组大箱（箱上叠箱原版均可直接开启）+ 后墙角落 2 木桶 + 高炉 + 烟熏炉
     lv1: dict[tuple[int, int, int], dict[str, Any]] = {}
 
+    put(lv1, 2, 2, 2, "chest", facing="east", type="left")
+    put(lv1, 2, 2, 3, "chest", facing="east", type="right")
+    put(lv1, 2, 2, 4, "chest", facing="east", type="left")
+    put(lv1, 2, 2, 5, "chest", facing="east", type="right")
+    put(lv1, 8, 2, 2, "chest", facing="west", type="right")
+    put(lv1, 8, 2, 3, "chest", facing="west", type="left")
+    put(lv1, 8, 2, 4, "chest", facing="west", type="right")
+    put(lv1, 8, 2, 5, "chest", facing="west", type="left")
+
+    put(lv1, 2, 1, 6, "barrel", facing="north")
+    put(lv1, 3, 1, 6, "blast_furnace", facing="north")
+    put(lv1, 7, 1, 6, "smoker", facing="north")
+    put(lv1, 8, 1, 6, "barrel", facing="north")
+
+    put(lv1, 5, 5, 2, "lantern", hanging="true")
+    put(lv1, 5, 5, 5, "lantern", hanging="true")
+
+    # Lv.2 upgrade（第三等级·终极单层挑高满墙叠箱仓库）：
+    # 1) 显式清理旧版 Lv.1 遗留的不可达二楼木板/梯子柱/栅栏/床/屋顶箱，并还原受损的云杉阶梯屋顶，
+    #    让已建过旧版 Lv.1 的存档可直接原地升级到 Lv.2 一键焕新，同时完整保留一楼 Lv.0 4 组大箱！
+    # 2) 单层挑高大厅内形成 3 层满墙大箱（东西两侧共 12 组双箱 = 24 格箱）+ 12 个木桶 = 36 处容器（972 格），
+    #    所有容器均可在地面 5x4 宽敞走道直接触达且全部盖子无遮挡！
+    lv2: dict[tuple[int, int, int], dict[str, Any]] = {}
+
+    # 1) 清理旧版 Lv.1 遗留二楼、梯子柱与旧位置高炉，还原屋顶云杉阶梯
     for x in range(2, 9):
         for z in range(4, 7):
-            put(lv1, x, 4, z, "oak_planks")
-    for x in (4, 5, 6, 7):
-        put(lv1, x, 5, 4, "oak_fence")
+            put_air(lv2, x, 4, z)
+    for x in range(3, 8):
+        for z in range(4, 7):
+            put_air(lv2, x, 5, z)
     for y in range(1, 5):
-        put(lv1, 3, y, 4, "oak_planks")
-        put(lv1, 3, y, 3, "ladder", facing="north")
+        put_air(lv2, 3, y, 3)
+        put_air(lv2, 3, y, 4)
+    put_air(lv2, 4, 1, 5)
+    # 还原被旧版 Lv.1 屋顶箱占用的云杉阶梯屋顶
+    for z in (5, 6):
+        put(lv2, 2, 5, z, "spruce_stairs", facing="east", half="bottom")
+        put(lv2, 8, 5, z, "spruce_stairs", facing="west", half="bottom")
 
-    put(lv1, 4, 1, 5, "blast_furnace", facing="north")
-    put(lv1, 7, 1, 6, "smoker", facing="north")
+    # 2) 确保两侧 y=2 与 y=3 满墙 3 层叠箱（y=1 保持 Lv.0 原箱不动，y=4 在 x=2,8 为挑高空气，三层箱盖 100% 可开！）
+    for y in (2, 3):
+        put(lv2, 2, y, 2, "chest", facing="east", type="left")
+        put(lv2, 2, y, 3, "chest", facing="east", type="right")
+        put(lv2, 2, y, 4, "chest", facing="east", type="left")
+        put(lv2, 2, y, 5, "chest", facing="east", type="right")
+        put(lv2, 8, y, 2, "chest", facing="west", type="right")
+        put(lv2, 8, y, 3, "chest", facing="west", type="left")
+        put(lv2, 8, y, 4, "chest", facing="west", type="right")
+        put(lv2, 8, y, 5, "chest", facing="west", type="left")
 
-    put(lv1, 2, 5, 5, "chest", facing="east", type="left")
-    put(lv1, 2, 5, 6, "chest", facing="east", type="right")
-    put(lv1, 8, 5, 5, "chest", facing="west", type="right")
-    put(lv1, 8, 5, 6, "chest", facing="west", type="left")
-    put(lv1, 3, 5, 6, "chest", facing="north", type="right")
-    put(lv1, 4, 5, 6, "chest", facing="north", type="left")
-    put(lv1, 6, 5, 6, "chest", facing="north", type="right")
-    put(lv1, 7, 5, 6, "chest", facing="north", type="left")
+    # 3) 后墙工作台/高炉/熔炉/烟熏炉一字排开 + 后墙与两角 12 个木桶（避开 x=3,7 y=2 窗户采光）
+    put(lv2, 3, 1, 6, "blast_furnace", facing="north")
+    put(lv2, 7, 1, 6, "smoker", facing="north")
+    for y in (1, 2, 3):
+        put(lv2, 2, y, 6, "barrel", facing="north")
+        put(lv2, 8, y, 6, "barrel", facing="north")
+    for y in (2, 3):
+        for x in (4, 5, 6):
+            put(lv2, x, y, 6, "barrel", facing="north")
 
-    put(lv1, 5, 5, 5, "pink_bed", facing="south", part="foot")
-    put(lv1, 5, 5, 6, "pink_bed", facing="south", part="head")
-
-    put(lv1, 3, 5, 5, "lantern", hanging="false")
-    put(lv1, 7, 5, 5, "lantern", hanging="false")
+    # 4) 挑高大厅温暖灯笼照明（挂于 y=6 实心屋脊之下 + 两角木桶顶立灯，物理稳固且走道零障碍）
+    put(lv2, 5, 5, 2, "lantern", hanging="true")
+    put(lv2, 5, 5, 5, "lantern", hanging="true")
+    put(lv2, 2, 4, 6, "lantern", hanging="false")
+    put(lv2, 8, 4, 6, "lantern", hanging="false")
 
     def to_list(grid: dict[tuple[int, int, int], dict[str, Any]]) -> list[dict[str, Any]]:
         return [
@@ -1057,6 +1112,7 @@ def build_geminicat_warehouse(
         "levels": [
             {"level": 0, "footprint": {"width": width, "height": height, "depth": depth}, "blocks": to_list(lv0)},
             {"level": 1, "footprint": {"width": width, "height": height, "depth": depth}, "blocks": to_list(lv1)},
+            {"level": 2, "footprint": {"width": width, "height": height, "depth": depth}, "blocks": to_list(lv2)},
         ],
     }
 

@@ -13,7 +13,7 @@ import { loader as autoEat } from 'mineflayer-auto-eat';
 import { buildWorldSnapshot } from './snapshot.js';
 import { resolvePlayerTarget, groundPlayerReply } from './playerTarget.js';
 import { SandwichContextManager } from './contextManager.js';
-import { BaseStateManager, CHEST_CONTENT_STALE_MS, CHEST_CATEGORIES, normalizeChestCategory, extractChestBlockOpts, sharedContainerIds } from './baseState.js';
+import { BaseStateManager, CHEST_CONTENT_STALE_MS, CHEST_CATEGORIES, normalizeChestCategory, extractChestBlockOpts, chestSyncTime, sharedContainerIds } from './baseState.js';
 import { selectRelevant121Suggestions } from './guide121.js';
 import { runFishingChore, runFarmingChore, runFlattenChore, breedAnimalsMacro, extractItemEnchants } from './chores.js';
 import { attachBodyLanguage } from './bodyLanguage.js';
@@ -58,6 +58,7 @@ import {
   smeltMacro,
   depositMacro,
   withdrawMacro,
+  scanChestsViaOp,
   syncStaleSharedChestsMacro,
   RATION_EXCLUSIONS,
   pickNearbySupply,
@@ -3204,8 +3205,8 @@ function startBotSession() {
     }
   }
 
-  // 15 秒基地发现和 60 秒库存巡检共用一把锁。跟随时只许原地伸手，
-  // 切勿用独占任务取消跟随。真正离开原地取食时，玩家指令能像打断其他杂活一样抢占。
+  // 15 秒基地发现和 60 秒库存巡检共用一把锁。非觅食库存刷新优先走 OP 瞬时扫箱（零走动、不挨个翻诺曼建筑箱子），
+  // 仅取食或无 OP 扫箱能力时才物理开箱；跟随时只许原地伸手，真正离开取食时玩家指令可抢占。
   let inspectingSupply = false;
   const retrySupplyAfter = new Map();
   async function tendNearbySupply(forFood = false) {
@@ -3215,7 +3216,27 @@ function startBotSession() {
       !interruptedWork && !deathRecoveryPromise && !inTacticalCombat(bot) && !bot.pvp?.target &&
       !foodGifter?.isGifting?.() && !bot.autoEat?.isEating && isSharedChestsEnabled();
     const stationary = () => !isBusy && !activePlan && !bot.getControlState('forward') && !bot.pathfinder?.isMoving?.();
-    if (inspectingSupply || !safe() || !stationary() || bot.currentWindow) return;
+    if (inspectingSupply || !safe() || bot.currentWindow) return;
+
+    // 非取食纯库存同步：优先走 OP 瞬时扫描（有共享大仓库时只扫大仓库），无需停步也不挨个跑去开箱
+    if (!forFood) {
+      const hasWarehouses = (baseState.getWarehouses?.() || []).length > 0;
+      const staleChests = baseState.getSharedChests().filter((c) => {
+        if (hasWarehouses && !baseState.isWarehouseChest(c)) return false;
+        const ms = chestSyncTime(c);
+        return !ms || Date.now() - ms > CHEST_CONTENT_STALE_MS;
+      });
+      if (hasWarehouses || staleChests.length > 0) {
+        const opRes = await scanChestsViaOp(bot, {
+          baseState,
+          warehousesOnly: hasWarehouses,
+          positions: hasWarehouses ? null : staleChests.map((c) => ({ x: c.x, y: c.y, z: c.z })),
+        }).catch(() => ({ supported: false }));
+        if (opRes?.supported) return;
+      }
+    }
+
+    if (!stationary()) return;
     const idle = !currentActivity({ includePlanning: false });
     if (!idle && !(continuousWork?.mode === 'follow' && isFollowActive(bot))) return;
     const now = Date.now();
@@ -3240,6 +3261,32 @@ function startBotSession() {
     }
   }
 
+  function isChestInsideIgnoredVillageBuilding(cp) {
+    if (!cp || !millenaireBuilder?.getStatus) return false;
+    const status = millenaireBuilder.getStatus();
+    const buildings = Array.isArray(status?.buildings) ? status.buildings : [];
+    const hasWarehouse = (baseState.getWarehouses?.() || []).length > 0;
+    const curDim = String(bot.game?.dimension || 'overworld').replace(/^minecraft:/, '').toLowerCase();
+    const px = Math.floor(cp.x), py = Math.floor(cp.y), pz = Math.floor(cp.z);
+    for (const b of buildings) {
+      if (!b?.anchor || b.blueprintId === 'geminicat_warehouse' || b.status === 'demolishing') continue;
+      const bDim = String(b.dimension || 'overworld').replace(/^minecraft:/, '').toLowerCase();
+      if (bDim !== curDim) continue;
+      // 诺曼商铺/工坊自带补货箱一律不纳入共享仓库；已有共享大仓库后，其余非仓库村庄建筑内的箱子也不再自动纳入
+      const isShopBuilding = Boolean(b.shop || b.shopSummary || b.category === 'shop');
+      if (!isShopBuilding && !hasWarehouse) continue;
+      const ax = Math.floor(Number(b.anchor.x));
+      const ay = Math.floor(Number(b.anchor.y));
+      const az = Math.floor(Number(b.anchor.z));
+      const span = Math.max(Number(b.width || 10), Number(b.depth || 10));
+      const h = Math.max(4, Number(b.height || 8));
+      if (px >= ax - 1 && px <= ax + span + 1 && pz >= az - 1 && pz <= az + span + 1 && py >= ay - 2 && py <= ay + h + 1) {
+        return true;
+      }
+    }
+    return false;
+  }
+
   /** 轻量巡检周围基地设施：自动发现玩家放置的共享箱子 + 首次建家自动 /sethome */
   async function checkBaseAndSharedChests() {
     if (!isSessionActive()) return;
@@ -3258,6 +3305,7 @@ function startBotSession() {
         let foundBrandNewChest = false;
         for (const cp of chests) {
           if (millenaireBuilder?.isTempChestPos?.(cp)) continue;
+          if (isChestInsideIgnoredVillageBuilding(cp)) continue;
           const chestOpts = extractChestBlockOpts(bot.blockAt?.(cp), bot.game?.dimension);
           const isNew = baseState.touchSharedChestDiscovery(cp, chestOpts);
           if (isNew) {

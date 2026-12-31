@@ -41,6 +41,10 @@ commands:
     description: 私下查询在线玩家的位置与近期活动
     usage: /geminicat_player_state <playerName>
     permission: geminicat.player_state
+  geminicat_scan_chests:
+    description: OP 权限无感瞬时读取指定区域或坐标箱子/木桶的库存摘要（仅回显给发起者）
+    usage: /geminicat_scan_chests <reqId> <box minX minY minZ maxX maxY maxZ | pts x,y,z;...>
+    permission: geminicat.player_state
   geminicat_emote:
     description: 触发 GeminiCat 头顶表情气泡、粒子与 CPM 3D 骨骼动作联动
     usage: /geminicat_emote <bot> <emoteId> [durationTicks] [recipient] [foodId]

@@ -7431,12 +7431,14 @@ async function checkWarehousePriority() {
   reset();
   baseState.upsertSharedChest(old, { raw_iron: 5 });
   assert.equal((await withdrawMacro(bot, {baseState, item:'raw_iron', count:3})).withdrawn,3);
-  assert.deepEqual(opened,[old.x], '两边都有，先从手边取');
+  assert.deepEqual(opened,[hall.x], '已有共享大仓库时，两边都有优先从大仓库取');
   reset();
-  emptyOutside = true;
+  baseState.upsertSharedChest(hall, {});
+  baseState.upsertSharedChest(wood, {});
   assert.equal((await withdrawMacro(bot, {baseState, item:'raw_iron', count:3})).withdrawn,3);
-  assert.deepEqual(opened,[old.x, hall.x], '外箱实际已空，继续找仓内库存');
-  emptyOutside = false;
+  assert.ok(opened.includes(old.x), '大仓库无货时回退到低优先级散箱');
+  reset();
+  baseState.upsertSharedChest(hall, { raw_iron: 5 });
   reset();
   full.add(hall.x);
   full.add(wood.x);
@@ -9711,6 +9713,162 @@ async function checkSafeCraftAndMixedVariants() {
   };
 }
 
+async function checkFreePlayDoorOpScanAndWarehouseLv2() {
+  const { scanChestsViaOp, syncStaleSharedChestsMacro, tryPassBlockingDoor } = await import('../src/macros.js');
+  const { runFreePlaySession, executeFreePlayCode } = await import('../src/freePlay.js');
+
+  // 1. 校验共享大仓库蓝图升级到 3 级（Lv.0 / Lv.1 / Lv.2），且 Lv.2 无屋顶箱/无二楼、36 个容器盖子全可开
+  const catalogPath = path.join(BOT_ROOT, 'blueprints', 'millenaire_catalog.json');
+  const catalog = JSON.parse(fs.readFileSync(catalogPath, 'utf-8'));
+  const wh = catalog.find((b) => b.id === 'geminicat_warehouse');
+  assert.ok(wh, 'geminicat_warehouse must exist in catalog');
+  assert.equal(wh.levels.length, 3, 'geminicat_warehouse must have 3 levels (Lv.0, Lv.1, Lv.2)');
+
+  const fullLv2 = buildTransformedPlan(wh, {
+    anchor: { x: 0, y: 63, z: 0 },
+    facing: 'north',
+    targetLevel: 2,
+    isUpgrade: false,
+  });
+  const finalBlocks = new Map();
+  for (const t of [...fullLv2.pass1, ...fullLv2.pass2]) {
+    if (!t.isAirCarve) finalBlocks.set(`${t.dx},${t.dy},${t.dz}`, t);
+  }
+  const containers = [...finalBlocks.values()].filter((b) => ['minecraft:chest', 'minecraft:barrel'].includes(b.name));
+  assert.equal(containers.length, 36, 'Lv.2 warehouse must have 24 chests (12 double) + 12 barrels = 36 containers');
+  for (const c of containers) {
+    assert.ok(c.dy >= 1 && c.dy <= 3, `All Lv.2 containers must be ground-reachable y=1..3, got dy=${c.dy}`);
+    if (c.name === 'minecraft:chest') {
+      const above = finalBlocks.get(`${c.dx},${c.dy + 1},${c.dz}`);
+      assert.ok(!above || above.name === 'minecraft:chest', `Chest at (${c.dx},${c.dy},${c.dz}) lid blocked by ${above?.name}`);
+    }
+  }
+  // 从旧版 Lv.1 升级到 Lv.2 的增量必须显式恢复 (2,5,5..6) & (8,5,5..6) 云杉阶梯屋顶并清空旧二楼
+  const upgLv2 = buildTransformedPlan(wh, {
+    anchor: { x: 0, y: 63, z: 0 },
+    facing: 'north',
+    targetLevel: 2,
+    isUpgrade: true,
+  });
+  const upgByKey = new Map([...upgLv2.pass1, ...upgLv2.pass2].map((t) => [`${t.dx},${t.dy},${t.dz}`, t]));
+  assert.equal(upgByKey.get('2,5,5')?.name, 'minecraft:spruce_stairs', 'Lv.2 upgrade must restore west roof stair');
+  assert.equal(upgByKey.get('8,5,6')?.name, 'minecraft:spruce_stairs', 'Lv.2 upgrade must restore east roof stair');
+  assert.equal(upgByKey.get('5,4,5')?.isAirCarve, true, 'Lv.2 upgrade must clear legacy Lv.1 2nd-floor plank');
+  assert.equal(upgByKey.get('3,2,3')?.isAirCarve, true, 'Lv.2 upgrade must clear legacy Lv.1 ladder');
+
+  // 2. OP 瞬时扫箱校验：大仓库 box 扫描零走动同步库存，且不再调用 openContainer
+  const opState = new BaseStateManager(path.join(tempRoot, 'op_scan_base.json'));
+  opState.setWarehouses([{ id: 'wh1', world: 'world', dimension: 'overworld', minX: 10, maxX: 20, minY: 63, maxY: 69, minZ: 10, maxZ: 18 }]);
+  const sentCmds = [];
+  let physicalOpens = 0;
+  const opBot = Object.assign(new EventEmitter(), {
+    _supportsOpChestScan: true,
+    registry: minecraftData('1.21.11'),
+    game: { dimension: 'overworld', worldName: 'world' },
+    entity: { position: new Vec3(0, 64, 0) },
+    findBlocks: () => [],
+    blockAt: () => ({ name: 'air', boundingBox: 'empty' }),
+    openContainer: async () => { physicalOpens += 1; return null; },
+    chat(cmd) {
+      sentCmds.push(cmd);
+      const m = cmd.match(/^\/geminicat_scan_chests\s+(\S+)\s+box\s+/);
+      if (m) {
+        const reqId = m[1];
+        setTimeout(() => {
+          opBot.emit('messagestr', `[GC_CHEST_SCAN]${reqId}:1/1:${JSON.stringify({
+            c: [{ x: 12, y: 64, z: 12, sx: 12, sy: 64, sz: 13, d: true, k: 'chest', f: 'east', i: { diamond: 6, dark_oak_log: 24 } }],
+          })}`, 'system');
+        }, 5);
+      }
+    },
+  });
+  const opSync = await syncStaleSharedChestsMacro(opBot, { baseState: opState });
+  assert.equal(opSync.via, 'op_scan');
+  assert.equal(opSync.syncedCount, 1);
+  assert.equal(physicalOpens, 0, 'OP chest scan must NOT physically open containers');
+  assert.equal(opState.getAggregatedChestItems().diamond, 6);
+  assert.ok(sentCmds[0].startsWith('/geminicat_scan_chests '), 'must invoke /geminicat_scan_chests');
+
+  // 3. Free Play 推门脱困、code 失败明细回传与连续原地发呆自动收工校验
+  let doorOpened = false;
+  const doorPos = new Vec3(1, 64, 0);
+  const doorBot = {
+    entity: { position: new Vec3(0.5, 64, 0.5) },
+    blockAt: (p) => {
+      if (p.equals(doorPos)) {
+        return {
+          name: 'oak_door',
+          position: p.clone(),
+          boundingBox: 'block',
+          shapes: [[0, 0, 0, 1, 1, 0.1875]],
+          getProperties: () => ({ half: 'lower', open: doorOpened }),
+        };
+      }
+      if (p.y === 63) return { name: 'oak_planks', position: p.clone(), boundingBox: 'block' };
+      return { name: 'air', position: p.clone(), boundingBox: 'empty' };
+    },
+    activateBlock: async () => { doorOpened = true; },
+  };
+  const doorRes = await tryPassBlockingDoor(doorBot, new Vec3(5, 64, 0));
+  assert.equal(doorRes.ok, true);
+  assert.equal(doorOpened, true, 'tryPassBlockingDoor must open closed nearby door');
+
+  let passiveTurnsSeen = 0;
+  const passiveRes = await runFreePlaySession(
+    {
+      entity: { position: new Vec3(0.5, 64, 0.5), yaw: 0 },
+      game: { dimension: 'overworld' },
+      time: { isDay: true, timeOfDay: 2000 },
+      health: 20,
+      food: 20,
+      oxygenLevel: 20,
+      inventory: { items: () => [], emptySlotCount: () => 36 },
+      entities: {},
+      blockAt: (p) => (p.y === 63 ? { name: 'grass_block', boundingBox: 'block', position: p } : { name: 'air', boundingBox: 'empty', position: p }),
+      clearControlStates: () => {},
+      pathfinder: { setGoal: () => {} },
+    },
+    {
+      goal: '防发呆护栏测试',
+      durationMs: 60000,
+      maxTurns: 6,
+      minTurnGapMs: 1000,
+      requestTurn: async (_payload, { parse }) => {
+        passiveTurnsSeen += 1;
+        return {
+          parsed: parse(JSON.stringify({
+            thought: '站在原地发呆表情',
+            actions: [{ op: 'emote', name: 'happy' }],
+            done: false,
+          })),
+        };
+      },
+    }
+  );
+  assert.equal(passiveRes.reason, 'done_idle', '2 consecutive passive emote/wait turns must exit cleanly as done_idle');
+  assert.equal(passiveTurnsSeen, 2);
+
+  // code 内子动作失败必须出现在 opHistory 里，供模型准确感知
+  const codeFailRes = await executeFreePlayCode(
+    {
+      entity: { position: new Vec3(0.5, 64, 0.5) },
+      inventory: { items: () => [] },
+      blockAt: () => ({ name: 'air', boundingBox: 'empty' }),
+    },
+    'await put("oak_planks", 2, 64, 0);',
+    { placedSigns: new Set(), leashOrigin: new Vec3(0, 64, 0), leashRadius: 32, isInDanger: () => false }
+  );
+  assert.equal(codeFailRes.opHistory.length, 1);
+  assert.equal(codeFailRes.opHistory[0].ok, false);
+  assert.ok(codeFailRes.opHistory[0].note.includes('没有'), 'opHistory must capture failure reason');
+
+  return {
+    warehouseLv2All36ContainersReachable: true,
+    opInstantChestScanZeroWalk: true,
+    freePlayDoorUnstickAndIdleGuard: true,
+  };
+}
+
 async function main() {
   const report = { ok: true, isolated: true, dataDir, checks: {} };
   try {
@@ -9727,6 +9885,7 @@ async function main() {
     report.checks.issue156CombatTorchAndCraft = await checkIssue156CombatTorchAndCraft();
     report.checks.issue167FreePlayChannel = await checkIssue167FreePlayChannel();
     report.checks.safeCraftAndMixedVariants = await checkSafeCraftAndMixedVariants();
+    report.checks.freePlayDoorOpScanAndWarehouseLv2 = await checkFreePlayDoorOpScanAndWarehouseLv2();
     report.checks.builderAuthorityAndPersistence = await checkBuilderAuthorityAndPersistence();
     report.checks.dailyPlay = await checkDailyPlay();
     report.checks.swordFollow = checkSwordFollow();

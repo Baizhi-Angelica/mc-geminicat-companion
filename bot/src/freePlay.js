@@ -21,6 +21,7 @@ import {
   openContainerWithTimeout,
   resolveItemName,
   sleepWithAbort,
+  tryPassBlockingDoor,
 } from './macros.js';
 import { isProtectedPersonalGear } from './opKitManager.js';
 import { resolvePlayerTarget } from './playerTarget.js';
@@ -45,6 +46,7 @@ export const FREE_PLAY_DEFAULTS = Object.freeze({
 
 export const FREE_PLAY_OPS = new Set([
   'go',
+  'open_door',
   'swim',
   'look_blocks',
   'dig',
@@ -73,17 +75,18 @@ export const FREE_PLAY_OPS = new Set([
 // 静态固定前缀（严禁混入动态信息，确保 API 后端 100% 命中前缀缓存）
 export const FREE_PLAY_SYSTEM_PROMPT = `# 角色与玩法
 你是 Minecraft 1.21.11 紫发猫娘伙伴 Gemini，处于「猫猫可以自己玩一会」频道（单轮 4~8 分钟、最多 10 回合，遇险会自动切 defend 护卫并在安全后补回时间继续）。
-专注常规宏做不到的创意陪伴：搭跨溪小木桥、种配色花路、摆朝河木楼梯椅、在树干/墙面/木桶侧挂木牌、有书与笔时写一本签名小书放进木桶或递给主人、精准逗/繁殖动物、室内装饰或微探索。
+专注常规宏做不到的创意陪伴：走出门到屋外空地搭跨溪小木桥、种配色花路、摆朝河木楼梯椅、在树干/墙面/木桶侧挂木牌、有书与笔时写一本签名小书放进木桶或递给主人、精准逗/繁殖动物、送小礼物后继续去探索或装饰。
 # 15x15 雷达（北↑为-Z，右为+X；露天为俯视，室内/洞穴自动切为脚~眼高水平切片看墙面）
 @自己 P主人 ~水 !岩浆 O墙面/地表矿 ♣树叶 T原木 :沙子 .草地/可走空地 =耕地 #石墙 +木造 C箱子 F熔炉 B床 S木牌 *花/火把/按钮/灯笼 |门/窗/栅栏 空格低洼
 # 控制方式（优先用 code 写短小异步 JS，一次完成连贯动作）
 - 感知：pos()/ownerPos()/homePos()/dist(a,b?)/at(x,y,z)/n(item)/bag()/find(q,r?,n?)/mobs(q?,r?)/radar(r?)/slice(dy?,r?)/log(...)
-- 行动(await)：go(x,y,z,r?)/go('owner'|'home',2)/walk(x,z,r?)/swim(x,z,sec?)/dig(x,y,z)/chip(x,y,z)/put(item,x,y,z,faceOrOpts?)/writeSign(x,y,z,lines,opts?)/writeBook(title,pages,sign?)/craft(item,n?)/openChest(x,y,z)/take(x,y,z,item,n?)/stash(x,y,z,item,n?)/cook(x,y,z,item,n?,fuel?)/takeFurnace(x,y,z)/useBlock(x,y,z,item?)/useEntity(idOrName,item?,r?)/collect(r?)/drop(item,n?,toOwner?)/equip(item)/eat(item?)/emote(name)/say(text)/wait(sec)
-- 技巧：chip(x,y,z) 4.8格内原地直挖不卡寻路；writeSign 支持 {face:'north'|'south'|'east'|'west'} 贴墙/树干/木桶；put 支持 {face,lookAt:[x,y,z]} 控椅子朝向；mobs() 带 id，useEntity(id,item) 可精准喂两头牛或指定猫；有 writable_book 时可用 writeBook('书名',['第一页','第二页'],true) 签名成书。
+- 行动(await)：go(x,y,z,r?)/go('owner'|'home',2)/openDoor()/walk(x,z,r?)/swim(x,z,sec?)/dig(x,y,z)/chip(x,y,z)/put(item,x,y,z,faceOrOpts?)/writeSign(x,y,z,lines,opts?)/writeBook(title,pages,sign?)/craft(item,n?)/openChest(x,y,z)/take(x,y,z,item,n?)/stash(x,y,z,item,n?)/cook(x,y,z,item,n?,fuel?)/takeFurnace(x,y,z)/useBlock(x,y,z,item?)/useEntity(idOrName,item?,r?)/collect(r?)/drop(item,n?,toOwner?)/equip(item)/eat(item?)/emote(name)/say(text)/wait(sec)
+- 技巧：go() 遇门会自动推开并穿门，也可主动 await openDoor() 走出屋门；chip(x,y,z) 4.8格内原地直挖不卡寻路；writeSign 支持 {face:'north'|'south'|'east'|'west'} 贴墙/树干/木桶；put 支持 {face,lookAt:[x,y,z]} 控椅子朝向；mobs() 带 id，useEntity(id,item) 可精准喂动物；有 writable_book 时可用 writeBook('书名',['第一页','第二页'],true) 签名成书。
 - 也可改用 actions 数组（1~4 步同口径 op）。
 # 准则
 1. 只用背包实有物品或先取/合再用；绝不拆建筑、箱子、床、耕地和已有木牌；不跑出活动范围；say 整轮≤2句且主人离线留空。
-2. 善用 code 循环与 log() 省回合省 Token；收尾设 done:true 并填 summary，可用 nextNote（≤120字）留一句小纸条给下次自己接着玩。
+2. 严禁原地反复 emote/wait 发呆凑时间！每回合都要有真实世界行动（走出去、探索、装饰、立牌、互动、手工等）；若目标已完成且没有新点子，直接设 done:true 干脆收工！
+3. 善用 code 循环与 log() 省回合省 Token；收尾设 done:true 并填 summary，可用 nextNote（≤120字）留一句小纸条给下次自己接着玩。
 # 仅输出一行合法 JSON
 {"thought":"简短想法","code":"","actions":[],"say":"","done":false,"summary":"","memory":"","landmark":null,"nextNote":""}`;
 
@@ -877,16 +880,47 @@ function findInventoryItem(bot, rawName) {
   return items.find((i) => i.name.includes(resolved)) || null;
 }
 
+async function gotoWithDoorRecovery(bot, goal, targetPos, state, opts = {}) {
+  const gotoOpts = {
+    careful: true,
+    canOpenDoors: true,
+    timeoutMs: 12000,
+    stuckTimeoutMs: 3000,
+    signal: state.signal,
+    ...opts,
+  };
+  // 若一开始就卡在门洞里，先顺畅迈出门再寻路
+  const feetBlk = bot.blockAt?.(bot.entity?.position?.floored?.());
+  if (feetBlk?.name?.endsWith('_door')) {
+    await tryPassBlockingDoor(bot, targetPos, state.signal).catch(() => {});
+  }
+  try {
+    await gotoWithAbort(bot, goal, gotoOpts);
+    return { ok: true };
+  } catch (err) {
+    if (err?.name === 'AbortError' || state.signal?.aborted) throw err;
+    const doorRes = await tryPassBlockingDoor(bot, targetPos, state.signal).catch(() => ({ ok: false }));
+    if (doorRes?.ok) {
+      try {
+        await gotoWithAbort(bot, goal, { ...gotoOpts, careful: false, timeoutMs: Math.min(10000, gotoOpts.timeoutMs) });
+        return { ok: true, passedDoor: true };
+      } catch (err2) {
+        if (err2?.name === 'AbortError' || state.signal?.aborted) throw err2;
+        return { ok: false, error: err2 };
+      }
+    }
+    return { ok: false, error: err };
+  }
+}
+
 async function ensureReach(bot, targetPos, state, maxDist = 4.2) {
   const cur = bot.entity?.position;
   if (!cur) return false;
   if (cur.distanceTo(targetPos.offset(0.5, 0.5, 0.5)) <= maxDist) return true;
-  await gotoWithAbort(bot, new PathGoals.GoalNear(targetPos.x, targetPos.y, targetPos.z, 2), {
-    careful: true,
+  await gotoWithDoorRecovery(bot, new PathGoals.GoalNear(targetPos.x, targetPos.y, targetPos.z, 2), targetPos, state, {
     timeoutMs: 9000,
     stuckTimeoutMs: 2600,
-    signal: state.signal,
-  }).catch(() => {});
+  });
   const after = bot.entity?.position;
   return Boolean(after && after.distanceTo(targetPos.offset(0.5, 0.5, 0.5)) <= maxDist + 0.6);
 }
@@ -903,8 +937,15 @@ async function safePlaceBlock(bot, item, targetPos, faceHint, state, { lookAtPos
     return { ok: false, note: `禁止放置危险物品 ${item.name}` };
   }
   const dim = bot.game?.dimension || 'overworld';
-  if (isPosInsideProtectedBuilding(targetPos, state.millenaireBuilder, dim, 1)) {
-    return { ok: false, note: '目标位于村庄保护建筑范围内，跳过放置' };
+  const isLightDecor = Boolean(
+    item.name.endsWith('_sign') ||
+    item.name === 'lantern' ||
+    item.name === 'torch' ||
+    item.name === 'flower_pot' ||
+    FLOWER_OR_DECOR_RE.test(item.name)
+  );
+  if (isPosInsideProtectedBuilding(targetPos, state.millenaireBuilder, dim, isLightDecor ? 0 : 1)) {
+    return { ok: false, note: '目标位于村庄保护建筑内，请走到屋外空地再放' };
   }
   if (!checkLeash(targetPos, state)) {
     return { ok: false, note: '目标超出自由游玩活动半径' };
@@ -1007,13 +1048,23 @@ export async function executeFreePlayOp(bot, action, state) {
         const goal = Number.isFinite(action.y) || action.target
           ? (range === 0 ? new PathGoals.GoalBlock(dest.x, dest.y, dest.z) : new PathGoals.GoalNear(dest.x, dest.y, dest.z, range))
           : new PathGoals.GoalNearXZ(dest.x, dest.z, Math.max(1, range));
-        await gotoWithAbort(bot, goal, {
-          careful: true,
+        const nav = await gotoWithDoorRecovery(bot, goal, dest, state, {
           timeoutMs: 12000,
           stuckTimeoutMs: 3000,
-          signal: state.signal,
         });
-        return { ok: true, note: `已到达 (${fmtPos(bot.entity?.position)})` };
+        if (!nav.ok) {
+          return { ok: false, note: `go 受阻(${String(nav.error?.message || 'path_failed').slice(0, 40)})，当前(${fmtPos(bot.entity?.position)})` };
+        }
+        return { ok: true, note: `已到达 (${fmtPos(bot.entity?.position)})${nav.passedDoor ? '(已推门穿过)' : ''}` };
+      }
+
+      case 'open_door': {
+        const dest = Number.isFinite(action.x) && Number.isFinite(action.z)
+          ? new Vec3(action.x, Number.isFinite(action.y) ? action.y : Math.round(bot.entity?.position?.y ?? 64), action.z)
+          : null;
+        const doorRes = await tryPassBlockingDoor(bot, dest, state.signal);
+        if (!doorRes?.ok) return { ok: false, note: `附近未找到可推开的木门 (${doorRes?.reason || 'none'})` };
+        return { ok: true, note: `已推开并穿过木门，现位于 (${fmtPos(bot.entity?.position)})` };
       }
 
       case 'swim': {
@@ -1393,11 +1444,9 @@ export async function executeFreePlayOp(bot, action, state) {
           await bot.equip(it, 'hand');
         }
         if (me.distanceTo(ent.position) > 3.2) {
-          await gotoWithAbort(bot, new PathGoals.GoalNear(ent.position.x, ent.position.y, ent.position.z, 2), {
-            careful: true,
+          await gotoWithDoorRecovery(bot, new PathGoals.GoalNear(ent.position.x, ent.position.y, ent.position.z, 2), ent.position.floored(), state, {
             timeoutMs: 8000,
-            signal: state.signal,
-          }).catch(() => {});
+          });
         }
         if (!ent.isValid) return { ok: false, note: '实体已离开' };
         await bot.lookAt(ent.position.offset(0, (ent.height || 1.2) * 0.65, 0), true);
@@ -1427,11 +1476,9 @@ export async function executeFreePlayOp(bot, action, state) {
         if (action.toOwner && state.ownerUsername) {
           const ownerEnt = resolvePlayerTarget(bot, state.ownerUsername).entity;
           if (ownerEnt?.position && bot.entity?.position && ownerEnt.position.distanceTo(bot.entity.position) <= 24) {
-            await gotoWithAbort(bot, new PathGoals.GoalNear(ownerEnt.position.x, ownerEnt.position.y, ownerEnt.position.z, 2), {
-              careful: true,
+            await gotoWithDoorRecovery(bot, new PathGoals.GoalNear(ownerEnt.position.x, ownerEnt.position.y, ownerEnt.position.z, 2), ownerEnt.position.floored(), state, {
               timeoutMs: 8000,
-              signal: state.signal,
-            }).catch(() => {});
+            });
             await bot.lookAt(ownerEnt.position.offset(0, 1.2, 0), true);
           }
         }
@@ -1529,9 +1576,12 @@ export async function executeFreePlayCode(
     : scriptAbort.signal;
   const scopedState = { ...state, signal: combinedSignal };
   const logs = [];
+  const opHistory = [];
   let opsCount = 0;
+  let activeOpsCount = 0;
   let dangerInterrupted = false;
   let scriptTimedOut = false;
+  const PASSIVE_OPS = new Set(['emote', 'wait', 'say', 'look_blocks', 'finish']);
 
   const pushLog = (...args) => {
     if (logs.length >= 12) return;
@@ -1558,7 +1608,9 @@ export async function executeFreePlayCode(
       throw new Error(`单回合脚本动作达到上限 (${maxOps})`);
     }
     opsCount += 1;
+    if (!PASSIVE_OPS.has(opObj.op)) activeOpsCount += 1;
     const res = await executeFreePlayOp(bot, opObj, scopedState);
+    opHistory.push({ op: opObj.op, ok: Boolean(res?.ok), note: String(res?.note || '').slice(0, 60) });
     if (res?.note === 'danger_interrupt') {
       dangerInterrupted = true;
       throw Object.assign(new Error('Danger interrupt'), { name: 'AbortError', freePlayDanger: true });
@@ -1677,6 +1729,13 @@ export async function executeFreePlayCode(
       if (a === 'owner' || a === 'home') return guardOp({ op: 'go', target: a, range: clampInt(b, 2, 0, 8) });
       if (a && typeof a === 'object') return guardOp({ op: 'go', x: a.x, y: a.y, z: a.z, range: clampInt(b, 1, 0, 8) });
       return guardOp({ op: 'go', x: Number(a), y: Number(b), z: Number(c), range: clampInt(d, 1, 0, 8) });
+    },
+    openDoor: async (x, y, z) => {
+      if (x && typeof x === 'object') {
+        const c = toCoords(x);
+        return guardOp({ op: 'open_door', x: c.x, y: c.y, z: c.z });
+      }
+      return guardOp({ op: 'open_door', ...(Number.isFinite(Number(x)) && Number.isFinite(Number(z)) ? { x: Number(x), y: Number(y), z: Number(z) } : {}) });
     },
     walk: async (x, z, range = 1) => guardOp({ op: 'go', x: Number(x), z: Number(z), range: clampInt(range, 1, 0, 8) }),
     swim: async (x, z, maxSec = 8) => guardOp({ op: 'swim', x: Number(x), z: Number(z), maxSec: clampInt(maxSec, 8, 2, 15) }),
@@ -1825,11 +1884,11 @@ export async function executeFreePlayCode(
       }),
     ]);
     state.lastLookup = scopedState.lastLookup;
-    return { ok: true, opsCount, logs, dangerInterrupted: false };
+    return { ok: true, opsCount, activeOpsCount, opHistory, logs, dangerInterrupted: false };
   } catch (err) {
     state.lastLookup = scopedState.lastLookup;
     if (dangerInterrupted || err?.freePlayDanger) {
-      return { ok: false, opsCount, logs, dangerInterrupted: true, error: 'danger_interrupt' };
+      return { ok: false, opsCount, activeOpsCount, opHistory, logs, dangerInterrupted: true, error: 'danger_interrupt' };
     }
     if (state.signal?.aborted && !scriptTimedOut) {
       throw err;
@@ -1837,6 +1896,8 @@ export async function executeFreePlayCode(
     return {
       ok: false,
       opsCount,
+      activeOpsCount,
+      opHistory,
       logs,
       dangerInterrupted: false,
       error: scriptTimedOut ? `脚本超过 ${Math.round(scriptTimeoutMs / 1000)}s 已自动停止` : String(err?.message || err).slice(0, 120),
@@ -1933,9 +1994,11 @@ export async function runFreePlaySession(
   };
 
   const recentActionLogs = [];
+  const PASSIVE_TURN_OPS = new Set(['emote', 'wait', 'say', 'look_blocks', 'finish']);
   let turns = 0;
   let actionsExecuted = 0;
   let consecutiveFailures = 0;
+  let consecutivePassiveTurns = 0;
   let finalSummary = '';
   let finalMemory = '';
   let finalLandmark = null;
@@ -2141,6 +2204,7 @@ export async function runFreePlaySession(
 
       let requestedFinish = false;
       let resumedFromDanger = false;
+      let turnActiveOps = 0;
 
       if (decision.code) {
         const scriptBudgetMs = Math.max(5000, Math.min(35000, deadlineAt - Date.now()));
@@ -2163,15 +2227,23 @@ export async function runFreePlaySession(
             }
             resumedFromDanger = true;
           } else {
-            codeRes = { ok: false, opsCount: 0, logs: [], error: String(err?.message || err).slice(0, 100) };
+            codeRes = { ok: false, opsCount: 0, activeOpsCount: 0, opHistory: [], logs: [], error: String(err?.message || err).slice(0, 100) };
           }
         }
         if (codeRes) {
           actionsExecuted += codeRes.opsCount || 0;
-          const logSnippet = codeRes.logs?.length ? ` | log: ${codeRes.logs.slice(-3).join(' ; ')}` : '';
-          const line = codeRes.ok
-            ? `code(${codeRes.opsCount}步): OK${logSnippet}`
-            : `code(${codeRes.opsCount}步): ${codeRes.error || 'ERR'}${logSnippet}`;
+          turnActiveOps += codeRes.activeOpsCount || 0;
+          const failSummary = (codeRes.opHistory || [])
+            .filter((h) => !h.ok)
+            .slice(0, 2)
+            .map((h) => `${h.op}:FAIL(${h.note})`)
+            .join('; ');
+          const okSummary = !failSummary && (codeRes.opHistory || []).length
+            ? (codeRes.opHistory || []).slice(-2).map((h) => `${h.op}:OK(${h.note})`).join('; ')
+            : '';
+          const logSnippet = codeRes.logs?.length ? ` | log:${codeRes.logs.slice(-2).join(';')}` : '';
+          const detail = failSummary || okSummary || (codeRes.ok ? 'OK' : (codeRes.error || 'ERR'));
+          const line = `code(${codeRes.opsCount}步): ${detail}${logSnippet}`;
           recentActionLogs.push(line);
           if (recentActionLogs.length > 10) recentActionLogs.shift();
           emitState({ lastThought: decision.thought || line });
@@ -2230,6 +2302,7 @@ export async function runFreePlaySession(
             throw err;
           }
           actionsExecuted += 1;
+          if (!PASSIVE_TURN_OPS.has(act.op)) turnActiveOps += 1;
           const line = `${act.op}: ${res.ok ? 'OK' : 'FAIL'} (${res.note || ''})`;
           recentActionLogs.push(line);
           if (recentActionLogs.length > 10) recentActionLogs.shift();
@@ -2256,6 +2329,21 @@ export async function runFreePlaySession(
       if (decision.done || requestedFinish) {
         exitReason = 'done';
         break;
+      }
+
+      // 防原地发呆/连发表情护栏：连续 2 回合没有任何实际移动或世界互动，自动干脆收工还给主脑
+      if (turnActiveOps === 0) {
+        consecutivePassiveTurns += 1;
+        if (consecutivePassiveTurns >= 2) {
+          exitReason = 'done_idle';
+          if (!finalSummary) finalSummary = `${goal}（互动完毕，提前收工）`;
+          console.log('[FreePlay] 检测到连续 2 回合仅原地表情/等待，自动提前收工避免发呆');
+          break;
+        }
+        recentActionLogs.push('提示: 上回合仅原地表情或等待，请执行真实世界行动（走出去/探索/装饰/立牌/互动）或直接 done:true 收工');
+        if (recentActionLogs.length > 10) recentActionLogs.shift();
+      } else {
+        consecutivePassiveTurns = 0;
       }
 
       // 回合节流：防止极短微动作连续刷爆 LLM 回合（等待期间遇险也可立即切入 defend）
