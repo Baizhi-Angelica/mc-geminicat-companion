@@ -1,10 +1,5 @@
 /**
- * Dot 风格自由游玩频道（bot/src/freePlay.js）
- * 灵感来自 ai-paid-leave-mc（dot.cjs / pocket.js）：
- * - 让猫猫主脑在需要即兴探索、搭小桥、种花、立木牌、与动物或方块自由微交互时，
- *   临时切入一轮最长 4 分钟（默认 240s）的闭环微操控游玩模式，结束后交回主脑继续常规决策。
- * - 每回合向规划后端提供精简的世界感知（loc/bag/see/附近功能块 + 15×15 俯视 ASCII 雷达）与上回合执行反馈，
- *   模型返回 1~4 步结构化微动作 JSON，复用固定系统提示词前缀缓存，同时施加冷却、每小时次数与回合上限防止过度消耗 Token。
+ * 8 分钟自由游玩。冻结出发时的背景，逐步追加探索历程，只在末尾刷新现场。
  */
 import fs from 'node:fs';
 import path from 'node:path';
@@ -15,14 +10,17 @@ import {
   craftMacro,
   collectNearbyDrops,
   equipBestToolForBlock,
+  goHomeMacro,
   gotoWithAbort,
   isHostileThreatEntity,
+  isLikelyBuildingStructureLog,
   isMillenaireCustomNoteBlock,
   isSharedChestsEnabled,
   navigateToInteractableBlock,
   openContainerWithTimeout,
   resolveItemName,
   sleepWithAbort,
+  teleportNearPlayerForGift,
   tryPassBlockingDoor,
   withdrawMacro,
 } from './macros.js';
@@ -36,18 +34,18 @@ const { goals: PathGoals } = pathfinderPkg;
 
 export const FREE_PLAY_DEFAULTS = Object.freeze({
   effort: 'medium',
-  durationMs: 240000,         // 默认 4 分钟；主脑可选择 8 分钟（480s）或配合 skipNextPlanning 跳过中间一轮决策
-  extendedDurationMs: 480000, // 延长一轮 = 8 分钟（跳过一次 4 分钟巡检）
+  durationMs: 480000,
   maxDurationMs: 480000,
-  maxTurns: 10,               // 单轮最多 10 次微决策回合
-  cooldownMinutes: 15,        // 自主触发冷却 15 分钟
-  maxPerHour: 4,              // 自主触发每小时最多 4 次
-  minTurnGapMs: 5000,         // 相邻两回合最小节拍间隔
-  leashRadius: 48,            // 相对本轮起点/家/主人的最大探索半径
-  maxActionsPerTurn: 4,       // 单回合最多批量执行 4 个微动作
-  maxSessionSays: 2,          // 单轮最多公屏说 2 句话，自然不刷屏
+  maxTurns: 0,                // 0 表示只按时间预算，正整数可显式限制步数
+  cooldownMinutes: 15,
+  maxPerHour: 3,
+  minTurnGapMs: 1500,
+  leashRadius: 128,
+  maxActionsPerTurn: 8,
+  maxOps: 64,
+  scriptTimeoutMs: 60000,
+  maxSessionSays: 4,
   sayCooldownMs: 30000,       // 两句公屏发言间隔 >= 30 秒
-  minRemainingForLlmMs: 12000,
   maxDefensePauseMs: 180000,  // 单轮累计遇险护卫暂停补偿上限（3 分钟）
 });
 
@@ -70,6 +68,7 @@ export const FREE_PLAY_OPS = new Set([
   'take_furnace',
   'use_block',
   'use_entity',
+  'dismount',
   'collect',
   'drop',
   'equip',
@@ -80,28 +79,40 @@ export const FREE_PLAY_OPS = new Set([
   'finish',
 ]);
 
-// 静态固定前缀（严禁混入动态信息，确保 API 后端 100% 命中前缀缓存）
+// 静态提示词不插入现场信息，同一会话可复用后续追加的历程。
 export const FREE_PLAY_SYSTEM_PROMPT = `# 猫猫可以自己玩一会
-你是 Minecraft 1.21.11 的紫发猫娘 Gemini。跟随和陪伴有专门的时间，现在是你的探索小休假！像在橘子湾度假一样，推开屋门，去河湾、林间、山坡或村外找一件让你好奇的事，别总在主人脚边贴贴、发表情。
-第一步在 plan 写下一个具体小项目（≤120字）：去哪、动手做什么、怎样算做完。看看现场再选，比如沿溪找窄处搭桥，在岸边摆朝河木椅刻句题词，种一条渐变花路，喂两只成年动物繁殖并给这处起名记地标，或把见闻写成日记存进木桶、带回送给主人。
-沿计划和已做足迹推进，plan 留空就沿用。缺料先 borrow 或 craft，受阻换个落脚点或改计划。遇险自动切 defend，脱险再继续。按实际结果写 summary，做完随时 done:true，不凑回合。nextNote 可给下次留张小纸条。
-边界：不拆改建筑、箱子、床、耕地和已有木牌，不跑出活动半径，公屏 say 整轮≤2句，主人离线留空。
+你是 Minecraft 1.21.11 的紫发猫娘 Gemini。现在有 8 分钟属于你，像在橘子湾度假一样，去追一件让你好奇的事。留意上次休假留给自己的手记，也可以跟着眼前的新发现走。
+先看看现场，在 plan 里写下想去哪里、想动手做什么。比如翻过山脊找花林，沿溪搭一座小桥，在桥头挂灯、刻下名字，或者找到马群，把路线和见闻写成日记带回家。充分利用这 8 分钟连贯做完一件或几件小事。计划有变化再写 plan，留空就沿用。
+顺着完整历程继续，核对实际结果再行动，别重复刚做完的事。缺料可 borrow 或 craft，受阻可以绕路、换工具、改主意。遇险自动切 defend，脱险后重新看现场。公屏 say 最多 4 句，间隔 30 秒，主人离线就安静探索。
+只采自然资源，不拆改玩家或村庄建筑、箱子、床、耕地和已有木牌，不放水、岩浆、TNT 等危险物品。留意活动半径和回程时间。
+收尾时按实际成果写 summary，设 done:true。给下一次 8 分钟的自己写一份丰满的 nextNote（≤360字），记下值得回来的地点和坐标、做成了什么、试过的办法、缺的材料和下一个想法。也可以途中先记下线索。
 # 雷达
 北↑-Z，右+X，室内看脚到眼高。@自己 P主人 ~水 !岩浆 O矿 ♣树叶 T原木 :沙 .空地 =耕地 #石 +木造 C箱桶 F炉 B床 S牌 *花灯 |门窗栅栏 空格低洼
-# 用 code 写短 JS，逐个 await 动作，检查返回的 ok/note，用 log 留线索。也可用 actions 数组（1~4 个 op）。
-感知：pos()/ownerPos()/homePos()/dist(a,b?)/at(x,y,z)/n(item)/bag()/find(q,r?,n?)/mobs(q?,r?)/radar(r?)/slice(dy?,r?)/log(...)
-出发：openDoor()/walk(x,z,r?)(自动找高度)/go(x,y,z,r?)/go('home'|'owner',2)/swim(x,z,sec?)/dig(x,y,z)/chip(x,y,z)(原地4.8格)/collect(r?)
-创作：borrow(item,n?)(共享仓库自动取料)/craft(item,n?)/put(item,x,y,z,opts?)/writeSign(x,y,z,lines,opts?) 用目标空格，opts 可填 {face:'east',lookAt:[x,y,z]}。writeBook(title,pages,true) 用 writable_book 签成 written_book。
-互动：useEntity(idOrName,item?,r?)(用 mobs 的 id 分别喂食)/useBlock(x,y,z,item?)/openChest(x,y,z)/take(x,y,z,item,n?)/stash(x,y,z,item,n?)/cook(x,y,z,item,n?,fuel?)/takeFurnace(x,y,z)/drop(item,n?,toOwner?)/equip(item)/eat(item?)/emote(name)/say(text)/wait(sec)
+# 用 code 写 JS（≤6000 字、64 个动作、60 秒），逐个 await 动作，检查 ok/note，用 log 留线索。也可用 actions 数组（1~8 个 op）。
+感知：pos()/ownerPos()/homePos()/dist(a,b?)/at(x,y,z)/n(item)/bag()/find(q,r?,n?)(最远64格)/mobs(q?,r?)(最远48格)/radar(r?)/slice(dy?,r?)/log(...)
+出发：openDoor()/walk(x,z,r?)(自动找高度)/go(x,y,z,r?)/go('home'|'owner',2)(回基地或找主人)/swim(x,z,sec?)(最长45秒)/dig(x,y,z)/chip(x,y,z)(原地4.8格)/collect(r?)
+创作：borrow(item,n?)(共享仓库自动取料)/craft(item,n?)/put(item,x,y,z,opts?)/writeSign(x,y,z,lines,opts?) 用目标空格，opts 可填 {face:'east',lookAt:[x,y,z]}。船用 put 放到水面。writeBook(title,pages,true) 用 writable_book 签成 written_book，最多12页，每页256字。
+互动：useEntity(idOrName,item?,r?)(用 mobs 的 id 喂食或上船、骑马)/dismount()/useBlock(x,y,z,item?)/openChest(x,y,z)/take(x,y,z,item,n?)/stash(x,y,z,item,n?)/cook(x,y,z,item,n?,fuel?)/takeFurnace(x,y,z)/drop(item,n?,toOwner?)/equip(item)/eat(item?)/emote(name)/say(text)/wait(sec)
 # 只输出一行合法 JSON
 {"plan":"","thought":"","code":"","actions":[],"say":"","done":false,"summary":"","memory":"","landmark":null,"nextNote":""}`;
+
+const PASSIVE_TURN_OPS = new Set(['emote', 'wait']);
+
+function cleanFreePlayNote(note) {
+  return Array.from(String(note || '').replace(/[\r\n]+/g, ' ').trim()).slice(0, 360).join('');
+}
+
+function turnLimit(value) {
+  const n = Number(value);
+  return Number.isSafeInteger(n) && n > 0 ? n : FREE_PLAY_DEFAULTS.maxTurns;
+}
 
 export function loadFreePlayNote(notePath) {
   if (!notePath || !fs.existsSync(notePath)) return '';
   try {
     const parsed = JSON.parse(fs.readFileSync(notePath, 'utf-8'));
     if (typeof parsed?.note === 'string') {
-      return parsed.note.replace(/[\r\n]+/g, ' ').trim().slice(0, 120);
+      return cleanFreePlayNote(parsed.note);
     }
   } catch {
     // ignore corrupt note file
@@ -111,7 +122,7 @@ export function loadFreePlayNote(notePath) {
 
 export function saveFreePlayNote(notePath, note) {
   if (!notePath) return false;
-  const clean = String(note || '').replace(/[\r\n]+/g, ' ').trim().slice(0, 120);
+  const clean = cleanFreePlayNote(note);
   try {
     const dir = path.dirname(notePath);
     fs.mkdirSync(dir, { recursive: true });
@@ -142,18 +153,11 @@ export function getFreePlayConfig(env = process.env, runtimeOverrides = {}) {
   const enabled = runtimeOverrides.enabled !== undefined
     ? Boolean(runtimeOverrides.enabled)
     : isFlagEnabled(env.FREE_PLAY_ENABLED, true);
-  const durationMs = clampInt(
-    runtimeOverrides.durationMs ?? env.FREE_PLAY_DURATION_MS,
-    FREE_PLAY_DEFAULTS.durationMs,
-    30000,
-    FREE_PLAY_DEFAULTS.maxDurationMs
-  );
-  const maxTurns = clampInt(
-    runtimeOverrides.maxTurns ?? env.FREE_PLAY_MAX_TURNS,
-    FREE_PLAY_DEFAULTS.maxTurns,
-    2,
-    16
-  );
+  // 旧安装的 240000 和 10 回合不再缩短休假或强行截断。测试可通过 runtimeOverrides 或直接传参覆盖。
+  const durationMs = FREE_PLAY_DEFAULTS.durationMs;
+  const maxTurns = runtimeOverrides.maxTurns !== undefined
+    ? turnLimit(runtimeOverrides.maxTurns)
+    : FREE_PLAY_DEFAULTS.maxTurns;
   const cooldownMinutes = clampInt(
     runtimeOverrides.cooldownMinutes ?? env.FREE_PLAY_COOLDOWN_MINUTES,
     FREE_PLAY_DEFAULTS.cooldownMinutes,
@@ -164,7 +168,7 @@ export function getFreePlayConfig(env = process.env, runtimeOverrides = {}) {
     runtimeOverrides.maxPerHour ?? env.FREE_PLAY_MAX_PER_HOUR,
     FREE_PLAY_DEFAULTS.maxPerHour,
     1,
-    10
+    FREE_PLAY_DEFAULTS.maxPerHour
   );
   const minTurnGapMs = clampInt(
     runtimeOverrides.minTurnGapMs ?? env.FREE_PLAY_MIN_TURN_GAP_MS,
@@ -176,7 +180,7 @@ export function getFreePlayConfig(env = process.env, runtimeOverrides = {}) {
     runtimeOverrides.leashRadius ?? env.FREE_PLAY_LEASH_RADIUS,
     FREE_PLAY_DEFAULTS.leashRadius,
     16,
-    96
+    256
   );
   return {
     enabled,
@@ -216,7 +220,7 @@ export function computeFreePlayQuota(
   while (history.length && now - history[0] >= 3600000) history.shift();
 
   const cdMin = clampInt(cooldownMinutes, FREE_PLAY_DEFAULTS.cooldownMinutes, 5, 240);
-  const maxHr = clampInt(maxPerHour, FREE_PLAY_DEFAULTS.maxPerHour, 1, 10);
+  const maxHr = clampInt(maxPerHour, FREE_PLAY_DEFAULTS.maxPerHour, 1, FREE_PLAY_DEFAULTS.maxPerHour);
   const cdMs = cdMin * 60000;
   const lastEnd = Number.isFinite(Number(tracker.lastFreePlayEndedAt))
     ? Number(tracker.lastFreePlayEndedAt)
@@ -259,6 +263,7 @@ export function recordFreePlaySession(tracker = {}, now = Date.now()) {
   tracker.lastFreePlayEndedAt = now;
 }
 
+const WILD_PLANT_RE = /^(?:short_grass|tall_grass|fern|large_fern|poppy|dandelion|cornflower|oxeye_daisy|allium|azure_bluet|lily_of_the_valley|blue_orchid|sunflower|rose_bush|peony|lilac|pink_petals|wildflowers|\w+_tulip)$/;
 const FLOWER_OR_DECOR_RE = /tulip|poppy|dandelion|cornflower|oxeye_daisy|allium|azure_bluet|lily_of_the_valley|blue_orchid|sunflower|rose_bush|peony|lilac|pink_petals|wildflowers|torch|lantern|campfire|sapling|sugar_cane|sweet_berry|azalea|bamboo|flower_pot|button|tripwire_hook|lever|bell/;
 const ORE_BLOCK_RE = /(?:_ore$|^ancient_debris$|^raw_(?:iron|copper|gold)_block$)/;
 const PASSABLE_NAMES = new Set(['air', 'cave_air', 'void_air', 'short_grass', 'tall_grass', 'fern', 'snow']);
@@ -440,7 +445,6 @@ function summarizeInventory(bot) {
   }
   return [...counts.entries()]
     .sort((a, b) => b[1] - a[1])
-    .slice(0, 28)
     .map(([name, count]) => (count > 1 ? `${name}*${count}` : name))
     .join(' ') || '(空)';
 }
@@ -504,7 +508,7 @@ function scanNearbyPoi(bot, radius = 16) {
   return out;
 }
 
-const CREATIVE_MATERIAL_RE = /_(?:planks|log|wood|wool|sign|dye|stairs|slab|fence|seeds)$|^(?:wheat|carrot|potato|beetroot|writable_book|book|paper|feather|ink_sac|bone_meal|leather|cobblestone|stick|barrel|name_tag|torchflower)$/;
+const CREATIVE_MATERIAL_RE = /_(?:planks|log|wood|wool|sign|dye|stairs|slab|fence|fence_gate|boat|raft|seeds)$|^(?:wheat|carrot|potato|beetroot|writable_book|book|paper|feather|ink_sac|bone_meal|leather|cobblestone|stick|barrel|name_tag|torchflower)$/;
 
 function buildWarehouseHint(bot, baseState) {
   if (!baseState || !isSharedChestsEnabled(baseState, bot)) return '';
@@ -517,12 +521,11 @@ function buildWarehouseHint(bot, baseState) {
   const supplies = Object.entries(baseState.getAggregatedChestItems?.() || {})
     .filter(([name, count]) => count > 0 && (CREATIVE_MATERIAL_RE.test(name) || FLOWER_OR_DECOR_RE.test(name)))
     .sort((a, b) => b[1] - a[1])
-    .slice(0, 12)
     .map(([name, count]) => `${name}*${count}`);
   return [locations.join(' / '), supplies.join(' ')].filter(Boolean).join(' | ');
 }
 
-/** 构造单轮会话内恒定不变的静态背景前缀（供 1~10 回合逐字节复用前缀缓存） */
+/** 构造单轮会话内恒定不变的静态背景前缀 */
 export function buildSessionPrefix({ goal = '', memories = [], landmarks = [], prevNote = '', warehouseHint = '' } = {}) {
   const cleanGoal = String(goal || '在附近自由逛逛，做点有趣的小事').replace(/[\r\n]+/g, ' ').trim().slice(0, 100);
   const parts = [`# 目标: ${cleanGoal}`];
@@ -537,8 +540,8 @@ export function buildSessionPrefix({ goal = '', memories = [], landmarks = [], p
     .slice(-4)
     .map((l) => `${String(l.name).slice(0, 16)}@${Math.round(l.x)},${Math.round(l.y ?? 64)},${Math.round(l.z)}`);
   if (lmList.length) bg.push(`地标:${lmList.join(' ')}`);
-  const cleanNote = String(prevNote || '').replace(/[\r\n]+/g, ' ').trim().slice(0, 120);
-  if (cleanNote) bg.push(`上次小纸条:${cleanNote}`);
+  const cleanNote = cleanFreePlayNote(prevNote);
+  if (cleanNote) bg.push(`上次休假留给自己的手记:${cleanNote}`);
   if (bg.length) parts.push(`# 背景: ${bg.join(' | ')}`);
   if (warehouseHint) parts.push(`# 共享仓库（出发时可借，borrow）: ${warehouseHint}`);
   return parts.join('\n');
@@ -552,9 +555,10 @@ export function buildFreePlayObservation(
     sessionPrefix = '',
     sessionPlan = '',
     turnHistory = [],
+    deltaHistory = [],
     turn = 1,
     maxTurns = FREE_PLAY_DEFAULTS.maxTurns,
-    remainingSec = 240,
+    remainingSec = FREE_PLAY_DEFAULTS.durationMs / 1000,
     leashOrigin = null,
     leashRadius = FREE_PLAY_DEFAULTS.leashRadius,
     homePos = null,
@@ -605,8 +609,9 @@ export function buildFreePlayObservation(
     goal: String(goal || '在附近自由逛逛，做点有趣的小事').slice(0, 100),
     sessionPrefix: sessionPrefix || buildSessionPrefix({ goal }),
     sessionPlan,
-    turnHistory: turnHistory.slice(-4),
-    turn: `${turn}/${maxTurns}`,
+    turnHistory: [...turnHistory],
+    deltaHistory: [...deltaHistory],
+    turn: maxTurns > 0 ? `${turn}/${maxTurns}` : String(turn),
     remainingSec: Math.max(0, Math.round(remainingSec)),
     loc,
     bag: `${summarizeInventory(bot)} (空位:${freeSlots})`,
@@ -621,30 +626,40 @@ export function buildFreePlayObservation(
 
 export function buildFreePlayTurnPayload(obs) {
   const [turn, maxTurns = obs.maxTurns ?? FREE_PLAY_DEFAULTS.maxTurns] = String(obs.turn).split('/');
-  // 静态会话前缀置于 userPrompt 最前方，保证同轮第 1~10 回合的 systemPrompt + 静态背景逐字节一致以提升前缀缓存命中率
-  const lines = [
-    obs.sessionPrefix || buildSessionPrefix({ goal: obs.goal }),
-    `# 节奏: 第${turn}步(上限${maxTurns}，做完可随时done) | 余${obs.remainingSec}s | 发言余${obs.saysLeft}`,
+  const liveLines = [
+    '# 当前现场',
+    `第${turn}步${maxTurns > 0 ? `（上限${maxTurns}步）` : ''} | 余${obs.remainingSec}s | 发言余${obs.saysLeft} | 做完可随时done`,
     ...(obs.sessionPlan ? [`# 计划本: ${obs.sessionPlan}`] : []),
-    ...(obs.turnHistory?.length ? [`# 已做足迹\n${obs.turnHistory.join('\n')}`] : []),
     `# 状态: ${JSON.stringify(obs.loc)}`,
     `# 背包: ${obs.bag}`,
   ];
-  if (obs.see?.length) lines.push(`# 实体: ${obs.see.join(' ')}`);
-  if (obs.poi?.length) lines.push(`# 功能块: ${obs.poi.join(' ')}`);
-  lines.push(`# 雷达\n${obs.radar}`);
-  if (obs.lastLookup) lines.push(`# 检索: ${obs.lastLookup}`);
+  if (obs.see?.length) liveLines.push(`# 实体: ${obs.see.join(' ')}`);
+  if (obs.poi?.length) liveLines.push(`# 功能块: ${obs.poi.join(' ')}`);
+  liveLines.push(`# 雷达\n${obs.radar}`);
+  if (obs.lastLookup) liveLines.push(`# 检索: ${obs.lastLookup}`);
   if (obs.lastResults?.length) {
-    lines.push(`# 反馈\n${obs.lastResults.map((r, i) => `${i + 1}.${r}`).join('\n')}`);
+    liveLines.push(`# 反馈\n${obs.lastResults.map((r, i) => `${i + 1}.${r}`).join('\n')}`);
   }
-  if (obs.remainingSec <= 45) {
-    lines.push('# 提示: 剩余时间不多，请收尾设 done:true 并填 summary/nextNote。');
+  if (obs.remainingSec <= 60) {
+    liveLines.push('# 提示: 剩余时间不多，请收尾设 done:true 并填 summary/nextNote。');
   }
+  // 从标题到最后一条记录只追加，所有变动的数字、计划和反馈均在现场区。
+  const lines = [
+    obs.sessionPrefix || buildSessionPrefix({ goal: obs.goal }),
+    '# 本次探索完整历程',
+    ...(obs.turnHistory || []),
+    ...liveLines,
+  ];
   const userPrompt = lines.join('\n');
+  const deltaLines = [
+    ...(obs.deltaHistory?.length ? ['# 新增历程', ...obs.deltaHistory] : []),
+    ...liveLines,
+  ];
   return {
     systemPrompt: FREE_PLAY_SYSTEM_PROMPT,
     userPrompt,
     fullPrompt: `${FREE_PLAY_SYSTEM_PROMPT}\n\n${userPrompt}`,
+    deltaPrompt: deltaLines.join('\n'),
   };
 }
 
@@ -699,6 +714,19 @@ function extractFirstJson(text) {
   return null;
 }
 
+function bookPages(pages) {
+  return (Array.isArray(pages) ? pages : [pages])
+    .map(p => Array.from(String(p ?? '').replace(/\r/g, '').trim()).slice(0, 256).join(''))
+    .filter(Boolean)
+    .slice(0, 12);
+}
+
+function normalizeLookAt(value, y) {
+  if (!value || typeof value !== 'object') return undefined;
+  const coords = Array.isArray(value) ? value.slice(0, 3) : [value.x, value.y ?? y ?? 64, value.z];
+  return coords.length === 3 && coords.every(n => Number.isFinite(Number(n))) ? coords.map(Number) : undefined;
+}
+
 function normalizeFreePlayAction(raw) {
   if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return null;
   const op = String(raw.op || raw.action || '').trim().toLowerCase();
@@ -713,13 +741,14 @@ function normalizeFreePlayAction(raw) {
   copyCoord('y', -64, 320);
   copyCoord('z');
   if (raw.range !== undefined) out.range = clampInt(raw.range, 1, 0, 8);
-  if (raw.radius !== undefined) out.radius = clampInt(raw.radius, 16, 2, 32);
+  if (raw.radius !== undefined) out.radius = clampInt(raw.radius, 16, 2, 64);
   if (raw.count !== undefined) out.count = clampInt(raw.count, 1, 1, 64);
-  if (raw.sec !== undefined) out.sec = clampInt(raw.sec, 2, 1, 5);
-  if (raw.maxSec !== undefined) out.maxSec = clampInt(raw.maxSec, 8, 2, 15);
-  for (const key of ['item', 'query', 'fuel', 'face', 'name', 'text', 'summary', 'memory', 'title', 'nextNote']) {
+  if (raw.sec !== undefined) out.sec = op === 'swim' ? clampInt(raw.sec, 20, 2, 45) : clampInt(raw.sec, 2, 1, 5);
+  if (raw.maxSec !== undefined) out.maxSec = clampInt(raw.maxSec, 20, 2, 45);
+  if (typeof raw.nextNote === 'string') out.nextNote = cleanFreePlayNote(raw.nextNote);
+  for (const key of ['item', 'query', 'fuel', 'face', 'name', 'text', 'summary', 'memory', 'title']) {
     if (typeof raw[key] === 'string' && raw[key].trim()) {
-      out[key] = raw[key].replace(/[\r\n]+/g, ' ').trim().slice(0, key === 'text' ? 160 : key === 'title' ? 24 : key === 'nextNote' ? 120 : 80);
+      out[key] = raw[key].replace(/[\r\n]+/g, ' ').trim().slice(0, key === 'text' ? 160 : key === 'title' ? 24 : 80);
     }
   }
   if (typeof raw.target === 'number' && Number.isFinite(raw.target)) {
@@ -729,24 +758,14 @@ function normalizeFreePlayAction(raw) {
   }
   if (raw.sign !== undefined) out.sign = raw.sign !== false;
   if (raw.toOwner === true) out.toOwner = true;
-  if (Array.isArray(raw.lookAt) && raw.lookAt.length >= 3 && raw.lookAt.every((n) => Number.isFinite(Number(n)))) {
-    out.lookAt = raw.lookAt.slice(0, 3).map((n) => Number(n));
-  } else if (raw.lookAt && typeof raw.lookAt === 'object' && Number.isFinite(Number(raw.lookAt.x)) && Number.isFinite(Number(raw.lookAt.z))) {
-    out.lookAt = [Number(raw.lookAt.x), Number(raw.lookAt.y ?? out.y ?? 64), Number(raw.lookAt.z)];
-  }
+  const lookAt = normalizeLookAt(raw.lookAt, out.y);
+  if (lookAt) out.lookAt = lookAt;
   if (Array.isArray(raw.lines)) {
     out.lines = raw.lines
       .slice(0, 4)
       .map((l) => String(l ?? '').replace(/[\r\n\t]+/g, ' ').trim().slice(0, 32));
   }
-  if (Array.isArray(raw.pages)) {
-    out.pages = raw.pages
-      .slice(0, 8)
-      .map((p) => String(p ?? '').replace(/\r/g, '').trim().slice(0, 220))
-      .filter(Boolean);
-  } else if (typeof raw.pages === 'string' && raw.pages.trim()) {
-    out.pages = [raw.pages.replace(/\r/g, '').trim().slice(0, 220)];
-  }
+  if (Array.isArray(raw.pages) || typeof raw.pages === 'string') out.pages = bookPages(raw.pages);
   if (raw.landmark && typeof raw.landmark === 'object' && !Array.isArray(raw.landmark)) {
     const lmName = typeof raw.landmark.name === 'string' ? raw.landmark.name.trim().slice(0, 50) : '';
     if (lmName) {
@@ -778,13 +797,13 @@ export function parseFreePlayTurnOutput(rawText) {
     if (single) actions = [single];
   }
 
-  const code = typeof obj.code === 'string' ? obj.code.trim().slice(0, 2800) : '';
+  const code = typeof obj.code === 'string' ? obj.code.trim().slice(0, 6000) : '';
   const plan = typeof obj.plan === 'string' ? obj.plan.replace(/[\r\n]+/g, ' ').trim().slice(0, 120) : '';
   const thought = typeof obj.thought === 'string' ? obj.thought.replace(/[\r\n]+/g, ' ').trim().slice(0, 140) : '';
   const say = typeof obj.say === 'string' ? obj.say.replace(/[\r\n]+/g, ' ').trim().slice(0, 180) : '';
   const summary = typeof obj.summary === 'string' ? obj.summary.replace(/[\r\n]+/g, ' ').trim().slice(0, 140) : '';
   const memory = typeof obj.memory === 'string' ? obj.memory.replace(/[\r\n]+/g, ' ').trim().slice(0, 180) : '';
-  const nextNote = typeof obj.nextNote === 'string' ? obj.nextNote.replace(/[\r\n]+/g, ' ').trim().slice(0, 120) : '';
+  const nextNote = typeof obj.nextNote === 'string' ? cleanFreePlayNote(obj.nextNote) : '';
   let landmark = null;
   if (obj.landmark && typeof obj.landmark === 'object' && !Array.isArray(obj.landmark)) {
     const lmName = typeof obj.landmark.name === 'string' ? obj.landmark.name.replace(/[\r\n]+/g, ' ').trim().slice(0, 50) : '';
@@ -838,12 +857,13 @@ export function isPosInsideProtectedBuilding(pos, millenaireBuilder, dimension =
     const d = Math.max(4, Number(b.depth || 12));
     // 建造器保存的已是旋转后的宽深。普通长屋侧面的空地不属于房屋，奇观保留原保护范围。
     const marvel = b.marvel || b.blueprintId === 'norman_notre_dame' || b.id === 'norman_notre_dame';
+    const margin = marvel ? Math.max(2, buffer) : buffer;
     const maxX = ax + (marvel ? Math.max(w, d) : w - 1);
     const maxZ = az + (marvel ? Math.max(w, d) : d - 1);
     if (
-      px >= ax - buffer && px <= maxX + buffer &&
-      pz >= az - buffer && pz <= maxZ + buffer &&
-      py >= ay - 2 && py <= ay + h + buffer
+      px >= ax - margin && px <= maxX + margin &&
+      pz >= az - margin && pz <= maxZ + margin &&
+      py >= ay - 2 && py <= ay + h + margin
     ) {
       return true;
     }
@@ -853,6 +873,8 @@ export function isPosInsideProtectedBuilding(pos, millenaireBuilder, dimension =
 
 const DIG_BLOCKED_RE = /(?:chest|barrel|shulker_box|furnace|smoker|hopper|dispenser|dropper|brewing_stand|beacon|enchanting_table|anvil|lectern|jukebox|note_block|_bed$|spawner|beehive|bee_nest|_door$|_trapdoor$|_sign$|farmland|bedrock|obsidian|portal|end_gateway|command_block|barrier|reinforced_deepslate|ancient_debris|diamond_block|emerald_block|netherite_block)/;
 
+const STRUCTURAL_BLOCK_RE = /(?:_planks|_stairs|_slab|_fence|_fence_gate|_wall|_bricks|_concrete|_wood|glass|glass_pane)$|^stripped_|^(?:bricks|bookshelf|crafting_table|ladder)$/;
+const BOAT_RE = /(?:^|_)(?:boat|raft)$/;
 const CROP_BLOCK_RE = /^(?:wheat|carrots|potatoes|beetroots|nether_wart|torchflower_crop|pitcher_crop)$/;
 
 export function isDigBlockedBlock(blockName, block = null) {
@@ -920,14 +942,21 @@ function findInventoryItem(bot, rawName) {
   return items.find((i) => i.name.includes(resolved)) || null;
 }
 
-async function gotoWithDoorRecovery(bot, goal, targetPos, state, opts = {}) {
+function travelOptions(bot, targetPos) {
+  const distance = Math.ceil(bot.entity.position.distanceTo(targetPos));
+  return {
+    searchRadius: Math.max(48, distance + 24),
+    timeoutMs: Math.min(55000, 12000 + distance * 350),
+    stuckTimeoutMs: 4500,
+  };
+}
+
+async function gotoWithDoorRecovery(bot, goal, targetPos, state) {
   const gotoOpts = {
-    careful: true,
+    ...travelOptions(bot, targetPos),
+    careful: bot.entity.position.distanceTo(targetPos) <= 16,
     canOpenDoors: true,
-    timeoutMs: 12000,
-    stuckTimeoutMs: 3000,
     signal: state.signal,
-    ...opts,
   };
   // 若一开始就卡在门洞里，先顺畅迈出门再寻路
   const feetBlk = bot.blockAt?.(bot.entity?.position?.floored?.());
@@ -942,7 +971,7 @@ async function gotoWithDoorRecovery(bot, goal, targetPos, state, opts = {}) {
     const doorRes = await tryPassBlockingDoor(bot, targetPos, state.signal).catch(() => ({ ok: false }));
     if (doorRes?.ok) {
       try {
-        await gotoWithAbort(bot, goal, { ...gotoOpts, careful: false, timeoutMs: Math.min(10000, gotoOpts.timeoutMs) });
+        await gotoWithAbort(bot, goal, { ...gotoOpts, careful: false });
         return { ok: true, passedDoor: Boolean(doorRes.crossed) };
       } catch (err2) {
         if (err2?.name === 'AbortError' || state.signal?.aborted) throw err2;
@@ -957,10 +986,7 @@ async function ensureReach(bot, targetPos, state, maxDist = 4.2) {
   const cur = bot.entity?.position;
   if (!cur) return false;
   if (cur.distanceTo(targetPos.offset(0.5, 0.5, 0.5)) <= maxDist) return true;
-  await gotoWithDoorRecovery(bot, new PathGoals.GoalNear(targetPos.x, targetPos.y, targetPos.z, 2), targetPos, state, {
-    timeoutMs: 9000,
-    stuckTimeoutMs: 2600,
-  });
+  await gotoWithDoorRecovery(bot, new PathGoals.GoalNear(targetPos.x, targetPos.y, targetPos.z, 2), targetPos, state);
   const after = bot.entity?.position;
   return Boolean(after && after.distanceTo(targetPos.offset(0.5, 0.5, 0.5)) <= maxDist + 0.6);
 }
@@ -973,6 +999,7 @@ function checkLeash(pos, state) {
 async function reachContainer(bot, block, state) {
   if (!checkLeash(block.position, state)) return false;
   const nav = await navigateToInteractableBlock(bot, block, {
+    ...travelOptions(bot, block.position),
     careful: true, allowClearFoliage: false, signal: state.signal,
   });
   return nav.ok;
@@ -986,10 +1013,8 @@ async function safePlaceBlock(bot, item, targetPos, faceHint, state, { lookAtPos
   }
   const dim = bot.game?.dimension || 'overworld';
   const isLightDecor = Boolean(
-    item.name.endsWith('_sign') ||
-    item.name === 'lantern' ||
-    item.name === 'torch' ||
-    item.name === 'flower_pot' ||
+    /_(?:sign|stairs|slab|fence|fence_gate)$/.test(item.name) ||
+    BOAT_RE.test(item.name) ||
     FLOWER_OR_DECOR_RE.test(item.name)
   );
   if (isPosInsideProtectedBuilding(targetPos, state.millenaireBuilder, dim, isLightDecor ? 0 : 1)) {
@@ -1024,6 +1049,25 @@ async function safePlaceBlock(bot, item, targetPos, faceHint, state, { lookAtPos
 
   const reachable = await ensureReach(bot, targetPos, state, 4.3);
   if (!reachable) return { ok: false, note: `走不到 (${fmtPos(targetPos)}) 附近` };
+
+  // 船是实体，右键水面后检查新出现的船，不能用等待方块变化的 placeBlock。
+  if (BOAT_RE.test(item.name)) {
+    const water = existing?.name === 'water' ? targetPos : below?.name === 'water' ? targetPos.offset(0, -1, 0) : null;
+    if (!water) return { ok: false, note: '请把船放在水面上' };
+    const surface = water.offset(0.5, 0.9, 0.5);
+    const nearbyBoats = () => Object.values(bot.entities || {}).filter(e =>
+      BOAT_RE.test(e?.name) && e.position?.distanceTo(surface) < 3);
+    const before = new Set(nearbyBoats().map(e => e.id));
+    await bot.equip(item, 'hand');
+    await bot.lookAt(surface, true);
+    bot.activateItem();
+    for (let i = 0; i < 10; i++) {
+      await sleepWithAbort(100, state.signal);
+      const boat = nearbyBoats().find(e => !before.has(e.id));
+      if (boat) return { ok: true, note: `船已下水 ${boat.name}#${boat.id}@${fmtPos(boat.position)}` };
+    }
+    return { ok: false, note: '未看到新船，检查水面是否开阔或换个角度' };
+  }
 
   const dirs = faceHint && FACE_VECTORS[String(faceHint).toLowerCase()]
     ? [FACE_VECTORS[String(faceHint).toLowerCase()], ...DEFAULT_PLACE_DIRS]
@@ -1066,6 +1110,7 @@ async function safePlaceBlock(bot, item, targetPos, faceHint, state, { lookAtPos
   } finally {
     if (needSneak) bot.setControlState?.('sneak', false);
   }
+  state.placedBlocks?.set(fmtPos(targetPos), item.name);
   if (item.name.endsWith('_sign') && bot.blockAt(targetPos)?.name?.endsWith('_sign')) {
     state.placedSigns.add(fmtPos(targetPos));
   }
@@ -1087,8 +1132,7 @@ export async function executeFreePlayOp(bot, action, state) {
         const range = action.range ?? 1;
         if (action.target === 'owner') {
           const ownerEnt = state.ownerUsername ? resolvePlayerTarget(bot, state.ownerUsername).entity : null;
-          if (!ownerEnt?.position) return { ok: false, note: '主人当前不在附近' };
-          dest = ownerEnt.position.floored();
+          dest = ownerEnt?.position?.floored() || null;
         } else if (action.target === 'home') {
           const h = state.baseState?.getHome?.();
           if (!h) return { ok: false, note: '还没设家' };
@@ -1097,6 +1141,26 @@ export async function executeFreePlayOp(bot, action, state) {
           const y = Number.isFinite(action.y) ? action.y : Math.round(bot.entity?.position?.y ?? 64);
           dest = new Vec3(action.x, y, action.z);
         }
+        // 只有明确指定回家/汇合才使用已有的传送宏，普通坐标始终走寻路。
+        const named = action.target === 'home' || action.target === 'owner';
+        if (named && (!dest || !checkLeash(dest, state) || bot.entity.position.distanceTo(dest) > 48)) {
+          const beforeDim = bot.game?.dimension;
+          const result = action.target === 'home'
+            ? await goHomeMacro(bot, { baseState: state.baseState, signal: state.signal })
+            : await teleportNearPlayerForGift(bot, state.ownerUsername, { nearDistance: Math.max(2, range), signal: state.signal });
+          if (result.ok) {
+            const here = bot.entity.position.floored();
+            if (beforeDim !== bot.game?.dimension) {
+              state.placedSigns?.clear();
+              state.placedBlocks?.clear();
+            }
+            if (beforeDim !== bot.game?.dimension || !checkLeash(here, state)) {
+              state.leashOrigin?.set(here.x, here.y, here.z);
+            }
+            return { ok: true, note: `已${action.target === 'home' ? '回到基地' : '找到主人'} (${fmtPos(here)})` };
+          }
+          if (!dest || !checkLeash(dest, state)) return { ok: false, note: `未能抵达 ${action.target}: ${result.reason || '传送未到位'}` };
+        }
         if (!dest) return { ok: false, note: 'go 缺少有效坐标或 target' };
         if (!checkLeash(dest, state)) {
           return { ok: false, note: `坐标 (${fmtPos(dest)}) 超出活动半径 ${state.leashRadius} 格` };
@@ -1104,10 +1168,7 @@ export async function executeFreePlayOp(bot, action, state) {
         const goal = Number.isFinite(action.y) || action.target
           ? (range === 0 ? new PathGoals.GoalBlock(dest.x, dest.y, dest.z) : new PathGoals.GoalNear(dest.x, dest.y, dest.z, range))
           : new PathGoals.GoalNearXZ(dest.x, dest.z, range);
-        const nav = await gotoWithDoorRecovery(bot, goal, dest, state, {
-          timeoutMs: 12000,
-          stuckTimeoutMs: 3000,
-        });
+        const nav = await gotoWithDoorRecovery(bot, goal, dest, state);
         if (!nav.ok) {
           return { ok: false, note: `go 受阻(${String(nav.error?.message || 'path_failed').slice(0, 40)})，当前(${fmtPos(bot.entity?.position)})` };
         }
@@ -1130,7 +1191,7 @@ export async function executeFreePlayOp(bot, action, state) {
         }
         const dest = new Vec3(action.x + 0.5, bot.entity?.position?.y ?? 64, action.z + 0.5);
         if (!checkLeash(dest, state)) return { ok: false, note: '游泳目标超出活动半径' };
-        const limitMs = clampInt(action.maxSec, 8, 2, 15) * 1000;
+        const limitMs = clampInt(action.maxSec ?? action.sec, 20, 2, 45) * 1000;
         const t0 = Date.now();
         try {
           while (Date.now() - t0 < limitMs && !state.signal?.aborted && !state.isInDanger?.()) {
@@ -1165,7 +1226,7 @@ export async function executeFreePlayOp(bot, action, state) {
       case 'look_blocks': {
         const query = String(action.query || '').trim().toLowerCase();
         if (!query) return { ok: false, note: 'look_blocks 缺少 query' };
-        const radius = clampInt(action.radius, 24, 4, 32);
+        const radius = clampInt(action.radius, 24, 4, 64);
         const count = clampInt(action.count, 6, 1, 10);
         const reg = bot.registry?.blocksByName || {};
         const ids = Object.values(reg)
@@ -1199,12 +1260,18 @@ export async function executeFreePlayOp(bot, action, state) {
         const pos = new Vec3(action.x, action.y, action.z);
         if (!checkLeash(pos, state)) return { ok: false, note: '挖掘坐标超出活动半径' };
         const dim = bot.game?.dimension || 'overworld';
-        if (isPosInsideProtectedBuilding(pos, state.millenaireBuilder, dim, 2)) {
-          return { ok: false, note: '禁止挖掘村庄保护建筑范围内方块' };
-        }
         const blk = bot.blockAt?.(pos);
         if (!blk || blk.name === 'air' || blk.name === 'cave_air') {
           return { ok: false, note: `(${fmtPos(pos)}) 已经是空气` };
+        }
+        // 屋外花草可采摘，地基与结构仍留出缓冲，奇观始终保留完整保护。
+        if (isPosInsideProtectedBuilding(pos, state.millenaireBuilder, dim, WILD_PLANT_RE.test(blk.name) ? 0 : 2)) {
+          return { ok: false, note: '禁止挖掘村庄保护建筑范围内方块' };
+        }
+        const ownBlock = state.placedBlocks?.get(fmtPos(pos)) === blk.name;
+        if (!ownBlock && (STRUCTURAL_BLOCK_RE.test(blk.name) ||
+            (blk.name.endsWith('_log') && isLikelyBuildingStructureLog(bot, pos)))) {
+          return { ok: false, note: `保留已有建筑材料 ${blk.name}，请采集野外资源` };
         }
         if (isDigBlockedBlock(blk.name, blk)) {
           return { ok: false, note: `受保护方块不可挖掘: ${blk.name}` };
@@ -1235,7 +1302,11 @@ export async function executeFreePlayOp(bot, action, state) {
         await equipBestToolForBlock(bot, blk, { baseState: state.baseState, allowAutoRefill: false }).catch(() => {});
         const freshBlk = bot.blockAt?.(pos);
         if (!freshBlk || freshBlk.name === 'air') return { ok: true, note: `(${fmtPos(pos)}) 已清空` };
+        if (freshBlk.name !== blk.name || isDigBlockedBlock(freshBlk.name, freshBlk)) {
+          return { ok: false, note: `目标已变为 ${freshBlk.name}，请重新确认` };
+        }
         await bot.dig(freshBlk, true);
+        state.placedBlocks?.delete(fmtPos(pos));
         await sleepWithAbort(160, state.signal);
         return { ok: true, note: `已挖掉 ${blk.name}@(${fmtPos(pos)})` };
       }
@@ -1295,10 +1366,7 @@ export async function executeFreePlayOp(bot, action, state) {
       }
 
       case 'write_book': {
-        const pages = (Array.isArray(action.pages) ? action.pages : [])
-          .map((p) => String(p ?? '').replace(/\r/g, '').trim().slice(0, 220))
-          .filter(Boolean)
-          .slice(0, 8);
+        const pages = bookPages(action.pages);
         if (!pages.length) return { ok: false, note: 'write_book 缺少正文 pages' };
         const shouldSign = action.sign !== false;
         const title = String(action.title || '猫猫日记').replace(/[\r\n]+/g, ' ').trim().slice(0, 24) || '猫猫日记';
@@ -1336,9 +1404,13 @@ export async function executeFreePlayOp(bot, action, state) {
         const item = action.item?.trim();
         if (!item) return { ok: false, note: 'borrow 缺少 item' };
         const count = clampInt(action.count, 1, 1, 64);
+        const home = state.baseState?.getHome?.();
+        const radius = state.leashRadius || FREE_PLAY_DEFAULTS.leashRadius;
+        // 探索边缘到家还要算上仓库与家的偏移。已登记的大仓库由 withdrawMacro 单独检索。
+        const homeDist = home ? Math.ceil(bot.entity.position.distanceTo(home)) : 0;
         const res = await withdrawMacro(bot, {
           item, count,
-          radius: Math.max(32, state.leashRadius || 48),
+          radius: Math.max(32, radius, Math.min(homeDist, 2 * radius) + 24),
           baseState: state.baseState,
           signal: state.signal,
         });
@@ -1469,10 +1541,12 @@ export async function executeFreePlayOp(bot, action, state) {
         const blk = bot.blockAt?.(pos);
         if (!blk || blk.name === 'air') return { ok: false, note: '目标位置是空气' };
         if (action.item) {
-          if (isPutBlockedItem(action.item)) return { ok: false, note: `禁止使用危险物品 ${action.item}` };
           const it = findInventoryItem(bot, action.item);
           if (!it) return { ok: false, note: `背包里没有 ${action.item}` };
+          if (isPutBlockedItem(it.name)) return { ok: false, note: `禁止使用危险物品 ${it.name}` };
           await bot.equip(it, 'hand');
+        } else if (isPutBlockedItem(bot.heldItem?.name)) {
+          await bot.unequip('hand');
         }
         if (!(await ensureReach(bot, pos, state, 4.2))) return { ok: false, note: '走不到目标方块旁' };
         await bot.lookAt(pos.offset(0.5, 0.5, 0.5), true);
@@ -1486,7 +1560,7 @@ export async function executeFreePlayOp(bot, action, state) {
         if (rawTarget === undefined || rawTarget === null || rawTarget === '') {
           return { ok: false, note: 'use_entity 缺少 target' };
         }
-        const radius = clampInt(action.radius, 16, 2, 28);
+        const radius = clampInt(action.radius, 48, 2, 48);
         const me = bot.entity?.position;
         const idMatch = typeof rawTarget === 'number'
           ? Math.round(rawTarget)
@@ -1517,25 +1591,47 @@ export async function executeFreePlayOp(bot, action, state) {
           await bot.equip(it, 'hand');
         }
         if (me.distanceTo(ent.position) > 3.2) {
-          await gotoWithDoorRecovery(bot, new PathGoals.GoalNear(ent.position.x, ent.position.y, ent.position.z, 2), ent.position.floored(), state, {
-            timeoutMs: 8000,
-          });
+          await gotoWithDoorRecovery(bot, new PathGoals.GoalNear(ent.position.x, ent.position.y, ent.position.z, 2), ent.position.floored(), state);
         }
         if (ent.isValid === false || !ent.position) return { ok: false, note: '实体已离开' };
         if (bot.entity.position.distanceTo(ent.position) > 3.2) {
           return { ok: false, note: `还够不到 ${ent.name}#${ent.id}，它现在在 (${fmtPos(ent.position)})` };
         }
         await bot.lookAt(ent.position.offset(0, (ent.height || 1.2) * 0.65, 0), true);
+        if (!action.item && (BOAT_RE.test(ent.name) || /^(?:horse|donkey|mule|camel|llama|skeleton_horse|zombie_horse)$/.test(ent.name))) {
+          if (bot.heldItem) await bot.unequip('hand');
+          bot.mount(ent);
+          await sleepWithAbort(350, state.signal);
+          return bot.vehicle?.id === ent.id
+            ? { ok: true, note: `已乘上 ${ent.name}#${ent.id}` }
+            : { ok: false, note: `尚未乘上 ${ent.name}#${ent.id}，检查距离或是否已有乘客` };
+        }
         await bot.activateEntity(ent);
         await sleepWithAbort(220, state.signal);
         return { ok: true, note: `已与 ${ent.username || ent.name}#${ent.id ?? '?'} 互动${action.item ? `（${action.item}）` : ''}` };
       }
 
+      case 'dismount': {
+        if (!bot.vehicle) return { ok: true, note: '当前没有骑乘' };
+        // 1.21.11 的下船/下马输入是潜行。
+        if (bot.setControlState) {
+          bot.setControlState('sneak', true);
+          try {
+            await sleepWithAbort(300, state.signal);
+          } finally {
+            bot.setControlState('sneak', false);
+          }
+        } else {
+          bot.dismount();
+        }
+        return bot.vehicle ? { ok: false, note: '尚未离开坐骑' } : { ok: true, note: '已下船或下坐骑' };
+      }
+
       case 'collect': {
-        const radius = clampInt(action.radius, 8, 2, 14);
+        const radius = clampInt(action.radius, 8, 2, 24);
         await collectNearbyDrops(bot, bot.entity?.position, state.signal, {
           radius,
-          maxDrops: 6,
+          maxDrops: 12,
           careful: true,
           waitMs: 350,
         });
@@ -1555,9 +1651,7 @@ export async function executeFreePlayOp(bot, action, state) {
             return { ok: false, note: '主人不在活动范围内，礼物先留在背包' };
           }
           if (ownerEnt.position.distanceTo(bot.entity.position) > 3) {
-            await gotoWithDoorRecovery(bot, new PathGoals.GoalNear(ownerEnt.position.x, ownerEnt.position.y, ownerEnt.position.z, 2), ownerEnt.position.floored(), state, {
-              timeoutMs: 8000,
-            });
+            await gotoWithDoorRecovery(bot, new PathGoals.GoalNear(ownerEnt.position.x, ownerEnt.position.y, ownerEnt.position.z, 2), ownerEnt.position.floored(), state);
           }
           if (ownerEnt.isValid === false || ownerEnt.position.distanceTo(bot.entity.position) > 3) {
             return { ok: false, note: '没走到主人身边，礼物先留在背包' };
@@ -1621,8 +1715,8 @@ export async function executeFreePlayOp(bot, action, state) {
       }
 
       case 'wait': {
-        const sec = clampInt(action.sec, 2, 1, 5);
-        await sleepWithAbort(sec * 1000, state.signal);
+        const sec = Math.max(0.1, Math.min(5, Number(action.sec) || 2));
+        await sleepWithAbort(Math.round(sec * 1000), state.signal);
         return { ok: true, note: `停留观察 ${sec} 秒` };
       }
 
@@ -1642,13 +1736,13 @@ export async function executeFreePlayOp(bot, action, state) {
  * 沙箱化 Dot 风格 Playkit JS 执行器（executeFreePlayCode）：
  * - 在隔离的 node:vm 上下文中运行模型编写的短异步脚本（禁止访问 process/require/fs/eval/wasm）；
  * - 全部写操作均经由 executeFreePlayOp 走完村庄建筑/耕地/箱子/床/已有木牌/OP随身装备/活动围栏护栏；
- * - 支持 sync 死循环超时（2.5s）、单次脚本总时长上限（30s）、动作计数上限（32 次）与即时遇险/停下信号中断。
+ * - 支持 sync 死循环超时（2.5s）、单次脚本总时长上限（60s）、动作计数上限（64 次）与即时遇险/停下信号中断。
  */
 export async function executeFreePlayCode(
   bot,
   code,
   state,
-  { maxOps = 32, scriptTimeoutMs = 30000 } = {}
+  { maxOps = FREE_PLAY_DEFAULTS.maxOps, scriptTimeoutMs = FREE_PLAY_DEFAULTS.scriptTimeoutMs } = {}
 ) {
   const src = String(code || '').trim();
   if (!src) return { ok: true, opsCount: 0, logs: [], dangerInterrupted: false };
@@ -1664,10 +1758,10 @@ export async function executeFreePlayCode(
   let activeOpsCount = 0;
   let dangerInterrupted = false;
   let scriptTimedOut = false;
-  const PASSIVE_OPS = new Set(['emote', 'wait', 'say', 'look_blocks', 'finish']);
+  let observedWorld = false;
 
   const pushLog = (...args) => {
-    if (logs.length >= 12) return;
+    if (logs.length >= 32) return;
     const text = args
       .map((a) => {
         if (typeof a === 'string') return a;
@@ -1675,7 +1769,7 @@ export async function executeFreePlayCode(
       })
       .join(' ')
       .replace(/[\r\n]+/g, ' ')
-      .slice(0, 140);
+      .slice(0, 360);
     if (text) logs.push(text);
   };
 
@@ -1691,9 +1785,9 @@ export async function executeFreePlayCode(
       throw new Error(`单回合脚本动作达到上限 (${maxOps})`);
     }
     opsCount += 1;
-    if (!PASSIVE_OPS.has(opObj.op)) activeOpsCount += 1;
+    if (!PASSIVE_TURN_OPS.has(opObj.op)) activeOpsCount += 1;
     const res = await executeFreePlayOp(bot, opObj, scopedState);
-    opHistory.push({ op: opObj.op, ok: Boolean(res?.ok), note: String(res?.note || '').slice(0, 60) });
+    opHistory.push({ op: opObj.op, ok: Boolean(res?.ok), note: String(res?.note || '').slice(0, 160) });
     if (res?.note === 'danger_interrupt') {
       dangerInterrupted = true;
       throw Object.assign(new Error('Danger interrupt'), { name: 'AbortError', freePlayDanger: true });
@@ -1746,6 +1840,7 @@ export async function executeFreePlayCode(
       return Number(Math.hypot((p1.x ?? 0) - (p2.x ?? 0), (p1.y ?? 0) - (p2.y ?? 0), (p1.z ?? 0) - (p2.z ?? 0)).toFixed(2));
     },
     at: (x, y, z) => {
+      observedWorld = true;
       const c = toCoords(x, y, z);
       if (!Number.isFinite(c.x) || !Number.isFinite(c.y) || !Number.isFinite(c.z)) return null;
       const blk = bot?.blockAt?.(new Vec3(Math.floor(c.x), Math.floor(c.y), Math.floor(c.z)));
@@ -1761,6 +1856,7 @@ export async function executeFreePlayCode(
     },
     bag: () => (bot?.inventory?.items?.() ?? []).map((i) => ({ name: i.name, count: i.count })),
     find: (query, radius = 24, count = 8) => {
+      observedWorld = true;
       const q = String(query || '').trim().toLowerCase();
       if (!q || typeof bot?.findBlocks !== 'function') return [];
       const reg = bot.registry?.blocksByName || {};
@@ -1771,7 +1867,7 @@ export async function executeFreePlayCode(
       if (!ids.length) return [];
       const me = bot.entity?.position || new Vec3(0, 64, 0);
       return bot
-        .findBlocks({ matching: ids, maxDistance: clampInt(radius, 24, 2, 32), count: clampInt(count, 8, 1, 20) })
+        .findBlocks({ matching: ids, maxDistance: clampInt(radius, 24, 2, 64), count: clampInt(count, 8, 1, 20) })
         .map((p) => ({
           name: bot.blockAt?.(p)?.name || q,
           x: p.x,
@@ -1781,10 +1877,11 @@ export async function executeFreePlayCode(
         }));
     },
     mobs: (query = '', radius = 28) => {
+      observedWorld = true;
       const q = String(query || '').trim().toLowerCase();
       const me = bot?.entity?.position;
       if (!me) return [];
-      const maxR = clampInt(radius, 28, 2, 32);
+      const maxR = clampInt(radius, 28, 2, 48);
       return Object.values(bot.entities ?? {})
         .filter((e) => e && e !== bot.entity && e.position && me.distanceTo(e.position) <= maxR)
         .filter((e) => !q || String(e.name || e.username || '').toLowerCase().includes(q))
@@ -1805,8 +1902,14 @@ export async function executeFreePlayCode(
           };
         });
     },
-    radar: (radius = 7, mode = 'auto') => renderAsciiRadar(bot, { radius: clampInt(radius, 7, 3, 7), mode }),
-    slice: (dy = 0, radius = 5) => renderAsciiSlice(bot, { dy, radius: clampInt(radius, 5, 2, 7) }),
+    radar: (radius = 7, mode = 'auto') => {
+      observedWorld = true;
+      return renderAsciiRadar(bot, { radius: clampInt(radius, 7, 3, 7), mode });
+    },
+    slice: (dy = 0, radius = 5) => {
+      observedWorld = true;
+      return renderAsciiSlice(bot, { dy, radius: clampInt(radius, 5, 2, 7) });
+    },
     log: pushLog,
     go: async (a, b, c, d) => {
       if (a === 'owner' || a === 'home') return guardOp({ op: 'go', target: a, range: clampInt(b, 2, 0, 8) });
@@ -1821,7 +1924,7 @@ export async function executeFreePlayCode(
       return guardOp({ op: 'open_door', ...(Number.isFinite(Number(x)) && Number.isFinite(Number(z)) ? { x: Number(x), y: Number(y), z: Number(z) } : {}) });
     },
     walk: async (x, z, range = 1) => guardOp({ op: 'go', x: Number(x), z: Number(z), range: clampInt(range, 1, 0, 8) }),
-    swim: async (x, z, maxSec = 8) => guardOp({ op: 'swim', x: Number(x), z: Number(z), maxSec: clampInt(maxSec, 8, 2, 15) }),
+    swim: async (x, z, maxSec = 20) => guardOp({ op: 'swim', x: Number(x), z: Number(z), maxSec: clampInt(maxSec, 20, 2, 45) }),
     dig: async (x, y, z) => {
       const c = toCoords(x, y, z);
       return guardOp({ op: 'dig', x: c.x, y: c.y, z: c.z });
@@ -1840,12 +1943,7 @@ export async function executeFreePlayCode(
         opt = faceOrOpts;
       }
       const face = typeof opt === 'string' ? opt : opt?.face;
-      const rawLook = opt && typeof opt === 'object' ? opt.lookAt : null;
-      const lookAt = Array.isArray(rawLook) && rawLook.length >= 3
-        ? rawLook.slice(0, 3).map(Number)
-        : (rawLook && typeof rawLook === 'object' && Number.isFinite(Number(rawLook.x))
-          ? [Number(rawLook.x), Number(rawLook.y ?? c.y), Number(rawLook.z)]
-          : undefined);
+      const lookAt = normalizeLookAt(opt?.lookAt, c.y);
       return guardOp({
         op: 'put',
         item: String(item || ''),
@@ -1876,6 +1974,7 @@ export async function executeFreePlayCode(
         z: c.z,
         lines: Array.isArray(rawLines) ? rawLines : [String(rawLines || '')],
         ...(item ? { item: String(item) } : {}),
+        ...(opt?.lookAt ? { lookAt: normalizeLookAt(opt.lookAt, c.y) } : {}),
         ...(face ? { face } : {}),
       });
     },
@@ -1919,25 +2018,22 @@ export async function executeFreePlayCode(
       }
       return guardOp({ op: 'use_block', x: Number(x), y: Number(y), z: Number(z), ...(item ? { item: String(item) } : {}) });
     },
-    useEntity: async (target, item, radius = 16) =>
+    useEntity: async (target, item, radius = 48) =>
       guardOp({
         op: 'use_entity',
         target: typeof target === 'number' ? Math.round(target) : String(target || ''),
         ...(item ? { item: String(item) } : {}),
-        radius: clampInt(radius, 16, 2, 28),
+        radius: clampInt(radius, 48, 2, 48),
       }),
-    collect: async (radius = 8) => guardOp({ op: 'collect', radius: clampInt(radius, 8, 2, 14) }),
+    dismount: async () => guardOp({ op: 'dismount' }),
+    collect: async (radius = 8) => guardOp({ op: 'collect', radius: clampInt(radius, 8, 2, 24) }),
     drop: async (item, count = 1, toOwner = false) =>
       guardOp({ op: 'drop', item: String(item || ''), count: clampInt(count, 1, 1, 64), toOwner: Boolean(toOwner) }),
     equip: async (item) => guardOp({ op: 'equip', item: String(item || '') }),
     eat: async (item) => guardOp({ op: 'eat', ...(item ? { item: String(item) } : {}) }),
     emote: async (name) => guardOp({ op: 'emote', name: String(name || 'happy') }),
     say: async (text) => guardOp({ op: 'say', text: String(text || '') }),
-    wait: async (sec = 1) => {
-      const ms = Math.max(100, Math.min(5000, Math.round((Number(sec) || 1) * 1000)));
-      await sleepWithAbort(ms, combinedSignal);
-      return { ok: true, note: `等待 ${ms}ms` };
-    },
+    wait: async (sec = 1) => guardOp({ op: 'wait', sec }),
   });
 
   const context = vm.createContext(sandbox, {
@@ -1948,7 +2044,7 @@ export async function executeFreePlayCode(
   const timer = setTimeout(() => {
     scriptTimedOut = true;
     scriptAbort.abort(new Error(`FreePlay script timed out after ${scriptTimeoutMs}ms`));
-  }, Math.max(3000, Math.min(60000, Number(scriptTimeoutMs) || 30000)));
+  }, Math.max(3000, Math.min(60000, Number(scriptTimeoutMs) || FREE_PLAY_DEFAULTS.scriptTimeoutMs)));
 
   try {
     const compiled = new vm.Script(`(async () => {\n${src}\n})()`, { filename: 'free_play_turn.js' });
@@ -1968,10 +2064,10 @@ export async function executeFreePlayCode(
       }),
     ]);
     state.lastLookup = scopedState.lastLookup;
-    return { ok: true, opsCount, activeOpsCount, opHistory, logs, dangerInterrupted: false };
+    return { ok: true, opsCount, activeOpsCount, observedWorld, opHistory, logs, dangerInterrupted: false };
   } catch (err) {
     state.lastLookup = scopedState.lastLookup;
-    if (dangerInterrupted || err?.freePlayDanger) {
+    if (dangerInterrupted || err?.freePlayDanger || state.signal?.reason?.freePlayDanger) {
       return { ok: false, opsCount, activeOpsCount, opHistory, logs, dangerInterrupted: true, error: 'danger_interrupt' };
     }
     if (state.signal?.aborted && !scriptTimedOut) {
@@ -1993,7 +2089,7 @@ export async function executeFreePlayCode(
 }
 
 /**
- * 运行一轮 Dot 风格自由游玩会话（默认 4 分钟，主脑可延长至 8 分钟 / 最多 10 回合）：
+ * 运行一轮自由游玩会话（默认 8 分钟，不限回合）：
  * - 遇险时自动暂停计时并切换 onDangerDefend（defend），危险解除后补偿暂停时长并无缝继续剩余游玩时间；
  * - 结束后交还主脑继续常规决策。
  */
@@ -2027,7 +2123,7 @@ export async function runFreePlaySession(
   }
   const startedAt = Date.now();
   const safeDurationMs = clampInt(durationMs, FREE_PLAY_DEFAULTS.durationMs, 10000, FREE_PLAY_DEFAULTS.maxDurationMs);
-  const safeMaxTurns = clampInt(maxTurns, FREE_PLAY_DEFAULTS.maxTurns, 1, 16);
+  const safeMaxTurns = turnLimit(maxTurns);
   let deadlineAt = startedAt + safeDurationMs;
   const leashOrigin = bot?.entity?.position?.floored?.()?.clone?.() || new Vec3(0, 64, 0);
   // 库存只作出发时的线索，借取结果通过动态反馈更新，不重建前缀。
@@ -2076,23 +2172,30 @@ export async function runFreePlaySession(
     bodyLanguage,
     ownerUsername,
     leashOrigin,
-    leashRadius: clampInt(leashRadius, FREE_PLAY_DEFAULTS.leashRadius, 16, 96),
+    leashRadius: clampInt(leashRadius, FREE_PLAY_DEFAULTS.leashRadius, 16, 256),
     isInDanger,
     trySay,
     lastLookup: null,
     placedSigns: new Set(),
+    placedBlocks: new Map(),
   };
 
   const recentActionLogs = [];
   let sessionPlan = '';
   const turnHistory = [];
+  const agySession = { conversationId: null, model: null, sentHistoryLen: 0 };
   let turns = 0;
-  const rememberTurn = (thought, result) => {
-    const compact = (s, limit) => String(s).replace(/\s+/g, ' ').trim().slice(0, limit);
-    turnHistory.push(`T${Math.max(1, turns)}: ${compact(thought, 36)} -> ${compact(result, 88)}`);
-    if (turnHistory.length > 4) turnHistory.shift();
+  // 字符串写入后不再改动。中途遇险也先保留已经完成的动作，再追加护卫结果。
+  const compact = text => String(text || '').replace(/\s+/g, ' ').trim();
+  const rememberTurn = (...parts) => {
+    turnHistory.push(`T${Math.max(1, turns)}: ${parts.filter(Boolean).map(compact).join(' | ')}`);
   };
-  const PASSIVE_TURN_OPS = new Set(['emote', 'wait', 'say', 'look_blocks', 'finish']);
+  let pendingStep = null;
+  const finishStep = (extra = '') => {
+    if (!pendingStep) return;
+    rememberTurn(...pendingStep, extra);
+    pendingStep = null;
+  };
   let actionsExecuted = 0;
   let consecutiveFailures = 0;
   let consecutivePassiveTurns = 0;
@@ -2188,7 +2291,9 @@ export async function runFreePlaySession(
     const secStr = Math.max(1, Math.round(rawPausedMs / 1000));
     const note = defRes?.note || `遇险自动切换 defend 脱险（耗时 ${secStr}s），已补回游玩时间并继续`;
     recentActionLogs.push(note);
-    rememberTurn('遇险切换 defend', note);
+    finishStep('遇险暂停，未执行完的动作需重新确认');
+    rememberTurn('遇险切换 defend，已脱险', note);
+    consecutivePassiveTurns = 0;
     if (recentActionLogs.length > 10) recentActionLogs.shift();
     console.log(`[FreePlay] 危险解除（护卫耗时 ${secStr}s，已续时 ${Math.round(creditMs / 1000)}s），继续自由游玩`);
     emitState({ lastThought: '危险解除，继续玩~' });
@@ -2196,10 +2301,10 @@ export async function runFreePlaySession(
   }
 
   emitState({ lastThought: '准备出发' });
-  console.log(`[FreePlay] 进入自由游玩频道: goal="${goal}", 最长 ${Math.round(safeDurationMs / 1000)}s / ${safeMaxTurns} 回合`);
+  console.log(`[FreePlay] 进入自由游玩频道: goal="${goal}", 最长 ${Math.round(safeDurationMs / 1000)}s${safeMaxTurns ? ` / ${safeMaxTurns} 回合` : ''}`);
 
   try {
-    for (let turn = 1; turn <= safeMaxTurns; turn++) {
+    for (let turn = 1; !safeMaxTurns || turn <= safeMaxTurns; turn++) {
       if (signal?.aborted) {
         exitReason = 'aborted';
         break;
@@ -2212,7 +2317,7 @@ export async function runFreePlaySession(
         }
       }
       const remainingMs = deadlineAt - Date.now();
-      if (remainingMs <= 0 || (turn > 1 && remainingMs < FREE_PLAY_DEFAULTS.minRemainingForLlmMs)) {
+      if (remainingMs <= 0) {
         exitReason = 'time_up';
         break;
       }
@@ -2226,6 +2331,7 @@ export async function runFreePlaySession(
         sessionPrefix: frozenSessionPrefix,
         sessionPlan,
         turnHistory,
+        deltaHistory: turnHistory.slice(agySession.sentHistoryLen),
         turn,
         maxTurns: safeMaxTurns,
         remainingSec: Math.max(0, remainingMs / 1000),
@@ -2239,7 +2345,8 @@ export async function runFreePlaySession(
         ownerOnline: Boolean(isOwnerOnline()),
       });
       const payload = buildFreePlayTurnPayload(obs);
-      emitState({ lastThought: `第 ${turn}/${safeMaxTurns} 回合思考中` });
+      const stepLabel = safeMaxTurns ? `${turn}/${safeMaxTurns}` : String(turn);
+      emitState({ lastThought: `第 ${stepLabel} 步思考中` });
 
       let turnRes;
       try {
@@ -2248,7 +2355,8 @@ export async function runFreePlaySession(
           requestEpoch,
           getCurrentEpoch,
           parse: parseFreePlayTurnOutput,
-          timeoutMs: Math.min(35000, remainingMs),
+          timeoutMs: Math.min(60000, remainingMs),
+          session: agySession,
         });
       } catch (err) {
         if (signal?.aborted) {
@@ -2275,6 +2383,7 @@ export async function runFreePlaySession(
           break;
         }
         consecutiveFailures += 1;
+        consecutivePassiveTurns = 0;
         const failure = `回合 ${turn} 规划失败: ${String(err?.message || err).slice(0, 60)}`;
         recentActionLogs.push(failure);
         rememberTurn('规划', failure);
@@ -2289,9 +2398,18 @@ export async function runFreePlaySession(
         exitReason = signal?.aborted ? 'aborted' : 'time_up';
         break;
       }
-      const decision = turnRes?.parsed || (turnRes?.actions || turnRes?.code || turnRes?.plan || turnRes?.done !== undefined ? turnRes : null);
+      const decision = turnRes?.parsed || (turnRes?.actions || turnRes?.code || turnRes?.plan || turnRes?.say || turnRes?.thought || turnRes?.done !== undefined ? turnRes : null);
+      if (turnRes?.backend === 'agy' && turnRes?.conversationId) {
+        agySession.conversationId = turnRes.conversationId;
+        agySession.model = turnRes.model || agySession.model;
+        agySession.sentHistoryLen = turnHistory.length;
+      } else if (turnRes && turnRes.backend && turnRes.backend !== 'agy') {
+        agySession.conversationId = null;
+        agySession.model = null;
+      }
       if (!decision) {
         consecutiveFailures += 1;
+        consecutivePassiveTurns = 0;
         const failure = '未读到有效动作，请用单行 JSON 返回简短代码或 actions';
         recentActionLogs.push(failure);
         rememberTurn('规划', failure);
@@ -2305,29 +2423,33 @@ export async function runFreePlaySession(
       if (decision.plan?.trim()) sessionPlan = decision.plan.trim();
 
       if (decision.thought) {
-        console.log(`[FreePlay:${turn}/${safeMaxTurns}] 想法: ${decision.thought}`);
+        console.log(`[FreePlay:${stepLabel}] 想法: ${decision.thought}`);
         emitState({ lastThought: decision.thought });
       }
-      if (decision.say) {
-        trySay(decision.say);
-      }
-      const turnResults = [];
+      pendingStep = [
+        decision.plan && `计划: ${decision.plan}`,
+        decision.thought && `想法: ${decision.thought}`,
+      ];
       const recordResult = line => {
-        turnResults.push(line);
-        recentActionLogs.push(line);
+        pendingStep.push(line);
+        recentActionLogs.push(line.slice(0, 240));
         if (recentActionLogs.length > 10) recentActionLogs.shift();
         emitState({ lastThought: decision.thought || line });
       };
       let requestedFinish = null;
       let resumedFromDanger = false;
-      let turnActiveOps = 0;
+      let passiveOnly = !decision.say;
+      let hasPassiveOp = false;
+      if (decision.say) {
+        recordResult(trySay(decision.say) ? `say: ${decision.say}` : 'say: 未发送（冷却、额度或主人离线）');
+      }
 
       if (decision.code) {
-        const scriptBudgetMs = Math.min(35000, deadlineAt - Date.now());
+        pendingStep.push(`脚本: ${compact(decision.code).slice(0, 180)}`);
+        const scriptBudgetMs = Math.min(FREE_PLAY_DEFAULTS.scriptTimeoutMs, deadlineAt - Date.now());
         let codeRes;
         try {
           codeRes = await executeFreePlayCode(bot, decision.code, state, {
-            maxOps: 32,
             scriptTimeoutMs: scriptBudgetMs,
           });
         } catch (err) {
@@ -2348,19 +2470,12 @@ export async function runFreePlaySession(
         }
         if (codeRes) {
           actionsExecuted += codeRes.opsCount || 0;
-          turnActiveOps += codeRes.activeOpsCount || 0;
-          const failSummary = (codeRes.opHistory || [])
-            .filter((h) => !h.ok)
-            .slice(0, 2)
-            .map((h) => `${h.op}:FAIL(${h.note})`)
-            .join('; ');
-          const okSummary = !failSummary && (codeRes.opHistory || []).length
-            ? (codeRes.opHistory || []).slice(-2).map((h) => `${h.op}:OK(${h.note})`).join('; ')
-            : '';
-          const logSnippet = codeRes.logs?.length ? ` | log:${codeRes.logs.slice(-2).join(';')}` : '';
-          const detail = codeRes.ok ? (failSummary || okSummary || 'OK') : `FAIL(${codeRes.error || 'ERR'}) ${failSummary}`;
-          const line = `code(${codeRes.opsCount}步): ${detail}${logSnippet}`;
-          recordResult(line);
+          if (codeRes.activeOpsCount || codeRes.observedWorld || !codeRes.ok) passiveOnly = false;
+          if (codeRes.opsCount > 0 && !codeRes.activeOpsCount) hasPassiveOp = true;
+          const results = codeRes.opHistory.map(h => `${h.op}:${h.ok ? 'OK' : 'FAIL'}(${h.note})`);
+          if (!codeRes.ok) results.push(`FAIL(${codeRes.error || 'ERR'})`);
+          if (codeRes.logs.length) results.push(`log: ${codeRes.logs.join('；')}`);
+          recordResult(`code(${codeRes.opsCount}步): ${results.join('；') || 'OK'}`);
           if (codeRes.dangerInterrupted || isInDanger() || dangerAbort.signal.aborted) {
             const dRes = await handleDangerAndResume();
             if (dRes !== 'resumed') {
@@ -2412,7 +2527,8 @@ export async function runFreePlaySession(
             throw err;
           }
           actionsExecuted += 1;
-          if (!PASSIVE_TURN_OPS.has(act.op)) turnActiveOps += 1;
+          if (PASSIVE_TURN_OPS.has(act.op)) hasPassiveOp = true;
+          else passiveOnly = false;
           const line = `${act.op}: ${res.ok ? 'OK' : 'FAIL'} (${res.note || ''})`;
           recordResult(line);
           if (res.note === 'danger_interrupt') {
@@ -2435,21 +2551,20 @@ export async function runFreePlaySession(
         // 战斗结束后直接进入下一回合重新观察雷达再决策
         continue;
       }
-      const result = turnResults.find(line => line.includes('FAIL')) || turnResults.slice(-2).join('；');
-      rememberTurn(decision.thought || sessionPlan || '观察', result || decision.summary || '观察现场');
+      finishStep(decision.summary);
       // 仅在动作未被中断时交回本步的记忆，避免把遇险前的打算当成已完成的创作。
       finalMemory = requestedFinish?.memory || decision.memory || finalMemory;
       const landmark = requestedFinish?.landmark || decision.landmark;
       if (landmark) finalLandmark = { ...landmark, position: bot.entity?.position?.floored?.() };
       finalSummary = requestedFinish?.summary || decision.summary || finalSummary;
-      finalNextNote = requestedFinish?.nextNote || decision.nextNote || finalNextNote;
+      finalNextNote = cleanFreePlayNote(requestedFinish?.nextNote || decision.nextNote) || finalNextNote;
       if (decision.done || requestedFinish) {
         exitReason = 'done';
         break;
       }
 
-      // 防原地发呆/连发表情护栏：连续 2 回合没有任何实际移动或世界互动，自动干脆收工还给主脑
-      if (turnActiveOps === 0) {
+      // 仅连续两步纯表情/等待收工。检索、发言和单独观察都可以继续。
+      if (hasPassiveOp && passiveOnly) {
         consecutivePassiveTurns += 1;
         if (consecutivePassiveTurns >= 2) {
           exitReason = 'done_idle';
@@ -2466,8 +2581,8 @@ export async function runFreePlaySession(
       // 回合节流：防止极短微动作连续刷爆 LLM 回合（等待期间遇险也可立即切入 defend）
       const elapsedTurn = Date.now() - turnStartedAt;
       const leftMs = deadlineAt - Date.now();
-      const targetGap = Math.max(0, Math.min(minTurnGapMs - elapsedTurn, leftMs - 1000));
-      if (targetGap > 300 && turn < safeMaxTurns) {
+      const targetGap = Math.max(0, Math.min(minTurnGapMs - elapsedTurn, leftMs));
+      if (targetGap > 0 && (!safeMaxTurns || turn < safeMaxTurns)) {
         try {
           await sleepWithAbort(targetGap, state.signal);
         } catch (err) {
@@ -2487,7 +2602,7 @@ export async function runFreePlaySession(
         }
       }
     }
-    if (exitReason === 'completed' && turns >= safeMaxTurns) {
+    if (exitReason === 'completed' && safeMaxTurns > 0 && turns >= safeMaxTurns) {
       exitReason = 'max_turns';
     }
   } catch (err) {

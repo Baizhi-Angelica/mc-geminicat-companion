@@ -180,12 +180,9 @@ function sanitizeActionArgs(action, rawArgs) {
     args.maxCrops = clampFiniteInt(args.maxCrops, 16, 1, 128);
   }
   if (action === 'free_play') {
-    if (args.durationSec !== undefined) {
-      args.durationSec = clampFiniteInt(args.durationSec, 240, 30, 480);
-    }
-    if (args.maxTurns !== undefined) {
-      args.maxTurns = clampFiniteInt(args.maxTurns, 10, 2, 16);
-    }
+    args.durationSec = 480;
+    // 回合限制由会话配置或调用方显式指定，主脑无需估算探索步数。
+    delete args.maxTurns;
     if (typeof args.goal === 'string') {
       args.goal = args.goal.replace(/[\r\n]+/g, ' ').trim().slice(0, 100);
     }
@@ -549,24 +546,56 @@ function isLikelyQuotaError(msg) {
   return /quota|rate.?limit|429|exhausted|5.?hour|credit|capacity|too many requests|limit reached/i.test(String(msg || ''));
 }
 
-const catalog = modelCatalog(async bin => (await spawnCommand(bin, ['models'], { timeoutMs: 3000 })).stdout);
+const catalog = modelCatalog(async bin => (await spawnCommand(bin, ['models'], { timeoutMs: 15000 })).stdout);
 export const listAgyModels = (refresh = false) => catalog(resolveAgyBin(), refresh);
 
-async function callAgyCli(prompt, { model, effort, timeoutMs, signal = null, parse = parsePlannerOutput }) {
+function fitAgyPromptForWin32(prompt, maxChars = 28000) {
+  const text = String(prompt || '');
+  if (process.platform !== 'win32' || text.length <= maxChars) return text;
+  const histMarker = '\n# 本次探索完整历程\n';
+  const liveMarker = '\n# 当前现场\n';
+  const hIdx = text.indexOf(histMarker);
+  const lIdx = text.indexOf(liveMarker);
+  if (hIdx > 0 && lIdx > hIdx) {
+    const head = text.slice(0, hIdx + histMarker.length);
+    const tail = text.slice(lIdx);
+    const budget = maxChars - head.length - tail.length - 32;
+    if (budget > 200) {
+      const historyBody = text.slice(hIdx + histMarker.length, lIdx);
+      const kept = historyBody.slice(-budget);
+      const nl = kept.indexOf('\n');
+      return `${head}(早期历程已省略)\n${nl >= 0 ? kept.slice(nl + 1) : kept}${tail}`;
+    }
+  }
+  return text.slice(0, maxChars);
+}
+
+async function callAgyCli(prompt, { model, effort, timeoutMs, signal = null, parse = parsePlannerOutput, conversationId = null }) {
   if (signal?.aborted) throw createPlannerAbortError();
   const agyBin = resolveAgyBin();
   const timeoutSec = Math.max(15, Math.round(timeoutMs / 1000));
-  const args = ['-p', prompt, '--output-format', 'json', '--print-timeout', `${timeoutSec}s`];
+  const safePrompt = fitAgyPromptForWin32(prompt);
+  const args = [];
+  if (conversationId) args.push('--conversation', conversationId);
+  args.push('-p', safePrompt, '--output-format', 'json', '--print-timeout', `${timeoutSec}s`);
   args.push(...agyArgs(model, effort));
 
-  const { stdout } = await spawnCommand(agyBin, args, { timeoutMs, useShell: false, signal });
+  const { stdout } = await spawnCommand(agyBin, args, {
+    timeoutMs, useShell: false, signal,
+  });
   if (signal?.aborted) throw createPlannerAbortError();
   // 检查 agy json 信封里的 ERROR 状态（例如额度用尽）
   const env = extractFirstJsonObject(stdout);
   if (env && env.status === 'ERROR') {
     throw new Error(env.error || 'agy returned status=ERROR');
   }
-  return { parsed: parse(stdout), model: typeof env?.model === 'string' ? env.model : model };
+  const cacheRead = env?.usage?.cache_read_tokens;
+  return {
+    parsed: parse(stdout),
+    model: typeof env?.model === 'string' ? env.model : model,
+    conversationId: typeof env?.conversation_id === 'string' && env.conversation_id ? env.conversation_id : null,
+    cachedTokens: Number.isFinite(cacheRead) ? cacheRead : null,
+  };
 }
 
 async function callPiCli(prompt, { provider, model, effort, timeoutMs, signal = null, parse = parsePlannerOutput }) {
@@ -1232,6 +1261,7 @@ export async function requestFreePlayTurn(
     getCurrentEpoch = null,
     parse,
     timeoutMs: customTimeoutMs = null,
+    session = null,
   } = {}
 ) {
   if (typeof parse !== 'function') {
@@ -1263,12 +1293,11 @@ export async function requestFreePlayTurn(
   const provider = (process.env.PLANNER_MODEL_PROVIDER || 'antigravity-acp').trim();
   const configuredModel = process.env.PLANNER_MODEL?.trim();
   const { model, piModel, effort } = resolveFreePlayEffortAndModel({ configuredModel });
-  const envTimeout = clampFiniteInt(process.env.PLANNER_TIMEOUT_MS || 45000, 45000, 1, 300000);
-  const timeoutMs = clampFiniteInt(customTimeoutMs ?? Math.min(envTimeout, 35000), 30000, 5000, 120000);
+  const timeoutMs = clampFiniteInt(customTimeoutMs ?? (process.env.PLANNER_TIMEOUT_MS || 60000), 60000, 1, 60000);
 
   plannerTelemetry.totalCalls += 1;
   const t0 = Date.now();
-  const remaining = () => Math.max(0, Math.round(1.6 * timeoutMs) - (Date.now() - t0));
+  const remaining = () => Math.max(0, Math.min(60000, Math.round(1.6 * timeoutMs)) - (Date.now() - t0));
 
   const primaryChain =
     backend === 'agy'
@@ -1295,7 +1324,34 @@ export async function requestFreePlayTurn(
               check: throwIfStale,
               list: listAgyModels,
               preference: process.env.AGY_FALLBACK_MODELS?.trim() || 'auto',
-              invoke: (id, rem) => callAgyCli(prompt.fullPrompt, { model: id, effort, timeoutMs: rem, signal, parse }),
+              invoke: async (id, rem) => {
+                const canResume = Boolean(
+                  session?.conversationId &&
+                  (!session.model || session.model === id) &&
+                  typeof promptOrPayload?.deltaPrompt === 'string' &&
+                  promptOrPayload.deltaPrompt.trim()
+                );
+                if (canResume) {
+                  try {
+                    return await callAgyCli(promptOrPayload.deltaPrompt, {
+                      model: id,
+                      effort,
+                      timeoutMs: rem,
+                      signal,
+                      parse,
+                      conversationId: session.conversationId,
+                    });
+                  } catch (resumeErr) {
+                    if (isPlannerAbortError(resumeErr) || isExternalAbort(signal, requestEpoch, getCurrentEpoch) || isLikelyQuotaError(resumeErr.message) || modelFailure(resumeErr.message)) {
+                      throw resumeErr;
+                    }
+                    // 若自定义 CLI 不支持 --conversation 或会话已失效，无缝退回完整追加提示词重开
+                    session.conversationId = null;
+                    session.model = null;
+                  }
+                }
+                return callAgyCli(prompt.fullPrompt, { model: id, effort, timeoutMs: rem, signal, parse });
+              },
             })
           : await callPiCli(prompt.fullPrompt, {
               provider,
@@ -1308,11 +1364,18 @@ export async function requestFreePlayTurn(
       throwIfStale();
       if (res?.parsed) {
         plannerTelemetry.lastBackend = step;
-        plannerTelemetry.cachedTokens = null;
+        plannerTelemetry.cachedTokens = res.cachedTokens ?? null;
         plannerTelemetry.lastModel = res.model;
         plannerTelemetry.lastLatencyMs = Date.now() - t0;
         plannerTelemetry.lastAt = new Date().toISOString();
-        return { parsed: res.parsed, backend: step, model: res.model, latencyMs: plannerTelemetry.lastLatencyMs };
+        return {
+          parsed: res.parsed,
+          backend: step,
+          model: res.model,
+          conversationId: res.conversationId || null,
+          cachedTokens: res.cachedTokens ?? null,
+          latencyMs: plannerTelemetry.lastLatencyMs,
+        };
       }
       throw new Error(`Invalid FreePlay JSON output from ${step}`);
     } catch (err) {
@@ -1345,7 +1408,7 @@ export async function requestFreePlayTurn(
     throwIfStale();
     if (remaining() <= 0) break;
     try {
-      const apiTimeout = Math.max(1, Math.min(timeoutMs, 30000, remaining()));
+      const apiTimeout = Math.max(1, Math.min(timeoutMs, remaining()));
       const res =
         b.kind === 'gemini'
           ? await callGeminiRestApi(prompt, {
@@ -1353,7 +1416,7 @@ export async function requestFreePlayTurn(
               baseUrl: b.baseUrl,
               model: b.model,
               effort,
-              maxOutputTokens: 1536,
+              maxOutputTokens: 2048,
               timeoutMs: apiTimeout,
               signal,
               parse,
@@ -1363,7 +1426,7 @@ export async function requestFreePlayTurn(
                 model: b.model,
                 apiKey: b.apiKey,
                 baseUrl: b.baseUrl,
-                maxTokens: 900,
+                maxTokens: 1400,
                 timeoutMs: apiTimeout,
                 signal,
                 parse,
@@ -1372,7 +1435,7 @@ export async function requestFreePlayTurn(
                 apiKey: b.apiKey,
                 baseUrl: b.baseUrl,
                 model: b.model,
-                maxTokens: 900,
+                maxTokens: 1400,
                 timeoutMs: apiTimeout,
                 providerId: b.id,
                 signal,

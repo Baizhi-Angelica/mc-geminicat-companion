@@ -132,7 +132,7 @@ import {
   executeFreePlayCode,
   runFreePlaySession,
 } from '../src/freePlay.js';
-import { FREE_PLAY_WEIGHT, reviewWeight, canReplace } from '../src/planReview.js';
+import { reviewWeight, canReplace } from '../src/planReview.js';
 import {
   SandwichContextManager,
   SHARED_CHEST_DISCOVERY_FACT,
@@ -9039,24 +9039,35 @@ async function checkIssue156CombatTorchAndCraft() {
 }
 
 async function checkIssue167FreePlayChannel() {
-  // 1. ALLOWED_ACTIONS、默认配额参数、权重 0.85 与 4/8 分钟时长上限
+  // 1. ALLOWED_ACTIONS、8 分钟固定时长、每小时 3 次、无回合硬上限与动态替换权重
   assert.equal(ALLOWED_ACTIONS.has('free_play'), true, 'ALLOWED_ACTIONS must include free_play');
   assert.equal(FREE_PLAY_DEFAULTS.cooldownMinutes, 15, 'default cooldown must be 15 minutes');
-  assert.equal(FREE_PLAY_DEFAULTS.maxPerHour, 4, 'default maxPerHour must be 4');
-  assert.equal(FREE_PLAY_DEFAULTS.maxTurns, 10, 'default maxTurns must be 10');
-  assert.equal(FREE_PLAY_DEFAULTS.durationMs, 240000, 'default base duration must be 4 minutes');
-  assert.equal(FREE_PLAY_DEFAULTS.extendedDurationMs, 480000, 'extended duration must be 8 minutes');
-  assert.equal(FREE_PLAY_WEIGHT, 0.85);
-  assert.equal(reviewWeight('free_play', 'autonomous'), 0.85);
+  assert.equal(FREE_PLAY_DEFAULTS.maxPerHour, 3, 'default maxPerHour must be 3');
+  assert.equal(FREE_PLAY_DEFAULTS.maxTurns, 0, 'default maxTurns must be 0 (unlimited)');
+  assert.equal(FREE_PLAY_DEFAULTS.durationMs, 480000, 'default duration must be fixed 8 minutes');
+  assert.equal(FREE_PLAY_DEFAULTS.leashRadius, 128, 'default leashRadius must be 128 blocks');
+  assert.equal(reviewWeight('follow', 'player'), 0.8, 'owner-triggered follow replacement weight must be 0.8');
+  assert.equal(reviewWeight('follow', 'autonomous'), 0.6, 'model-triggered follow replacement weight must be 0.6');
+  assert.equal(reviewWeight('guard', 'autonomous'), 0.8, 'guard replacement weight must be 0.8');
   assert.equal(
-    canReplace({ planMode: 'replace', action: 'free_play', steps: [{ action: 'free_play', args: {} }] }, 0.8),
-    true,
-    'free_play weight 0.85 must be able to replace follow (0.8)'
+    canReplace({ planMode: 'replace', action: 'free_play', steps: [{ action: 'free_play', args: {} }] }, 0.6),
+    false,
+    'new task without model-assigned priority must never replace via a hardcoded weight'
   );
   assert.equal(
-    canReplace({ planMode: 'replace', action: 'free_play', steps: [{ action: 'free_play', args: {} }] }, 0.85),
+    canReplace({ planMode: 'replace', priority: 0.7, action: 'free_play', steps: [{ action: 'free_play', args: {} }] }, 0.6),
+    true,
+    'model-assigned priority 0.7 must replace autonomous follow (0.6)'
+  );
+  assert.equal(
+    canReplace({ planMode: 'replace', priority: 0.7, action: 'free_play', steps: [{ action: 'free_play', args: {} }] }, 0.8),
     false,
-    'replace must remain strictly greater than current weight'
+    'model-assigned priority 0.7 must NOT replace owner follow (0.8)'
+  );
+  assert.equal(
+    canReplace({ planMode: 'replace', priority: 0.85, action: 'free_play', steps: [{ action: 'free_play', args: {} }] }, 0.8),
+    true,
+    'model-assigned priority 0.85 must replace owner follow (0.8)'
   );
 
   const parsedMain = parsePlannerOutput(JSON.stringify({
@@ -9066,8 +9077,8 @@ async function checkIssue167FreePlayChannel() {
     say: '我去逛一会儿喵~',
   }));
   assert.equal(parsedMain.action, 'free_play');
-  assert.equal(parsedMain.args.durationSec, 480, 'free_play durationSec must clamp to <= 480s (8 min)');
-  assert.equal(parsedMain.args.maxTurns, 16, 'free_play maxTurns must clamp to <= 16');
+  assert.equal(parsedMain.args.durationSec, 480, 'free_play durationSec must be fixed at 480s (8 min)');
+  assert.equal(parsedMain.args.maxTurns, undefined, 'free_play must not inject an artificial maxTurns cap');
 
   // 面板文案校验
   const panelHtml = fs.readFileSync(path.join(PROJECT_ROOT, 'panel', 'public', 'index.html'), 'utf8');
@@ -9108,14 +9119,13 @@ async function checkIssue167FreePlayChannel() {
     true
   );
 
-  // 连续 4 次后触发每小时 4 次封顶
+  // 连续 3 次后触发每小时 3 次封顶
   recordFreePlaySession(tracker, t0 + 15 * 60000);
   recordFreePlaySession(tracker, t0 + 30 * 60000);
-  recordFreePlaySession(tracker, t0 + 45 * 60000);
-  const hrCap = computeFreePlayQuota(tracker, { ownerOnline: true }, t0 + 59 * 60000);
+  const hrCap = computeFreePlayQuota(tracker, { ownerOnline: true }, t0 + 50 * 60000);
   assert.equal(hrCap.allowed, false);
   assert.equal(hrCap.blockedReason, 'hourly_limit');
-  assert.equal(hrCap.usedLastHour, 4);
+  assert.equal(hrCap.usedLastHour, 3);
   assert.equal(
     computeFreePlayQuota(tracker, { ownerOnline: true }, t0 + 61 * 60000).allowed,
     true
@@ -9166,15 +9176,20 @@ async function checkIssue167FreePlayChannel() {
   assert.ok(mainPayload.systemPrompt.includes('free_play'), 'SYSTEM_PROMPT must document free_play');
   assert.ok(mainPayload.userPrompt.includes('free_play 当前不可自主选用'), 'cooldown hint must appear when blocked');
 
-  // 4. 单回合 JSON 解析（兼容 agy 信封、限流 4 步）
+  // 4. 单回合 JSON 解析（兼容 agy 信封、限流 8 步）
   const agyWrapped = JSON.stringify({
     model: 'gemini-helium-low',
     response: '```json\n{"thought":"去河边看看","actions":[{"op":"go","x":1,"y":64,"z":2},{"op":"put","item":"oak_planks","x":2,"y":63,"z":2},{"op":"write_sign","x":2,"y":64,"z":2,"lines":["橘子湾","猫猫到此一游"]},{"op":"emote","name":"happy"},{"op":"wait","sec":2}],"say":"来河边透透气喵~","done":false}\n```',
   });
   const parsedTurn = parseFreePlayTurnOutput(agyWrapped);
-  assert.equal(parsedTurn.actions.length, 4, 'actions must be capped at 4 per turn');
+  assert.equal(parsedTurn.actions.length, 5, '5 actions must be kept under new 8-action cap');
   assert.equal(parsedTurn.actions[2].op, 'write_sign');
   assert.deepEqual(parsedTurn.actions[2].lines, ['橘子湾', '猫猫到此一游']);
+  const tenActions = parseFreePlayTurnOutput(JSON.stringify({
+    thought: 'batch',
+    actions: Array.from({ length: 10 }, () => ({ op: 'wait', sec: 1 })),
+  }));
+  assert.equal(tenActions.actions.length, 8, 'actions must cap at 8 per step');
 
   // 5. 安全护栏校验（村庄建筑、箱子/床/耕地/危险物品）
   const fakeBuilder = {
@@ -9950,7 +9965,7 @@ async function checkIssue176FreePlayUpgradeAndChestMemory() {
     );
     assert.equal(gRes.parsed.plan, '逛河湾');
     assert.equal(geminiBodies[0].generationConfig.thinkingConfig.thinkingLevel, 'medium');
-    assert.equal(geminiBodies[0].generationConfig.maxOutputTokens, 1536);
+    assert.equal(geminiBodies[0].generationConfig.maxOutputTokens, 2048);
   } finally {
     mockGemini.close();
     for (const [k, v] of Object.entries(prevGeminiEnv)) {
@@ -10071,12 +10086,12 @@ async function checkIssue176FreePlayUpgradeAndChestMemory() {
   assert.equal(seenPrompts[0].systemPrompt, FREE_PLAY_SYSTEM_PROMPT);
   assert.equal(seenPrompts[1].systemPrompt, FREE_PLAY_SYSTEM_PROMPT);
   assert.ok(seenPrompts[0].userPrompt.includes('60,63,-122') && seenPrompts[0].userPrompt.includes('oak_planks*64'), 'frozen prefix must include warehouse hint');
-  const prefix1 = seenPrompts[0].userPrompt.split('\n# 节奏:')[0];
-  const prefix2 = seenPrompts[1].userPrompt.split('\n# 节奏:')[0];
-  assert.equal(prefix1, prefix2, 'frozen sessionPrefix must stay byte-identical across turns');
+  const prefix1 = seenPrompts[0].userPrompt.split('\n# 当前现场\n')[0];
+  const prefix2 = seenPrompts[1].userPrompt.split('\n# 当前现场\n')[0];
+  assert.ok(prefix2.startsWith(prefix1), 'append-only history prefix must strictly extend turn 1 prefix for cache hits');
   assert.ok(seenPrompts[1].userPrompt.includes('# 计划本: 先去河湾空地插木牌，再回营地收工'), 'turn 2 must carry persisted plan');
-  assert.ok(seenPrompts[1].userPrompt.includes('# 已做足迹') && seenPrompts[1].userPrompt.includes('T1:'), 'turn 2 must carry turn history');
-  assert.ok(seenPrompts[1].userPrompt.includes('做完可随时done'), 'turn prompt must soften turn counter');
+  assert.ok(seenPrompts[1].userPrompt.includes('# 本次探索完整历程') && seenPrompts[1].userPrompt.includes('T1:'), 'turn 2 must carry full append-only session history');
+  assert.ok(seenPrompts[1].userPrompt.includes('做完可随时done'), 'turn prompt must keep non-padded done hint');
   assert.deepEqual(fpRes176.landmark?.position, new Vec3(22, 64, 15), 'landmark must keep exploration position even if bot later walks back');
 
   // 3. 共享箱子发现长期记忆/纪事刷屏治理 + BaseState 首次播报持久标记（双方向校验）
@@ -10142,6 +10157,97 @@ async function checkIssue176FreePlayUpgradeAndChestMemory() {
   };
 }
 
+async function checkIssue178FreePlay8MinAndWeights() {
+  // 1. 旧 .env 的 240000 / 10 回合 / 4 次自动升级为 8 分钟固定、不限回合、自主最多 3 次/小时
+  const upgraded = getFreePlayConfig({
+    FREE_PLAY_DURATION_MS: '240000',
+    FREE_PLAY_MAX_TURNS: '10',
+    FREE_PLAY_MAX_PER_HOUR: '4',
+  });
+  assert.equal(upgraded.durationMs, 480000);
+  assert.equal(upgraded.maxTurns, 0);
+  assert.equal(upgraded.maxPerHour, 3);
+  assert.equal(upgraded.leashRadius, 128);
+
+  // 2. 360 字橙湾手记持久化 + 无回合上限（连续 14 步不被 10 回合截断）+ 严格只追加前缀缓存 + agy conversation deltaPrompt 续接
+  const longNote = '橘子湾东岸 (120,64,-45) 发现花林和三匹栗色马，下次带小麦和两块橡木牌去搭桥并立牌。'.repeat(6);
+  const notePath178 = path.join(tempRoot, 'issue178_note.json');
+  saveFreePlayNote(notePath178, longNote);
+  const loadedNote = loadFreePlayNote(notePath178);
+  assert.ok(loadedNote.length > 200 && loadedNote.length <= 360, `note must allow up to 360 chars, got ${loadedNote.length}`);
+
+  const mcData = minecraftData('1.21.11');
+  const bot178 = {
+    entity: { position: new Vec3(0.5, 64, 0.5), isInWater: false, isCollidedHorizontally: false },
+    game: { dimension: 'minecraft:overworld', worldName: 'world' },
+    health: 20, food: 20, oxygenLevel: 20,
+    time: { isDay: true, timeOfDay: 3000 },
+    isRaining: false, heldItem: null, registry: mcData,
+    entities: {}, players: {},
+    inventory: { items: () => [], emptySlotCount: () => 36 },
+    blockAt: (p) => (p.y <= 63 ? { name: 'grass_block', boundingBox: 'block', position: p.clone() } : { name: 'air', boundingBox: 'empty', position: p.clone() }),
+    findBlock: () => null,
+    findBlocks: () => [new Vec3(3, 63, 0)],
+    clearControlStates: () => {},
+    pathfinder: { setGoal: () => {}, setMovements: () => {} },
+  };
+  const stepPayloads = [];
+  const seenSessions = [];
+  let stepN = 0;
+  const unlimitedRes = await runFreePlaySession(bot178, {
+    goal: '去花林逛逛并记录地形',
+    durationMs: 60000,
+    maxTurns: 0,
+    minTurnGapMs: 1,
+    sessionContext: { prevNote: loadedNote },
+    requestTurn: async (payload, { parse, session }) => {
+      stepN += 1;
+      stepPayloads.push(payload);
+      seenSessions.push(session?.conversationId || null);
+      return {
+        backend: 'agy',
+        model: 'gemini-4-hydrogen-medium',
+        conversationId: 'conv-178-test',
+        parsed: parse(JSON.stringify({
+          plan: stepN === 1 ? '沿东岸探查 14 步地形并写长手记' : '',
+          thought: `第${stepN}步勘察花林`,
+          actions: [{ op: 'look_blocks', query: 'grass_block', radius: 16, count: 2 }],
+          done: stepN >= 14,
+          summary: stepN >= 14 ? '完成 14 步无回合截断探索' : '',
+          nextNote: stepN >= 14 ? loadedNote : '',
+        })),
+      };
+    },
+  });
+  assert.equal(unlimitedRes.ok, true);
+  assert.equal(unlimitedRes.reason, 'done');
+  assert.equal(unlimitedRes.turns, 14, 'maxTurns=0 must run beyond 10 steps without artificial cap');
+  assert.equal(seenSessions[0], null, 'turn 1 must start without conversationId');
+  assert.equal(seenSessions[1], 'conv-178-test', 'turn 2+ must carry agy conversationId for native resume');
+  assert.ok(stepPayloads[1].deltaPrompt.includes('T1:') && stepPayloads[1].deltaPrompt.includes('# 当前现场'), 'deltaPrompt must carry incremental history + live state');
+  for (let i = 1; i < stepPayloads.length; i++) {
+    const prevStable = stepPayloads[i - 1].userPrompt.split('\n# 当前现场\n')[0];
+    const curStable = stepPayloads[i].userPrompt.split('\n# 当前现场\n')[0];
+    assert.ok(curStable.startsWith(prevStable), `step ${i + 1} history prefix must strictly extend step ${i} for prefix cache`);
+    assert.ok(curStable.includes(`T${i}:`), `step ${i + 1} must retain step ${i} in full session history`);
+  }
+  assert.ok(stepPayloads[13].userPrompt.includes('T1:') && stepPayloads[13].userPrompt.includes('T13:'), 'step 14 must still retain full history from step 1');
+
+  // 3. 确认 index.js 中主人主动邀请不扣自主配额且 follow 分源记录 source
+  const indexSrc = fs.readFileSync(path.join(BOT_ROOT, 'src', 'index.js'), 'utf8');
+  assert.ok(indexSrc.includes('isAutonomousFreePlay && fpRes'), 'only autonomous free_play may record hourly/cooldown quota');
+  assert.ok(!indexSrc.includes('FREE_PLAY_WEIGHT'), 'index.js must not use hardcoded FREE_PLAY_WEIGHT override');
+  assert.ok(indexSrc.includes('source: followSource'), 'follow continuousWork must record player vs autonomous source');
+  const envEx = fs.readFileSync(path.join(PROJECT_ROOT, '.env.example'), 'utf8');
+  assert.ok(envEx.includes('FREE_PLAY_DURATION_MS=480000') && envEx.includes('FREE_PLAY_MAX_TURNS=0') && envEx.includes('FREE_PLAY_MAX_PER_HOUR=3'));
+
+  return {
+    fixed8Min3PerHourUnlimitedTurns: true,
+    appendOnlyFullHistoryAndAgyConversationResume: true,
+    followSplitWeightsAndDynamicPriority: true,
+  };
+}
+
 async function main() {
   const report = { ok: true, isolated: true, dataDir, checks: {} };
   try {
@@ -10160,6 +10266,7 @@ async function main() {
     report.checks.safeCraftAndMixedVariants = await checkSafeCraftAndMixedVariants();
     report.checks.freePlayDoorOpScanAndWarehouseLv2 = await checkFreePlayDoorOpScanAndWarehouseLv2();
     report.checks.issue176FreePlayUpgradeAndChestMemory = await checkIssue176FreePlayUpgradeAndChestMemory();
+    report.checks.issue178FreePlay8MinAndWeights = await checkIssue178FreePlay8MinAndWeights();
     report.checks.builderAuthorityAndPersistence = await checkBuilderAuthorityAndPersistence();
     report.checks.dailyPlay = await checkDailyPlay();
     report.checks.swordFollow = checkSwordFollow();
