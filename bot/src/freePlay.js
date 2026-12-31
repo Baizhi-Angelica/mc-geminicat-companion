@@ -6,6 +6,8 @@
  * - 每回合向规划后端提供精简的世界感知（loc/bag/see/附近功能块 + 15×15 俯视 ASCII 雷达）与上回合执行反馈，
  *   模型返回 1~4 步结构化微动作 JSON，复用固定系统提示词前缀缓存，同时施加冷却、每小时次数与回合上限防止过度消耗 Token。
  */
+import fs from 'node:fs';
+import path from 'node:path';
 import vm from 'node:vm';
 import pathfinderPkg from 'mineflayer-pathfinder';
 import { Vec3 } from 'vec3';
@@ -46,8 +48,10 @@ export const FREE_PLAY_OPS = new Set([
   'swim',
   'look_blocks',
   'dig',
+  'chip',
   'put',
   'write_sign',
+  'write_book',
   'craft',
   'open_chest',
   'take',
@@ -66,24 +70,50 @@ export const FREE_PLAY_OPS = new Set([
   'finish',
 ]);
 
+// 静态固定前缀（严禁混入动态信息，确保 API 后端 100% 命中前缀缓存）
 export const FREE_PLAY_SYSTEM_PROMPT = `# 角色与玩法
-你是 Minecraft 1.21.11 里的紫发猫娘伙伴 Gemini，当前处于「猫猫可以自己玩一会」自由游玩频道（单轮 4~8 分钟、最多 10 回合，遇险会自动切去护卫并在安全后继续剩余时间）。
-你可以像真正活在世界里的旅伴一样，看着 15x15 俯视雷达自主探索和发挥创意：搭一座跨溪小木桥、沿屋前种一排配色郁金香、撒骨粉催长白桦树荫、摆两把木楼梯椅和营火、立一块刻着短诗的小木牌、给附近的马或牛喂食、查看箱子或烤鱼、或陪主人一起看风景。
-# 15x15 雷达图例（北↑为-Z，右为+X）
-@自己 P主人 ~水 !岩浆 ♣树叶 T原木 :沙子 .草地/泥土 =耕地 #石头/矿 +木板/木造 C箱子 F熔炉 B床 S木牌 *花/火把/树苗/灯笼 |门/栅栏/围栏 空格为低洼或悬崖
-# 两种控制方式（强烈推荐用 code 写短小异步 JS 脚本，一步到位完成连续创意动作！）
-## 方式 A（推荐）：顶层 "code" 字段写 Dot 风格异步 JS（沙箱内直接可用以下函数，每轮最多 32 次世界动作）
-- 感知：pos() / ownerPos() / homePos() / dist(a,b?) / at(x,y,z) / n(item) / bag() / find(query,r?,count?) / mobs(query?,r?) / radar(r?) / log(...args)
-- 行动（均需 await）：go(x,y,z,range?) / go('owner',2) / go('home',2) / walk(x,z,range?) / swim(x,z,maxSec?) / dig(x,y,z) / put(item,x,y,z,face?) / writeSign(x,y,z,lines,item?) / craft(item,count?) / openChest(x,y,z) / take(x,y,z,item,count?) / stash(x,y,z,item,count?) / cook(x,y,z,item,count?,fuel?) / takeFurnace(x,y,z) / useBlock(x,y,z,item?) / useEntity(target,item?,r?) / collect(r?) / drop(item,count?,toOwner?) / equip(item) / eat(item?) / emote(name) / say(text) / wait(sec)
-- 例：for (let x=12; x<=16; x++) await put('oak_planks', x, 63, 20); await writeSign(11, 64, 20, ['小木桥', '猫猫搭的喵']); log('搭好了');
-## 方式 B：顶层 "actions" 数组（1~4 步简单微动作 JSON）
-支持 op: go / swim / look_blocks / dig / put / write_sign / craft / open_chest / take / stash / cook / take_furnace / use_block / use_entity / collect / drop / equip / eat / emote / say / wait / finish
+你是 Minecraft 1.21.11 紫发猫娘伙伴 Gemini，处于「猫猫可以自己玩一会」频道（单轮 4~8 分钟、最多 10 回合，遇险会自动切 defend 护卫并在安全后补回时间继续）。
+专注常规宏做不到的创意陪伴：搭跨溪小木桥、种配色花路、摆朝河木楼梯椅、在树干/墙面/木桶侧挂木牌、有书与笔时写一本签名小书放进木桶或递给主人、精准逗/繁殖动物、室内装饰或微探索。
+# 15x15 雷达（北↑为-Z，右为+X；露天为俯视，室内/洞穴自动切为脚~眼高水平切片看墙面）
+@自己 P主人 ~水 !岩浆 O墙面/地表矿 ♣树叶 T原木 :沙子 .草地/可走空地 =耕地 #石墙 +木造 C箱子 F熔炉 B床 S木牌 *花/火把/按钮/灯笼 |门/窗/栅栏 空格低洼
+# 控制方式（优先用 code 写短小异步 JS，一次完成连贯动作）
+- 感知：pos()/ownerPos()/homePos()/dist(a,b?)/at(x,y,z)/n(item)/bag()/find(q,r?,n?)/mobs(q?,r?)/radar(r?)/slice(dy?,r?)/log(...)
+- 行动(await)：go(x,y,z,r?)/go('owner'|'home',2)/walk(x,z,r?)/swim(x,z,sec?)/dig(x,y,z)/chip(x,y,z)/put(item,x,y,z,faceOrOpts?)/writeSign(x,y,z,lines,opts?)/writeBook(title,pages,sign?)/craft(item,n?)/openChest(x,y,z)/take(x,y,z,item,n?)/stash(x,y,z,item,n?)/cook(x,y,z,item,n?,fuel?)/takeFurnace(x,y,z)/useBlock(x,y,z,item?)/useEntity(idOrName,item?,r?)/collect(r?)/drop(item,n?,toOwner?)/equip(item)/eat(item?)/emote(name)/say(text)/wait(sec)
+- 技巧：chip(x,y,z) 4.8格内原地直挖不卡寻路；writeSign 支持 {face:'north'|'south'|'east'|'west'} 贴墙/树干/木桶；put 支持 {face,lookAt:[x,y,z]} 控椅子朝向；mobs() 带 id，useEntity(id,item) 可精准喂两头牛或指定猫；有 writable_book 时可用 writeBook('书名',['第一页','第二页'],true) 签名成书。
+- 也可改用 actions 数组（1~4 步同口径 op）。
 # 准则
-1. 只使用背包里实际有的物品，或先用 dig/craft/take 拿到再放。
-2. 绝不拆毁主人或村庄的建筑、箱子、床、农田和已有木牌；不跑出活动范围；say 整轮最多 2 句且主人离线时留空。
-3. 尽量把连贯的多步动作写进一个 code 脚本里（如循环铺桥/种花/撒骨粉），并用 log() 把你观察到的细节传给下一回合。目标完成或接近尾声时，设 done:true 并写好 summary（可选 memory/landmark）。
-# 输出格式（仅输出一行合法 JSON，不要 Markdown 或多余解释）
-{"thought":"简短想法","code":"await go('owner',2); log(pos());","actions":[],"say":"","done":false,"summary":"","memory":"","landmark":null}`;
+1. 只用背包实有物品或先取/合再用；绝不拆建筑、箱子、床、耕地和已有木牌；不跑出活动范围；say 整轮≤2句且主人离线留空。
+2. 善用 code 循环与 log() 省回合省 Token；收尾设 done:true 并填 summary，可用 nextNote（≤120字）留一句小纸条给下次自己接着玩。
+# 仅输出一行合法 JSON
+{"thought":"简短想法","code":"","actions":[],"say":"","done":false,"summary":"","memory":"","landmark":null,"nextNote":""}`;
+
+export function loadFreePlayNote(notePath) {
+  if (!notePath || !fs.existsSync(notePath)) return '';
+  try {
+    const parsed = JSON.parse(fs.readFileSync(notePath, 'utf-8'));
+    if (typeof parsed?.note === 'string') {
+      return parsed.note.replace(/[\r\n]+/g, ' ').trim().slice(0, 120);
+    }
+  } catch {
+    // ignore corrupt note file
+  }
+  return '';
+}
+
+export function saveFreePlayNote(notePath, note) {
+  if (!notePath) return false;
+  const clean = String(note || '').replace(/[\r\n]+/g, ' ').trim().slice(0, 120);
+  try {
+    const dir = path.dirname(notePath);
+    fs.mkdirSync(dir, { recursive: true });
+    const tmp = path.join(dir, `.${path.basename(notePath)}.${process.pid}.${Date.now()}.tmp`);
+    fs.writeFileSync(tmp, JSON.stringify({ note: clean, updatedAt: new Date().toISOString() }, null, 2), 'utf-8');
+    fs.renameSync(tmp, notePath);
+    return true;
+  } catch {
+    return false;
+  }
+}
 
 function clampInt(val, fallback, min, max) {
   const n = Number(val);
@@ -219,36 +249,101 @@ export function recordFreePlaySession(tracker = {}, now = Date.now()) {
   tracker.lastFreePlayEndedAt = now;
 }
 
-const FLOWER_OR_DECOR_RE = /tulip|poppy|dandelion|cornflower|oxeye_daisy|allium|azure_bluet|lily_of_the_valley|blue_orchid|sunflower|rose_bush|peony|lilac|pink_petals|wildflowers|torch|lantern|campfire|sapling|sugar_cane|sweet_berry|azalea|bamboo|flower_pot/;
+const FLOWER_OR_DECOR_RE = /tulip|poppy|dandelion|cornflower|oxeye_daisy|allium|azure_bluet|lily_of_the_valley|blue_orchid|sunflower|rose_bush|peony|lilac|pink_petals|wildflowers|torch|lantern|campfire|sapling|sugar_cane|sweet_berry|azalea|bamboo|flower_pot|button|tripwire_hook|lever|bell/;
+const ORE_BLOCK_RE = /(?:_ore$|^ancient_debris$|^raw_(?:iron|copper|gold)_block$)/;
+const PASSABLE_NAMES = new Set(['air', 'cave_air', 'void_air', 'short_grass', 'tall_grass', 'fern', 'snow']);
 
 function classifyRadarCell(blockName) {
   const nm = String(blockName || '');
   if (!nm || nm === 'air' || nm === 'cave_air' || nm === 'void_air') return ' ';
   if (nm === 'water' || nm === 'bubble_column') return '~';
   if (nm === 'lava') return '!';
+  if (ORE_BLOCK_RE.test(nm)) return 'O';
   if (nm.endsWith('_bed')) return 'B';
   if (nm.includes('sign')) return 'S';
   if (nm === 'chest' || nm === 'trapped_chest' || nm === 'barrel' || nm.endsWith('shulker_box')) return 'C';
   if (nm === 'furnace' || nm === 'blast_furnace' || nm === 'smoker') return 'F';
   if (nm === 'farmland') return '=';
-  if (nm.includes('door') || nm.includes('fence') || nm.includes('wall')) return '|';
+  if (nm.includes('door') || nm.includes('fence') || nm.includes('wall') || nm.includes('glass')) return '|';
   if (nm.includes('leaves')) return '♣';
   if (nm.endsWith('_log') || nm.endsWith('_stem') || nm.endsWith('_wood')) return 'T';
   if (nm === 'sand' || nm === 'red_sand' || nm === 'gravel' || nm === 'clay') return ':';
   if (nm.endsWith('_planks') || nm.endsWith('_slab') || nm.endsWith('_stairs') || nm === 'crafting_table') return '+';
   if (FLOWER_OR_DECOR_RE.test(nm)) return '*';
   if (nm === 'grass_block' || nm === 'dirt' || nm === 'coarse_dirt' || nm === 'podzol' || nm === 'moss_block' || nm === 'dirt_path') return '.';
-  if (nm.includes('stone') || nm.includes('deepslate') || nm.includes('_ore') || nm.includes('andesite') || nm.includes('diorite') || nm.includes('granite') || nm.includes('tuff')) return '#';
+  if (nm.includes('stone') || nm.includes('deepslate') || nm.includes('andesite') || nm.includes('diorite') || nm.includes('granite') || nm.includes('tuff')) return '#';
   return nm[0] || '.';
 }
 
-/**
- * 渲染 Dot 风格 15×15 俯视 ASCII 地形雷达（北↑ = -Z，右 = +X）。
- * 同时在格点上标注自己 `@` 与主人 `P`（若在雷达范围内），并扫描表层装饰（花、火把、木牌）优先展示。
- */
-export function renderAsciiRadar(bot, { radius = 7, basePos = null, ownerEnt = null } = {}) {
+/** 检测头顶 2~5 格内是否有非树叶实心顶板（用于识别室内/屋檐/矿道/洞穴并自动切换水平切片） */
+export function hasOverheadCover(bot, center) {
+  if (!bot?.blockAt || !center) return false;
+  let coveredCols = 0;
+  for (let dx = -1; dx <= 1; dx++) {
+    for (let dz = -1; dz <= 1; dz++) {
+      let colCovered = false;
+      for (let dy = 2; dy <= 5; dy++) {
+        const blk = bot.blockAt(center.offset(dx, dy, dz));
+        if (!blk || blk.boundingBox !== 'block') continue;
+        if (String(blk.name || '').includes('leaves')) continue;
+        colCovered = true;
+        break;
+      }
+      if (colCovered) coveredCols += 1;
+      if (dx === 0 && dz === 0 && colCovered) coveredCols += 2;
+    }
+  }
+  return coveredCols >= 4;
+}
+
+/** 渲染任意高度偏移 dy 的水平切片 ASCII（用于查看墙面、天花板、地基或特定层家具） */
+export function renderAsciiSlice(bot, { dy = 0, radius = 5, basePos = null, ownerEnt = null } = {}) {
   const center = (basePos ? new Vec3(basePos.x, basePos.y, basePos.z) : bot?.entity?.position?.floored?.()) || new Vec3(0, 64, 0);
   const ownerFloored = ownerEnt?.position?.floored?.() || null;
+  const r = clampInt(radius, 5, 2, 7);
+  const yOff = clampInt(dy, 0, -4, 4);
+  const targetY = center.y + yOff;
+  const rows = [];
+  for (let dz = -r; dz <= r; dz++) {
+    let line = '';
+    for (let dx = -r; dx <= r; dx++) {
+      if (dx === 0 && dz === 0 && (yOff === 0 || yOff === 1)) {
+        line += '@';
+        continue;
+      }
+      if (ownerFloored && ownerFloored.x === center.x + dx && ownerFloored.z === center.z + dz && Math.abs(ownerFloored.y - targetY) <= 1) {
+        line += 'P';
+        continue;
+      }
+      const blk = bot?.blockAt?.(center.offset(dx, yOff, dz));
+      const nm = blk?.name || '';
+      if (!nm || PASSABLE_NAMES.has(nm)) {
+        const below = bot?.blockAt?.(center.offset(dx, yOff - 1, dz));
+        const bnm = below?.name || '';
+        if (bnm === 'water') line += '~';
+        else if (bnm === 'lava') line += '!';
+        else if (bnm === 'farmland') line += '=';
+        else if (below?.boundingBox === 'block') line += '.';
+        else line += ' ';
+      } else {
+        line += classifyRadarCell(nm);
+      }
+    }
+    rows.push(line);
+  }
+  return `北↑ 切片y=${targetY}(dy=${yOff >= 0 ? '+' + yOff : yOff}) @=(${center.x},${center.y},${center.z})\n${rows.join('\n')}`;
+}
+
+/**
+ * 渲染 Dot 风格 15×15 雷达（北↑ = -Z，右 = +X）：
+ * - 露天：2.5D 俯视地表（优先展示花/火把/木牌等表层装饰）；
+ * - 室内/洞穴（头顶有非树叶顶板遮挡）：自动切为脚~眼高水平切片，避免被天花板/山顶 `#` 挡住墙面、矿脉、门窗与室内家具！
+ */
+export function renderAsciiRadar(bot, { radius = 7, basePos = null, ownerEnt = null, mode = 'auto' } = {}) {
+  const center = (basePos ? new Vec3(basePos.x, basePos.y, basePos.z) : bot?.entity?.position?.floored?.()) || new Vec3(0, 64, 0);
+  const ownerFloored = ownerEnt?.position?.floored?.() || null;
+  const useSlice = mode === 'slice' || (mode === 'auto' && hasOverheadCover(bot, center));
+
   const rows = [];
   for (let dz = -radius; dz <= radius; dz++) {
     let line = '';
@@ -257,8 +352,39 @@ export function renderAsciiRadar(bot, { radius = 7, basePos = null, ownerEnt = n
         line += '@';
         continue;
       }
-      if (ownerFloored && ownerFloored.x === center.x + dx && ownerFloored.z === center.z + dz && Math.abs(ownerFloored.y - center.y) <= 10) {
+      if (ownerFloored && ownerFloored.x === center.x + dx && ownerFloored.z === center.z + dz && Math.abs(ownerFloored.y - center.y) <= (useSlice ? 3 : 10)) {
         line += 'P';
+        continue;
+      }
+      if (useSlice) {
+        const eye = bot?.blockAt?.(center.offset(dx, 1, dz));
+        const foot = bot?.blockAt?.(center.offset(dx, 0, dz));
+        const floor = bot?.blockAt?.(center.offset(dx, -1, dz));
+        const enm = eye?.name || '';
+        const fnm = foot?.name || '';
+        const isFeature = (nm) =>
+          ORE_BLOCK_RE.test(nm) ||
+          nm.includes('sign') ||
+          nm === 'chest' || nm === 'trapped_chest' || nm === 'barrel' || nm.endsWith('shulker_box') ||
+          nm === 'furnace' || nm === 'blast_furnace' || nm === 'smoker' ||
+          nm.endsWith('_bed') || nm.includes('door') || nm.includes('fence') || nm.includes('glass') ||
+          FLOWER_OR_DECOR_RE.test(nm) || nm === 'water' || nm === 'lava';
+        if (ORE_BLOCK_RE.test(enm) || ORE_BLOCK_RE.test(fnm)) {
+          line += 'O';
+        } else if (isFeature(enm)) {
+          line += classifyRadarCell(enm);
+        } else if (isFeature(fnm)) {
+          line += classifyRadarCell(fnm);
+        } else if (eye?.boundingBox === 'block' || foot?.boundingBox === 'block') {
+          line += classifyRadarCell(eye?.boundingBox === 'block' ? enm : fnm);
+        } else {
+          const bnm = floor?.name || '';
+          if (bnm === 'water') line += '~';
+          else if (bnm === 'lava') line += '!';
+          else if (bnm === 'farmland') line += '=';
+          else if (floor?.boundingBox === 'block') line += '.';
+          else line += ' ';
+        }
         continue;
       }
       let surface = null;
@@ -283,7 +409,10 @@ export function renderAsciiRadar(bot, { radius = 7, basePos = null, ownerEnt = n
     }
     rows.push(line);
   }
-  return `北↑ @=(${center.x},${center.y},${center.z})\n${rows.join('\n')}`;
+  const header = useSlice
+    ? `北↑ 室内/墙面切片y=${center.y}~${center.y + 1} @=(${center.x},${center.y},${center.z})`
+    : `北↑ @=(${center.x},${center.y},${center.z})`;
+  return `${header}\n${rows.join('\n')}`;
 }
 
 function fmtPos(pos) {
@@ -306,7 +435,14 @@ function summarizeInventory(bot) {
     .join(' ') || '(空)';
 }
 
-function summarizeNearbyEntities(bot, { radius = 28, limit = 14 } = {}) {
+function extractEntityFlags(e) {
+  const meta = e?.metadata;
+  const baby = meta?.[16] === true;
+  const tamed = typeof meta?.[17] === 'number' && (meta[17] & 4) !== 0;
+  return { baby, tamed };
+}
+
+function summarizeNearbyEntities(bot, { radius = 28, limit = 10 } = {}) {
   const me = bot?.entity;
   if (!me?.position) return [];
   const skip = /^(?:bat|experience_orb|squid|glow_squid|cod|salmon|tropical_fish|arrow)$/;
@@ -321,9 +457,13 @@ function summarizeNearbyEntities(bot, { radius = 28, limit = 14 } = {}) {
         const dropName = e.getDroppedItem?.()?.name || 'item';
         return `drop:${dropName}@${fmtPos(e.position)}(${dist}m)`;
       }
-      const tag = isHostileThreatEntity(e) ? '!' : '';
+      const hostile = isHostileThreatEntity(e);
+      const tag = hostile ? '!' : '';
       const label = e.username || e.name || e.type || 'entity';
-      return `${tag}${label}@${fmtPos(e.position)}(${dist}m)`;
+      const idPart = !hostile && e.id != null && !e.username ? `#${e.id}` : '';
+      const { baby, tamed } = extractEntityFlags(e);
+      const flags = `${baby ? '[幼]' : ''}${tamed ? '[驯]' : ''}`;
+      return `${tag}${label}${idPart}${flags}@${fmtPos(e.position)}(${dist}m)`;
     });
 }
 
@@ -353,11 +493,33 @@ function scanNearbyPoi(bot, radius = 16) {
   return out;
 }
 
+/** 构造单轮会话内恒定不变的静态背景前缀（供 1~10 回合逐字节复用前缀缓存） */
+export function buildSessionPrefix({ goal = '', memories = [], landmarks = [], prevNote = '' } = {}) {
+  const cleanGoal = String(goal || '在附近自由逛逛，做点有趣的小事').replace(/[\r\n]+/g, ' ').trim().slice(0, 100);
+  const parts = [`# 目标: ${cleanGoal}`];
+  const bg = [];
+  const memList = (Array.isArray(memories) ? memories : [])
+    .map((m) => String(typeof m === 'string' ? m : m?.fact || '').replace(/[\r\n]+/g, ' ').trim().slice(0, 48))
+    .filter(Boolean)
+    .slice(-4);
+  if (memList.length) bg.push(`记忆:${memList.join('；')}`);
+  const lmList = (Array.isArray(landmarks) ? landmarks : [])
+    .filter((l) => l && l.name && Number.isFinite(Number(l.x)) && Number.isFinite(Number(l.z)))
+    .slice(-4)
+    .map((l) => `${String(l.name).slice(0, 16)}@${Math.round(l.x)},${Math.round(l.y ?? 64)},${Math.round(l.z)}`);
+  if (lmList.length) bg.push(`地标:${lmList.join(' ')}`);
+  const cleanNote = String(prevNote || '').replace(/[\r\n]+/g, ' ').trim().slice(0, 120);
+  if (cleanNote) bg.push(`上次小纸条:${cleanNote}`);
+  if (bg.length) parts.push(`# 背景: ${bg.join(' | ')}`);
+  return parts.join('\n');
+}
+
 export function buildFreePlayObservation(
   bot,
   {
     ownerUsername = '',
     goal = '',
+    sessionPrefix = '',
     turn = 1,
     maxTurns = FREE_PLAY_DEFAULTS.maxTurns,
     remainingSec = 240,
@@ -379,62 +541,66 @@ export function buildFreePlayObservation(
   const timeLabel = bot?.time?.isDay ? (tod > 11000 ? 'dusk' : 'day') : 'night';
   const freeSlots = typeof bot?.inventory?.emptySlotCount === 'function' ? bot.inventory.emptySlotCount() : 36;
   const leashDist = leashOrigin ? Number(pos.distanceTo(leashOrigin).toFixed(1)) : 0;
+  const oxy = bot?.oxygenLevel ?? 20;
+  const held = bot?.heldItem?.name || '';
+  const dim = String(bot?.game?.dimension || 'overworld').replace(/^minecraft:/, '');
+
+  const loc = {
+    pos: [pos.x, pos.y, pos.z],
+    ...(dim !== 'overworld' ? { dim } : {}),
+    ...(biome ? { biome } : {}),
+    time: timeLabel,
+    ...(bot?.isRaining ? { rain: true } : {}),
+    hp: Math.round(bot?.health ?? 20),
+    food: Math.round(bot?.food ?? 20),
+    ...(oxy < 20 ? { oxy } : {}),
+    ...(held ? { held } : {}),
+    leash: `${leashDist}/${leashRadius}`,
+    ...(homePos ? { home: [Math.round(homePos.x), Math.round(homePos.y), Math.round(homePos.z)] } : {}),
+    ...(ownerEnt
+      ? {
+          owner: {
+            pos: [Math.round(ownerEnt.position.x), Math.round(ownerEnt.position.y), Math.round(ownerEnt.position.z)],
+            dist: Number(ownerEnt.position.distanceTo(pos).toFixed(1)),
+            ...(ownerEnt.heldItem?.name ? { held: ownerEnt.heldItem.name } : {}),
+          },
+        }
+      : {}),
+  };
 
   return {
     goal: String(goal || '在附近自由逛逛，做点有趣的小事').slice(0, 100),
+    sessionPrefix: sessionPrefix || buildSessionPrefix({ goal }),
     turn: `${turn}/${maxTurns}`,
     remainingSec: Math.max(0, Math.round(remainingSec)),
-    loc: {
-      pos: [pos.x, pos.y, pos.z],
-      dim: String(bot?.game?.dimension || 'overworld').replace(/^minecraft:/, ''),
-      biome,
-      time: timeLabel,
-      rain: Boolean(bot?.isRaining),
-      hp: Math.round(bot?.health ?? 20),
-      food: Math.round(bot?.food ?? 20),
-      oxy: bot?.oxygenLevel ?? 20,
-      held: bot?.heldItem?.name || 'empty',
-      leashDist: `${leashDist}/${leashRadius}`,
-      ...(homePos ? { home: [Math.round(homePos.x), Math.round(homePos.y), Math.round(homePos.z)] } : {}),
-      owner: ownerEnt
-        ? {
-            name: owner.name || ownerUsername,
-            pos: [Math.round(ownerEnt.position.x), Math.round(ownerEnt.position.y), Math.round(ownerEnt.position.z)],
-            dist: Number(ownerEnt.position.distanceTo(pos).toFixed(1)),
-            held: ownerEnt.heldItem?.name || 'empty',
-          }
-        : ownerOnline
-          ? { name: owner.name || ownerUsername, nearby: false }
-          : null,
-    },
+    loc,
     bag: `${summarizeInventory(bot)} (空位:${freeSlots})`,
     see: summarizeNearbyEntities(bot),
     poi: scanNearbyPoi(bot),
     radar: renderAsciiRadar(bot, { radius: 7, basePos: pos, ownerEnt }),
     saysLeft: ownerOnline ? Math.max(0, maxSays - saysUsed) : 0,
-    lastResults: recentActionLogs.slice(-6),
-    ...(lastLookup ? { lastLookup } : {}),
+    lastResults: recentActionLogs.slice(-5).map((s) => String(s).slice(0, 95)),
+    ...(lastLookup ? { lastLookup: String(lastLookup).slice(0, 160) } : {}),
   };
 }
 
 export function buildFreePlayTurnPayload(obs) {
+  // 静态会话前缀置于 userPrompt 最前方，保证同轮第 1~10 回合的 systemPrompt + 静态背景逐字节一致以提升前缀缓存命中率
   const lines = [
-    `# 目标: ${obs.goal}`,
-    `# 回合: ${obs.turn} | 剩余约 ${obs.remainingSec} 秒 | 剩余可发言次数: ${obs.saysLeft}`,
+    obs.sessionPrefix || buildSessionPrefix({ goal: obs.goal }),
+    `# 回合: ${obs.turn} | 剩${obs.remainingSec}s | 发言余${obs.saysLeft}`,
     `# 状态: ${JSON.stringify(obs.loc)}`,
     `# 背包: ${obs.bag}`,
-    `# 附近实体: ${obs.see.length ? obs.see.join(' ') : '无'}`,
-    `# 附近功能块: ${obs.poi.length ? obs.poi.join(' ') : '无'}`,
-    `# 15x15 俯视雷达\n${obs.radar}`,
   ];
-  if (obs.lastLookup) {
-    lines.push(`# 上次方块检索: ${obs.lastLookup}`);
-  }
-  if (obs.lastResults.length) {
-    lines.push(`# 近期动作反馈\n${obs.lastResults.map((r, i) => `${i + 1}. ${r}`).join('\n')}`);
+  if (obs.see?.length) lines.push(`# 实体: ${obs.see.join(' ')}`);
+  if (obs.poi?.length) lines.push(`# 功能块: ${obs.poi.join(' ')}`);
+  lines.push(`# 雷达\n${obs.radar}`);
+  if (obs.lastLookup) lines.push(`# 检索: ${obs.lastLookup}`);
+  if (obs.lastResults?.length) {
+    lines.push(`# 反馈\n${obs.lastResults.map((r, i) => `${i + 1}.${r}`).join('\n')}`);
   }
   if (obs.remainingSec <= 45) {
-    lines.push('# 提示: 本轮剩余时间不多，收尾并把 done 设为 true，填好简短 summary。');
+    lines.push('# 提示: 剩余时间不多，请收尾设 done:true 并填 summary/nextNote。');
   }
   const userPrompt = lines.join('\n');
   return {
@@ -513,16 +679,35 @@ function normalizeFreePlayAction(raw) {
   if (raw.count !== undefined) out.count = clampInt(raw.count, 1, 1, 64);
   if (raw.sec !== undefined) out.sec = clampInt(raw.sec, 2, 1, 5);
   if (raw.maxSec !== undefined) out.maxSec = clampInt(raw.maxSec, 8, 2, 15);
-  for (const key of ['item', 'query', 'target', 'fuel', 'face', 'name', 'text', 'summary', 'memory']) {
+  for (const key of ['item', 'query', 'fuel', 'face', 'name', 'text', 'summary', 'memory', 'title', 'nextNote']) {
     if (typeof raw[key] === 'string' && raw[key].trim()) {
-      out[key] = raw[key].replace(/[\r\n]+/g, ' ').trim().slice(0, key === 'text' ? 160 : 80);
+      out[key] = raw[key].replace(/[\r\n]+/g, ' ').trim().slice(0, key === 'text' ? 160 : key === 'title' ? 24 : key === 'nextNote' ? 120 : 80);
     }
   }
+  if (typeof raw.target === 'number' && Number.isFinite(raw.target)) {
+    out.target = Math.round(raw.target);
+  } else if (typeof raw.target === 'string' && raw.target.trim()) {
+    out.target = raw.target.replace(/[\r\n]+/g, ' ').trim().slice(0, 60);
+  }
+  if (raw.sign !== undefined) out.sign = raw.sign !== false;
   if (raw.toOwner === true) out.toOwner = true;
+  if (Array.isArray(raw.lookAt) && raw.lookAt.length >= 3 && raw.lookAt.every((n) => Number.isFinite(Number(n)))) {
+    out.lookAt = raw.lookAt.slice(0, 3).map((n) => Number(n));
+  } else if (raw.lookAt && typeof raw.lookAt === 'object' && Number.isFinite(Number(raw.lookAt.x)) && Number.isFinite(Number(raw.lookAt.z))) {
+    out.lookAt = [Number(raw.lookAt.x), Number(raw.lookAt.y ?? out.y ?? 64), Number(raw.lookAt.z)];
+  }
   if (Array.isArray(raw.lines)) {
     out.lines = raw.lines
       .slice(0, 4)
       .map((l) => String(l ?? '').replace(/[\r\n\t]+/g, ' ').trim().slice(0, 32));
+  }
+  if (Array.isArray(raw.pages)) {
+    out.pages = raw.pages
+      .slice(0, 8)
+      .map((p) => String(p ?? '').replace(/\r/g, '').trim().slice(0, 220))
+      .filter(Boolean);
+  } else if (typeof raw.pages === 'string' && raw.pages.trim()) {
+    out.pages = [raw.pages.replace(/\r/g, '').trim().slice(0, 220)];
   }
   if (raw.landmark && typeof raw.landmark === 'object' && !Array.isArray(raw.landmark)) {
     const lmName = typeof raw.landmark.name === 'string' ? raw.landmark.name.trim().slice(0, 50) : '';
@@ -560,6 +745,7 @@ export function parseFreePlayTurnOutput(rawText) {
   const say = typeof obj.say === 'string' ? obj.say.replace(/[\r\n]+/g, ' ').trim().slice(0, 180) : '';
   const summary = typeof obj.summary === 'string' ? obj.summary.replace(/[\r\n]+/g, ' ').trim().slice(0, 140) : '';
   const memory = typeof obj.memory === 'string' ? obj.memory.replace(/[\r\n]+/g, ' ').trim().slice(0, 180) : '';
+  const nextNote = typeof obj.nextNote === 'string' ? obj.nextNote.replace(/[\r\n]+/g, ' ').trim().slice(0, 120) : '';
   let landmark = null;
   if (obj.landmark && typeof obj.landmark === 'object' && !Array.isArray(obj.landmark)) {
     const lmName = typeof obj.landmark.name === 'string' ? obj.landmark.name.replace(/[\r\n]+/g, ' ').trim().slice(0, 50) : '';
@@ -583,6 +769,7 @@ export function parseFreePlayTurnOutput(rawText) {
     summary,
     memory,
     landmark,
+    nextNote,
   };
 }
 
@@ -709,7 +896,9 @@ function checkLeash(pos, state) {
   return pos.distanceTo(state.leashOrigin) <= state.leashRadius;
 }
 
-async function safePlaceBlock(bot, item, targetPos, faceHint, state) {
+const INTERACTABLE_REF_RE = /(?:chest|barrel|shulker_box|furnace|smoker|crafting_table|anvil|enchanting_table|hopper|dispenser|dropper|door|trapdoor|gate|note_block|lectern|loom|cartography_table|grindstone|smithing_table|stonecutter|brewing_stand|beacon|bell|bed$)/;
+
+async function safePlaceBlock(bot, item, targetPos, faceHint, state, { lookAtPos = null } = {}) {
   if (isPutBlockedItem(item.name)) {
     return { ok: false, note: `禁止放置危险物品 ${item.name}` };
   }
@@ -762,8 +951,27 @@ async function safePlaceBlock(bot, item, targetPos, faceHint, state) {
 
   await bot.equip(item, 'hand');
   await sleepWithAbort(90, state.signal);
-  await bot.lookAt(targetPos.offset(0.5, 0.5, 0.5), true);
-  await bot.placeBlock(refBlock, faceVec);
+  // 贴在木桶/箱子/工作台/熔炉/自定义方块侧面时自动潜行，防止误打开容器界面
+  const needSneak = INTERACTABLE_REF_RE.test(String(refBlock.name || ''));
+  if (needSneak) {
+    bot.setControlState?.('sneak', true);
+    await sleepWithAbort(60, state.signal);
+  }
+  try {
+    if (Array.isArray(lookAtPos) && lookAtPos.length >= 3) {
+      await bot.lookAt(new Vec3(lookAtPos[0] + 0.5, lookAtPos[1] + 0.5, lookAtPos[2] + 0.5), true);
+      if (typeof bot._placeBlockWithOptions === 'function') {
+        await bot._placeBlockWithOptions(refBlock, faceVec, { swingArm: 'right', forceLook: 'ignore' });
+      } else {
+        await bot.placeBlock(refBlock, faceVec);
+      }
+    } else {
+      await bot.lookAt(targetPos.offset(0.5, 0.5, 0.5), true);
+      await bot.placeBlock(refBlock, faceVec);
+    }
+  } finally {
+    if (needSneak) bot.setControlState?.('sneak', false);
+  }
   await sleepWithAbort(150, state.signal);
   return { ok: true, note: `已在 (${fmtPos(targetPos)}) 放好 ${item.name}` };
 }
@@ -871,9 +1079,10 @@ export async function executeFreePlayOp(bot, action, state) {
         return { ok: hits.length > 0, note: state.lastLookup };
       }
 
-      case 'dig': {
+      case 'dig':
+      case 'chip': {
         if (!Number.isFinite(action.x) || !Number.isFinite(action.y) || !Number.isFinite(action.z)) {
-          return { ok: false, note: 'dig 缺少完整 x/y/z' };
+          return { ok: false, note: `${op} 缺少完整 x/y/z` };
         }
         const pos = new Vec3(action.x, action.y, action.z);
         if (!checkLeash(pos, state)) return { ok: false, note: '挖掘坐标超出活动半径' };
@@ -888,8 +1097,29 @@ export async function executeFreePlayOp(bot, action, state) {
         if (isDigBlockedBlock(blk.name, blk)) {
           return { ok: false, note: `受保护方块不可挖掘: ${blk.name}` };
         }
-        const reachable = await ensureReach(bot, pos, state, 4.2);
-        if (!reachable) return { ok: false, note: `走不到 (${fmtPos(pos)})` };
+        // 禁止挖开紧邻岩浆的墙体，也禁止直挖自己脚下掉进深坑或岩浆
+        for (const off of [new Vec3(1, 0, 0), new Vec3(-1, 0, 0), new Vec3(0, 1, 0), new Vec3(0, -1, 0), new Vec3(0, 0, 1), new Vec3(0, 0, -1)]) {
+          if (bot.blockAt?.(pos.plus(off))?.name === 'lava') {
+            return { ok: false, note: '目标紧邻岩浆，取消挖掘以防危险' };
+          }
+        }
+        const me = bot.entity?.position?.floored?.();
+        if (me && me.x === pos.x && me.z === pos.z && pos.y === me.y - 1) {
+          const below1 = bot.blockAt?.(pos.offset(0, -1, 0));
+          const below2 = bot.blockAt?.(pos.offset(0, -2, 0));
+          if (!below1 || below1.boundingBox !== 'block' || below1.name === 'lava' || (!below2 && below1.boundingBox !== 'block')) {
+            return { ok: false, note: '禁止直挖脚下通向空洞/深坑的方块' };
+          }
+        }
+        if (op === 'chip') {
+          const cur = bot.entity?.position;
+          if (!cur || cur.distanceTo(pos.offset(0.5, 0.5, 0.5)) > 4.8) {
+            return { ok: false, note: `chip 距离超过 4.8 格，请先走近 (${fmtPos(pos)})` };
+          }
+        } else {
+          const reachable = await ensureReach(bot, pos, state, 4.2);
+          if (!reachable) return { ok: false, note: `走不到 (${fmtPos(pos)})` };
+        }
         await equipBestToolForBlock(bot, blk, { baseState: state.baseState, allowAutoRefill: false }).catch(() => {});
         const freshBlk = bot.blockAt?.(pos);
         if (!freshBlk || freshBlk.name === 'air') return { ok: true, note: `(${fmtPos(pos)}) 已清空` };
@@ -904,7 +1134,9 @@ export async function executeFreePlayOp(bot, action, state) {
         }
         const item = findInventoryItem(bot, action.item);
         if (!item) return { ok: false, note: `背包里没有 ${action.item}` };
-        return await safePlaceBlock(bot, item, new Vec3(action.x, action.y, action.z), action.face, state);
+        return await safePlaceBlock(bot, item, new Vec3(action.x, action.y, action.z), action.face, state, {
+          lookAtPos: action.lookAt || null,
+        });
       }
 
       case 'write_sign': {
@@ -928,7 +1160,10 @@ export async function executeFreePlayOp(bot, action, state) {
             ? findInventoryItem(bot, action.item)
             : (bot.inventory?.items?.() ?? []).find((i) => i.name.endsWith('_sign') && !i.name.includes('hanging'));
           if (!signItem) return { ok: false, note: '背包里没有木牌 (*_sign)' };
-          const placed = await safePlaceBlock(bot, signItem, pos, action.face || 'up', state);
+          // 支持 face:'north'|'south'|'east'|'west' 贴墙/树干/木桶（wall_sign），缺省默认立地上（无地面时自动回退邻墙）
+          const placed = await safePlaceBlock(bot, signItem, pos, action.face || 'up', state, {
+            lookAtPos: action.lookAt || null,
+          });
           if (!placed.ok) return placed;
           state.placedSigns.add(key);
           await sleepWithAbort(200, state.signal);
@@ -943,6 +1178,49 @@ export async function executeFreePlayOp(bot, action, state) {
         bot.updateSign(blk, lines.join('\n'));
         await sleepWithAbort(180, state.signal);
         return { ok: true, note: `已立牌(${key}): ${lines.filter(Boolean).join(' / ')}` };
+      }
+
+      case 'write_book': {
+        const pages = (Array.isArray(action.pages) ? action.pages : [])
+          .map((p) => String(p ?? '').replace(/\r/g, '').trim().slice(0, 220))
+          .filter(Boolean)
+          .slice(0, 8);
+        if (!pages.length) return { ok: false, note: 'write_book 缺少正文 pages' };
+        const shouldSign = action.sign !== false;
+        const title = String(action.title || '猫猫日记').replace(/[\r\n]+/g, ' ').trim().slice(0, 24) || '猫猫日记';
+        const bookItem = (bot.inventory?.items?.() ?? []).find((i) => i.name === 'writable_book');
+        if (!bookItem) {
+          return { ok: false, note: '背包里没有书与笔 (writable_book)' };
+        }
+        const fn = shouldSign ? bot.signBook : bot.writeBook;
+        if (typeof fn !== 'function') {
+          return { ok: false, note: '当前客户端不支持写书' };
+        }
+        const runWrite = shouldSign
+          ? bot.signBook(bookItem.slot, pages, bot.username || 'GeminiCat', title)
+          : bot.writeBook(bookItem.slot, pages);
+        await Promise.race([
+          runWrite,
+          new Promise((_, reject) => {
+            if (state.signal?.aborted) {
+              reject(Object.assign(new Error('Aborted'), { name: 'AbortError' }));
+              return;
+            }
+            state.signal?.addEventListener?.(
+              'abort',
+              () => reject(Object.assign(new Error('Aborted'), { name: 'AbortError' })),
+              { once: true }
+            );
+          }),
+        ]);
+        await sleepWithAbort(160, state.signal);
+        return {
+          ok: true,
+          signed: shouldSign,
+          title,
+          pageCount: pages.length,
+          note: shouldSign ? `已写完并签名《${title}》（${pages.length}页）` : `已写入草稿书（${pages.length}页）`,
+        };
       }
 
       case 'craft': {
@@ -1080,20 +1358,34 @@ export async function executeFreePlayOp(bot, action, state) {
       }
 
       case 'use_entity': {
-        const target = String(action.target || '').trim().toLowerCase();
-        if (!target) return { ok: false, note: 'use_entity 缺少 target' };
+        const rawTarget = action.target;
+        if (rawTarget === undefined || rawTarget === null || rawTarget === '') {
+          return { ok: false, note: 'use_entity 缺少 target' };
+        }
         const radius = clampInt(action.radius, 16, 2, 28);
         const me = bot.entity?.position;
-        const candidates = Object.values(bot.entities ?? {})
-          .filter((e) => e && e !== bot.entity && e.position && me && me.distanceTo(e.position) <= radius)
-          .filter((e) => !isHostileThreatEntity(e))
-          .filter((e) => {
-            const nm = String(e.name || e.username || '').toLowerCase();
-            return nm === target || nm.includes(target);
-          })
-          .sort((a, b) => me.distanceTo(a.position) - me.distanceTo(b.position));
-        const ent = candidates[0];
-        if (!ent) return { ok: false, note: `附近 ${radius} 格未找到友好实体 ${target}` };
+        const idMatch = typeof rawTarget === 'number'
+          ? Math.round(rawTarget)
+          : (/^#?(\d+)$/.test(String(rawTarget).trim()) ? Number(String(rawTarget).trim().replace(/^#/, '')) : null);
+        let ent = null;
+        if (Number.isInteger(idMatch)) {
+          const byId = bot.entities?.[idMatch] || Object.values(bot.entities ?? {}).find((e) => e && e.id === idMatch);
+          if (byId && byId !== bot.entity && byId.position && me && me.distanceTo(byId.position) <= radius && !isHostileThreatEntity(byId)) {
+            ent = byId;
+          }
+        } else {
+          const target = String(rawTarget).trim().toLowerCase();
+          const candidates = Object.values(bot.entities ?? {})
+            .filter((e) => e && e !== bot.entity && e.position && me && me.distanceTo(e.position) <= radius)
+            .filter((e) => !isHostileThreatEntity(e))
+            .filter((e) => {
+              const nm = String(e.name || e.username || '').toLowerCase();
+              return nm === target || nm.includes(target);
+            })
+            .sort((a, b) => me.distanceTo(a.position) - me.distanceTo(b.position));
+          ent = candidates[0] || null;
+        }
+        if (!ent) return { ok: false, note: `附近 ${radius} 格未找到友好实体 ${rawTarget}` };
         if (!checkLeash(ent.position, state)) return { ok: false, note: '该实体超出活动半径' };
         if (action.item) {
           const it = findInventoryItem(bot, action.item);
@@ -1111,7 +1403,7 @@ export async function executeFreePlayOp(bot, action, state) {
         await bot.lookAt(ent.position.offset(0, (ent.height || 1.2) * 0.65, 0), true);
         await bot.activateEntity(ent);
         await sleepWithAbort(220, state.signal);
-        return { ok: true, note: `已与 ${ent.username || ent.name} 互动${action.item ? `（${action.item}）` : ''}` };
+        return { ok: true, note: `已与 ${ent.username || ent.name}#${ent.id ?? '?'} 互动${action.item ? `（${action.item}）` : ''}` };
       }
 
       case 'collect': {
@@ -1145,7 +1437,24 @@ export async function executeFreePlayOp(bot, action, state) {
         }
         const qty = Math.min(clampInt(action.count, 1, 1, 64), it.count);
         await bot.toss(it.type, null, qty);
-        await sleepWithAbort(180, state.signal);
+        await sleepWithAbort(120, state.signal);
+        // 防回旋镖：递给主人后确认身后地面安全则轻退半步，避免把刚扔出的礼物自己吸回来
+        if (action.toOwner && bot.entity?.position && typeof bot.setControlState === 'function') {
+          const yaw = Number(bot.entity.yaw || 0);
+          const bx = Math.floor(bot.entity.position.x + Math.sin(yaw) * 1.2);
+          const bz = Math.floor(bot.entity.position.z + Math.cos(yaw) * 1.2);
+          const by = Math.floor(bot.entity.position.y);
+          const behindFloor = bot.blockAt?.(new Vec3(bx, by - 1, bz));
+          const behindBody = bot.blockAt?.(new Vec3(bx, by, bz));
+          if (behindFloor?.boundingBox === 'block' && behindFloor.name !== 'lava' && behindBody?.name !== 'lava') {
+            bot.setControlState('back', true);
+            try {
+              await sleepWithAbort(320, state.signal);
+            } finally {
+              bot.setControlState('back', false);
+            }
+          }
+        }
         return { ok: true, note: `已递出 ${it.name}*${qty}` };
       }
 
@@ -1346,16 +1655,23 @@ export async function executeFreePlayCode(
         .filter((e) => !q || String(e.name || e.username || '').toLowerCase().includes(q))
         .sort((a, b) => me.distanceTo(a.position) - me.distanceTo(b.position))
         .slice(0, 16)
-        .map((e) => ({
-          name: e.username || e.name || e.type,
-          x: Math.round(e.position.x),
-          y: Math.round(e.position.y),
-          z: Math.round(e.position.z),
-          dist: Number(me.distanceTo(e.position).toFixed(1)),
-          hostile: isHostileThreatEntity(e),
-        }));
+        .map((e) => {
+          const { baby, tamed } = extractEntityFlags(e);
+          return {
+            id: e.id,
+            name: e.username || e.name || e.type,
+            x: Math.round(e.position.x),
+            y: Math.round(e.position.y),
+            z: Math.round(e.position.z),
+            dist: Number(me.distanceTo(e.position).toFixed(1)),
+            hostile: isHostileThreatEntity(e),
+            ...(baby ? { baby: true } : {}),
+            ...(tamed ? { tamed: true } : {}),
+          };
+        });
     },
-    radar: (radius = 7) => renderAsciiRadar(bot, { radius: clampInt(radius, 7, 3, 7) }),
+    radar: (radius = 7, mode = 'auto') => renderAsciiRadar(bot, { radius: clampInt(radius, 7, 3, 7), mode }),
+    slice: (dy = 0, radius = 5) => renderAsciiSlice(bot, { dy, radius: clampInt(radius, 5, 2, 7) }),
     log: pushLog,
     go: async (a, b, c, d) => {
       if (a === 'owner' || a === 'home') return guardOp({ op: 'go', target: a, range: clampInt(b, 2, 0, 8) });
@@ -1368,17 +1684,66 @@ export async function executeFreePlayCode(
       const c = toCoords(x, y, z);
       return guardOp({ op: 'dig', x: c.x, y: c.y, z: c.z });
     },
-    put: async (item, x, y, z, face) => {
-      const c = typeof x === 'object' ? { ...toCoords(x), face: y } : { x: Number(x), y: Number(y), z: Number(z), face };
-      return guardOp({ op: 'put', item: String(item || ''), x: c.x, y: c.y, z: c.z, ...(c.face ? { face: String(c.face) } : {}) });
+    chip: async (x, y, z) => {
+      const c = toCoords(x, y, z);
+      return guardOp({ op: 'chip', x: c.x, y: c.y, z: c.z });
     },
-    writeSign: async (x, y, z, lines, item) => {
+    put: async (item, x, y, z, faceOrOpts) => {
+      let c, opt;
       if (x && typeof x === 'object') {
-        const c = toCoords(x);
-        return guardOp({ op: 'write_sign', x: c.x, y: c.y, z: c.z, lines: Array.isArray(y) ? y : [String(y || '')], ...(z ? { item: String(z) } : {}) });
+        c = toCoords(x);
+        opt = y;
+      } else {
+        c = { x: Number(x), y: Number(y), z: Number(z) };
+        opt = faceOrOpts;
       }
-      return guardOp({ op: 'write_sign', x: Number(x), y: Number(y), z: Number(z), lines: Array.isArray(lines) ? lines : [String(lines || '')], ...(item ? { item: String(item) } : {}) });
+      const face = typeof opt === 'string' ? opt : opt?.face;
+      const rawLook = opt && typeof opt === 'object' ? opt.lookAt : null;
+      const lookAt = Array.isArray(rawLook) && rawLook.length >= 3
+        ? rawLook.slice(0, 3).map(Number)
+        : (rawLook && typeof rawLook === 'object' && Number.isFinite(Number(rawLook.x))
+          ? [Number(rawLook.x), Number(rawLook.y ?? c.y), Number(rawLook.z)]
+          : undefined);
+      return guardOp({
+        op: 'put',
+        item: String(item || ''),
+        x: c.x,
+        y: c.y,
+        z: c.z,
+        ...(face ? { face: String(face) } : {}),
+        ...(lookAt ? { lookAt } : {}),
+      });
     },
+    writeSign: async (x, y, z, lines, itemOrOpts) => {
+      let c, rawLines, opt;
+      if (x && typeof x === 'object') {
+        c = toCoords(x);
+        rawLines = y;
+        opt = z;
+      } else {
+        c = { x: Number(x), y: Number(y), z: Number(z) };
+        rawLines = lines;
+        opt = itemOrOpts;
+      }
+      const item = typeof opt === 'string' ? opt : opt?.item;
+      const face = opt && typeof opt === 'object' && opt.face ? String(opt.face) : undefined;
+      return guardOp({
+        op: 'write_sign',
+        x: c.x,
+        y: c.y,
+        z: c.z,
+        lines: Array.isArray(rawLines) ? rawLines : [String(rawLines || '')],
+        ...(item ? { item: String(item) } : {}),
+        ...(face ? { face } : {}),
+      });
+    },
+    writeBook: async (title, pages, sign = true) =>
+      guardOp({
+        op: 'write_book',
+        title: String(title || '猫猫日记'),
+        pages: Array.isArray(pages) ? pages : [String(pages || '')],
+        sign: sign !== false,
+      }),
     craft: async (item, count = 1) => guardOp({ op: 'craft', item: String(item || ''), count: clampInt(count, 1, 1, 16) }),
     openChest: async (x, y, z) => {
       const c = toCoords(x, y, z);
@@ -1412,7 +1777,12 @@ export async function executeFreePlayCode(
       return guardOp({ op: 'use_block', x: Number(x), y: Number(y), z: Number(z), ...(item ? { item: String(item) } : {}) });
     },
     useEntity: async (target, item, radius = 16) =>
-      guardOp({ op: 'use_entity', target: String(target || ''), ...(item ? { item: String(item) } : {}), radius: clampInt(radius, 16, 2, 28) }),
+      guardOp({
+        op: 'use_entity',
+        target: typeof target === 'number' ? Math.round(target) : String(target || ''),
+        ...(item ? { item: String(item) } : {}),
+        radius: clampInt(radius, 16, 2, 28),
+      }),
     collect: async (radius = 8) => guardOp({ op: 'collect', radius: clampInt(radius, 8, 2, 14) }),
     drop: async (item, count = 1, toOwner = false) =>
       guardOp({ op: 'drop', item: String(item || ''), count: clampInt(count, 1, 1, 64), toOwner: Boolean(toOwner) }),
@@ -1499,6 +1869,7 @@ export async function runFreePlaySession(
     baseState = null,
     millenaireBuilder = null,
     bodyLanguage = null,
+    sessionContext = null,
     ownerUsername = '',
     isOwnerOnline = () => true,
     isInDanger = () => false,
@@ -1507,13 +1878,20 @@ export async function runFreePlaySession(
   } = {}
 ) {
   if (typeof requestTurn !== 'function') {
-    return { ok: false, reason: 'missing_request_turn', turns: 0, actionsExecuted: 0, defenseCount: 0, defensePausedMs: 0 };
+    return { ok: false, reason: 'missing_request_turn', turns: 0, actionsExecuted: 0, defenseCount: 0, defensePausedMs: 0, nextNote: '' };
   }
   const startedAt = Date.now();
   const safeDurationMs = clampInt(durationMs, FREE_PLAY_DEFAULTS.durationMs, 10000, FREE_PLAY_DEFAULTS.maxDurationMs);
   const safeMaxTurns = clampInt(maxTurns, FREE_PLAY_DEFAULTS.maxTurns, 1, 16);
   let deadlineAt = startedAt + safeDurationMs;
   const leashOrigin = bot?.entity?.position?.floored?.()?.clone?.() || new Vec3(0, 64, 0);
+  // 会话开始时一次性冻结背景前缀（目标 + 精简记忆/地标 + 上次小纸条），保证 1~10 回合逐字节复用前缀缓存
+  const frozenSessionPrefix = buildSessionPrefix({
+    goal,
+    memories: sessionContext?.memories,
+    landmarks: sessionContext?.landmarks,
+    prevNote: sessionContext?.prevNote,
+  });
 
   let saysUsed = 0;
   let lastSayAt = 0;
@@ -1561,6 +1939,7 @@ export async function runFreePlaySession(
   let finalSummary = '';
   let finalMemory = '';
   let finalLandmark = null;
+  let finalNextNote = '';
   let exitReason = 'completed';
 
   const emitState = (extra = {}) => {
@@ -1683,6 +2062,7 @@ export async function runFreePlaySession(
       const obs = buildFreePlayObservation(bot, {
         ownerUsername,
         goal,
+        sessionPrefix: frozenSessionPrefix,
         turn,
         maxTurns: safeMaxTurns,
         remainingSec: Math.max(0, remainingMs / 1000),
@@ -1757,6 +2137,7 @@ export async function runFreePlaySession(
       if (decision.memory) finalMemory = decision.memory;
       if (decision.landmark) finalLandmark = decision.landmark;
       if (decision.summary) finalSummary = decision.summary;
+      if (decision.nextNote) finalNextNote = decision.nextNote;
 
       let requestedFinish = false;
       let resumedFromDanger = false;
@@ -1828,6 +2209,7 @@ export async function runFreePlaySession(
             if (act.summary) finalSummary = act.summary;
             if (act.memory) finalMemory = act.memory;
             if (act.landmark) finalLandmark = act.landmark;
+            if (act.nextNote) finalNextNote = act.nextNote;
             requestedFinish = true;
             break;
           }
@@ -1949,5 +2331,6 @@ export async function runFreePlaySession(
     summary,
     memory: finalMemory,
     landmark: finalLandmark,
+    nextNote: finalNextNote,
   };
 }
