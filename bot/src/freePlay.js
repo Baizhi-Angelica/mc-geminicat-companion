@@ -6,6 +6,8 @@ import path from 'node:path';
 import vm from 'node:vm';
 import pathfinderPkg from 'mineflayer-pathfinder';
 import { Vec3 } from 'vec3';
+import { findEnvironmentBlocks, nearestEnvironmentBlock } from './environmentBlocks.js';
+import { hasWaterBreathing, selfOxygenLevel } from './waterSafety.js';
 import {
   craftMacro,
   collectNearbyDrops,
@@ -90,8 +92,8 @@ export const FREE_PLAY_SYSTEM_PROMPT = `# 猫猫可以自己玩一会
 # 雷达
 北↑-Z，右+X，室内看脚到眼高。@自己 P主人 ~水 !岩浆 O矿 ♣树叶 T原木 :沙 .空地 =耕地 #石 +木造 C箱桶 F炉 B床 S牌 *花灯 |门窗栅栏 空格低洼
 # 用 code 写 JS（≤6000 字、64 个动作、60 秒），逐个 await 动作，检查 ok/note，用 log 留线索。也可用 actions 数组（1~8 个 op）。
-感知：pos()/ownerPos()/homePos()/dist(a,b?)/at(x,y,z)/n(item)/bag()/radar(r?)(近景15x15)/slice(dy?,r?)(室内切片)/scout(r?)(64~96格八方位远景地形、群系与动物坐标，纯本地零消耗)/find(q,r?,n?)(最远64格精准查方块坐标，如 find('tulip',64))/mobs(q?,r?)(最远48格查动物与实体ID)/log(...)
-出发：openDoor()/walk(x,z,r?)(自动找高度)/go(x,y,z,r?)/go('home'|'owner',2)(回基地或找主人)/swim(x,z,sec?)(最长45秒)/dig(x,y,z)/chip(x,y,z)(原地4.8格)/collect(r?)
+感知：pos()/ownerPos()/homePos()/dist(a,b?)/at(x,y,z)(木牌附正反两面文字 front/back)/n(item)/bag()/radar(r?)(近景15x15)/slice(dy?,r?)(室内切片)/scout(r?)(64~96格八方位远景地形、群系与动物坐标，纯本地零消耗)/find(q,r?,n?)(最远64格精准查方块坐标，如 find('tulip',64))/mobs(q?,r?)(48格内查实体，掉落物查 item，记宠物用 petKey，交互用本次 id)/log(...)
+出发：openDoor()/walk(x,z,r?)(自动找高度)/go(x,y,z,r?)/go('home'|'owner',2)(回基地或找主人)/swim(x,z,sec?)(最长45秒)/dig(x,y,z)/chip(x,y,z)(原地4.8格)/collect(r?)(items 是背包实际新增)
 创作：borrow(item,n?)(共享仓库自动取料，核对 withdrawn)/craft(item,n?)(用返回的 item 取实际木种)/put(item,x,y,z,opts?)/writeSign(x,y,z,lines,opts?) 用目标空格，face:'east' 表示点西侧方块的东面，lookAt:[x,y,z] 指木椅或立牌正面朝向。搭桥从岸边逐格接铺水面上方一层。船用 put 放到水面，useEntity(返回的 id) 上船，swim(x,z) 直线划到开阔水面，靠岸 dismount()。骑马后先下马再步行。writeBook(title,pages,true) 用 writable_book 签成 written_book，最多12页，每页256字。
 互动：useEntity(idOrName,item?,r?)(用 mobs 的 id 喂食或上船、骑马)/dismount()/useBlock(x,y,z,item?)/openChest(x,y,z)/take(x,y,z,item,n?)/stash(x,y,z,item,n?)/cook(x,y,z,item,n?,fuel?)/takeFurnace(x,y,z)/drop(item,n?,toOwner?)/equip(item)/eat(item?)/emote(name)/say(text)/wait(sec)
 # 只输出一行合法 JSON
@@ -454,11 +456,31 @@ function summarizeInventory(bot) {
     .join(' ') || '(空)';
 }
 
+function inventoryGains(bot, before) {
+  return [...inventoryCounts(bot)]
+    .map(([name, n]) => ({ name, count: n - (before.get(name) || 0) }))
+    .filter(it => it.count > 0);
+}
+
 function extractEntityFlags(e) {
   const meta = e?.metadata;
   const baby = meta?.[16] === true;
-  const tamed = typeof meta?.[17] === 'number' && (meta[17] & 4) !== 0;
-  return { baby, tamed };
+  // 1.21.11 的第 17 项随物种而异。黄羊毛也是 4，马的驯服位则是 2。
+  const pet = /^(cat|wolf|parrot)$/.test(e.name);
+  const mount = /^(horse|donkey|mule|skeleton_horse|zombie_horse|llama|trader_llama|camel)$/.test(e.name);
+  const flags = meta?.[17] ?? 0;
+  const tamed = (pet && (flags & 4) !== 0) || (mount && (flags & 2) !== 0);
+  return { baby, tamed, sitting: pet && (flags & 1) !== 0 };
+}
+
+function droppedStack(e) {
+  if (e.name !== 'item') return null;
+  try {
+    return e.getDroppedItem?.();
+  } catch {
+    // 实体可能先于物品数据到达，下一次观察再补齐。
+    return null;
+  }
 }
 
 function summarizeNearbyEntities(bot, { radius = 28, limit = 10 } = {}) {
@@ -473,15 +495,15 @@ function summarizeNearbyEntities(bot, { radius = 28, limit = 10 } = {}) {
     .map((e) => {
       const dist = me.position.distanceTo(e.position).toFixed(1);
       if (e.name === 'item') {
-        const dropName = e.getDroppedItem?.()?.name || 'item';
+        const dropName = droppedStack(e)?.name || 'item';
         return `drop:${dropName}@${fmtPos(e.position)}(${dist}m)`;
       }
       const hostile = isHostileThreatEntity(e);
       const tag = hostile ? '!' : '';
       const label = e.username || e.name || e.type || 'entity';
       const idPart = !hostile && e.id != null && !e.username ? `#${e.id}` : '';
-      const { baby, tamed } = extractEntityFlags(e);
-      const flags = `${baby ? '[幼]' : ''}${tamed ? '[驯]' : ''}`;
+      const { baby, tamed, sitting } = extractEntityFlags(e);
+      const flags = `${baby ? '[幼]' : ''}${tamed ? '[驯]' : ''}${sitting ? '[坐]' : ''}`;
       return `${tag}${label}${idPart}${flags}@${fmtPos(e.position)}(${dist}m)`;
     });
 }
@@ -504,7 +526,7 @@ function scanNearbyPoi(bot, radius = 16) {
     const ids = names.map((n) => reg[n]?.id).filter(Number.isInteger);
     if (!ids.length) continue;
     try {
-      const blk = bot.findBlock({ matching: ids, maxDistance: radius });
+      const blk = nearestEnvironmentBlock(bot, { matching: ids, maxDistance: radius });
       if (blk?.position) out.push(`${label}@${fmtPos(blk.position)}`);
     } catch {
       // ignore
@@ -732,7 +754,7 @@ export function buildFreePlayObservation(
   const timeLabel = bot?.time?.isDay ? (tod > 11000 ? 'dusk' : 'day') : 'night';
   const freeSlots = typeof bot?.inventory?.emptySlotCount === 'function' ? bot.inventory.emptySlotCount() : 36;
   const leashDist = leashOrigin ? Number(pos.distanceTo(leashOrigin).toFixed(1)) : 0;
-  const oxy = bot?.oxygenLevel ?? 20;
+  const oxy = selfOxygenLevel(bot) ?? 20;
   const held = bot?.heldItem?.name || '';
   const dim = String(bot?.game?.dimension || 'overworld').replace(/^minecraft:/, '');
 
@@ -1138,6 +1160,72 @@ async function gotoWithDoorRecovery(bot, goal, targetPos, state) {
   }
 }
 
+function readSign(block) {
+  if (!block?.name?.endsWith('_sign') || !block.getSignText) return null;
+  const [front = '', back = ''] = block.getSignText();
+  // Paper 固定补齐四行。只去掉末尾空行，保留开头和中间的空行。
+  return { front: front.replace(/\n+$/, ''), back: back.replace(/\n+$/, '') };
+}
+
+// 首次放置时服务端已打开编辑器。改字要重新右击，且只能编辑面向自己的那一面。
+// Mineflayer 的 signOpen 丢弃了朝向，故只在这一次交互内监听原始包。
+async function reopenSignFront(bot, block, signal) {
+  if (bot.heldItem) {
+    // Mineflayer 在满包时 unequip('hand') 会直接丢弃手中物品。
+    if (bot.inventory.firstEmptyInventorySlot?.() == null || bot.inventory.selectedItem) return false;
+    await bot.unequip('hand');
+    if (bot.heldItem) return false;
+  }
+  signal?.throwIfAborted();
+  let front = null;
+  const onOpen = ({ location, isFrontText }) => {
+    if (block.position.equals(location)) front = isFrontText;
+  };
+  bot._client.on('open_sign_entity', onOpen);
+  try {
+    await bot.activateBlock(block);
+    for (let i = 0; i < 16 && front == null; i++) await sleepWithAbort(50, signal);
+    return front === true;
+  } finally {
+    bot._client.off('open_sign_entity', onOpen);
+  }
+}
+
+async function writePlacedSign(bot, pos, key, lines, state) {
+  // 只改本次出游亲手立的牌；玩家后来改过的文字也要保留。
+  const own = state.placedSigns.get(key);
+  const block = bot.blockAt(pos);
+  const unchanged = b => b?.name === own.name && readSign(b)?.front === own.front;
+  if (!own || !unchanged(block)) return { ok: false, note: '牌面已变或不可读，请先用 at 查看，不覆盖' };
+  const text = lines.join('\n').replace(/\n+$/, '');
+  if (own.front === text) return { ok: true, note: `木牌(${key})上已经是这段话` };
+
+  // 一次编辑器只允许一次提交，即使上一次提交没有收到确认。
+  if (own.submitted) {
+    if (!(await reopenSignFront(bot, block, state.signal))) {
+      return { ok: false, note: '未打开木牌正面，请在背包留一个空位并走到正面再改字' };
+    }
+    if (!unchanged(bot.blockAt(pos))) return { ok: false, note: '牌面已变，不覆盖' };
+  }
+  state.signal?.throwIfAborted();
+  if (state.isInDanger?.()) return { ok: false, note: 'danger_interrupt' };
+  own.submitted = true;
+  bot.updateSign(block, text);
+
+  // updateSign 只发包。等服务端同步方块实体，拒写、超时均不虚报成功。
+  for (let i = 0; i < 20; i++) {
+    await sleepWithAbort(50, state.signal);
+    const current = bot.blockAt(pos);
+    if (current?.name !== own.name) break;
+    if (readSign(current)?.front === text) {
+      own.front = text;
+      return { ok: true, note: `已立牌(${key}): ${lines.filter(Boolean).join(' / ')}` };
+    }
+    if (state.isInDanger?.()) return { ok: false, note: 'danger_interrupt' };
+  }
+  return { ok: false, note: `未确认木牌(${key})写入，请用 at 读回` };
+}
+
 async function ensureReach(bot, targetPos, state, maxDist = 4.2) {
   const cur = bot.entity?.position;
   if (!cur) return false;
@@ -1286,8 +1374,9 @@ async function safePlaceBlock(bot, item, targetPos, faceHint, state, { lookAtPos
     if (needSneak) bot.setControlState?.('sneak', false);
   }
   state.placedBlocks?.set(fmtPos(targetPos), item.name);
-  if (item.name.endsWith('_sign') && bot.blockAt(targetPos)?.name?.endsWith('_sign')) {
-    state.placedSigns.add(fmtPos(targetPos));
+  if (item.name.endsWith('_sign')) {
+    const name = bot.blockAt(targetPos)?.name;
+    if (name?.endsWith('_sign')) state.placedSigns.set(fmtPos(targetPos), { name, front: '', submitted: false });
   }
   await sleepWithAbort(150, state.signal);
   return { ok: true, note: `已在 (${fmtPos(targetPos)}) 放好 ${item.name}` };
@@ -1446,7 +1535,7 @@ export async function executeFreePlayOp(bot, action, state) {
             if (!p) break;
             if (Math.hypot(dest.x - p.x, dest.z - p.z) <= 1.5) break;
             // 水下防溺水护栏：氧气偏低时立即停冲刺上浮换气
-            const oxy = bot.oxygenLevel ?? 20;
+            const oxy = hasWaterBreathing(bot) ? 20 : selfOxygenLevel(bot) ?? 20;
             if (oxy < 8) {
               bot.setControlState('forward', false);
               bot.setControlState('sprint', false);
@@ -1495,7 +1584,7 @@ export async function executeFreePlayOp(bot, action, state) {
           state.lastLookup = '当前环境不支持 findBlocks';
           return { ok: false, note: state.lastLookup };
         }
-        const hits = bot.findBlocks({ matching: ids, maxDistance: radius, count });
+        const hits = findEnvironmentBlocks(bot, { matching: ids, maxDistance: radius, count });
         const summary = hits
           .map((p) => {
             const b = bot.blockAt?.(p);
@@ -1586,8 +1675,7 @@ export async function executeFreePlayOp(bot, action, state) {
 
         const pos = new Vec3(action.x, action.y, action.z);
         const key = fmtPos(pos);
-        let blk = bot.blockAt?.(pos);
-        const isExistingSign = Boolean(blk?.name?.includes('sign'));
+        const isExistingSign = bot.blockAt?.(pos)?.name?.endsWith('_sign');
 
         if (isExistingSign && !state.placedSigns.has(key)) {
           return { ok: false, note: '不覆盖已有的玩家木牌，请选空地新立一块' };
@@ -1606,17 +1694,11 @@ export async function executeFreePlayOp(bot, action, state) {
           });
           if (!placed.ok) return placed;
           await sleepWithAbort(200, state.signal);
-          blk = bot.blockAt?.(pos);
-        }
-        if (!blk || !blk.name?.includes('sign')) {
-          return { ok: false, note: `未在 (${key}) 检测到已放置的木牌` };
         }
         if (typeof bot.updateSign !== 'function') {
           return { ok: false, note: '当前客户端不支持 updateSign' };
         }
-        bot.updateSign(blk, lines.join('\n'));
-        await sleepWithAbort(180, state.signal);
-        return { ok: true, note: `已立牌(${key}): ${lines.filter(Boolean).join(' / ')}` };
+        return await writePlacedSign(bot, pos, key, lines, state);
       }
 
       case 'write_book': {
@@ -1670,10 +1752,9 @@ export async function executeFreePlayOp(bot, action, state) {
           signal: state.signal,
         });
         if (!res.ok) return { ok: false, withdrawn: 0, note: `借料失败 ${item}: ${res.message || res.reason || '未找到可取的库存'}` };
-        const items = [...inventoryCounts(bot)]
-          .map(([name, n]) => ({ name, count: n - (before.get(name) || 0) }))
-          .filter(it => it.count > 0 && (it.name === res.item || it.name.endsWith('_' + res.item) ||
-            (res.item === 'log' && it.name.endsWith('_stem')) || (res.item === 'coal' && it.name === 'charcoal')));
+        const items = inventoryGains(bot, before)
+          .filter(it => it.name === res.item || it.name.endsWith('_' + res.item) ||
+            (res.item === 'log' && it.name.endsWith('_stem')) || (res.item === 'coal' && it.name === 'charcoal'));
         const detail = items.map(it => `${it.name}*${it.count}`).join(' ');
         return { ok: true, withdrawn: res.withdrawn, items, item: items[0]?.name || res.item,
           note: `借到 ${detail || res.item} (${res.withdrawn}/${count})` };
@@ -1882,13 +1963,16 @@ export async function executeFreePlayOp(bot, action, state) {
 
       case 'collect': {
         const radius = clampInt(action.radius, 8, 2, 24);
+        const before = inventoryCounts(bot);
         await collectNearbyDrops(bot, bot.entity?.position, state.signal, {
           radius,
           maxDrops: 12,
           careful: true,
           waitMs: 350,
         });
-        return { ok: true, note: `已清理半径 ${radius} 格附近掉落物` };
+        const items = inventoryGains(bot, before);
+        const detail = items.map(it => `${it.name}*${it.count}`).join(' ');
+        return { ok: items.length > 0, items, note: detail ? `背包新增 ${detail}` : '背包没有新增物品，可用 mobs("item") 查看剩余掉落物' };
       }
 
       case 'drop': {
@@ -2098,7 +2182,7 @@ export async function executeFreePlayCode(
       if (!Number.isFinite(c.x) || !Number.isFinite(c.y) || !Number.isFinite(c.z)) return null;
       const blk = bot?.blockAt?.(new Vec3(Math.floor(c.x), Math.floor(c.y), Math.floor(c.z)));
       if (!blk) return null;
-      return { name: blk.name, boundingBox: blk.boundingBox, x: Math.floor(c.x), y: Math.floor(c.y), z: Math.floor(c.z) };
+      return { name: blk.name, boundingBox: blk.boundingBox, x: Math.floor(c.x), y: Math.floor(c.y), z: Math.floor(c.z), ...readSign(blk) };
     },
     n: (itemName) => {
       const q = resolveItemName(itemName) || String(itemName || '').trim().toLowerCase();
@@ -2119,8 +2203,7 @@ export async function executeFreePlayCode(
         .filter(Number.isInteger);
       if (!ids.length) return [];
       const me = bot.entity?.position || new Vec3(0, 64, 0);
-      return bot
-        .findBlocks({ matching: ids, maxDistance: clampInt(radius, 24, 2, 64), count: clampInt(count, 8, 1, 20) })
+      return findEnvironmentBlocks(bot, { matching: ids, maxDistance: clampInt(radius, 24, 2, 64), count: clampInt(count, 8, 1, 20) })
         .map((p) => ({
           name: bot.blockAt?.(p)?.name || q,
           x: p.x,
@@ -2141,9 +2224,11 @@ export async function executeFreePlayCode(
         .sort((a, b) => me.distanceTo(a.position) - me.distanceTo(b.position))
         .slice(0, 16)
         .map((e) => {
-          const { baby, tamed } = extractEntityFlags(e);
+          const { baby, tamed, sitting } = extractEntityFlags(e);
+          const drop = droppedStack(e);
           return {
             id: e.id,
+            ...(drop?.name ? { item: drop.name, count: drop.count } : {}),
             name: e.username || e.name || e.type,
             x: Math.floor(e.position.x),
             y: Math.floor(e.position.y),
@@ -2152,6 +2237,9 @@ export async function executeFreePlayCode(
             hostile: isHostileThreatEntity(e),
             ...(baby ? { baby: true } : {}),
             ...(tamed ? { tamed: true } : {}),
+            ...(sitting ? { sitting: true } : {}),
+            // 重连或卸载区块后数字 id 会变。短标记只供认宠物，不用来直接交互。
+            ...(tamed && e.uuid ? { petKey: e.uuid.slice(0, 8) } : {}),
           };
         });
     },
@@ -2437,7 +2525,7 @@ export async function runFreePlaySession(
     isInDanger,
     trySay,
     lastLookup: null,
-    placedSigns: new Set(),
+    placedSigns: new Map(),
     placedBlocks: new Map(),
   };
 

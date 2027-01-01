@@ -4,6 +4,16 @@ import { resolvePlayerTarget } from './playerTarget.js';
 const dimension = value => String(value ?? 'overworld').replace(/^minecraft:/, '');
 const passable = block => block && block.boundingBox !== 'block' && !/lava|fire|magma|cactus|powder_snow/.test(block.name);
 
+// Mineflayer 4.39 的 oxygenLevel 会被任意实体的 air_supply 包覆盖。
+// 只看自己。1.21.11 未下发过这个字段时为满气 300 tick，溺水时会短暂为负。
+export function selfOxygenLevel(bot) {
+  const index = bot?.registry?.entitiesByName?.player?.metadataKeys?.indexOf('air_supply') ?? -1;
+  const metadata = bot?.entity?.metadata;
+  if (index < 0 || !metadata) return bot?.oxygenLevel;
+  const air = metadata[index] ?? 300;
+  return Math.max(0, Math.min(20, Math.round(air / 15)));
+}
+
 export function hasWaterBreathing(bot) {
   return Object.entries(bot.entity.effects ?? {}).some(([key, effect]) => {
     const id = effect?.id ?? key;
@@ -82,7 +92,7 @@ export function attachWaterSafety(bot, { getOwner, baseState, findShore, say, on
   }
 
   function tick() {
-    const oxygen = bot.oxygenLevel;
+    const oxygen = selfOxygenLevel(bot);
     const entity = bot.entity;
     if (!entity?.position || !(bot.health > 0) || !Number.isFinite(oxygen) || oxygen < 0 ||
         oxygen >= 16 || (!rescue && oxygen > 10) || hasWaterBreathing(bot)) return release();
