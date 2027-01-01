@@ -124,6 +124,7 @@ import {
   renderAsciiRadar,
   renderAsciiSlice,
   buildCompassScout,
+  buildFreePlayObservation,
   buildSessionPrefix,
   loadFreePlayNote,
   saveFreePlayNote,
@@ -9261,12 +9262,13 @@ async function checkIssue167FreePlayChannel() {
       const dst = ref.position.plus(face);
       const nm = mockFpBot.heldItem?.name || 'oak_planks';
       placedMap.set(`${dst.x},${dst.y},${dst.z}`, {
-        name: nm,
+        name: nm, getSignText: () => ['', ''],
         boundingBox: nm.includes('sign') ? 'empty' : 'block',
         position: dst.clone(),
       });
     },
     updateSign: (blk, text) => {
+      blk.getSignText = () => [text, ''];
       updatedSigns.push({ pos: blk.position.toArray(), text });
     },
     clearControlStates: () => {},
@@ -9335,7 +9337,7 @@ async function checkIssue167FreePlayChannel() {
         : mockFpBot.blockAt(p)),
     },
     { op: 'write_sign', x: 3, y: 64, z: 0, lines: ['覆盖测试'] },
-    { placedSigns: new Set(), leashOrigin: new Vec3(0, 64, 0), leashRadius: 48, isInDanger: () => false }
+    { placedSigns: new Map(), leashOrigin: new Vec3(0, 64, 0), leashRadius: 48, isInDanger: () => false }
   );
   assert.equal(existingSignRes.ok, false, 'must refuse overwriting existing player sign');
 
@@ -9395,13 +9397,13 @@ async function checkIssue167FreePlayChannel() {
   const escapeRes = await executeFreePlayCode(
     mockFpBot,
     `log(typeof process, typeof require); const r = await dig(1, 64, 1); log('dig', r.ok);`,
-    { placedSigns: new Set(), leashOrigin: new Vec3(0, 64, 0), leashRadius: 48, isInDanger: () => false }
+    { placedSigns: new Map(), leashOrigin: new Vec3(0, 64, 0), leashRadius: 48, isInDanger: () => false }
   );
   assert.ok(escapeRes.logs[0]?.includes('undefined undefined'), `sandbox leaked globals: ${escapeRes.logs[0]}`);
   const loopRes = await executeFreePlayCode(
     mockFpBot,
     `while (true) {}`,
-    { placedSigns: new Set(), leashOrigin: new Vec3(0, 64, 0), leashRadius: 48, isInDanger: () => false },
+    { placedSigns: new Map(), leashOrigin: new Vec3(0, 64, 0), leashRadius: 48, isInDanger: () => false },
     { scriptTimeoutMs: 4000 }
   );
   assert.equal(loopRes.ok, false, 'sync infinite loop must be terminated by vm timeout');
@@ -9503,13 +9505,13 @@ async function checkIssue167FreePlayChannel() {
   const chipLava = await executeFreePlayOp(
     hazardChipBot,
     { op: 'chip', x: 1, y: 64, z: 0 },
-    { placedSigns: new Set(), leashOrigin: new Vec3(0, 64, 0), leashRadius: 48, isInDanger: () => false }
+    { placedSigns: new Map(), leashOrigin: new Vec3(0, 64, 0), leashRadius: 48, isInDanger: () => false }
   );
   assert.equal(chipLava.ok, false, 'chip must refuse digging block adjacent to lava');
   const chipUnderFeet = await executeFreePlayOp(
     hazardChipBot,
     { op: 'chip', x: 0, y: 63, z: 0 },
-    { placedSigns: new Set(), leashOrigin: new Vec3(0, 64, 0), leashRadius: 48, isInDanger: () => false }
+    { placedSigns: new Map(), leashOrigin: new Vec3(0, 64, 0), leashRadius: 48, isInDanger: () => false }
   );
   assert.equal(chipUnderFeet.ok, false, 'chip must refuse digging directly under feet into air pit');
 
@@ -9539,7 +9541,7 @@ async function checkIssue167FreePlayChannel() {
     signBook: async (slot, pages, author, title) => { signedBookArgs = { slot, pages, author, title }; },
     activateEntity: async (ent) => { activatedEntityId = ent.id; },
   };
-  const v2State = { placedSigns: new Set(), leashOrigin: new Vec3(0, 64, 0), leashRadius: 48, isInDanger: () => false };
+  const v2State = { placedSigns: new Map(), leashOrigin: new Vec3(0, 64, 0), leashRadius: 48, isInDanger: () => false };
   const bookRes = await executeFreePlayOp(
     v2Bot,
     { op: 'write_book', title: '橘子湾手记', pages: ['今天和主人一起看了夕阳喵。'], sign: true },
@@ -9911,7 +9913,7 @@ async function checkFreePlayDoorOpScanAndWarehouseLv2() {
       blockAt: () => ({ name: 'air', boundingBox: 'empty' }),
     },
     'await put("oak_planks", 2, 64, 0);',
-    { placedSigns: new Set(), leashOrigin: new Vec3(0, 64, 0), leashRadius: 32, isInDanger: () => false }
+    { placedSigns: new Map(), leashOrigin: new Vec3(0, 64, 0), leashRadius: 32, isInDanger: () => false }
   );
   assert.equal(codeFailRes.opHistory.length, 1);
   assert.equal(codeFailRes.opHistory[0].ok, false);
@@ -10041,9 +10043,9 @@ async function checkIssue176FreePlayUpgradeAndChestMemory() {
     placeBlock: async (ref, face) => {
       const dst = ref.position.plus(face);
       const nm = fpBot176.heldItem?.name || 'oak_sign';
-      placed176.set(`${dst.x},${dst.y},${dst.z}`, { name: nm, boundingBox: 'empty', position: dst.clone() });
+      placed176.set(`${dst.x},${dst.y},${dst.z}`, { name: nm, getSignText: () => ['', ''], boundingBox: 'empty', position: dst.clone() });
     },
-    updateSign: () => {},
+    updateSign: (blk, text) => { blk.getSignText = () => [text, '']; },
     toss: async () => { throw new Error('must not toss when owner is absent'); },
     clearControlStates: () => {},
     pathfinder: { setGoal: () => {}, setMovements: () => {} },
@@ -10053,7 +10055,7 @@ async function checkIssue176FreePlayUpgradeAndChestMemory() {
   const wheatCheck = await executeFreePlayCode(
     fpBot176,
     `log('wheat', n('wheat'), 'seeds', n('wheat_seeds')); const p = await put('oak_sign', 12, 64, 10); const w = await writeSign(12, 64, 10, ['橘子湾', '花路']); log('put', p.ok, 'write', w.ok);`,
-    { placedSigns: new Set(), leashOrigin: new Vec3(10, 64, 10), leashRadius: 32, isInDanger: () => false }
+    { placedSigns: new Map(), leashOrigin: new Vec3(10, 64, 10), leashRadius: 32, isInDanger: () => false }
   );
   assert.ok(wheatCheck.logs[0].includes('wheat 0 seeds 16'), `wheat must not match wheat_seeds: ${wheatCheck.logs[0]}`);
   assert.ok(wheatCheck.logs[1].includes('put true write true'), `put sign then writeSign must succeed: ${wheatCheck.logs[1]}`);
@@ -10062,7 +10064,7 @@ async function checkIssue176FreePlayUpgradeAndChestMemory() {
   const dropAway = await executeFreePlayOp(
     fpBot176,
     { op: 'drop', item: 'wheat_seeds', count: 1, toOwner: true },
-    { ownerUsername: 'MissingOwner', placedSigns: new Set(), leashOrigin: new Vec3(10, 64, 10), leashRadius: 32, isInDanger: () => false }
+    { ownerUsername: 'MissingOwner', placedSigns: new Map(), leashOrigin: new Vec3(10, 64, 10), leashRadius: 32, isInDanger: () => false }
   );
   assert.equal(dropAway.ok, false, 'drop(toOwner) must keep item when owner is absent');
 
@@ -10317,6 +10319,39 @@ async function checkIssue180WaterSafety() {
     return { bot, keys, commands, notices, goals, guard, tick };
   }
 
+  // 邻近玩家潜水也会改 Mineflayer 的全局读数。主脑、游泳和救援都应只看猫猫。
+  const split = fixture();
+  const swimmer = split.bot;
+  const air = registry.entitiesByName.player.metadataKeys.indexOf('air_supply');
+  assert.ok(air >= 0);
+  swimmer.entity.metadata = [];
+  split.tick(3);
+  assert.equal(split.guard.isRescuing(), false);
+  assert.equal(buildFreePlayObservation(swimmer).loc.oxy, undefined);
+  swimmer.entity.metadata[air] = 300;
+  split.tick(1);
+  assert.deepEqual(split.goals, []);
+  swimmer.lookAt = async p => { swimmer.entity.position.x = p.x; };
+  const swimTo = x => executeFreePlayOp(swimmer, { op: 'swim', x, z: 0 }, {});
+  assert.ok((await swimTo(2)).ok);
+  swimmer.entity.metadata[air] = 90;
+  split.tick(20);
+  assert.ok(split.guard.isRescuing());
+  assert.equal(buildFreePlayObservation(swimmer).loc.oxy, 6);
+  assert.match((await swimTo(0)).note, /氧气偏低/);
+  swimmer.entity.metadata[air] = -10;
+  split.tick(20);
+  assert.equal(buildFreePlayObservation(swimmer).loc.oxy, 0);
+  assert.ok(split.guard.isRescuing());
+  swimmer.entity.effects = { breathing: { name: 'water_breathing' } };
+  split.tick(20);
+  assert.ok(!split.guard.isRescuing() && (await swimTo(0)).ok);
+  swimmer.entity.effects = {};
+  swimmer.entity.metadata[air] = 300;
+  split.tick(1);
+  assert.ok(!split.guard.isRescuing());
+  split.guard.stop();
+
   const normal = fixture({ roof: true });
   for (const level of [20, 18, 11, undefined, NaN]) normal.tick(level);
   for (const effect of ['WaterBreathing', 'ConduitPower']) {
@@ -10454,7 +10489,7 @@ async function checkIssue180WaterSafety() {
   const scoutCode = await executeFreePlayCode(
     scoutBot,
     `const s = scout(64); log(s.summary);`,
-    { placedSigns: new Set(), leashOrigin: new Vec3(0, 64, 0), leashRadius: 128, isInDanger: () => false }
+    { placedSigns: new Map(), leashOrigin: new Vec3(0, 64, 0), leashRadius: 128, isInDanger: () => false }
   );
   assert.equal(scoutCode.ok, true);
   assert.equal(scoutCode.observedWorld, true, 'calling scout() in sandbox must count as active world observation');
@@ -10462,7 +10497,7 @@ async function checkIssue180WaterSafety() {
   const scoutOp = await executeFreePlayOp(
     scoutBot,
     { op: 'scout', radius: 64 },
-    { placedSigns: new Set(), leashOrigin: new Vec3(0, 64, 0), leashRadius: 128, isInDanger: () => false }
+    { placedSigns: new Map(), leashOrigin: new Vec3(0, 64, 0), leashRadius: 128, isInDanger: () => false }
   );
   assert.equal(scoutOp.ok, true);
   assert.ok(scoutOp.note.includes('远景速览(64格)'));
@@ -10652,7 +10687,7 @@ async function checkFreePlayRiverTrip() {
       .map((name, i) => ({ name, count: 8, slot: 36 + i })) },
     blockAt(p) {
       const name = world.get(p.toString()) ?? (p.y <= 63 ? (p.x <= 0 ? 'grass_block' : 'water') : 'air');
-      return { name, position: p, boundingBox: ['air', 'water'].includes(name) ? 'empty' : 'block' };
+      return { name, position: p, getSignText: () => [signs.at(-1) ?? '', ''], boundingBox: ['air', 'water'].includes(name) ? 'empty' : 'block' };
     },
     pathfinder: {
       setGoal() {}, setMovements() {},
@@ -10677,7 +10712,7 @@ async function checkFreePlayRiverTrip() {
     },
   });
   bot._placeBlockWithOptions = bot.placeBlock;
-  const state = { placedBlocks: new Map(), placedSigns: new Set(), leashOrigin: new Vec3(0,64,0), leashRadius: 128 };
+  const state = { placedBlocks: new Map(), placedSigns: new Map(), leashOrigin: new Vec3(0,64,0), leashRadius: 128 };
   const op = action => executeFreePlayOp(bot, action, state);
   assert.equal((await op({ op: 'put', item: 'oak_boat', x: -1, y: 64, z: 0 })).ok, false);
   const prompts = [];
@@ -10730,6 +10765,40 @@ async function checkFreePlayRiverTrip() {
   assert.ok((await op({ op: 'write_sign', face: 'north', x: 5, y: 64, z: 0, lines: ['桥头', '橘子湾'] })).ok);
   assert.equal(placements.at(-1).face.z, -1);
   assert.deepEqual(signs, ['桥头\n橘子湾']);
+  const edit = lines => op({ op: 'write_sign', x: 5, y: 64, z: 0, lines });
+  assert.ok((await edit(['桥头', '橘子湾', '', ''])).ok);
+  assert.equal(signs.length, 1, 'same text should not reopen the editor');
+  let front = false;
+  bot.activateBlock = async block => {
+    client.emit('open_sign_entity', { location: block.position.offset(1, 0, 0), isFrontText: true });
+    client.emit('open_sign_entity', { location: block.position, isFrontText: front });
+  };
+  const held = bot.heldItem;
+  bot.inventory.firstEmptyInventorySlot = () => null;
+  assert.equal((await edit(['满包'])).ok, false);
+  assert.equal(bot.heldItem, held, 'never unequip with a full inventory');
+  bot.inventory.firstEmptyInventorySlot = () => 44;
+  assert.equal((await edit(['背面'])).ok, false);
+  assert.equal(signs.length, 1);
+  front = true;
+  assert.ok((await edit(['桥头', '', '渡口'])).ok);
+  assert.equal(signs.at(-1), '桥头\n\n渡口');
+  const controller = new AbortController();
+  state.signal = controller.signal;
+  const activate = bot.activateBlock;
+  bot.activateBlock = async () => controller.abort();
+  await assert.rejects(edit(['取消']), { name: 'AbortError' });
+  assert.equal(client.listenerCount('open_sign_entity'), 0);
+  state.signal = undefined;
+  bot.activateBlock = activate;
+  let writes = 0;
+  bot.updateSign = () => { writes++; }; // Paper 丢弃请求，无方块实体更新。
+  assert.match((await edit(['未确认'])).note, /未确认/);
+  signs.push('主人刚改了字');
+  assert.equal((await edit(['不要覆盖'])).ok, false);
+  assert.equal(writes, 1);
+  assert.equal(client.listenerCount('open_sign_entity'), 0);
+
   const pages = ['第一天\n桥头', '花'.repeat(270), ...Array(12).fill('河边')];
   assert.equal((await op({ op: 'write_book', pages })).pageCount, 12);
   assert.deepEqual(books[0].slice(0, 2), ['第一天\n桥头', '花'.repeat(256)]);
@@ -10738,9 +10807,71 @@ async function checkFreePlayRiverTrip() {
   return { boatPackets: true, dismount: true, bridge: true, chair: true, sign: true, book: true };
 }
 
+async function checkFreePlayFieldFeedback() {
+  const empty = { data: { value: 0 } };
+  const flower = { name: 'cornflower', count: 1 };
+  const pos = new Vec3(0, 64, 0);
+  const cat = { id: 12, uuid: '1234abcd-0000-4444-aaaa-000000000000', name: 'cat', metadata: { 17: 5 }, position: pos };
+  const bot = {
+    entity: { position: pos }, game: { minY: -64, height: 384 },
+    registry: {
+      blocksByStateId: [{ id: 0 }, { id: 1 }, { id: 2 }],
+      blocksByName: { oak_door: { id: 1, name: 'oak_door' }, birch_sign: { id: 2, name: 'birch_sign' } },
+    },
+    // 在 16 格 POI、64 格 find 边界各放一个单值区段；其余全空气。
+    world: { getColumn(x, z) {
+      const value = z === 0 && (x === 1 || x === 4) ? (x === 1 ? 1 : 2) : 0;
+      return { sections: { 8: value ? { data: { value } } : empty } };
+    } },
+    findBlocks: () => assert.fail('unexpected native scan'),
+    findBlock: () => assert.fail('unexpected native scan'),
+    blockAt(p) {
+      const name = p.x === 64 ? 'birch_sign' : p.x === 16 ? 'oak_door' : 'air';
+      return { name, position: p, boundingBox: 'empty', getSignText: () => ['渡口候船处\n\n免票\n', '沿花路回家。\n\n\n'] };
+    },
+    entities: {
+      cat, sheep: { id: 13, name: 'sheep', metadata: { 17: 4 }, position: pos },
+      horse: { id: 14, name: 'horse', metadata: { 17: 2 }, position: pos },
+      item: { id: 15, name: 'item', position: pos, getDroppedItem() { throw Error('metadata pending'); } },
+    },
+    inventory: { items: () => [flower] },
+  };
+  const obs = buildFreePlayObservation(bot);
+  assert.deepEqual(obs.poi, ['door@16,64,0']);
+  assert.match(obs.see.join(' '), /cat#12\[驯\]\[坐\].*sheep#13@.*horse#14\[驯\].*drop:item/);
+  const run = async code => {
+    const result = await executeFreePlayCode(bot, code, {});
+    assert.ok(result.ok, result.error);
+    return result.logs.map(line => JSON.parse(line));
+  };
+  const [short, signs, board, air] = await run("log(find('sign',63));log(find('sign',64));log(at(64,64,0));log(at(0,64,0))");
+  assert.deepEqual(short, []);
+  assert.deepEqual(signs, [{ name: 'birch_sign', x: 64, y: 64, z: 0, dist: 64 }]);
+  assert.deepEqual([board.front, board.back, air.front], ['渡口候船处\n\n免票', '沿花路回家。', undefined]);
+  const look = await executeFreePlayOp(bot, { op: 'look_blocks', query: 'sign', radius: 64 }, {});
+  assert.match(look.note, /birch_sign@64,64,0/);
+
+  cat.id = 77;
+  cat.metadata[17] = 4;
+  bot.entities.item.getDroppedItem = () => ({ name: 'cornflower', count: 3 });
+  const [[pet], [stack]] = await run("log(mobs('cat'));log(mobs('item'))");
+  assert.deepEqual([pet.petKey, pet.id, pet.sitting], ['1234abcd', 77, undefined]);
+  assert.deepEqual([stack.item, stack.count], ['cornflower', 3]);
+  const collecting = executeFreePlayOp(bot, { op: 'collect' }, {});
+  delete bot.entities.item;
+  flower.count += 3;
+  const result = await collecting;
+  assert.ok(result.ok);
+  assert.deepEqual(result.items, [{ name: 'cornflower', count: 3 }]);
+  const again = await executeFreePlayOp(bot, { op: 'collect' }, {});
+  assert.ok(!again.ok && !again.items.length);
+  return { poiAndFind: true, signFaces: true, pets: true, pickup: true };
+}
+
 async function checkFreePlaySuite(checks) {
   checks.freePlayConversation = await checkFreePlayConversation();
   checks.freePlayRiverTrip = await checkFreePlayRiverTrip();
+  checks.freePlayFieldFeedback = await checkFreePlayFieldFeedback();
   checks.issue167FreePlayChannel = await checkIssue167FreePlayChannel();
   checks.safeCraftAndMixedVariants = await checkSafeCraftAndMixedVariants();
   checks.freePlayDoorOpScanAndWarehouseLv2 = await checkFreePlayDoorOpScanAndWarehouseLv2();
